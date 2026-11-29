@@ -30,8 +30,10 @@ does not settle, so what one may cost is decided here and not by its author:
     1000 between them (`re2_repeat_valid`).
   - Its compiler writes `e{N}` out N times and only checks the program's size
     once it is done, so a long `(...){1000}` would take a megabyte before it
-    was refused. `program_bound` works out an upper bound on the size from the
-    tree first, and a pattern over `MAX_REGEX_PROGRAM` is never compiled.
+    was refused; and it generates `e` for `e{0}` before keeping none of it.
+    `program_bound` works out from the tree first an upper bound on the size,
+    and on what the compiler writes on the way, and a pattern over
+    `MAX_REGEX_PROGRAM` or `MAX_REGEX_WORK` is never compiled.
   - A set holds `MAX_REGEX_TOTAL` between all its patterns, charged in program
     bytes and class entries (`regex_cost`): the bound on what one query can be
     made to spend here, charged on the thing the cost grows with rather than on
@@ -48,6 +50,9 @@ MAX_REGEX_PATTERN :: 1024
 MAX_REGEX_REPEAT :: 1000
 // Compiled bytes of one pattern.
 MAX_REGEX_PROGRAM :: 1024
+// Bytes the compiler may write for one pattern, the code it throws away
+// included: what holds its scratch (`REGEX_SCRATCH`) to a share of the arena.
+MAX_REGEX_WORK :: 64 * MAX_REGEX_PROGRAM
 /*
 What all the patterns in one set may cost, in `regex_cost`'s units. The AdGuard
 DNS filter's 22 block patterns come to 2.1 KiB and add a few microseconds to a
@@ -288,16 +293,24 @@ What a pattern costs a match: its program bytes, and one more for every rune and
 range a class instruction tests. A class is two bytes of program however many
 entries it lists, and the VM tries them one by one on every character, so
 charging bytes alone let a set of `[~~~...]` patterns make a query spend fifty
-times what the budget allows.
+times what the budget allows. A class no instruction tests, one only code `{0}`
+threw away refers to, is held all the same and charged once.
 */
 @(private)
 regex_cost :: proc(re: regex.Regular_Expression) -> int {
 	cost := len(re.program)
+	tested: [common.MAX_CLASSES]bool
 	iter := virtual_machine.Opcode_Iterator{re.program, 0}
 	for op, pc in virtual_machine.iterate_opcodes(&iter) {
 		#partial switch op {
 		case .Rune_Class, .Rune_Class_Negated, .Wait_For_Rune_Class, .Wait_For_Rune_Class_Negated:
 			data := re.class_data[re.program[pc + 1]]
+			cost += len(data.runes) + len(data.ranges)
+			tested[re.program[pc + 1]] = true
+		}
+	}
+	for data, i in re.class_data {
+		if !tested[i] {
 			cost += len(data.runes) + len(data.ranges)
 		}
 	}
@@ -469,60 +482,80 @@ regex_key :: proc(pattern: string, buf: []u8) -> string {
 /*
 An upper bound on the bytes `compiler.generate_code` writes for `node`, from the
 sizes it emits: a byte or a class is two, a split five, a jump three, a repeat
-its inner code once per count and at least once, since the compiler generates
-every node it is given, kept or not. Saturates past the limit. `compile` adds a
-`.*?` prefix, a wait and the final match on top, which the constant covers.
+its inner code once per count. `compile` adds a `.*?` prefix, a wait and the
+final match on top, which the constant covers. Past `MAX_REGEX_PROGRAM`, or when
+generating it would take more than `MAX_REGEX_WORK`, it is over the limit.
 */
 @(private)
 program_bound :: proc(node: parser.Node) -> int {
-	return min(node_bound(node) + 16, MAX_REGEX_PROGRAM + 1)
+	size, work := node_bound(node)
+	if work > MAX_REGEX_WORK {
+		return MAX_REGEX_PROGRAM + 1
+	}
+	return min(size + 16, MAX_REGEX_PROGRAM + 1)
 }
 
+/*
+What `node` emits, and what generating it writes in all: the compiler builds
+every child's code before it copies the parts it keeps, so `e{0}` emits nothing
+and still writes all of `e`, and `e{N}` writes `e` once and copies it N times.
+Both saturate past `MAX_REGEX_WORK`.
+*/
 @(private)
-node_bound :: proc(node: parser.Node) -> int {
-	CAP :: MAX_REGEX_PROGRAM + 1
-	sat :: proc(n: int) -> int {return min(n, CAP)}
+node_bound :: proc(node: parser.Node) -> (size, work: int) {
+	CAP :: MAX_REGEX_WORK + 1
+	// This node's own code on top of what its children wrote.
+	emit :: proc(size, below: int) -> (int, int) {
+		s := min(size, CAP)
+		return s, min(below + s, CAP)
+	}
 	// The shapes `re2_parse` makes; it makes no other.
 	#partial switch n in node {
 	case nil:
-		return 0
+		return 0, 0
 	case ^parser.Node_Rune:
-		return 5
+		return 5, 5
 	case ^parser.Node_Rune_Class, ^parser.Node_Anchor:
-		return 2
+		return 2, 2
 	case ^parser.Node_Wildcard, ^parser.Node_Word_Boundary:
-		return 1
+		return 1, 1
 	case ^parser.Node_Group:
-		return sat(node_bound(n.inner) + 4)
+		inner, below := node_bound(n.inner)
+		return emit(inner + 4, below)
 	case ^parser.Node_Concatenation:
-		total := 0
+		total, below := 0, 0
 		for sub in n.nodes {
-			total = sat(total + node_bound(sub))
+			s, w := node_bound(sub)
+			total, below = min(total + s, CAP), min(below + w, CAP)
 		}
-		return total
+		return emit(total, below)
 	case ^parser.Node_Alternation:
-		return sat(node_bound(n.left) + node_bound(n.right) + 8)
+		left, left_work := node_bound(n.left)
+		right, right_work := node_bound(n.right)
+		return emit(left + right + 8, left_work + right_work)
 	case ^parser.Node_Repeat_Zero:
-		return sat(node_bound(n.inner) + 8)
+		inner, below := node_bound(n.inner)
+		return emit(inner + 8, below)
 	case ^parser.Node_Repeat_One:
-		return sat(node_bound(n.inner) + 5)
+		inner, below := node_bound(n.inner)
+		return emit(inner + 5, below)
 	case ^parser.Node_Optional:
-		return sat(node_bound(n.inner) + 5)
+		inner, below := node_bound(n.inner)
+		return emit(inner + 5, below)
 	case ^parser.Node_Repeat_N:
 		// `re2_repeat` has held every count to 0..=1000 and `lo` to `hi`, -1 for
 		// none, so each shape is one the compiler has.
 		lo, hi := n.lower, n.upper
 		// e{N} is e N times; e{N,} is e N times and then `e*`; e{N,M} is e N
 		// times and then `e?` M-N times.
-		inner := node_bound(n.inner)
+		inner, below := node_bound(n.inner)
 		switch {
 		case lo == hi:
-			// e{0} emits nothing, but its e is generated all the same.
-			return sat(inner * max(lo, 1))
+			return emit(inner * lo, below)
 		case hi == -1:
-			return sat(inner * (lo + 1) + 8)
+			return emit(inner * (lo + 1) + 8, below)
 		}
-		return sat(inner * lo + (inner + 5) * (hi - lo))
+		return emit(inner * lo + (inner + 5) * (hi - lo), below)
 	}
-	return CAP
+	return CAP, CAP
 }
