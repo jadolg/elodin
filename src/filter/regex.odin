@@ -469,8 +469,9 @@ regex_key :: proc(pattern: string, buf: []u8) -> string {
 /*
 An upper bound on the bytes `compiler.generate_code` writes for `node`, from the
 sizes it emits: a byte or a class is two, a split five, a jump three, a repeat
-its inner code once per count. Saturates past the limit. `compile` adds a `.*?` prefix, a wait and the
-final match on top, which the constant covers.
+its inner code once per count and at least once, since the compiler generates
+every node it is given, kept or not. Saturates past the limit. `compile` adds a
+`.*?` prefix, a wait and the final match on top, which the constant covers.
 */
 @(private)
 program_bound :: proc(node: parser.Node) -> int {
@@ -516,7 +517,8 @@ node_bound :: proc(node: parser.Node) -> int {
 		inner := node_bound(n.inner)
 		switch {
 		case lo == hi:
-			return sat(inner * lo)
+			// e{0} emits nothing, but its e is generated all the same.
+			return sat(inner * max(lo, 1))
 		case hi == -1:
 			return sat(inner * (lo + 1) + 8)
 		}

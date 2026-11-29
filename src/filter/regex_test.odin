@@ -497,6 +497,9 @@ test_regex_repetition_is_bounded_before_compiling :: proc(t: ^testing.T) {
 		// Within every count, and refused only on `program_bound`: compiled,
 		// tens of thousands of instructions.
 		"/(abcdefghijklmnopqrstuvwxyzabcdef){1000}/",
+		// The same under `{0}`, which emits nothing but compiles its inside
+		// first; counted as nothing, it ran the compiler out of scratch.
+		"/(?:(abcdefghijklmnopqrstuvwxyzabcdef){1000}){0}x/",
 	}
 	// Parses `rule` into a freshly marked scratch: what it added, and how far
 	// into the scratch it reached, past the arena's own header.
