@@ -665,6 +665,21 @@ test_regex_zero_repeat_inside_a_count_is_kept :: proc(t: ^testing.T) {
 	testing.expectf(t, len(block.regexes[0].re.program) <= MAX_REGEX_PROGRAM / 4, "%s compiled to %d bytes", rule, len(block.regexes[0].re.program))
 }
 
+// A group writes nothing of its own: with `.No_Capture` the compiler hands its
+// inner code back as it is, so nesting is charged once per level that copies.
+@(test)
+test_regex_group_writes_nothing_of_its_own :: proc(t: ^testing.T) {
+	block, allow := set_make(), set_make()
+	defer set_destroy(block)
+	defer set_destroy(allow)
+	LEVELS :: 100
+	rule := fmt.tprintf("/%s[a-z]{{100}}%s/", strings.repeat("(?:", LEVELS, context.temp_allocator), strings.repeat("a)", LEVELS, context.temp_allocator))
+	if !testing.expectf(t, parse_rule(block, allow, rule) == 1, "%d levels of (?:...a) around [a-z]{{100}} were refused", LEVELS) {
+		return
+	}
+	testing.expectf(t, len(block.regexes[0].re.program) <= MAX_REGEX_PROGRAM, "compiled to %d bytes", len(block.regexes[0].re.program))
+}
+
 // A class only `{0}` refers to is no instruction, but the rule holds its entries
 // all the same, and they are charged.
 @(test)

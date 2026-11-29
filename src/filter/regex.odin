@@ -520,8 +520,8 @@ node_bound :: proc(node: parser.Node) -> (size, work: int) {
 	case ^parser.Node_Wildcard, ^parser.Node_Word_Boundary:
 		return 1, 1
 	case ^parser.Node_Group:
-		inner, below := node_bound(n.inner)
-		return emit(inner + 4, below)
+		// Under `.No_Capture` (`REGEX_FLAGS`) the inner code is handed back as it is.
+		return node_bound(n.inner)
 	case ^parser.Node_Concatenation:
 		total, below := 0, 0
 		for sub in n.nodes {
