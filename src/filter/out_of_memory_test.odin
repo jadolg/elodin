@@ -188,7 +188,8 @@ REGEX_SCRATCH to parse, compile and try against the empty name, so none finds it
 full: the parser and the compiler take a refused allocation for a node or an
 instruction left out (#765). The pieces are the costliest per byte found - a
 class of several runs every two bytes, alternation, and nesting - each repeated
-to a few lengths, the shorter of which compile.
+to a few lengths, the shorter of which compile. Nesting is also taken as deep as
+`program_bound` lets it go, where `MAX_REGEX_WORK` is what stops it.
 */
 @(test)
 test_every_pattern_fits_the_regex_scratch :: proc(t: ^testing.T) {
@@ -228,6 +229,43 @@ test_every_pattern_fits_the_regex_scratch :: proc(t: ^testing.T) {
 			testing.expectf(t, s.regex_scratch.total_used <= REGEX_SCRATCH / 4, "%s x %d took %d bytes of the scratch", piece, reps, s.regex_scratch.total_used)
 		}
 	}
+	// Each wrapped in `(?:...){1}` until the next one would be refused: every
+	// level copies the code below it again.
+	deepest_work := 0
+	for inner in ([]string{"a", "[a-z]{100}", "(?:ab|cd){20}", "(?:(?:abcdefghij){30}){0}x"}) {
+		defer free_all(temp)
+		pattern, levels := inner, 0
+		for ;; levels += 1 {
+			// Searched in the test's own allocator, so the scratch holds one parse.
+			context.allocator = context.temp_allocator
+			wrapped := strings.concatenate({"(?:", pattern, "){1}"})
+			next, parsed := re2_parse(wrapped)
+			if !parsed || len(wrapped) > MAX_REGEX_PATTERN || program_bound(next) > MAX_REGEX_PROGRAM {
+				break
+			}
+			pattern = wrapped
+		}
+		tree: parser.Node
+		parsed: bool
+		{
+			context.allocator = temp
+			tree, parsed = re2_parse(pattern)
+		}
+		if !testing.expectf(t, parsed && levels > 0, "%s does not nest once", inner) {
+			continue
+		}
+		_, work := node_bound(tree)
+		deepest_work = max(deepest_work, work)
+		trial, built := regex_compile(tree, temp)
+		if !testing.expectf(t, built, "%s nested %d bytes deep does not compile", inner, len(pattern)) {
+			continue
+		}
+		_, matches_empty := regex.match_and_allocate_capture(trial, "", temp, temp)
+		testing.expectf(t, !matches_empty, "%s nested matches the empty name", inner)
+		peak = max(peak, int(s.regex_scratch.total_used))
+		testing.expectf(t, s.regex_scratch.total_used <= REGEX_SCRATCH / 4, "%s nested %d bytes deep took %d bytes of the scratch", inner, len(pattern), s.regex_scratch.total_used)
+	}
+	testing.expectf(t, deepest_work > MAX_REGEX_WORK * 3 / 4, "the deepest nesting writes only %d bytes", deepest_work)
 	// The premise: compiling and matching were measured, not only parsing, and
 	// the costliest took a share worth bounding.
 	testing.expectf(t, compiled >= len(PIECES), "%d of the patterns compiled", compiled)

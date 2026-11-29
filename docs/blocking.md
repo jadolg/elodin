@@ -239,7 +239,7 @@ can make one query cost is bounded instead:
 | --- | --- |
 | pattern length | 1024 bytes |
 | a `{N}` or `{N,M}` count | 1000, as in RE2 |
-| one compiled pattern | 1024 bytes |
+| one compiled pattern | 1024 bytes, and 64 KiB written to compile it, including what a `{0}` leaves out |
 | compiled patterns per set, block and allow each | 8 KiB, each character or range a `[…]` lists counting as a byte |
 | name matched | 253 characters, spelled as AdGuard Home spells it (below); a longer one, which only a name spelling bytes out reaches, is not matched against regex rules |
 

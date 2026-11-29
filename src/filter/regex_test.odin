@@ -497,6 +497,9 @@ test_regex_repetition_is_bounded_before_compiling :: proc(t: ^testing.T) {
 		// Within every count, and refused only on `program_bound`: compiled,
 		// tens of thousands of instructions.
 		"/(abcdefghijklmnopqrstuvwxyzabcdef){1000}/",
+		// The same under `{0}`, which emits nothing but has its inside
+		// generated all the same: counted as nothing, it was compiled and kept.
+		"/(?:(abcdefghijklmnopqrstuvwxyzabcdef){1000}){0}x/",
 	}
 	// Parses `rule` into a freshly marked scratch: what it added, and how far
 	// into the scratch it reached, past the arena's own header.
@@ -646,6 +649,54 @@ test_regex_budget_charges_class_entries :: proc(t: ^testing.T) {
 	charged := block.regex_bytes
 	parse_rule(block, allow, fmt.tprintf("/%s0/$badfilter", classes))
 	testing.expect(t, block.regex_bytes < charged - entries)
+}
+
+// What `{0}` throws away is generated once, however many times a repeat around
+// it copies what it kept, so it is charged once: a rule urlfilter keeps.
+@(test)
+test_regex_zero_repeat_inside_a_count_is_kept :: proc(t: ^testing.T) {
+	block, allow := set_make(), set_make()
+	defer set_destroy(block)
+	defer set_destroy(allow)
+	rule := "/(?:(?:abcdefghij){0}x){100}/"
+	if !testing.expectf(t, parse_rule(block, allow, rule) == 1, "%s was refused", rule) {
+		return
+	}
+	testing.expectf(t, len(block.regexes[0].re.program) <= MAX_REGEX_PROGRAM / 4, "%s compiled to %d bytes", rule, len(block.regexes[0].re.program))
+}
+
+// A group writes nothing of its own: with `.No_Capture` the compiler hands its
+// inner code back as it is, so nesting is charged once per level that copies.
+@(test)
+test_regex_group_writes_nothing_of_its_own :: proc(t: ^testing.T) {
+	block, allow := set_make(), set_make()
+	defer set_destroy(block)
+	defer set_destroy(allow)
+	LEVELS :: 100
+	rule := fmt.tprintf("/%s[a-z]{{100}}%s/", strings.repeat("(?:", LEVELS, context.temp_allocator), strings.repeat("a)", LEVELS, context.temp_allocator))
+	if !testing.expectf(t, parse_rule(block, allow, rule) == 1, "%d levels of (?:...a) around [a-z]{{100}} were refused", LEVELS) {
+		return
+	}
+	testing.expectf(t, len(block.regexes[0].re.program) <= MAX_REGEX_PROGRAM, "compiled to %d bytes", len(block.regexes[0].re.program))
+}
+
+// A class only `{0}` refers to is no instruction, but the rule holds its entries
+// all the same, and they are charged.
+@(test)
+test_regex_budget_charges_classes_thrown_away :: proc(t: ^testing.T) {
+	block, allow := set_make(), set_make()
+	defer set_destroy(block)
+	defer set_destroy(allow)
+	if !testing.expect_value(t, parse_rule(block, allow, "/(?:[!#%')+/13579;=?ACEGIKMOQSUWY_acegikmoqsuwy{}]){0}x/"), 1) {
+		return
+	}
+	re := block.regexes[0].re
+	if !testing.expect_value(t, len(re.class_data), 1) {
+		return
+	}
+	entries := len(re.class_data[0].runes) + len(re.class_data[0].ranges)
+	testing.expectf(t, entries >= 32, "the class holds %d entries", entries)
+	testing.expect_value(t, block.regex_bytes, len(re.program) + entries)
 }
 
 // `program_bound` is what keeps a pattern from being compiled at all, so it
