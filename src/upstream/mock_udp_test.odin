@@ -14,10 +14,10 @@ import "elodin:dns"
 Bind a loopback UDP socket and report the endpoint it landed on.
 */
 @(private)
-bind_loopback_udp :: proc(t: ^testing.T) -> (socket: net.UDP_Socket, endpoint: net.Endpoint, ok: bool) {
-	sock, serr := net.make_bound_udp_socket(net.IP4_Loopback, 0)
+bind_loopback_udp :: proc(t: ^testing.T, port := 0) -> (socket: net.UDP_Socket, endpoint: net.Endpoint, ok: bool) {
+	sock, serr := net.make_bound_udp_socket(net.IP4_Loopback, port)
 	if serr != nil {
-		testing.expectf(t, false, "cannot bind a loopback responder: %v", serr)
+		testing.expectf(t, false, "cannot bind a loopback responder on udp/%d: %v", port, serr)
 		return {}, {}, false
 	}
 	bound, berr := net.bound_endpoint(sock)
@@ -37,9 +37,9 @@ failed start nothing is left to stop, and `m.socket` is not set: a zero socket
 is fd 0, another test's under `odin test`.
 */
 @(private)
-serve_udp_mock :: proc(t: ^testing.T, m: ^$M, serve: proc(_: ^M)) -> (bound: net.Endpoint, worker: ^thread.Thread, ok: bool) {
+serve_udp_mock :: proc(t: ^testing.T, m: ^$M, serve: proc(_: ^M), port := 0) -> (bound: net.Endpoint, worker: ^thread.Thread, ok: bool) {
 	socket: net.UDP_Socket
-	socket, bound = bind_loopback_udp(t) or_return
+	socket, bound = bind_loopback_udp(t, port = port) or_return
 	m.socket = socket
 	set_socket_timeouts(socket, 50 * time.Millisecond)
 	worker = thread.create_and_start_with_poly_data(m, serve)
@@ -67,13 +67,14 @@ start_udp_mock :: proc(
 	name := "mock",
 	timeout := time.Second,
 	cookies := false,
+	port := 0,
 ) -> (
 	u: ^Upstream,
 	worker: ^thread.Thread,
 	ok: bool,
 ) {
 	bound: net.Endpoint
-	bound, worker = serve_udp_mock(t, m, serve) or_return
+	bound, worker = serve_udp_mock(t, m, serve, port = port) or_return
 	err: Error
 	u, err = make_upstream(
 		config.Upstream_Spec{name = name, kind = .UDP, address = "127.0.0.1", port = bound.port},

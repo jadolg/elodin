@@ -122,8 +122,8 @@ cookie_mock_reply :: proc(m: ^Cookie_Mock, query: []u8, count: int) -> (reply: [
 }
 
 @(private = "file")
-start_cookie_mock :: proc(t: ^testing.T, m: ^Cookie_Mock) -> (u: ^Upstream, worker: ^thread.Thread, ok: bool) {
-	return start_udp_mock(t, m, cookie_mock_loop, cookies = true)
+start_cookie_mock :: proc(t: ^testing.T, m: ^Cookie_Mock, port := 0) -> (u: ^Upstream, worker: ^thread.Thread, ok: bool) {
+	return start_udp_mock(t, m, cookie_mock_loop, cookies = true, port = port)
 }
 
 @(private = "file")
@@ -645,19 +645,22 @@ test_a_second_badcookie_is_asked_again_over_tcp :: proc(t: ^testing.T) {
 		always_bad = true,
 		rotate     = true,
 	}
-	u, worker, ok := start_cookie_mock(t, &m)
-	if !ok {
-		return
-	}
-	defer stop_udp_mock(&m, worker)
+	// The TCP listener takes a port first and the UDP mock its number: every
+	// connection the suite makes holds a TCP port, so a number the kernel chose
+	// for UDP is the likelier of the two to be taken for TCP.
 	tcp := Tcp_Answerer {
 		server = m.server,
 	}
-	server, _, started := start_tcp_answerer(t, &tcp, u.spec.port)
+	server, port, started := start_tcp_answerer(t, &tcp, 0)
 	if !started {
-		destroy(u)
 		return
 	}
+	u, worker, ok := start_cookie_mock(t, &m, port = port)
+	if !ok {
+		stop_tcp_answerer(&tcp, server, nil)
+		return
+	}
+	defer stop_udp_mock(&m, worker)
 	defer stop_tcp_answerer(&tcp, server, u)
 
 	response, err := exchange(u, edns_query("example.com."), time.Second, context.temp_allocator)
