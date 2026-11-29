@@ -393,16 +393,15 @@ start_server :: proc(r: ^Runner, opts: Server_Options) -> (srv: Server, ok: bool
 
 	budget := 5 * time.Second + opts.warmup
 	// A server that downloads its lists answers nothing until they are in
-	// (`build_lists` runs before `arm_listeners`), so the probe also waits on an
-	// HTTP fetch, which once stalled past 5s on an AddressSanitizer runner in CI.
+	// (`build_lists` runs before `arm_listeners`), so the first probe also waits
+	// on an HTTP fetch, which once stalled past 5s on an AddressSanitizer runner
+	// in CI. Only the first: once it is answered the lists are in.
 	// shortcut: why that loopback fetch stalled is not known (not reproduced
 	// locally, idle or loaded); look into it if a fetching start fails here again.
-	if opts.allow_fetch {
-		budget += 10 * time.Second
-	}
+	fetching := opts.allow_fetch ? 10 * time.Second : 0
 	never := ""
 	switch {
-	case !wait_ready(&srv, budget):
+	case !wait_ready(&srv, budget + fetching):
 		never = "became ready"
 	case opts.tcp_port > 0 && !wait_tcp(opts.tcp_port, budget):
 		never = "answered over tcp"
