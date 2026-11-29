@@ -392,6 +392,14 @@ start_server :: proc(r: ^Runner, opts: Server_Options) -> (srv: Server, ok: bool
 	srv.doh_port = opts.doh_port
 
 	budget := 5 * time.Second + opts.warmup
+	// A server that downloads its lists answers nothing until they are in
+	// (`build_lists` runs before `arm_listeners`), so the probe also waits on an
+	// HTTP fetch, which once stalled past 5s on an AddressSanitizer runner in CI.
+	// shortcut: why that loopback fetch stalled is not known (not reproduced
+	// locally, idle or loaded); look into it if a fetching start fails here again.
+	if opts.allow_fetch {
+		budget += 10 * time.Second
+	}
 	never := ""
 	switch {
 	case !wait_ready(&srv, budget):
