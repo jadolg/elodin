@@ -648,6 +648,8 @@ test_a_second_badcookie_is_asked_again_over_tcp :: proc(t: ^testing.T) {
 	// The TCP listener takes a port first and the UDP mock its number: every
 	// connection the suite makes holds a TCP port, so a number the kernel chose
 	// for UDP is the likelier of the two to be taken for TCP.
+	// shortcut: a live UDP socket on that very number still refuses the mock;
+	// retry on a fresh port if this test is ever seen failing there.
 	tcp := Tcp_Answerer {
 		server = m.server,
 	}

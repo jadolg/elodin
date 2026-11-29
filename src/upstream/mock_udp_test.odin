@@ -17,7 +17,7 @@ Bind a loopback UDP socket and report the endpoint it landed on.
 bind_loopback_udp :: proc(t: ^testing.T, port := 0) -> (socket: net.UDP_Socket, endpoint: net.Endpoint, ok: bool) {
 	sock, serr := net.make_bound_udp_socket(net.IP4_Loopback, port)
 	if serr != nil {
-		testing.expectf(t, false, "cannot bind a loopback responder on udp/%d: %v", port, serr)
+		testing.expectf(t, false, "cannot bind a loopback responder: %v", serr)
 		return {}, {}, false
 	}
 	bound, berr := net.bound_endpoint(sock)
