@@ -79,7 +79,7 @@ start_denying_server :: proc(r: ^Runner, upstream_port: int) -> (srv: Server, tc
 	}
 	// Both listeners, so a TCP case cannot race the bind and read the closed
 	// connection it was hoping for out of a socket nothing is listening on yet.
-	if !wait_for_log(&srv, fmt.tprintf("%d/tcp", tcp_port), 5 * time.Second) {
+	if !wait_for_log(&srv, fmt.tprintf("%d/tcp", tcp_port)) {
 		fail(r, "server never bound its listeners; log:\n%s", read_log(&srv))
 		stop_server(&srv)
 		return srv, tcp_port, false
@@ -156,7 +156,7 @@ run_acl_cases :: proc(r: ^Runner) {
 			// and a fixed pause only asserts that the write beat the read.
 			check(
 				r,
-				wait_for_log(&srv, "udp: refused a query from", 5 * time.Second),
+				wait_for_log(&srv, "udp: refused a query from"),
 				"the log does not say a query was refused over udp; log:\n%s",
 				read_log(&srv),
 			)
@@ -201,7 +201,7 @@ run_acl_cases :: proc(r: ^Runner) {
 			check(r, !answered, "the server answered a tcp source outside allow_from")
 			check(
 				r,
-				wait_for_log(&srv, "tcp: refused a connection from", 5 * time.Second),
+				wait_for_log(&srv, "tcp: refused a connection from"),
 				"a refused tcp connection left nothing in the log; log:\n%s",
 				read_log(&srv),
 			)

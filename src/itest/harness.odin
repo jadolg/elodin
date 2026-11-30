@@ -1,5 +1,6 @@
 package itest
 
+import "base:runtime"
 import "core:fmt"
 import "core:net"
 import "core:os"
@@ -55,6 +56,42 @@ Runner :: struct {
 }
 
 /*
+How long one case, or the setup between two, may wait before it gives up.
+
+The waits in this suite have no deadlines of their own: what a case waits for
+either happens or the server it waits on ends, and `stop_waiting` sees either at
+once. This is not a guess at how slow a runner can be - no case comes within
+minutes of it - but what is left when something neither happens nor ends: a
+hang. Without it that would hold the run until the CI job's own timeout and end
+it with nothing to say where; with it the wait gives up, the case fails with
+its own message and last reading, and the run goes on.
+*/
+CASE_HANG :: 10 * time.Minute
+
+// When the case in progress, or the setup since the last one, began. The waits
+// all run on the main thread, which is the one that moves this.
+@(private)
+case_began: time.Tick
+// Whether a wait in the case in progress gave up at `CASE_HANG`; `end_case` says so.
+@(private)
+case_gave_up: bool
+
+/*
+Whether a wait should stop: `srv` has ended (nil for a wait on a mock alone),
+or the case has been at it for `CASE_HANG`.
+*/
+stop_waiting :: proc(srv: ^Server = nil) -> bool {
+	if srv != nil && server_ended(srv) {
+		return true
+	}
+	if time.tick_since(case_began) >= CASE_HANG {
+		case_gave_up = true
+		return true
+	}
+	return false
+}
+
+/*
 Ports are handed out from a slot of SLOT_PORTS, so that runs from several
 worktrees can go side by side without taking each other's ports.
 
@@ -78,17 +115,6 @@ claim_port_slot :: proc() -> (base: int, ok: bool) {
 	}
 	return 0, false
 }
-
-/*
-How long `--graceful-stop` waits for a server to go before killing it.
-
-Generous, because the process it is waiting for is instrumented: an ASan build
-walks its whole heap at exit, and a runner under load is slower again. Waiting
-too long costs seconds on a job that already takes minutes; not waiting long
-enough turns the leak report the mode exists to collect into a killed process
-that never wrote one.
-*/
-GRACEFUL_STOP_TIMEOUT :: 15 * time.Second
 
 Server :: struct {
 	process:   os.Process,
@@ -140,13 +166,20 @@ start_case :: proc(r: ^Runner, name: string) {
 	r.current = name
 	r.current_failed = false
 	r.in_case = true
+	case_began = time.tick_now()
+	case_gave_up = false
 	if r.verbose {
 		fmt.printf("  %-52s ", name)
 	}
 }
 
 end_case :: proc(r: ^Runner) {
+	if case_gave_up {
+		fail(r, "a wait gave up after %v, so the case is taken to be hung", CASE_HANG)
+	}
 	r.in_case = false
+	case_began = time.tick_now()
+	case_gave_up = false
 	if r.current_failed {
 		r.failed += 1
 		if r.verbose {
@@ -323,7 +356,8 @@ environ_without :: proc(r: ^Runner, name: string, drop: []string, extra := 0) ->
 Run `command` to completion, its output collected through `out_path`; `env` nil
 inherits this process's environment. Into a file and waited on rather than
 through process_exec, which polls its pipes without blocking and spins a core
-for as long as the command runs.
+for as long as the command runs. Waited on with no deadline of its own, as for
+`wait_started`; one that `stop_waiting` gives up on is killed, and not `ok`.
 */
 run_command :: proc(command: []string, env: []string, out_path: string) -> Run_Result {
 	out_file, oerr := os.open(out_path, {.Write, .Create, .Trunc}, os.Permissions_Read_All + {.Write_User})
@@ -338,11 +372,21 @@ run_command :: proc(command: []string, env: []string, out_path: string) -> Run_R
 		os.close(out_file)
 		return {}
 	}
-	state, werr := os.process_wait(process)
-	os.close(out_file)
-	if werr != nil {
-		return {}
+	state: os.Process_State
+	for {
+		werr: os.Error
+		state, werr = os.process_wait(process, POLL_INTERVAL)
+		if werr == nil && state.exited {
+			break
+		}
+		if werr != nil && werr != os.General_Error.Timeout || stop_waiting() {
+			_ = os.process_kill(process) // lint:allow it may have ended on its own meanwhile, and the wait below reaps it either way
+			_, _ = os.process_wait(process) // lint:allow reaped only; the run is reported as not ok
+			os.close(out_file)
+			return {}
+		}
 	}
+	os.close(out_file)
 
 	data, rerr := os.read_entire_file(out_path, context.temp_allocator)
 	text := rerr == nil ? string(data) : ""
@@ -362,8 +406,6 @@ Server_Options :: struct {
 	tcp_port:  int,
 	dot_port:  int,
 	doh_port:  int,
-	// Extra time to allow before the readiness probe gives up.
-	warmup:    time.Duration,
 	// Let the server download remote blocklists. Off by default so the suite
 	// stays hermetic; the list cases point it at a local HTTP mock.
 	allow_fetch: bool,
@@ -377,7 +419,9 @@ Server_Options :: struct {
 Write the configuration, start the binary, and wait until it answers.
 
 Readiness is established by querying the server rather than by sleeping, so the
-suite neither races the process nor pays for a fixed delay.
+suite neither races the process nor pays for a fixed delay - and with no
+deadline either (see `wait_started`), so a slow start is waited out rather than
+reported as a broken one.
 
 One probe per endpoint the case named, because the listeners come up in
 sequence and not together: `arm_listeners` starts reading udp, then tcp, then
@@ -391,23 +435,15 @@ start_server :: proc(r: ^Runner, opts: Server_Options) -> (srv: Server, ok: bool
 	srv.dot_port = opts.dot_port
 	srv.doh_port = opts.doh_port
 
-	budget := 5 * time.Second + opts.warmup
-	// A server that downloads its lists answers nothing until they are in
-	// (`build_lists` runs before `arm_listeners`), so the first probe also waits
-	// on an HTTP fetch, which once stalled past 5s on an AddressSanitizer runner
-	// in CI. Only the first: once it is answered the lists are in.
-	// shortcut: why that loopback fetch stalled is not known (not reproduced
-	// locally, idle or loaded); look into it if a fetching start fails here again.
-	fetching := opts.allow_fetch ? 10 * time.Second : 0
 	never := ""
 	switch {
-	case !wait_ready(&srv, budget + fetching):
+	case !wait_started(&srv, opts.udp_port, .Udp):
 		never = "became ready"
-	case opts.tcp_port > 0 && !wait_tcp(opts.tcp_port, budget):
+	case opts.tcp_port > 0 && !wait_started(&srv, opts.tcp_port, .Tcp):
 		never = "answered over tcp"
-	case opts.dot_port > 0 && !wait_dot(opts.dot_port, budget):
+	case opts.dot_port > 0 && !wait_started(&srv, opts.dot_port, .Dot):
 		never = "answered over dot"
-	case opts.doh_port > 0 && !wait_doh(opts.doh_port, budget):
+	case opts.doh_port > 0 && !wait_started(&srv, opts.doh_port, .Doh):
 		never = "handshook over doh"
 	}
 	if never != "" {
@@ -713,104 +749,80 @@ probe_query :: proc() -> []u8 {
 	return build_query("version.bind.", u16(dns.Type.TXT), class = u16(dns.Class.CH))
 }
 
-@(private)
-wait_ready :: proc(srv: ^Server, timeout: time.Duration) -> bool {
-	return wait_answer(srv.udp_port, timeout, tcp = false)
-}
-
-// Retry the probe over one transport until it is answered or `timeout` passes.
-@(private = "file")
-wait_answer :: proc(port: int, timeout: time.Duration, tcp: bool) -> bool {
-	probe := probe_query()
-	deadline := time.tick_add(time.tick_now(), timeout)
-	for time.tick_diff(time.tick_now(), deadline) > 0 {
-		res := tcp ? query_tcp(port, probe, context.temp_allocator, PROBE_TIMEOUT) : query_udp(port, probe, context.temp_allocator, PROBE_TIMEOUT)
-		if res.ok {
-			return true
-		}
-	}
-	return false
-}
-
 /*
-Probe until the server answers over TCP.
+Probe `port` over `over` until the server answers there, or `stop_waiting` says
+to stop: its process has ended, or the case has hung.
 
-The listeners bind in order, udp before tcp, so the UDP probe above succeeding
-says nothing yet about the stream listener: a TCP dial in the gap between the
-two binds is refused, and on a loaded runner the gap is more than microseconds.
-A case that queries over TCP passes `tcp_port` in `Server_Options` and this probes
-it the same way as the datagram path - a CHAOS version.bind query, answered
-locally, retried until the deadline.
+No deadline of its own, on purpose. There is no time a start has to beat,
+only something it has to do, and any budget is a guess at how slow a runner can
+get: a start that downloads its lists, say, answers only once they are in
+(`build_lists` runs before `arm_listeners`), and one such loopback download
+under AddressSanitizer in CI outran five seconds. A slow start is waited out. A
+broken one has exited - a configuration refused, a crash, a sanitizer report -
+which the next attempt sees, so it fails at once with the log that says why.
+One that hangs without exiting is given up on at `CASE_HANG`.
+
+The listeners are armed in order - udp, tcp, dot, doh - so each one a case dials
+is probed in turn. DoT is asked the same CHAOS query as the others. DoH only
+completes a handshake: its path is per-case configuration the harness is not
+told, and the handshake is the part that races - a bare connect can succeed
+against a listener whose accept loop is not running yet. The ALPN list is the
+one the h2 cases offer, so the probe negotiates what they go on to negotiate.
 */
 @(private)
-wait_tcp :: proc(tcp_port: int, timeout: time.Duration) -> bool {
-	return wait_answer(tcp_port, timeout, tcp = true)
+wait_started :: proc(srv: ^Server, port: int, over: Probe) -> bool {
+	query := probe_query()
+	for {
+		answered: bool
+		{
+			// Unbounded, so each attempt gives back what it allocated.
+			runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
+			switch over {
+			case .Udp:
+				answered = query_udp(port, query, context.temp_allocator, PROBE_TIMEOUT).ok
+			case .Tcp:
+				answered = query_tcp(port, query, context.temp_allocator, PROBE_TIMEOUT).ok
+			case .Dot:
+				answered = query_dot(port, query, context.temp_allocator).ok
+			case .Doh:
+				conn, ok := dial_tls(port, []string{"h2", "http/1.1"})
+				if ok {
+					close_tls(&conn)
+				}
+				answered = ok
+			}
+		}
+		if answered {
+			return true
+		}
+		if stop_waiting(srv) {
+			return false
+		}
+		if over == .Dot || over == .Doh {
+			time.sleep(PROBE_RETRY_PAUSE) // lint:allow a refused dial comes back at once; see PROBE_RETRY_PAUSE
+		}
+	}
+}
+
+@(private)
+Probe :: enum {
+	Udp,
+	Tcp,
+	Dot,
+	Doh,
 }
 
 /*
-How long to wait between attempts at a stream listener that is not up yet.
+How long to wait between attempts at a TLS listener that is not up yet.
 
-The probes above need no such pause: a datagram sent to an unbound port is
+The UDP and TCP probes need no such pause: a datagram sent to an unbound port is
 answered by nothing at all, and a TCP dial that is refused is retried through
-`query_tcp`, so an attempt already costs a socket timeout. The dials below are
+`query_tcp`, so an attempt already costs a socket timeout. The TLS dials are
 refused immediately instead, and retrying them flat out would spin a core for
-the whole deadline to save milliseconds on the rare run that has to wait.
+as long as the start takes to save milliseconds.
 */
 @(private)
 PROBE_RETRY_PAUSE :: 10 * time.Millisecond
-
-/*
-Probe until the server answers over DoT.
-
-The same argument as `wait_tcp`, one listener further along: `arm_listeners`
-starts udp, then tcp, then dot, then doh, so neither probe above says anything
-yet about the two TLS listeners. A case that dials DoT passes `dot_port` in
-`Server_Options` and this establishes the endpoint serves before the case leans
-on it - a CHAOS version.bind query, answered locally, so no upstream has to be
-reachable and no fixture is spent.
-*/
-@(private)
-wait_dot :: proc(dot_port: int, timeout: time.Duration) -> bool {
-	probe := probe_query()
-	deadline := time.tick_add(time.tick_now(), timeout)
-	for time.tick_diff(time.tick_now(), deadline) > 0 {
-		res := query_dot(dot_port, probe, context.temp_allocator)
-		if res.ok {
-			return true
-		}
-		time.sleep(PROBE_RETRY_PAUSE)
-	}
-	return false
-}
-
-/*
-Probe until the DoH listener completes a handshake.
-
-A handshake rather than a request, because the endpoint path is per-case
-configuration the harness is not told - and because the handshake is the part
-being raced: `h2_connect` and `h2_negotiated` report "cannot open an h2
-connection" and "" when the TLS layer is what failed, which is how a single
-lost race reads as the whole h2 group regressing at once.
-
-A bare TCP connect would not settle it. The socket is bound before the accept
-loop is running, so a connect can succeed against a listener that cannot yet
-talk; finishing a handshake takes a server that accepted and replied, which is
-the state the first dial of a case needs. The ALPN list is the one the h2 cases
-offer, so the probe negotiates what they go on to negotiate.
-*/
-@(private)
-wait_doh :: proc(doh_port: int, timeout: time.Duration) -> bool {
-	deadline := time.tick_add(time.tick_now(), timeout)
-	for time.tick_diff(time.tick_now(), deadline) > 0 {
-		conn, ok := dial_tls(doh_port, []string{"h2", "http/1.1"})
-		if ok {
-			close_tls(&conn)
-			return true
-		}
-		time.sleep(PROBE_RETRY_PAUSE)
-	}
-	return false
-}
 
 /*
 Poll the log until a line shows up, or give up.
@@ -825,15 +837,15 @@ ordering, and the line reaches the file on the server's own schedule. Reading
 once then asserts that the write beat the read, which is a statement about the
 machine rather than about the server.
 
-So this re-reads until the needle appears, the same wait-until-or-give-up shape
-`wait_ready` uses for the readiness probe. It is also how a server that is
-configured not to answer this suite - the `allow_from` cases, which have to ask
-from a source outside the list - is waited for at all: the UDP probe can never
+So this re-reads until the needle appears or the server has ended, the same
+shape as `wait_started`, and with no deadline for the same reason. It is also
+how a server that is configured not to answer this suite - the `allow_from`
+cases, which have to ask from a source outside the list - is waited for at all: the UDP probe can never
 succeed there, and the line the listeners print once they are bound says the
 same thing without needing an answer.
 */
-wait_for_log :: proc(srv: ^Server, needle: string, timeout: time.Duration) -> bool {
-	return wait_for_log_count(srv, needle, 1, timeout)
+wait_for_log :: proc(srv: ^Server, needle: string) -> bool {
+	return wait_for_log_count(srv, needle, 1)
 }
 
 /*
@@ -844,41 +856,64 @@ cannot read for the line: the earlier one satisfies it and the wait returns
 before this server has done anything. So it takes `log_count` before acting and
 waits for one more than that.
 */
-wait_for_log_count :: proc(srv: ^Server, needle: string, want: int, timeout: time.Duration) -> bool {
-	return wait_file_count(srv.log_path, needle, want, timeout)
-}
-
-// Whether the file at `path` holds `needle` at least `want` times before
-// `timeout` is over; a file that cannot be read yet holds it no times.
-wait_file_count :: proc(path, needle: string, want: int, timeout: time.Duration) -> bool {
-	deadline := time.tick_add(time.tick_now(), timeout)
-	for time.tick_diff(time.tick_now(), deadline) > 0 {
-		if data, err := os.read_entire_file(path, context.temp_allocator); err == nil && strings.count(string(data), needle) >= want {
-			return true
-		}
-		time.sleep(20 * time.Millisecond) // lint:allow a poll of another process's file, bounded by the deadline above
-	}
-	return false
+wait_for_log_count :: proc(srv: ^Server, needle: string, want: int) -> bool {
+	return wait_file_count(srv, srv.log_path, needle, want)
 }
 
 /*
-That `srv`, started on a configuration it must refuse, exits non-zero within
-`REFUSED_START_WAIT` and logs `needle`. The process is reaped here, so the
+Whether the file at `path`, which `srv` writes, comes to hold `needle` at least
+`want` times; a file that cannot be read yet holds it no times. Waited for until
+it does or `stop_waiting` says to stop - read once more then, for a line written
+on the way out - with no deadline of its own, as for `wait_started`.
+*/
+wait_file_count :: proc(srv: ^Server, path, needle: string, want: int) -> bool {
+	holds :: proc(path, needle: string, want: int) -> bool {
+		runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
+		data, err := os.read_entire_file(path, context.temp_allocator)
+		return err == nil && strings.count(string(data), needle) >= want
+	}
+	for !holds(path, needle, want) {
+		if stop_waiting(srv) {
+			return holds(path, needle, want)
+		}
+		time.sleep(20 * time.Millisecond) // lint:allow a poll of another process's file, which raises no event
+	}
+	return true
+}
+
+/*
+Whether `srv`'s process has ended, reaping it if so, so that `stop_server` has
+nothing left to stop. A wait that cannot tell counts as ended: there is nothing
+left to wait on.
+*/
+server_ended :: proc(srv: ^Server) -> bool {
+	if !srv.running {
+		return true
+	}
+	state, err := os.process_wait(srv.process, 0)
+	if err == nil && state.exited {
+		srv.running = false
+		return true
+	}
+	return err != nil && err != os.General_Error.Timeout
+}
+
+/*
+That `srv`, started on a configuration it must refuse, exits non-zero and logs
+`needle`. Its exit is waited for with no deadline of its own (`wait_exit`). The
+process is reaped here, so the
 caller's deferred `stop_server` has nothing left to stop.
 */
 expect_refused_start :: proc(r: ^Runner, srv: ^Server, needle: string) -> bool {
-	state, werr := os.process_wait(srv.process, REFUSED_START_WAIT)
-	if !check(r, werr == nil && state.exited, "the server kept running on a configuration it must refuse") {
+	state, ended := wait_exit(srv)
+	if !check(r, ended, "the server kept running on a configuration it must refuse") {
 		return false
 	}
-	srv.running = false
 	exited := check(r, state.exit_code != 0, "the refusal exited 0")
 	logged := check(r, log_contains(srv, needle), "the refusal does not say %q:\n%s", needle, read_log(srv))
 	return exited && logged
 }
 
-// How long a server refusing its configuration has to exit.
-REFUSED_START_WAIT :: 10 * time.Second
 
 /*
 End a case's server.
@@ -887,12 +922,13 @@ SIGKILL by default, which is quick and says nothing about the process: whatever
 it was doing stops where it stood. Under `--graceful-stop` it is asked first,
 the way an init system would, because a binary built with a sanitizer only
 reports what it found on its way out - and a killed process never gets there.
-The kill stays as the fallback, so a server that will not go still cannot hang
-the suite.
+That is waited out however long it takes, since an instrumented exit walks the
+whole heap and a kill would lose the report; the kill stays for a server the
+signal could not reach, or that hung (`wait_exit`).
 */
 stop_server :: proc(srv: ^Server) {
 	if srv.running && srv.graceful {
-		_, _ = signal_shutdown(srv, GRACEFUL_STOP_TIMEOUT) // lint:allow the kill below is the fallback
+		_, _ = signal_shutdown(srv) // lint:allow the kill below is the fallback
 	}
 	if srv.running {
 		_ = os.process_kill(srv.process)
@@ -909,24 +945,36 @@ stop_server :: proc(srv: ^Server) {
 Stop the server the way an init system would, and wait for it to go.
 
 `stop_server` uses SIGKILL, which says nothing about whether the process can
-shut itself down. This sends the signal systemd sends and reports what came of
-it — including the case where nothing does, since a graceful shutdown that
-never finishes is the failure worth catching. The log is left in place for the
-caller to read.
+shut itself down. This sends the signal systemd sends and reports how the
+process ended. There is no deadline of its own: what a case asks of the stop -
+that it did not wait out a download or a lookup - it reads off the log
+afterwards (`wait_exit`). `ok` is false when the signal could not be sent or the
+process did not end. The log is left in place for the caller to read.
 */
-signal_shutdown :: proc(srv: ^Server, within: time.Duration) -> (state: os.Process_State, ok: bool) {
+signal_shutdown :: proc(srv: ^Server) -> (state: os.Process_State, ok: bool) {
 	if !srv.running {
 		return {}, false
 	}
 	if posix.kill(posix.pid_t(srv.process.pid), .SIGTERM) != .OK {
 		return {}, false
 	}
-	deadline := time.tick_add(time.tick_now(), within)
-	for time.tick_diff(time.tick_now(), deadline) > 0 {
-		s, err := os.process_wait(srv.process, 100 * time.Millisecond)
+	return wait_exit(srv)
+}
+
+/*
+Wait for `srv`'s process to end, reaping it, until `stop_waiting` says to stop:
+no deadline of its own, as for `wait_started`. `ok` false is a process still
+running, or one whose end could not be read.
+*/
+wait_exit :: proc(srv: ^Server) -> (state: os.Process_State, ok: bool) {
+	for srv.running {
+		s, err := os.process_wait(srv.process, POLL_INTERVAL)
 		if err == nil && s.exited {
 			srv.running = false
 			return s, true
+		}
+		if err != nil && err != os.General_Error.Timeout || stop_waiting() {
+			return {}, false
 		}
 	}
 	return {}, false
@@ -952,13 +1000,13 @@ Rewrite the server's file, send SIGHUP, and wait for `needle` to be logged once
 more than it was: the line that says this reload, rather than an earlier one,
 is over.
 */
-reload_to :: proc(r: ^Runner, srv: ^Server, config: string, needle: string, timeout := 5 * time.Second) -> bool {
+reload_to :: proc(r: ^Runner, srv: ^Server, config: string, needle: string) -> bool {
 	before := log_count(srv, needle)
 	written := as_written(r, config, srv.verbatim)
 	if !write_fixture(r, config_path(r, srv.udp_port), transmute([]u8)written) {
 		return false
 	}
-	return signal_reload(srv) && wait_for_log_count(srv, needle, before + 1, timeout)
+	return signal_reload(srv) && wait_for_log_count(srv, needle, before + 1)
 }
 
 read_log :: proc(srv: ^Server) -> string {
@@ -1594,16 +1642,16 @@ dot_handshake_verifies :: proc(dot_port: int, ca_file, hostname: string) -> bool
 
 // Retries the probe rather than sleeping a fixed amount: the reload is
 // noticed on the maintenance loop's 200ms poll, which is fast but not
-// instant, and a fixed sleep would either race it or pad every run.
-wait_for_handshake :: proc(dot_port: int, ca_file, hostname: string, within: time.Duration) -> bool {
-	deadline := time.tick_add(time.tick_now(), within)
-	for time.tick_diff(time.tick_now(), deadline) > 0 {
-		if dot_handshake_verifies(dot_port, ca_file, hostname) {
-			return true
+// instant, and a fixed sleep would either race it or pad every run. Until it
+// verifies or `stop_waiting` says to stop, as for `wait_started`.
+wait_for_handshake :: proc(srv: ^Server, dot_port: int, ca_file, hostname: string) -> bool {
+	for !dot_handshake_verifies(dot_port, ca_file, hostname) {
+		if stop_waiting(srv) {
+			return false
 		}
-		time.sleep(50 * time.Millisecond) // lint:allow a poll of another process's listener, bounded by the deadline above
+		time.sleep(50 * time.Millisecond) // lint:allow a poll of another process's listener, which raises no event
 	}
-	return false
+	return true
 }
 
 // One `blocking.lists` entry, fetched from the HTTP mock at `path`; an empty

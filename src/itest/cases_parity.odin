@@ -214,7 +214,6 @@ run_parity_live_scenario :: proc(r: ^Runner, opts: Parity_Options, s: Parity_Sce
 			tcp_port = udp_port,
 			dot_port = tls ? dot_port : 0,
 			doh_port = tls ? doh_port : 0,
-			warmup = 5 * time.Second,
 		},
 	)
 	if !ok {

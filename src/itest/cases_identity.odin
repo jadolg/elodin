@@ -2,7 +2,6 @@ package itest
 
 import "core:fmt"
 import "core:strings"
-import "core:time"
 import "elodin:dns"
 
 /*
@@ -45,7 +44,7 @@ run_identity_cases :: proc(r: ^Runner) {
 		defer stop_server(&srv)
 
 		/*
-		Counted from here: wait_ready's own probe is a version.bind query, and
+		Counted from here: `wait_started`'s own probe is a version.bind query, and
 		its line already says what this one should.
 		*/
 		want_line := "outcome=refused detail=chaos" if c.text == "" else "outcome=local detail=chaos"
@@ -63,7 +62,7 @@ run_identity_cases :: proc(r: ^Runner) {
 				}
 			}
 		}
-		check(r, wait_for_log_count(&srv, want_line, before + 1, 5 * time.Second), "no query line with %q:\n%s", want_line, read_log(&srv))
+		check(r, wait_for_log_count(&srv, want_line, before + 1), "no query line with %q:\n%s", want_line, read_log(&srv))
 
 		// DoH answers to the same local query, over HTTP/1.1 and HTTP/2.
 		query := build_query("version.bind.", u16(dns.Type.TXT), class = u16(dns.Class.CH))

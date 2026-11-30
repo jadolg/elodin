@@ -622,7 +622,7 @@ run_rate_limit_cases :: proc(r: ^Runner) {
 	arrival, while a connection accepted and then closed is this budget refusing
 	one - so the retry spends exactly the one token the case is entitled to. Every
 	listener is bound before any is read (`start_listeners`, then
-	`arm_listeners`), so once `wait_ready` has an answer over UDP the dial is not
+	`arm_listeners`), so once `start_server` has an answer over UDP the dial is not
 	refused; the retry holds that without the case depending on the order.
 
 	The UDP result is checked first, because what follows means nothing if the flood
@@ -662,7 +662,7 @@ run_rate_limit_cases :: proc(r: ^Runner) {
 				QUERIES,
 			)
 
-			answer := query_tcp_once_bound(tcp_port, query, 5 * time.Second)
+			answer := query_tcp_once_bound(&srv, tcp_port, query)
 			defer delete(answer.wire)
 			check(
 				r,
@@ -854,29 +854,26 @@ ask.
 
 Here rather than in `client.odin` because it exists for the one case that cannot
 afford the readiness probe - see the note on the datagram-flood case above. Every
-other stream case passes `tcp_port` to `start_server` and lets `wait_tcp`
-establish the same precondition out of a budget it has room in.
+other stream case passes `tcp_port` to `start_server` and lets its TCP probe
+establish the same precondition.
 
-`timeout` bounds how long the bind gap may last, not how long an answer may take;
-the socket gets `CLIENT_TIMEOUT` for that, as `query_tcp` gives it.
+The bind gap is waited out with no deadline of its own, as for `wait_started`; the socket
+gets `CLIENT_TIMEOUT` for the answer, as `query_tcp` gives it.
 */
 @(private = "file")
-query_tcp_once_bound :: proc(tcp_port: int, query: []u8, timeout: time.Duration) -> Query_Result {
-	deadline := time.tick_add(time.tick_now(), timeout)
-	for {
+query_tcp_once_bound :: proc(srv: ^Server, tcp_port: int, query: []u8) -> Query_Result {
+	for !stop_waiting(srv) {
 		conn, dialled := dial_tcp(tcp_port)
 		if !dialled {
-			if time.tick_diff(time.tick_now(), deadline) <= 0 {
-				return {}
-			}
 			// Not at once: a refused dial comes back in microseconds, and an
-			// unpaused retry spins a core until the deadline.
-			time.sleep(PROBE_RETRY_PAUSE) // lint:allow a pause between dials, bounded by the deadline above
+			// unpaused retry spins a core.
+			time.sleep(PROBE_RETRY_PAUSE) // lint:allow a pause between dials, which raise no event
 			continue
 		}
 		defer net.close(conn.socket)
 		return stream_query(&conn, query, context.allocator)
 	}
+	return {}
 }
 
 /*

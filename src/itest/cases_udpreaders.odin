@@ -76,7 +76,7 @@ run_udp_reader_cases :: proc(r: ^Runner) {
 			}
 			check_eq_int(r, answered, QUERIES, "queries answered across the readers")
 
-			if page := metrics_page(metrics_port); check(r, page != "", "the metrics endpoint never answered") {
+			if page := metrics_page(&srv, metrics_port); check(r, page != "", "the metrics endpoint never answered") {
 				total := 0
 				busy := 0
 				for i in 0 ..< 4 {

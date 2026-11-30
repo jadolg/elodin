@@ -172,6 +172,7 @@ main :: proc() {
 		os.exit(2)
 	}
 	r.asan = asan
+	case_began = time.tick_now()
 
 	cert, key, cert_ok := ensure_certificate(work_dir)
 	r.cert_file = cert

@@ -71,7 +71,7 @@ run_upstream_wait_cases :: proc(r: ^Runner) {
 		for i in 0 ..< 16 {
 			_, _ = net.send_udp(flood, build_query(fmt.tprintf("miss%d.waits.example.", i), u16(dns.Type.A), id = u16(100 + i)), to)
 		}
-		check(r, mock_wait_until(mock, asked_more_than, 5, 3 * time.Second), "fewer than six misses reached the silent upstream")
+		check(r, mock_wait_for(mock, asked_more_than, 5, &srv), "fewer than six misses reached the silent upstream")
 		check_eq_int(r, mock_total(mock), 6, "misses that reached the silent upstream")
 		/*
 		The ten past the bound are each settled before the hit goes out: refused at
@@ -79,7 +79,7 @@ run_upstream_wait_cases :: proc(r: ^Runner) {
 		then a hit can meet that full count and be shed for a reason this case is
 		not about; which way each one goes is the readers' timing.
 		*/
-		check(r, misses_settled(flood, metrics_port, 10, 5 * time.Second), "the misses past the bound were not all refused or dropped")
+		check(r, misses_settled(&srv, flood, metrics_port, 10), "the misses past the bound were not all refused or dropped")
 
 		res := query_udp(udp_port, build_query(hit, u16(dns.Type.A), id = 3), timeout = time.Second)
 		if check(r, res.ok, "the cache hit was shed with the misses") {
@@ -107,16 +107,16 @@ run_upstream_wait_cases :: proc(r: ^Runner) {
 }
 
 /*
-Whether `want` misses have been settled before `within` is over: each one either
-refused, a SERVFAIL read from `socket`, or dropped, which `elodin_queries_dropped_total`
-on the metrics endpoint counts.
+Wait until `want` misses have been settled: each one either refused, a SERVFAIL
+read from `socket`, or dropped, which `elodin_queries_dropped_total` on the
+metrics endpoint counts; false once `stop_waiting` says to stop. No deadline of
+its own, as for `wait_started`.
 */
 @(private = "file")
-misses_settled :: proc(socket: net.UDP_Socket, metrics_port: int, want: int, within: time.Duration) -> bool {
-	deadline := time.tick_add(time.tick_now(), within)
+misses_settled :: proc(srv: ^Server, socket: net.UDP_Socket, metrics_port: int, want: int) -> bool {
 	refused := 0
 	buf: [512]u8
-	for time.tick_diff(time.tick_now(), deadline) > 0 {
+	for !stop_waiting(srv) {
 		// Short reads, so the dropped count is looked at between them.
 		if net.set_option(socket, .Receive_Timeout, 50 * time.Millisecond) != nil {
 			return false
@@ -124,7 +124,7 @@ misses_settled :: proc(socket: net.UDP_Socket, metrics_port: int, want: int, wit
 		if n, _, err := net.recv_udp(socket, buf[:]); err == nil && n >= dns.HEADER_SIZE && dns.peek_rcode(buf[:n]) == .Serv_Fail {
 			refused += 1
 		}
-		if refused + metric_value(metrics_page(metrics_port), "elodin_queries_dropped_total") >= want {
+		if refused + metric_value(metrics_page(srv, metrics_port), "elodin_queries_dropped_total") >= want {
 			return true
 		}
 	}

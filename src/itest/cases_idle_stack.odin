@@ -145,7 +145,7 @@ run_idle_stack_cases :: proc(r: ^Runner) {
 		}
 		/*
 		Read until the figures are inside their bounds, since the stacks and the
-		scratches go back `loop.IDLE_TRIM_AFTER` into the wait; the deadline only
+		scratches go back `loop.IDLE_TRIM_AFTER` into the wait; `stop_waiting` only
 		ends a failing run, which then reports the last reading. `client_timeout`
 		is set far past the time the connections take to open, which on a loaded
 		host is seconds, so none of the connections being measured is closed for
@@ -153,7 +153,7 @@ run_idle_stack_cases :: proc(r: ^Runner) {
 		*/
 		held, over, rest, hok := fiber_stacks(pid, bound_kib)
 		per := (rest - rest_before) * 1024 / IDLE_HELD
-		for start := time.tick_now(); hok && (over > IDLE_WARM || transport == .TCP && per > IDLE_REST_BYTES) && time.tick_since(start) < 5 * time.Second; {
+		for hok && (over > IDLE_WARM || transport == .TCP && per > IDLE_REST_BYTES) && !stop_waiting(&srv) {
 			time.sleep(100 * time.Millisecond)
 			held, over, rest, hok = fiber_stacks(pid, bound_kib)
 			per = (rest - rest_before) * 1024 / IDLE_HELD

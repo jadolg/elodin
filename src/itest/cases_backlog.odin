@@ -60,7 +60,7 @@ run_tc_backlog_cases :: proc(r: ^Runner) {
 	answered := paced_big_queries(udp_port)
 	check(r, answered > 0, "nothing was answered (%d; -1 is a client socket that failed)", answered)
 	backlogged := metric_value(
-		metrics_page(metrics_port),
+		metrics_page(&srv, metrics_port),
 		`elodin_upstream_failure_kind_total{upstream="slow",error="backlogged"}`,
 	)
 	check(r, backlogged > 0, "no failure was counted as backlogged: %d", backlogged)

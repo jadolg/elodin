@@ -160,7 +160,7 @@ run_config_reload_cases :: proc(r: ^Runner) {
 		before := log_count(&srv, "keeping the configuration already in effect")
 		if check(r, os.write_entire_file(path, transmute([]u8)string("upstream: { servers: [\n")) == nil, "cannot break the file") &&
 		   check(r, signal_reload(&srv), "could not deliver SIGHUP") &&
-		   check(r, wait_for_log_count(&srv, "keeping the configuration already in effect", before + 1, 5 * time.Second), "the refusal was never logged") {
+		   check(r, wait_for_log_count(&srv, "keeping the configuration already in effect", before + 1), "the refusal was never logged") {
 			check_eq_str(r, reply_address(r, query_udp(udp_port, build_query("rw.reload.test.", u16(dns.Type.A)))), "198.51.100.7", "the rewrite in effect")
 		}
 	}
@@ -280,7 +280,7 @@ run_log_reopen_case :: proc(r: ^Runner, upstream_port: int) {
 	{
 		rotated := strings.concatenate({log_file, ".1"}, context.temp_allocator)
 		if check(r, os.rename(log_file, rotated) == nil, "cannot rotate the log") && check(r, signal_reload(&srv), "could not deliver SIGHUP") {
-			reopened := wait_file_count(log_file, "SIGHUP received", 1, 5 * time.Second)
+			reopened := wait_file_count(&srv, log_file, "SIGHUP received", 1)
 			check(r, reopened, "nothing was written to the log file's name after the rotation")
 			if reopened {
 				check_log_mode(r, log_file)

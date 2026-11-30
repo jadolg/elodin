@@ -467,8 +467,8 @@ RFC 8145: a Key Tag query for `ta_name` followed keys that validated (section 5)
 sent on a fiber of its own and so waited for.
 */
 @(private = "file")
-check_key_tag_query :: proc(r: ^Runner, mock: ^Mock, ta_name: string) {
-	if !check(r, mock_wait_until(mock, mock_saw_type, int(dns.Type.NULL), 5 * time.Second), "no Key Tag query reached the upstream") {
+check_key_tag_query :: proc(r: ^Runner, srv: ^Server, mock: ^Mock, ta_name: string) {
+	if !check(r, mock_wait_for(mock, mock_saw_type, int(dns.Type.NULL), srv), "no Key Tag query reached the upstream") {
 		return
 	}
 	m, derr := dns.decode_message(mock_last_query_of(mock, u16(dns.Type.NULL)), context.temp_allocator)
@@ -554,7 +554,7 @@ run_key_tag_anchored_case :: proc(r: ^Runner) {
 	}
 	check(r, parse_header(r, res.wire).ad, "the premise: the anchored name validated")
 	check_key_tag_option(r, mock, []u8{0x46, 0xbd})
-	check_key_tag_query(r, mock, "_ta-46bd.168.192.in-addr.arpa.")
+	check_key_tag_query(r, &srv, mock, "_ta-46bd.168.192.in-addr.arpa.")
 }
 
 // How long a case waits to be sure no Key Tag query is coming.

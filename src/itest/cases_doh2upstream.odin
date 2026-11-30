@@ -421,7 +421,6 @@ run_upstream_doh2_cases :: proc(r: ^Runner) {
 						wait_for_log(
 							&srv,
 							fmt.tprintf("upstream busy (HTTPS 127.0.0.1): %s, HTTP %d, Retry-After 2m0s, pausing it for 2m0s", tc.kind, tc.status),
-							3 * time.Second,
 						),
 						"the refusal's line did not name the status, the Retry-After and the pause",
 					)
@@ -430,7 +429,7 @@ run_upstream_doh2_cases :: proc(r: ^Runner) {
 					h2_hits, h1_hits := doh2_mock_counts(mock)
 					check_eq_int(r, h2_hits + h1_hits, 1, "queries sent to an upstream that asked to be left alone")
 					// Every refusal the mock sent, and nothing else: an absent kind is -1.
-					page := metrics_page(metrics_port)
+					page := metrics_page(&srv, metrics_port)
 					check_eq_int(r, metric_value(page, fmt.tprintf(`elodin_upstream_failure_kind_total{{upstream="busy",error="%s"}}`, tc.label)), h2_hits + h1_hits, "refusals counted under their kind")
 					check_eq_int(r, metric_value(page, `elodin_upstream_failure_kind_total{upstream="busy",error="http_error"}`), -1, "http_error failures")
 					check_eq_int(r, metric_value(page, `elodin_upstream_up{upstream="busy"}`), 0, "up")

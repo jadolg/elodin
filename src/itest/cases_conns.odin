@@ -2,7 +2,6 @@ package itest
 
 import "core:fmt"
 import "core:strings"
-import "core:time"
 import "elodin:dns"
 
 /*
@@ -103,14 +102,14 @@ run_connection_limit_cases :: proc(r: ^Runner) {
 		)
 		if ok {
 			defer stop_server(&srv)
-			refused_before := conn_counters(metrics_port).refused
+			refused_before := conn_counters(&srv, metrics_port).refused
 			check(r, refused_before >= 0, "the metrics endpoint published no elodin_connections_refused_total")
 			answered, opened := tcp_hold_and_query(tcp_port, query, CONNS)
 			check_eq_int(r, opened, CONNS, "connections the client could open")
 			check_eq_int(r, answered, CONNS, "answers on connections held at once with no share configured")
 			check_eq_int(
 				r,
-				conn_counters(metrics_port).refused - refused_before,
+				conn_counters(&srv, metrics_port).refused - refused_before,
 				0,
 				"connections refused with no share configured",
 			)
@@ -142,7 +141,7 @@ run_connection_limit_cases :: proc(r: ^Runner) {
 		)
 		if ok {
 			defer stop_server(&srv)
-			refused_before := conn_counters(metrics_port).refused
+			refused_before := conn_counters(&srv, metrics_port).refused
 			check(r, refused_before >= 0, "the metrics endpoint published no elodin_connections_refused_total")
 			answered, opened := tcp_hold_and_query(tcp_port, query, CONNS)
 			check_eq_int(r, opened, CONNS, "connections the client could open")
@@ -163,7 +162,7 @@ run_connection_limit_cases :: proc(r: ^Runner) {
 			// reason, would leave this short.
 			check_eq_int(
 				r,
-				conn_counters(metrics_port).refused - refused_before,
+				conn_counters(&srv, metrics_port).refused - refused_before,
 				CONNS - answered,
 				"connections refused past the share",
 			)
@@ -174,7 +173,7 @@ run_connection_limit_cases :: proc(r: ^Runner) {
 			table of six that refused a third connection refused it over the
 			share, and the same case against a table of two would prove nothing.
 			*/
-			page := metrics_page(metrics_port)
+			page := metrics_page(&srv, metrics_port)
 			check_eq_int(r, metric_value(page, "elodin_connections_max"), TABLE, "the table the server reports")
 			check_eq_int(
 				r,
@@ -186,7 +185,7 @@ run_connection_limit_cases :: proc(r: ^Runner) {
 			// naming the setting that would change the outcome.
 			check(
 				r,
-				wait_for_log(&srv, "server.max_connections_per_prefix", 5 * time.Second),
+				wait_for_log(&srv, "server.max_connections_per_prefix"),
 				"the refusal never named the setting behind it; log:\n%s",
 				read_log(&srv),
 			)

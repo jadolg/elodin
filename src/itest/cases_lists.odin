@@ -194,8 +194,8 @@ run_list_refresh_cases :: proc(r: ^Runner) {
 		http_mock_stop(http)
 		stopped = true
 
-		if check(r, wait_for_log(&srv, "download failed", 45 * time.Second), "no refresh ran") {
-			check(r, wait_for_log(&srv, "trying again in", 5 * time.Second), "the failed refresh was not retried early")
+		if check(r, wait_for_log(&srv, "download failed"), "no refresh ran") {
+			check(r, wait_for_log(&srv, "trying again in"), "the failed refresh was not retried early")
 			check(r, log_contains(&srv, "keeping the rules already in effect"), "the refresh did not keep the rules")
 			if _, h, asked := ask(r, udp_port, "refreshed.test.", u16(dns.Type.A)); asked {
 				check(r, h.rcode == int(dns.Rcode.NX_Domain), "the list's rules were lost in the refresh")
@@ -221,7 +221,8 @@ listen_silent :: proc(r: ^Runner, port: int) -> (net.TCP_Socket, bool) {
 }
 
 /*
-Wait until the server's download has reached a silent host.
+Wait until the server's download has reached a silent host; false once
+`stop_waiting` says to stop. No deadline of its own, as for `wait_started`.
 
 The kernel completes the handshake and queues the connection, which nothing
 accepts, so a queued connection is the download parked on a reply that never
@@ -229,9 +230,8 @@ comes. `tcpi_unacked` in a listening socket's TCP_INFO is that queue's depth;
 it sits 24 bytes in, behind eight one-byte fields and four u32s.
 */
 @(private = "file")
-wait_parked :: proc(sock: net.TCP_Socket, timeout: time.Duration) -> bool {
-	start := time.tick_now()
-	for time.tick_since(start) < timeout {
+wait_parked :: proc(srv: ^Server, sock: net.TCP_Socket) -> bool {
+	for !stop_waiting(srv) {
 		info: [104]u8
 		size := posix.socklen_t(len(info))
 		if posix.getsockopt(posix.FD(sock), posix.IPPROTO_TCP, posix.Sock_Option(TCP_INFO), &info, &size) == .OK && size >= 28 {
@@ -274,10 +274,10 @@ run_list_refresh_signal_cases :: proc(r: ^Runner) {
 			config := config_for_refresh_signals(udp_port, upstream_port, silent_port)
 			if srv, ok := start_server_raw(r, config, udp_port, allow_fetch = true); ok {
 				defer stop_server(&srv)
-				if check(r, wait_for_log(&srv, "list hosts-list: downloading", 5 * time.Second), "no download started") &&
-				   check(r, wait_parked(silent, 5 * time.Second), "the download never reached the silent host") {
-					state, exited := signal_shutdown(&srv, 5 * time.Second)
-					if check(r, exited, "the server did not exit within 5s of SIGTERM during the startup download") {
+				if check(r, wait_for_log(&srv, "list hosts-list: downloading"), "no download started") &&
+				   check(r, wait_parked(&srv, silent), "the download never reached the silent host") {
+					state, exited := signal_shutdown(&srv)
+					if check(r, exited, "the server could not be stopped during the startup download") {
 						check(r, state.success && state.exit_code == 0, "exited with code %d (success=%v)", state.exit_code, state.success)
 						check(r, !log_contains(&srv, "download failed"), "the stop waited for the download to fail")
 					}
@@ -323,8 +323,8 @@ run_list_refresh_signal_cases :: proc(r: ^Runner) {
 			net.close(silent)
 		}
 		// The premise: a refresh has started its download and is waiting on it.
-		if listening && stalling && check(r, wait_for_log_count(&srv, "list hosts-list: downloading", 2, 45 * time.Second), "no refresh ran") &&
-		   check(r, wait_parked(silent, 5 * time.Second), "the refresh never reached the silent host") {
+		if listening && stalling && check(r, wait_for_log_count(&srv, "list hosts-list: downloading", 2), "no refresh ran") &&
+		   check(r, wait_parked(&srv, silent), "the refresh never reached the silent host") {
 			check(r, !log_contains(&srv, "download failed"), "the download did not wait")
 
 			// A list added by the reload, from a host that stays silent.
@@ -335,14 +335,16 @@ run_list_refresh_signal_cases :: proc(r: ^Runner) {
 				{list_entry("stalled-list", stalled_port, "/hosts.txt")},
 				"rewrites:\n  - { domain: during.test, answer: 192.0.2.7 }",
 			)
-			// Applied at once, its rule change left for after the refresh.
+			// Applied at once, its rule change left for after the refresh. The
+			// refresh is parked on a silent host, so a reload that waited for it
+			// would be logged only once that download had failed.
 			check(
 				r,
-				reload_to(r, &srv, added, "changed=blocking,rewrites", 3 * time.Second),
+				reload_to(r, &srv, added, "changed=blocking,rewrites") && !log_contains(&srv, "download failed"),
 				"the reload waited for the refresh",
 			)
 			// Logged after the `reloaded` line, so waited for rather than read at once.
-			check(r, wait_for_log(&srv, "rebuilt once the rebuild in progress is over", 2 * time.Second), "the reload's rebuild did not wait for the refresh")
+			check(r, wait_for_log(&srv, "rebuilt once the rebuild in progress is over"), "the reload's rebuild did not wait for the refresh")
 			check(r, !log_contains(&srv, "download failed"), "SIGHUP cut the download short")
 			if res := query_udp(udp_port, build_query("during.test.", u16(dns.Type.A))); check(r, res.ok, "no response during the refresh") {
 				check_one_address(r, res.wire, "192.0.2.7", "the reloaded rewrite during the refresh")
@@ -356,11 +358,11 @@ run_list_refresh_signal_cases :: proc(r: ^Runner) {
 			check(r, !log_contains(&srv, "list stalled-list: downloading"), "the reload's rebuild ran beside the refresh")
 			net.close(silent)
 			listening = false
-			check(r, wait_for_log(&srv, "list stalled-list: downloading", 5 * time.Second), "the reload's rebuild did not download the added list")
-			check(r, wait_parked(stalled, 5 * time.Second), "the rebuild's download never reached the silent host")
+			check(r, wait_for_log(&srv, "list stalled-list: downloading"), "the reload's rebuild did not download the added list")
+			check(r, wait_parked(&srv, stalled), "the rebuild's download never reached the silent host")
 
-			state, exited := signal_shutdown(&srv, 5 * time.Second)
-			if check(r, exited, "the server did not exit within 5s of SIGTERM during a rebuild") {
+			state, exited := signal_shutdown(&srv)
+			if check(r, exited, "the server could not be stopped during a rebuild") {
 				check(r, state.success && state.exit_code == 0, "exited with code %d (success=%v)", state.exit_code, state.success)
 				check(r, !log_contains(&srv, "list stalled-list: download failed"), "the stop waited for the download to fail")
 				check(r, log_contains(&srv, "not waiting for the rebuild in progress"), "the stop did not say it left the rebuild")

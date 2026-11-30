@@ -109,7 +109,7 @@ run_bootstrap_stop_case :: proc(r: ^Runner) {
 	}
 	defer stop_server(&srv)
 	// The premise: the start is waiting on a lookup.
-	if !check(r, mock_wait_until(boot, mock_saw_type, int(dns.Type.A), 5 * time.Second), "the bootstrap server was never asked") {
+	if !check(r, mock_wait_for(boot, mock_saw_type, int(dns.Type.A), &srv), "the bootstrap server was never asked") {
 		return
 	}
 	main_takes, others, taking, read := threads_taking_signals(srv.process.pid)
@@ -118,8 +118,8 @@ run_bootstrap_stop_case :: proc(r: ^Runner) {
 		check(r, others > 0, "the server runs no other thread to check")
 		check(r, taking == 0, "%d of %d other threads would take the signals during the startup lookups", taking, others)
 	}
-	state, exited := signal_shutdown(&srv, 5 * time.Second)
-	if check(r, exited, "the server did not exit within 5s of SIGTERM during the startup lookups") {
+	state, exited := signal_shutdown(&srv)
+	if check(r, exited, "the server could not be stopped during the startup lookups") {
 		check(r, state.success && state.exit_code == 0, "exited with code %d (success=%v)", state.exit_code, state.success)
 		check(r, !log_contains(&srv, "msg=ready"), "the stop waited for the lookups to end")
 	}

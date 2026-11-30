@@ -198,7 +198,7 @@ run_extended_rcode_cases :: proc(r: ^Runner) {
 				res := query_udp(udp_port, build_query(DANE_NAME, u16(dns.Type.TLSA), edns_size = 1232))
 				check(r, res.ok, "no response")
 			}
-			page := metrics_page(metrics_port)
+			page := metrics_page(&srv, metrics_port)
 			if check(r, page != "", "the metrics endpoint never answered") {
 				// Per upstream, because "which member of the group is
 				// doing this" is what the operator is left asking once the
