@@ -54,6 +54,8 @@ parity (see cases_parity.odin):
 `
 
 main :: proc() {
+	// Before anything waits: see `stop_waiting`.
+	case_began = time.tick_now()
 	// The suite deliberately closes connections mid-exchange; without this a
 	// resulting SIGPIPE would take the runner down with it.
 	posix.sigignore(.SIGPIPE)
@@ -172,7 +174,6 @@ main :: proc() {
 		os.exit(2)
 	}
 	r.asan = asan
-	case_began = time.tick_now()
 
 	cert, key, cert_ok := ensure_certificate(work_dir)
 	r.cert_file = cert
@@ -430,6 +431,7 @@ section :: proc(r: ^Runner, title: string) {
 
 @(private)
 report :: proc(r: ^Runner, elapsed: time.Duration) {
+	report_setup_gave_up(r)
 	if !r.verbose {
 		fmt.println()
 	}

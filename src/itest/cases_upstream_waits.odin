@@ -1,5 +1,6 @@
 package itest
 
+import "base:runtime"
 import "core:fmt"
 import "core:net"
 import "core:time"
@@ -117,6 +118,7 @@ misses_settled :: proc(srv: ^Server, socket: net.UDP_Socket, metrics_port: int, 
 	refused := 0
 	buf: [512]u8
 	for !stop_waiting(srv) {
+		runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
 		// Short reads, so the dropped count is looked at between them.
 		if net.set_option(socket, .Receive_Timeout, 50 * time.Millisecond) != nil {
 			return false

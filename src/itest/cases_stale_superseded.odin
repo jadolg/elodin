@@ -1,5 +1,6 @@
 package itest
 
+import "base:runtime"
 import "core:fmt"
 import "core:time"
 import "elodin:dns"
@@ -98,6 +99,7 @@ run_stale_superseded_cases :: proc(r: ^Runner) {
 
 @(private = "file")
 superseded_entries :: proc(srv: ^Server, metrics_port: int) -> int {
+	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
 	// -1 when the endpoint never answers: `metric_value` finds nothing in "".
 	return metric_value(metrics_page(srv, metrics_port), "elodin_cache_entries")
 }

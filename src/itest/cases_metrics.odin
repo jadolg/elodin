@@ -1,5 +1,6 @@
 package itest
 
+import "base:runtime"
 import "core:fmt"
 import "core:strings"
 import "core:time"
@@ -136,6 +137,7 @@ run_metrics_cases :: proc(r: ^Runner) {
 					// Until it settles, with no deadline of its own, as for `wait_started`.
 					inflight := -1
 					for !stop_waiting(&srv) {
+						runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
 						scrape := http_request(metrics_port, "GET", "/metrics", context.temp_allocator)
 						if inflight = metric_value(string(scrape.body), "elodin_queries_inflight"); inflight == 0 {
 							break
@@ -212,7 +214,11 @@ Until it answers, or `stop_waiting(srv)` says to stop, with no deadline of its
 own, as for `wait_started`.
 */
 wait_http :: proc(srv: ^Server, port: int, path: string) -> bool {
-	for http_request(port, "GET", path, context.temp_allocator).status != 200 {
+	answers :: proc(port: int, path: string) -> bool {
+		runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
+		return http_request(port, "GET", path, context.temp_allocator).status == 200
+	}
+	for !answers(port, path) {
 		if stop_waiting(srv) {
 			return false
 		}

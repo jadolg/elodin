@@ -298,23 +298,26 @@ mock_counts :: proc(m: ^Mock) -> (udp, tcp, tls: int) {
 }
 
 /*
-Wait until `m` holds `want` replies. False once that cannot happen any more: a
-datagram was dropped at the mock's socket, or a reply's thread did not start,
-so a query the case counted on is gone - or once `stop_waiting(srv)` says to
-stop. No deadline of its own, as for `wait_started`.
+Wait until `m` holds `want` replies, the queries coming from `srv`; false once
+`stop_waiting(srv)` says to stop. No deadline of its own, as for `wait_started`.
+
+With no server the queries are the case's own, sent once to a mock of its own,
+so the wait also ends - false - once one of them is gone for good: dropped at the
+mock's socket, or left without the thread that would have held it. A server's
+query can be sent again, so those are waited out.
 */
 wait_held :: proc(m: ^Mock, want: int, srv: ^Server = nil) -> bool {
 	held :: proc(m: ^Mock, want: int) -> bool {return sync.atomic_load(&m.held) >= want}
 	for !mock_wait_until(m, held, want, POLL_INTERVAL) {
-		if mock_lost(m) || stop_waiting(srv) {
+		if srv == nil && mock_lost(m) || stop_waiting(srv) {
 			return mock_held(m) >= want
 		}
 	}
 	return true
 }
 
-// Whether a query sent to `m` can have gone unseen: dropped at its socket, or
-// left without the thread that would have held it.
+// Whether a query sent to `m` since it opened has gone unseen: dropped at its
+// socket, or left without the thread that would have held it.
 @(private = "file")
 mock_lost :: proc(m: ^Mock) -> bool {
 	inode := [1]u64{metrics.socket_inode(int(m.udp_socket))}

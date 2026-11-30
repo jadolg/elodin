@@ -122,5 +122,9 @@ run_bootstrap_stop_case :: proc(r: ^Runner) {
 	if check(r, exited, "the server could not be stopped during the startup lookups") {
 		check(r, state.success && state.exit_code == 0, "exited with code %d (success=%v)", state.exit_code, state.success)
 		check(r, !log_contains(&srv, "msg=ready"), "the stop waited for the lookups to end")
+		// The lookups run in turn, so a stop held until each had timed out
+		// would have asked for the last hostname too.
+		last, lok := dns.peek_question(mock_last_query(boot), context.temp_allocator)
+		check(r, lok && !dns.name_equal_fold(last.name, "c.stop.test."), "the stop waited for the lookups to end: the last asked was %q", last.name)
 	}
 }

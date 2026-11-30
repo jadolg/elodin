@@ -68,6 +68,10 @@ its own message and last reading, and the run goes on.
 */
 CASE_HANG :: 10 * time.Minute
 
+// A graceful stop gave up at `CASE_HANG`; see `stop_server`.
+@(private)
+graceful_hung: bool
+
 // When the case in progress, or the setup since the last one, began. The waits
 // all run on the main thread, which is the one that moves this.
 @(private)
@@ -75,6 +79,14 @@ case_began: time.Tick
 // Whether a wait in the case in progress gave up at `CASE_HANG`; `end_case` says so.
 @(private)
 case_gave_up: bool
+
+// A wait between cases that gave up at `CASE_HANG`, as a failure of the setup.
+report_setup_gave_up :: proc(r: ^Runner) {
+	if case_gave_up {
+		fail(r, "a wait gave up after %v, so the setup is taken to be hung", CASE_HANG)
+		case_gave_up = false
+	}
+}
 
 /*
 Whether a wait should stop: `srv` has ended (nil for a wait on a mock alone),
@@ -123,6 +135,8 @@ Server :: struct {
 	doh_port:  int,
 	log_path:  string,
 	running:   bool,
+	// How the process ended, once a wait has reaped it (`server_ended`, `wait_exit`).
+	ended:     os.Process_State,
 	// See `Runner.graceful_stop`.
 	graceful:  bool,
 	// Started on its configuration as written, which `reload_to` keeps to.
@@ -163,6 +177,7 @@ port_is_free :: proc(port: int) -> bool {
 // --- case bookkeeping ------------------------------------------------------
 
 start_case :: proc(r: ^Runner, name: string) {
+	report_setup_gave_up(r)
 	r.current = name
 	r.current_failed = false
 	r.in_case = true
@@ -893,6 +908,7 @@ server_ended :: proc(srv: ^Server) -> bool {
 	state, err := os.process_wait(srv.process, 0)
 	if err == nil && state.exited {
 		srv.running = false
+		srv.ended = state
 		return true
 	}
 	return err != nil && err != os.General_Error.Timeout
@@ -924,11 +940,16 @@ the way an init system would, because a binary built with a sanitizer only
 reports what it found on its way out - and a killed process never gets there.
 That is waited out however long it takes, since an instrumented exit walks the
 whole heap and a kill would lose the report; the kill stays for a server the
-signal could not reach, or that hung (`wait_exit`).
+signal could not reach, or that hung (`wait_exit`), which the wait reports
+through `case_gave_up`.
 */
 stop_server :: proc(srv: ^Server) {
-	if srv.running && srv.graceful {
-		_, _ = signal_shutdown(srv) // lint:allow the kill below is the fallback
+	if srv.running && srv.graceful && !graceful_hung {
+		// Once one shutdown has hung, every later one is killed instead, so a
+		// regression costs the run one `CASE_HANG` rather than one per server.
+		if _, ok := signal_shutdown(srv); !ok && srv.running {
+			graceful_hung = true
+		}
 	}
 	if srv.running {
 		_ = os.process_kill(srv.process)
@@ -971,13 +992,15 @@ wait_exit :: proc(srv: ^Server) -> (state: os.Process_State, ok: bool) {
 		s, err := os.process_wait(srv.process, POLL_INTERVAL)
 		if err == nil && s.exited {
 			srv.running = false
+			srv.ended = s
 			return s, true
 		}
 		if err != nil && err != os.General_Error.Timeout || stop_waiting() {
 			return {}, false
 		}
 	}
-	return {}, false
+	// Reaped already, by a wait that saw it end: how it ended is kept.
+	return srv.ended, srv.ended.exited
 }
 
 /*
@@ -1645,7 +1668,11 @@ dot_handshake_verifies :: proc(dot_port: int, ca_file, hostname: string) -> bool
 // instant, and a fixed sleep would either race it or pad every run. Until it
 // verifies or `stop_waiting` says to stop, as for `wait_started`.
 wait_for_handshake :: proc(srv: ^Server, dot_port: int, ca_file, hostname: string) -> bool {
-	for !dot_handshake_verifies(dot_port, ca_file, hostname) {
+	verifies :: proc(dot_port: int, ca_file, hostname: string) -> bool {
+		runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
+		return dot_handshake_verifies(dot_port, ca_file, hostname)
+	}
+	for !verifies(dot_port, ca_file, hostname) {
 		if stop_waiting(srv) {
 			return false
 		}

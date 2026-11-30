@@ -338,11 +338,9 @@ run_list_refresh_signal_cases :: proc(r: ^Runner) {
 			// Applied at once, its rule change left for after the refresh. The
 			// refresh is parked on a silent host, so a reload that waited for it
 			// would be logged only once that download had failed.
-			check(
-				r,
-				reload_to(r, &srv, added, "changed=blocking,rewrites") && !log_contains(&srv, "download failed"),
-				"the reload waited for the refresh",
-			)
+			if check(r, reload_to(r, &srv, added, "changed=blocking,rewrites"), "the reload was never logged") {
+				check(r, !log_contains(&srv, "download failed"), "the reload waited for the refresh")
+			}
 			// Logged after the `reloaded` line, so waited for rather than read at once.
 			check(r, wait_for_log(&srv, "rebuilt once the rebuild in progress is over"), "the reload's rebuild did not wait for the refresh")
 			check(r, !log_contains(&srv, "download failed"), "SIGHUP cut the download short")
