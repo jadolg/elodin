@@ -73,7 +73,7 @@ run_name_cases :: proc(r: ^Runner) {
 
 		live := fmt.tprintf("https://127.0.0.1:%d/dns-query", upstream_port)
 		dead := fmt.tprintf("https://127.0.0.1:%d/dns-query", dead_port)
-		if page := metrics_page(metrics_port); check(r, page != "", "the metrics endpoint never answered") {
+		if page := metrics_page(&srv, metrics_port); check(r, page != "", "the metrics endpoint never answered") {
 			check(r, strings.contains(page, fmt.tprintf("elodin_upstream_queries_total{{upstream=\"%s\"}}", live)), "no series for %s:\n%s", live, page)
 			check(r, strings.contains(page, fmt.tprintf("elodin_upstream_failures_total{{upstream=\"%s\"}}", dead)), "no failures for %s:\n%s", dead, page)
 			check(r, !strings.contains(page, "SECRET"), "the scrape shows a query:\n%s", page)

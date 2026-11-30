@@ -1,5 +1,6 @@
 package itest
 
+import "base:runtime"
 import "core:fmt"
 import "core:strings"
 import "core:time"
@@ -77,13 +78,13 @@ run_metrics_cases :: proc(r: ^Runner) {
 		)
 		if ok {
 			defer stop_server(&srv)
-			if check(r, wait_http(metrics_port, "/metrics"), "the metrics endpoint never answered") {
+			if check(r, wait_http(&srv, metrics_port, "/metrics"), "the metrics endpoint never answered") {
 				QUERIES :: 4
 				// A baseline, because the harness establishes readiness by
 				// asking a question of its own and that question is a query
 				// like any other. What is being checked is the difference the
 				// four below make.
-				before := metric_value(metrics_page(metrics_port), "elodin_queries_total")
+				before := metric_value(metrics_page(&srv, metrics_port), "elodin_queries_total")
 				for i in 0 ..< QUERIES {
 					// The same name every time, so all but the first are cache
 					// hits and both counters below have something to say.
@@ -133,14 +134,16 @@ run_metrics_cases :: proc(r: ^Runner) {
 					four still counted. Every counter above is settled before the
 					send; this gauge alone is not.
 					*/
+					// Until it settles, with no deadline of its own, as for `wait_started`.
 					inflight := -1
-					deadline := time.tick_add(time.tick_now(), 5 * time.Second)
-					for time.tick_diff(time.tick_now(), deadline) > 0 {
+					hang := wait_on(&srv)
+					for !stop_waiting(hang) {
+						runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
 						scrape := http_request(metrics_port, "GET", "/metrics", context.temp_allocator)
 						if inflight = metric_value(string(scrape.body), "elodin_queries_inflight"); inflight == 0 {
 							break
 						}
-						time.sleep(10 * time.Millisecond)
+						time.sleep(10 * time.Millisecond) // lint:allow a poll of a gauge, which raises no event
 					}
 					check_eq_int(r, inflight, 0, "elodin_queries_inflight once the four were answered")
 					check(r, metric_value(page, "elodin_queries_inflight_max") >= config.MIN_DERIVED_PENDING, "elodin_queries_inflight_max is missing or below the derived floor")
@@ -188,7 +191,7 @@ run_metrics_cases :: proc(r: ^Runner) {
 		)
 		if ok {
 			defer stop_server(&srv)
-			if check(r, wait_http(metrics_port, "/internal/prom"), "the metrics endpoint never answered") {
+			if check(r, wait_http(&srv, metrics_port, "/internal/prom"), "the metrics endpoint never answered") {
 				check_eq_int(
 					r,
 					http_request(metrics_port, "GET", "/metrics", context.temp_allocator).status,
@@ -207,16 +210,23 @@ Wait for the endpoint rather than for the resolver.
 `start_server` establishes readiness by asking a DNS question, and the metrics
 listener binds after the ones that answer those - so a scrape sent the moment
 the probe succeeds can arrive before there is anything to accept it.
+
+Until it answers, or `stop_waiting(srv)` says to stop, with no deadline of its
+own, as for `wait_started`.
 */
-wait_http :: proc(port: int, path: string) -> bool {
-	deadline := time.tick_add(time.tick_now(), 5 * time.Second)
-	for time.tick_diff(time.tick_now(), deadline) > 0 {
-		if http_request(port, "GET", path, context.temp_allocator).status == 200 {
-			return true
-		}
-		time.sleep(50 * time.Millisecond)
+wait_http :: proc(srv: ^Server, port: int, path: string) -> bool {
+	answers :: proc(port: int, path: string) -> bool {
+		runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
+		return http_request(port, "GET", path, context.temp_allocator).status == 200
 	}
-	return false
+	hang := wait_on(srv)
+	for !answers(port, path) {
+		if stop_waiting(hang) {
+			return false
+		}
+		time.sleep(50 * time.Millisecond) // lint:allow a refused dial comes back at once
+	}
+	return true
 }
 
 // A sample is the metric, a space, and the value, on a line of its own.
@@ -226,9 +236,9 @@ check_metric :: proc(r: ^Runner, page: string, name: string, want: int) {
 	check(r, strings.contains(page, wanted), "%s is not %d in the scrape", name, want)
 }
 
-// The page the metrics endpoint serves, once it answers; "" when it never does.
-metrics_page :: proc(metrics_port: int) -> string {
-	if !wait_http(metrics_port, "/metrics") {
+// The page the metrics endpoint `srv` serves, once it answers; "" when it never does.
+metrics_page :: proc(srv: ^Server, metrics_port: int) -> string {
+	if !wait_http(srv, metrics_port, "/metrics") {
 		return ""
 	}
 	return string(http_request(metrics_port, "GET", "/metrics", context.temp_allocator).body)

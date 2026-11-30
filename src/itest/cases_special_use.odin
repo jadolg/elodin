@@ -457,7 +457,7 @@ run_special_use_counter_cases :: proc(r: ^Runner) {
 		forwarded := query_udp(udp_port, build_query("printer.local.", u16(dns.Type.A)))
 		check(r, forwarded.ok, "no response for the forwarded name")
 
-		page := metrics_page(metrics_port)
+		page := metrics_page(&srv, metrics_port)
 		if check(r, page != "", "the metrics endpoint never answered") {
 			check_eq_int(r, metric_value(page, "elodin_special_use_total"), 3, "elodin_special_use_total")
 		}

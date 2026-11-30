@@ -429,6 +429,7 @@ section :: proc(r: ^Runner, title: string) {
 
 @(private)
 report :: proc(r: ^Runner, elapsed: time.Duration) {
+	report_setup_gave_up(r)
 	if !r.verbose {
 		fmt.println()
 	}

@@ -1,5 +1,6 @@
 package itest
 
+import "base:runtime"
 import "core:fmt"
 import "core:net"
 import "core:slice"
@@ -297,9 +298,34 @@ mock_counts :: proc(m: ^Mock) -> (udp, tcp, tls: int) {
 	return m.udp_queries, m.tcp_queries, m.tls_queries
 }
 
-// Wait until `m` holds `want` replies, true when it did within `timeout`.
-wait_held :: proc(m: ^Mock, timeout: time.Duration, want: int) -> bool {
-	return mock_wait_until(m, proc(m: ^Mock, want: int) -> bool {return sync.atomic_load(&m.held) >= want}, want, timeout)
+/*
+Wait until `m` holds `want` replies, the queries coming from `srv`; false once
+`stop_waiting(srv)` says to stop. No deadline of its own, as for `wait_started`.
+
+With no server the queries are the case's own, sent once to a mock of its own,
+so the wait also ends - false - once one of them is gone for good: dropped at the
+mock's socket, or left without the thread that would have held it. A server's
+query can be sent again, so those are waited out.
+*/
+wait_held :: proc(m: ^Mock, want: int, srv: ^Server = nil) -> bool {
+	held :: proc(m: ^Mock, want: int) -> bool {return sync.atomic_load(&m.held) >= want}
+	hang := wait_on(srv)
+	for !mock_wait_until(m, held, want, POLL_INTERVAL) {
+		if srv == nil && mock_lost(m) || stop_waiting(hang) {
+			return mock_held(m) >= want
+		}
+	}
+	return true
+}
+
+// Whether a query sent to `m` since it opened has gone unseen: dropped at its
+// socket, or left without the thread that would have held it.
+@(private = "file")
+mock_lost :: proc(m: ^Mock) -> bool {
+	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
+	inode := [1]u64{metrics.socket_inode(int(m.udp_socket))}
+	drops: [1]u64
+	return sync.atomic_load(&m.failed_starts) > 0 || (metrics.socket_drops(inode[:], drops[:]) && drops[0] > 0)
 }
 
 // Whether `m` has received more than `count` queries over any transport; for
@@ -329,9 +355,9 @@ mock_close_idle_after :: proc(m: ^Mock, d: time.Duration) {
 	m.idle_close = d
 }
 
-// Wait until `idle_close` has closed `want` connections in all, or give up.
-mock_wait_idle_closes :: proc(m: ^Mock, want: int, timeout: time.Duration) -> bool {
-	return mock_wait_until(m, proc(m: ^Mock, want: int) -> bool {return m.idle_closes >= want}, want, timeout)
+// Wait until `idle_close` has closed `want` connections in all, as `mock_wait_for` does.
+mock_wait_idle_closes :: proc(m: ^Mock, want: int, srv: ^Server) -> bool {
+	return mock_wait_for(m, proc(m: ^Mock, want: int) -> bool {return m.idle_closes >= want}, want, srv)
 }
 
 // A copy of the last query the mock received, or nil if it has had none.
@@ -422,9 +448,24 @@ mock_saw_type :: proc(m: ^Mock, qtype: int) -> bool {
 
 /*
 Wait until `ready(m, want)` holds, rechecked each time a query arrives, a reply
-is held or an idle connection is closed, for at most `timeout`; true when it
-held in time. `ready` runs under
-`m.mu`, so it reads the counts directly.
+is held or an idle connection is closed; false once `stop_waiting(srv)` says to
+stop, `srv` being the server that should be asking. No deadline of its own, as
+for `wait_started`. `ready` runs under `m.mu`, so it reads the counts directly.
+*/
+mock_wait_for :: proc(m: ^Mock, ready: proc(m: ^Mock, want: int) -> bool, want: int, srv: ^Server) -> bool {
+	hang := wait_on(srv)
+	for !mock_wait_until(m, ready, want, POLL_INTERVAL) {
+		if stop_waiting(hang) {
+			return false
+		}
+	}
+	return true
+}
+
+/*
+`mock_wait_for` for at most `timeout`; true when it held in time. For a case
+whose claim is that something does not happen, or not before a time it is
+about, and for the rechecks in `wait_held`.
 */
 mock_wait_until :: proc(m: ^Mock, ready: proc(m: ^Mock, want: int) -> bool, want: int, timeout: time.Duration) -> bool {
 	deadline := time.tick_add(time.tick_now(), timeout)

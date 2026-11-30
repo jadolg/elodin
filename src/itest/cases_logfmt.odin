@@ -5,7 +5,6 @@ import "core:os"
 import "core:path/filepath"
 import "core:strings"
 import "core:sys/posix"
-import "core:time"
 import "elodin:dns"
 import "elodin:netx"
 
@@ -163,7 +162,6 @@ log_file_case :: proc(r: ^Runner, upstream_port: int) {
 			// tracer otherwise, still bound to the port. --seccomp-bpf: the server
 			// stops only at the traced calls, not at every syscall of every thread.
 			wrap = {"strace", "--kill-on-exit", "--seccomp-bpf", "-f", "-qq", "-e", "trace=fsync,fdatasync,sync_file_range", "-o", trace_path},
-			warmup = 5 * time.Second,
 		},
 	)
 	if !ok {
@@ -186,9 +184,7 @@ log_file_case :: proc(r: ^Runner, upstream_port: int) {
 		return
 	}
 	posix.kill(posix.pid_t(child), .SIGTERM)
-	if state, werr := os.process_wait(srv.process, GRACEFUL_STOP_TIMEOUT); werr == nil && state.exited {
-		srv.running = false
-	}
+	_, _ = wait_exit(&srv) // lint:allow `srv.running` says how it went, and the case below checks it
 
 	start_case(r, NAME)
 	{
@@ -199,7 +195,7 @@ log_file_case :: proc(r: ^Runner, upstream_port: int) {
 		// have been taken and seen.
 		check(r, !srv.running, "the server did not exit on SIGTERM under strace; log:\n%s", read_log(&srv))
 		check(r, strings.contains(string(trace), "SIGTERM"), "strace did not trace the server:\n%s", string(trace))
-		// By name: wait_ready's version.bind probe is a query line too.
+		// By name: `wait_started`'s version.bind probe is a query line too.
 		lines := strings.count(string(logged), "qname=sync-")
 		check(r, lines == QUERIES, "log.file has %d of the %d query lines:\n%s", lines, QUERIES, string(logged))
 		// One per call: "fsync(" and "fdatasync(" end in "sync(", and a call

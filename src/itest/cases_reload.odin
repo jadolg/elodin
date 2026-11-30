@@ -4,7 +4,6 @@ import "core:fmt"
 import "core:net"
 import "core:os"
 import "core:strings"
-import "core:time"
 import "elodin:tlsx"
 
 /*
@@ -111,7 +110,7 @@ run_reload_cases :: proc(r: ^Runner) {
 		installed := install_cert(active_cert, cert_b) && install_cert(active_key, key_b)
 		if check(r, installed, "cannot install the renewed certificate") &&
 		   check(r, signal_reload(&srv), "could not deliver SIGHUP") &&
-		   check(r, wait_for_handshake(dot_port, cert_b, "reload-b.test", 3 * time.Second), "the renewed certificate never came into effect") {
+		   check(r, wait_for_handshake(&srv, dot_port, cert_b, "reload-b.test"), "the renewed certificate never came into effect") {
 			check(
 				r,
 				!dot_handshake_verifies(dot_port, cert_a, "reload-a.test"),
@@ -130,7 +129,7 @@ run_reload_cases :: proc(r: ^Runner) {
 			*/
 			check(
 				r,
-				wait_for_log(&srv, "listeners.doh: reloaded the certificate", 2 * time.Second),
+				wait_for_log(&srv, "listeners.doh: reloaded the certificate"),
 				"no reload was logged",
 			)
 		}
@@ -220,7 +219,7 @@ run_reload_cases :: proc(r: ^Runner) {
 			if check(r, signal_reload(&srv), "could not deliver SIGHUP") &&
 			   check(
 					   r,
-					   wait_for_log_count(&srv, "reloaded the certificate", reloads + 1, 3 * time.Second),
+					   wait_for_log_count(&srv, "reloaded the certificate", reloads + 1),
 					   "the reload never completed",
 				   ) {
 				// Verification off: the certificate either side of this reload is
@@ -256,7 +255,7 @@ run_reload_cases :: proc(r: ^Runner) {
 			// so the handshake check below is not racing an in-flight swap.
 			if check(
 				r,
-				wait_for_log(&srv, "keeping the certificate already in use", 2 * time.Second),
+				wait_for_log(&srv, "keeping the certificate already in use"),
 				"the bad reload was not logged",
 			) {
 				check(

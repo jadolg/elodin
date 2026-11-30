@@ -146,7 +146,6 @@ run_one_loop_cases :: proc(r: ^Runner, cert_ok: bool) {
 			),
 			udp_port = udp_port,
 			doh_port = doh_port,
-			warmup = DELAY,
 		},
 	)
 	if !ok {
@@ -261,7 +260,7 @@ run_one_loop_cases :: proc(r: ^Runner, cert_ok: bool) {
 				upstream_extra = "  strategy: race",
 				servers = fmt.tprintf(`["127.0.0.1:%d", "127.0.0.1:%d"]`, upstream_port, second_port),
 			)
-			rsrv, rok := start_server(r, Server_Options{config = race_config, udp_port = race_port, warmup = DELAY})
+			rsrv, rok := start_server(r, Server_Options{config = race_config, udp_port = race_port})
 			if rok {
 				defer stop_server(&rsrv)
 				answered, elapsed, _ := udp_burst(race_port, burst_queries("raced", 4, 0x5500))
@@ -303,7 +302,7 @@ run_one_loop_cases :: proc(r: ^Runner, cert_ok: bool) {
 				"  rate_limit: { enabled: false }",
 				cache = "{ enabled: true, max_entries: 100, max_ttl: 1, serve_stale: true, stale_timeout: 2s }",
 			)
-			ssrv, sok := start_server(r, Server_Options{config = stale_config, udp_port = udp, warmup = DELAY})
+			ssrv, sok := start_server(r, Server_Options{config = stale_config, udp_port = udp})
 			if sok {
 				defer stop_server(&ssrv)
 				first := query_udp(udp, build_query(qname, u16(dns.Type.A), id = 0x5600), context.temp_allocator)
@@ -363,7 +362,7 @@ run_one_loop_cases :: proc(r: ^Runner, cert_ok: bool) {
 				}
 				check_eq_int(r, unsent, 0, "burst queries the client could not send")
 				// Only on a failure: the report reads `/proc/net/udp`.
-				if !wait_held(burst_mock, CLIENT_TIMEOUT, 500) {
+				if !wait_held(burst_mock, 500) {
 					fail(r, "the hold of 500 was not reached: %s", mock_hold_report(burst_mock))
 				}
 			}
@@ -393,7 +392,6 @@ run_one_loop_cases :: proc(r: ^Runner, cert_ok: bool) {
 				Server_Options {
 					config = config_running(r, derived_port, 0, derived_mock.port, "  max_pending: 1024\n  rate_limit: { enabled: false }"),
 					udp_port = derived_port,
-					warmup = DELAY,
 				},
 			)
 			if dok {

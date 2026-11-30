@@ -508,7 +508,7 @@ start_server_tcp_only :: proc(r: ^Runner, config: string, tcp_port: int) -> (srv
 	if !ok {
 		return srv, false
 	}
-	if !wait_tcp(tcp_port, 5 * time.Second) {
+	if !wait_started(&srv, tcp_port, .Tcp) {
 		// A failure, not a skip: the caller reads `!ok` as a server that never
 		// started, which would hide this one (#468).
 		fail(r, "server on port %d never answered over tcp; log:\n%s", tcp_port, read_log(&srv))
@@ -589,7 +589,7 @@ run_stale_connection_cases :: proc(r: ^Runner) {
 			}
 
 			// The premise: the mock has dropped the pooled connection.
-			if !check(r, mock_wait_idle_closes(mock, closed_before + 1, 5 * time.Second), "the mock never dropped the idle connection") {
+			if !check(r, mock_wait_idle_closes(mock, closed_before + 1, &srv), "the mock never dropped the idle connection") {
 				end_case(r)
 				stop_server(&srv)
 				continue

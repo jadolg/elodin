@@ -185,7 +185,7 @@ rss_across_rebuilds :: proc(r: ^Runner, env: []string, list_path: string) -> (st
 	udp_port := next_port(r)
 	srv, started := start_server(
 		r,
-		Server_Options{config = list_memory_config(udp_port, list_path, 2), udp_port = udp_port, env = env, warmup = 55 * time.Second},
+		Server_Options{config = list_memory_config(udp_port, list_path, 2), udp_port = udp_port, env = env},
 	)
 	if !started {
 		return
@@ -197,7 +197,7 @@ rss_across_rebuilds :: proc(r: ^Runner, env: []string, list_path: string) -> (st
 	}
 
 	for i in 1 ..= MEMORY_RELOADS {
-		reloaded := reload_to(r, &srv, list_memory_config(udp_port, list_path, 2 + i % 2), "block rules (", 60 * time.Second)
+		reloaded := reload_to(r, &srv, list_memory_config(udp_port, list_path, 2 + i % 2), "block rules (")
 		if !check(r, reloaded, "reload %d never finished; log:\n%s", i, read_log(&srv)) {
 			return start, 0, false
 		}
@@ -317,7 +317,7 @@ The descriptor count the case below is judged on survives descriptors closing
 while it is taken.
 
 The case reads the server's count while the server is closing connections -
-`wait_tcp`'s probe at the first reading, the whole burst in the wait after it.
+`wait_started`'s TCP probe at the first reading, the whole burst in the wait after it.
 `os.read_dir` opens every entry it lists, so one closed between the listing and
 the open fails its reading. A thread here opens and closes a descriptor without
 pause: `os.read_dir` is first seen to fail under it - the premise, waited for,
@@ -391,7 +391,7 @@ run_connection_memory_cases :: proc(r: ^Runner) {
 	)
 	srv, started := start_server(
 		r,
-		Server_Options{config = config, udp_port = udp_port, tcp_port = tcp_port, env = shipped, warmup = 5 * time.Second},
+		Server_Options{config = config, udp_port = udp_port, tcp_port = tcp_port, env = shipped},
 	)
 	if !started {
 		return
@@ -432,7 +432,7 @@ run_connection_memory_cases :: proc(r: ^Runner) {
 	threads1, t1ok := proc_status_int(pid, "Threads")
 	fds1, f1ok := open_descriptor_count(pid)
 	// The premise: the server is holding every connection - one descriptor
-	// each. One short, as `wait_tcp`'s probe may still have been in the first
+	// each. One short, as `wait_started`'s TCP probe may still have been in the first
 	// reading.
 	if !check(r, hok && f1ok && fds1 >= fds0 + CONN_BURST - 1, "descriptors went %d -> %d holding %d connections", fds0, fds1, CONN_BURST) {
 		return
@@ -447,10 +447,11 @@ run_connection_memory_cases :: proc(r: ^Runner) {
 	}
 	clear(&sockets)
 	// Until the server has closed its ends, which is when the fibers have
-	// returned and their scratch is unmapped. The bound only ends a failing run.
-	// A reading that fails is not a count of zero, which would pass.
+	// returned and their scratch is unmapped; `stop_waiting` only ends a failing
+	// run. A reading that fails is not a count of zero, which would pass.
 	fds2, f2ok := fds1, true
-	for start := time.tick_now(); f2ok && fds2 > fds0 && time.tick_since(start) < 10 * time.Second; {
+	hang := wait_on(&srv)
+	for f2ok && fds2 > fds0 && !stop_waiting(hang) {
 		time.sleep(20 * time.Millisecond)
 		fds2, f2ok = open_descriptor_count(pid)
 	}
@@ -463,11 +464,12 @@ run_connection_memory_cases :: proc(r: ^Runner) {
 	/*
 	And until the loops have given back the stacks they kept warm, which they do
 	within two `loop.TRIM_AFTER` windows of nothing taking them. Read until the
-	figure is inside the bound; the deadline only ends a failing run, which then
+	figure is inside the bound; `stop_waiting` only ends a failing run, which then
 	reports the last reading.
 	*/
 	after, aok := proc_status_int(pid, "VmRSS")
-	for start := time.tick_now(); aok && after - base > CONN_BURST * KEPT_KIB_PER_CONN && time.tick_since(start) < 5 * time.Second; {
+	hang = wait_on(&srv)
+	for aok && after - base > CONN_BURST * KEPT_KIB_PER_CONN && !stop_waiting(hang) {
 		time.sleep(100 * time.Millisecond)
 		after, aok = proc_status_int(pid, "VmRSS")
 	}

@@ -45,8 +45,6 @@ PIPELINE_CLIENT_TIMEOUT :: "1s"
 // Past `PIPELINE_CLIENT_TIMEOUT` and well short of `SLOW_DELAY`.
 @(private = "file")
 IDLE_WAIT_PASSED :: 1500 * time.Millisecond
-@(private = "file")
-HOLD_WAIT :: 5 * time.Second
 
 run_pipeline_cases :: proc(r: ^Runner) {
 	group :: "pipelining"
@@ -89,21 +87,21 @@ run_pipeline_cases :: proc(r: ^Runner) {
 	start_case(r, "tcp: a cache hit pipelined behind a held miss is answered first")
 	if conn, dialled := dial_tcp(tcp_port); check(r, dialled, "cannot connect over tcp") {
 		defer net.close(conn.socket)
-		hit_before_miss(r, &conn, mock, udp_port, "tcp")
+		hit_before_miss(r, &srv, &conn, mock, udp_port, "tcp")
 	}
 	end_case(r)
 
 	start_case(r, "dot: a cache hit pipelined behind a held miss is answered first")
 	if conn, dialled := dial_tls(dot_port); check(r, dialled, "cannot connect over dot") {
 		defer close_tls(&conn)
-		hit_before_miss(r, &conn, mock, udp_port, "dot")
+		hit_before_miss(r, &srv, &conn, mock, udp_port, "dot")
 	}
 	end_case(r)
 
 	start_case(r, "tcp: past the queries one connection may have in flight, the next waits for a place")
 	if conn, dialled := dial_tcp(tcp_port); check(r, dialled, "cannot connect over tcp") {
 		defer net.close(conn.socket)
-		hit_waits_past_the_bound(r, &conn, mock, udp_port)
+		hit_waits_past_the_bound(r, &srv, &conn, mock, udp_port)
 	}
 	end_case(r)
 
@@ -178,7 +176,7 @@ run_pipeline_cases :: proc(r: ^Runner) {
 		append(&rest, ..follow)
 		// Sent once the reader is waiting on an empty buffer, so the byte starts
 		// the message's deadline rather than lying in the read-ahead.
-		part_read_past_the_wait(r, tcp_port, mock, {0}, rest[:], separately = true)
+		part_read_past_the_wait(r, &srv, tcp_port, mock, {0}, rest[:], separately = true)
 		end_case(r)
 
 		start_case(r, "tcp: a message past the read-ahead whose body is not in when the idle wait ends is not waited for again")
@@ -188,7 +186,7 @@ run_pipeline_cases :: proc(r: ^Runner) {
 		body := make([]u8, BIG, context.temp_allocator)
 		framed := frame_all({follow})
 		copy(body, framed)
-		part_read_past_the_wait(r, tcp_port, mock, {u8(BIG >> 8), u8(BIG & 0xff)}, body)
+		part_read_past_the_wait(r, &srv, tcp_port, mock, {u8(BIG >> 8), u8(BIG & 0xff)}, body)
 		end_case(r)
 	}
 }
@@ -200,7 +198,7 @@ has ended, while `SLOW` is still in flight: the reader has to have stopped by
 then, so `SLOW`'s answer is the only one and the connection ends behind it.
 */
 @(private = "file")
-part_read_past_the_wait :: proc(r: ^Runner, tcp_port: int, mock: ^Mock, part, rest: []u8, separately := false) {
+part_read_past_the_wait :: proc(r: ^Runner, srv: ^Server, tcp_port: int, mock: ^Mock, part, rest: []u8, separately := false) {
 	conn, dialled := dial_tcp(tcp_port)
 	if !check(r, dialled, "cannot connect over tcp") {
 		return
@@ -216,7 +214,7 @@ part_read_past_the_wait :: proc(r: ^Runner, tcp_port: int, mock: ^Mock, part, re
 		return
 	}
 	if separately {
-		reached := mock_wait_until(mock, asked_more_than, asked, HOLD_WAIT)
+		reached := mock_wait_for(mock, asked_more_than, asked, srv)
 		if !check(r, reached, "the slow query never reached the upstream") || !check(r, conn_write(&conn, part), "the part was not sent") {
 			return
 		}
@@ -343,7 +341,7 @@ to come back while the miss is still held - which the hold makes certain, since
 nothing releases it until the hit is read - and the miss once released.
 */
 @(private = "file")
-hit_before_miss :: proc(r: ^Runner, c: ^Test_Conn, mock: ^Mock, udp_port: int, tag: string) {
+hit_before_miss :: proc(r: ^Runner, srv: ^Server, c: ^Test_Conn, mock: ^Mock, udp_port: int, tag: string) {
 	MISS_ID :: 1
 	held := mock_held(mock)
 	mock_hold_until(mock, held + 2)
@@ -360,7 +358,7 @@ hit_before_miss :: proc(r: ^Runner, c: ^Test_Conn, mock: ^Mock, udp_port: int, t
 	check_eq_int(r, int(parse_header(r, first.wire).id), HIT_ID, "id of the first answer (the hit)")
 	// The premise: the miss went upstream and is held there, so it was in flight
 	// beside the hit rather than answered from somewhere else.
-	if !check(r, wait_held(mock, HOLD_WAIT, held + 1), "the miss never reached the upstream: %s", mock_hold_report(mock)) {
+	if !check(r, wait_held(mock, held + 1, srv), "the miss never reached the upstream: %s", mock_hold_report(mock)) {
 		return
 	}
 	if !release_hold(r, udp_port, tag) {
@@ -381,7 +379,7 @@ query past `server.STREAM_MAX_IN_FLIGHT`; one place more and it would come back
 first, as in `hit_before_miss`.
 */
 @(private = "file")
-hit_waits_past_the_bound :: proc(r: ^Runner, c: ^Test_Conn, mock: ^Mock, udp_port: int) {
+hit_waits_past_the_bound :: proc(r: ^Runner, srv: ^Server, c: ^Test_Conn, mock: ^Mock, udp_port: int) {
 	BOUND :: server.STREAM_MAX_IN_FLIGHT
 	held := mock_held(mock)
 	mock_hold_until(mock, held + BOUND + 1)
@@ -394,7 +392,7 @@ hit_waits_past_the_bound :: proc(r: ^Runner, c: ^Test_Conn, mock: ^Mock, udp_por
 		return
 	}
 	// The premise: every place the connection has is in flight at once.
-	if !check(r, wait_held(mock, HOLD_WAIT, held + BOUND), "the misses were not all in flight at once: %s", mock_hold_report(mock)) {
+	if !check(r, wait_held(mock, held + BOUND, srv), "the misses were not all in flight at once: %s", mock_hold_report(mock)) {
 		return
 	}
 	if !release_hold(r, udp_port, "bound") {
@@ -480,7 +478,7 @@ run_pipeline_pending_cases :: proc(r: ^Runner) {
 		return
 	}
 	// The premise: both misses are in flight, the second in the one counted place.
-	if !check(r, wait_held(mock, HOLD_WAIT, held + 2), "the two misses were not in flight at once: %s", mock_hold_report(mock)) {
+	if !check(r, wait_held(mock, held + 2, &srv), "the two misses were not in flight at once: %s", mock_hold_report(mock)) {
 		return
 	}
 	// Released over a connection of its own, whose own place is free: a datagram

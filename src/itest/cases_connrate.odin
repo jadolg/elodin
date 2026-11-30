@@ -1,7 +1,6 @@
 package itest
 
 import "core:fmt"
-import "core:time"
 import "elodin:dns"
 
 /*
@@ -101,7 +100,7 @@ run_connection_rate_cases :: proc(r: ^Runner) {
 			defer stop_server(&srv)
 			answered := dial_and_query(tcp_port, query, DIALS)
 			check_eq_int(r, answered, DIALS, "connections answered with the limiter off")
-			check_eq_int(r, conn_counters(metrics_port).rate_limited, 0, "connections the arrival budget refused")
+			check_eq_int(r, conn_counters(&srv, metrics_port).rate_limited, 0, "connections the arrival budget refused")
 		}
 	}
 	end_case(r)
@@ -142,8 +141,8 @@ run_connection_rate_cases :: proc(r: ^Runner) {
 			/*
 			Read as a difference, because the readiness probe got here first.
 
-			`wait_tcp` is a connection, so it spends one of this prefix's banked
-			arrivals - and it retries with no backoff, so a probe accepted
+			`wait_started` over TCP is a connection, so it spends one of this
+			prefix's banked arrivals - and it retries with no backoff, so a probe accepted
 			without being answered spends another, and once the pool is dry those
 			attempts are refusals on this counter. Against an absolute reading
 			the equality below would then fail for something the server under
@@ -151,7 +150,7 @@ run_connection_rate_cases :: proc(r: ^Runner) {
 			them on the far side of it, which is `cases_conns.odin`'s reason for
 			the same shape.
 			*/
-			before := conn_counters(metrics_port)
+			before := conn_counters(&srv, metrics_port)
 			/*
 			And the baseline is a reading rather than the -1 that means the page
 			had neither series on it. A difference of two sentinels is zero, which
@@ -170,7 +169,7 @@ run_connection_rate_cases :: proc(r: ^Runner) {
 			*query* budget after its connection was accepted would too, which is
 			the confusion the two counters exist to keep apart.
 			*/
-			counters := conn_counters(metrics_port)
+			counters := conn_counters(&srv, metrics_port)
 			check_eq_int(
 				r,
 				counters.rate_limited - before.rate_limited,
@@ -199,7 +198,6 @@ run_connection_rate_cases :: proc(r: ^Runner) {
 				wait_for_log(
 					&srv,
 					"is opening them faster than server.rate_limit.responses_per_second",
-					5 * time.Second,
 				),
 				"the refusal never named the setting behind it; log:\n%s",
 				read_log(&srv),
@@ -250,8 +248,8 @@ Conn_Counters :: struct {
 }
 
 @(private)
-conn_counters :: proc(metrics_port: int) -> Conn_Counters {
-	page := metrics_page(metrics_port)
+conn_counters :: proc(srv: ^Server, metrics_port: int) -> Conn_Counters {
+	page := metrics_page(srv, metrics_port)
 	return {
 		rate_limited = metric_value(page, "elodin_connections_rate_limited_total"),
 		refused = metric_value(page, "elodin_connections_refused_total"),

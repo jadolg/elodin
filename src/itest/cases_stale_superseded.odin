@@ -1,5 +1,6 @@
 package itest
 
+import "base:runtime"
 import "core:fmt"
 import "core:time"
 import "elodin:dns"
@@ -68,7 +69,7 @@ run_stale_superseded_cases :: proc(r: ^Runner) {
 	if !check(r, mock_start(after), "cannot restart the mock upstream") {
 		return
 	}
-	held := superseded_entries(metrics_port)
+	held := superseded_entries(&srv, metrics_port)
 	if !check(r, held >= 1, "elodin_cache_entries read %d with the expired copy held", held) {
 		return
 	}
@@ -80,12 +81,13 @@ run_stale_superseded_cases :: proc(r: ^Runner) {
 	}
 	check_eq_str(r, first_address(r, lent.wire), "203.0.113.41", "the lent copy")
 
-	start := time.tick_now()
-	for v := superseded_entries(metrics_port); (v < 0 || v >= held) && time.tick_since(start) < 5 * time.Second; v = superseded_entries(metrics_port) {
-		time.sleep(50 * time.Millisecond)
+	// Until the refresh lands, with no deadline of its own, as for `wait_started`.
+	hang := wait_on(&srv)
+	for v := superseded_entries(&srv, metrics_port); (v < 0 || v >= held) && !stop_waiting(hang); v = superseded_entries(&srv, metrics_port) {
+		time.sleep(50 * time.Millisecond) // lint:allow a poll of a gauge, which raises no event
 	}
 	check_eq_int(r, mock_total(after), 1, "upstream queries for the refresh")
-	left := superseded_entries(metrics_port)
+	left := superseded_entries(&srv, metrics_port)
 	if !check(r, left >= 0 && left < held, "the expired copy outlived the upstream's TTL-0 answer (%d entries)", left) {
 		return
 	}
@@ -97,9 +99,10 @@ run_stale_superseded_cases :: proc(r: ^Runner) {
 }
 
 @(private = "file")
-superseded_entries :: proc(metrics_port: int) -> int {
+superseded_entries :: proc(srv: ^Server, metrics_port: int) -> int {
+	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
 	// -1 when the endpoint never answers: `metric_value` finds nothing in "".
-	return metric_value(metrics_page(metrics_port), "elodin_cache_entries")
+	return metric_value(metrics_page(srv, metrics_port), "elodin_cache_entries")
 }
 
 /*
@@ -141,7 +144,7 @@ run_stale_rd_cases :: proc(r: ^Runner) {
 	// Past `max_ttl`, which is what the entry was stored under.
 	time.sleep(1500 * time.Millisecond) // lint:allow the event awaited is the entry's expiry, which only the clock brings
 	// The premise: the expired copy is still held, so a refusal is not a plain miss.
-	held := superseded_entries(metrics_port)
+	held := superseded_entries(&srv, metrics_port)
 	if !check(r, held >= 1, "elodin_cache_entries read %d, so the expired copy is gone", held) {
 		return
 	}

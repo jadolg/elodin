@@ -6,7 +6,6 @@ import "core:strings"
 import "core:slice"
 import "core:sys/linux"
 import "core:sys/posix"
-import "core:time"
 import "elodin:dns"
 import "elodin:testkit"
 
@@ -60,7 +59,7 @@ run_sandbox_cases :: proc(r: ^Runner) {
 			continue
 		}
 		defer stop_server(&srv)
-		if !check(r, wait_for_log(&srv, "msg=ready", 5 * time.Second), "the server never logged ready:\n%s", read_log(&srv)) {
+		if !check(r, wait_for_log(&srv, "msg=ready"), "the server never logged ready:\n%s", read_log(&srv)) {
 			continue
 		}
 
@@ -327,7 +326,7 @@ sandbox_certbot_renewal_case :: proc(r: ^Runner) {
 		}
 	}
 	check(r, signal_reload(&srv), "could not deliver SIGHUP")
-	check(r, wait_for_handshake(dot_port, cert2, "renew-b.test", 5 * time.Second), "the renewed certificate was never served:\n%s", read_log(&srv))
+	check(r, wait_for_handshake(&srv, dot_port, cert2, "renew-b.test"), "the renewed certificate was never served:\n%s", read_log(&srv))
 }
 
 /*
@@ -357,7 +356,7 @@ sandbox_log_rotation_case :: proc(r: ^Runner) {
 		return
 	}
 	check(r, signal_reload(&srv), "could not deliver SIGHUP")
-	check(r, wait_file_count(path, "SIGHUP received", 1, 5 * time.Second), "the log was not made again at %s:\n%s", path, read_log(&srv))
+	check(r, wait_file_count(&srv, path, "SIGHUP received", 1), "the log was not made again at %s:\n%s", path, read_log(&srv))
 }
 
 /*
@@ -393,11 +392,11 @@ sandbox_cache_turned_on_case :: proc(r: ^Runner) {
 	}
 	defer stop_server(&srv)
 	on := config_lists(udp_port, upstream_port, []string{list_entry("sandbox-list", http_port, "/sandbox.txt")}, cache_dir = cache, refresh = "24h", log = "{ level: info }")
-	if !check(r, reload_to(r, &srv, on, "list sandbox-list:", 10 * time.Second), "the list never loaded:\n%s", read_log(&srv)) {
+	if !check(r, reload_to(r, &srv, on, "list sandbox-list:"), "the list never loaded:\n%s", read_log(&srv)) {
 		return
 	}
 	cached := fmt.tprintf("%s/sandbox-list.list", cache)
-	check(r, wait_file_count(cached, "sandboxed.test", 1, 5 * time.Second), "the list was not kept at %s:\n%s", cached, read_log(&srv))
+	check(r, wait_file_count(&srv, cached, "sandboxed.test", 1), "the list was not kept at %s:\n%s", cached, read_log(&srv))
 	check(r, !log_contains(&srv, "is not writable"), "the cache was refused:\n%s", read_log(&srv))
 }
 
@@ -422,7 +421,7 @@ sandbox_relative_log_reload_case :: proc(r: ^Runner) {
 	if !check(r, reload_to(r, &srv, moved, "cannot open the log file"), "the reopen of a relative log was not reported:\n%s", read_log(&srv)) {
 		return
 	}
-	check(r, wait_ready(&srv, 2 * time.Second), "the server stopped answering after the reload:\n%s", read_log(&srv))
+	check(r, wait_started(&srv, srv.udp_port, .Udp), "the server stopped answering after the reload:\n%s", read_log(&srv))
 }
 
 /*
@@ -455,7 +454,7 @@ run_listener_arming_case :: proc(r: ^Runner) {
 		return
 	}
 	defer stop_server(&srv)
-	if !check(r, wait_for_log(&srv, "msg=ready", 5 * time.Second), "the server never logged ready:\n%s", read_log(&srv)) {
+	if !check(r, wait_for_log(&srv, "msg=ready"), "the server never logged ready:\n%s", read_log(&srv)) {
 		return
 	}
 	log := read_log(&srv)
@@ -543,7 +542,7 @@ run_startup_fetch_order_case :: proc(r: ^Runner) {
 		return
 	}
 	defer stop_server(&srv)
-	if !check(r, wait_for_log(&srv, "msg=ready", 5 * time.Second), "the server never logged ready:\n%s", read_log(&srv)) {
+	if !check(r, wait_for_log(&srv, "msg=ready"), "the server never logged ready:\n%s", read_log(&srv)) {
 		return
 	}
 	log := read_log(&srv)

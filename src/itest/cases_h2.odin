@@ -95,8 +95,9 @@ run_h2_cases :: proc(r: ^Runner) {
 				res, found := h2_stream(c, 1)
 				check(r, found && res.status == 200, "stream 1 (found %v) is not a 200", found)
 			}
-			deadline := time.tick_add(time.tick_now(), 5 * time.Second)
-			for !c.goaway && time.tick_diff(time.tick_now(), deadline) > 0 && h2_pump(c) {}
+			// Until it comes or the connection ends; each read is bounded by the socket's own timeout.
+			hang := wait_on(&srv)
+			for !c.goaway && !stop_waiting(hang) && h2_pump(c) {}
 			check(r, c.goaway && c.goaway_code == .No_Error, "no GOAWAY(NO_ERROR) answered the client's (seen %v, code %v)", c.goaway, c.goaway_code)
 		}
 	}
@@ -337,8 +338,10 @@ run_h2_cases :: proc(r: ^Runner) {
 				check(r, h2_send_rst(c, tc.stream), "cannot send a reset")
 			}
 			if tc.refused {
-				// The connection ends, so this returns as soon as the read fails.
-				for start := time.tick_now(); !c.goaway && time.tick_since(start) < 3 * time.Second && h2_pump(c); {}
+				// The connection ends, so this returns as soon as the read fails;
+				// each pump is bounded by the socket's read timeout.
+				hang := wait_on(&srv)
+				for !c.goaway && !stop_waiting(hang) && h2_pump(c) {}
 				check(r, c.goaway && c.goaway_code == .Protocol_Error, "goaway=%v (%v), want PROTOCOL_ERROR", c.goaway, c.goaway_code)
 			} else {
 				check(r, h2_send_request(c, 3, "POST", "/dns-query", query), "cannot send stream 3")
@@ -815,24 +818,25 @@ run_h2_cases :: proc(r: ^Runner) {
 					append(&pings, 0, 0, 0, 0, 0, 0, 0, 0)
 				}
 				check(r, h2_send_request(c, 3, "POST", "/dns-query", query, then = pings[:]), "cannot send the request")
-				check(r, wait_for_log_count(&srv, NEEDLE, before + 1, 5 * time.Second), "the refusal was never logged")
-				// Each pump is bounded by the read timeout; the deadline bounds them all.
-				pump_until := time.tick_add(time.tick_now(), 5 * time.Second)
-				for !c.goaway && time.tick_diff(time.tick_now(), pump_until) > 0 && h2_pump(c) {}
+				check(r, wait_for_log_count(&srv, NEEDLE, before + 1), "the refusal was never logged")
+				// Each pump is bounded by the socket's read timeout.
+				hang := wait_on(&srv)
+				for !c.goaway && !stop_waiting(hang) && h2_pump(c) {}
 				res, found := h2_stream(c, 3)
 				if check(r, found, "stream 3 was never answered") {
 					check_eq_int(r, res.status, 403, "status after the reload")
 				}
 				check(r, c.goaway, "the refused connection was not sent GOAWAY")
 				check(r, c.goaway_code == .No_Error, "GOAWAY code %v, want NO_ERROR", c.goaway_code)
+				// Each read is bounded by the socket's read timeout, which ends it as an error.
 				end := tlsx.Error.None
-				read_until := time.tick_add(time.tick_now(), 5 * time.Second)
-				for end == .None && time.tick_diff(time.tick_now(), read_until) > 0 {
+				hang = wait_on(&srv)
+				for end == .None && !stop_waiting(hang) {
 					rest: [4096]u8
 					n, err := tlsx.read(c.conn.tls, rest[:])
 					end = .Closed if err == .None && n == 0 else err
 				}
-				check(r, end == .Closed, "the refused connection ended with %v, not a close, within the deadline", end)
+				check(r, end == .Closed, "the refused connection ended with %v, not a close", end)
 				// Past the close_notify the socket holds the FIN or the RST, whichever
 				// the close sent; the socket is non-blocking under TLS, hence the poll.
 				fd := posix.FD(c.conn.socket)

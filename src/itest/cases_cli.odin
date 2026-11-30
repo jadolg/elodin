@@ -5,7 +5,6 @@ import "core:os"
 import "core:path/filepath"
 import "core:strings"
 import "core:sys/posix"
-import "core:time"
 import "elodin:config"
 import "elodin:testkit"
 
@@ -498,8 +497,8 @@ run_shutdown_cases :: proc(r: ^Runner) {
 		res := query_udp(udp_port, testkit.unhex(f.query))
 		check(r, res.ok, "the server did not answer before being asked to stop")
 
-		state, exited := signal_shutdown(&srv, 15 * time.Second)
-		if check(r, exited, "the server did not exit within 15s of SIGTERM") {
+		state, exited := signal_shutdown(&srv)
+		if check(r, exited, "the server could not be stopped by SIGTERM") {
 			check(
 				r,
 				state.success && state.exit_code == 0,
