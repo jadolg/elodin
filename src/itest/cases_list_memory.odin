@@ -450,7 +450,8 @@ run_connection_memory_cases :: proc(r: ^Runner) {
 	// returned and their scratch is unmapped; `stop_waiting` only ends a failing
 	// run. A reading that fails is not a count of zero, which would pass.
 	fds2, f2ok := fds1, true
-	for f2ok && fds2 > fds0 && !stop_waiting(&srv) {
+	hang := wait_on(&srv)
+	for f2ok && fds2 > fds0 && !stop_waiting(hang) {
 		time.sleep(20 * time.Millisecond)
 		fds2, f2ok = open_descriptor_count(pid)
 	}
@@ -467,7 +468,8 @@ run_connection_memory_cases :: proc(r: ^Runner) {
 	reports the last reading.
 	*/
 	after, aok := proc_status_int(pid, "VmRSS")
-	for aok && after - base > CONN_BURST * KEPT_KIB_PER_CONN && !stop_waiting(&srv) {
+	hang = wait_on(&srv)
+	for aok && after - base > CONN_BURST * KEPT_KIB_PER_CONN && !stop_waiting(hang) {
 		time.sleep(100 * time.Millisecond)
 		after, aok = proc_status_int(pid, "VmRSS")
 	}

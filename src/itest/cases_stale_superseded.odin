@@ -82,7 +82,8 @@ run_stale_superseded_cases :: proc(r: ^Runner) {
 	check_eq_str(r, first_address(r, lent.wire), "203.0.113.41", "the lent copy")
 
 	// Until the refresh lands, with no deadline of its own, as for `wait_started`.
-	for v := superseded_entries(&srv, metrics_port); (v < 0 || v >= held) && !stop_waiting(&srv); v = superseded_entries(&srv, metrics_port) {
+	hang := wait_on(&srv)
+	for v := superseded_entries(&srv, metrics_port); (v < 0 || v >= held) && !stop_waiting(hang); v = superseded_entries(&srv, metrics_port) {
 		time.sleep(50 * time.Millisecond) // lint:allow a poll of a gauge, which raises no event
 	}
 	check_eq_int(r, mock_total(after), 1, "upstream queries for the refresh")

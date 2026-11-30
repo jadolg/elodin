@@ -153,7 +153,8 @@ run_idle_stack_cases :: proc(r: ^Runner) {
 		*/
 		held, over, rest, hok := fiber_stacks(pid, bound_kib)
 		per := (rest - rest_before) * 1024 / IDLE_HELD
-		for hok && (over > IDLE_WARM || transport == .TCP && per > IDLE_REST_BYTES) && !stop_waiting(&srv) {
+		hang := wait_on(&srv)
+		for hok && (over > IDLE_WARM || transport == .TCP && per > IDLE_REST_BYTES) && !stop_waiting(hang) {
 			time.sleep(100 * time.Millisecond)
 			held, over, rest, hok = fiber_stacks(pid, bound_kib)
 			per = (rest - rest_before) * 1024 / IDLE_HELD

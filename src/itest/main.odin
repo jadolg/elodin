@@ -54,8 +54,6 @@ parity (see cases_parity.odin):
 `
 
 main :: proc() {
-	// Before anything waits: see `stop_waiting`.
-	case_began = time.tick_now()
 	// The suite deliberately closes connections mid-exchange; without this a
 	// resulting SIGPIPE would take the runner down with it.
 	posix.sigignore(.SIGPIPE)

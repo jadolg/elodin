@@ -136,7 +136,8 @@ run_metrics_cases :: proc(r: ^Runner) {
 					*/
 					// Until it settles, with no deadline of its own, as for `wait_started`.
 					inflight := -1
-					for !stop_waiting(&srv) {
+					hang := wait_on(&srv)
+					for !stop_waiting(hang) {
 						runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
 						scrape := http_request(metrics_port, "GET", "/metrics", context.temp_allocator)
 						if inflight = metric_value(string(scrape.body), "elodin_queries_inflight"); inflight == 0 {
@@ -218,8 +219,9 @@ wait_http :: proc(srv: ^Server, port: int, path: string) -> bool {
 		runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
 		return http_request(port, "GET", path, context.temp_allocator).status == 200
 	}
+	hang := wait_on(srv)
 	for !answers(port, path) {
-		if stop_waiting(srv) {
+		if stop_waiting(hang) {
 			return false
 		}
 		time.sleep(50 * time.Millisecond) // lint:allow a refused dial comes back at once

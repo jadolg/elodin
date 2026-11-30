@@ -1,5 +1,6 @@
 package itest
 
+import "base:runtime"
 import "core:fmt"
 import "core:net"
 import "core:slice"
@@ -308,8 +309,9 @@ query can be sent again, so those are waited out.
 */
 wait_held :: proc(m: ^Mock, want: int, srv: ^Server = nil) -> bool {
 	held :: proc(m: ^Mock, want: int) -> bool {return sync.atomic_load(&m.held) >= want}
+	hang := wait_on(srv)
 	for !mock_wait_until(m, held, want, POLL_INTERVAL) {
-		if srv == nil && mock_lost(m) || stop_waiting(srv) {
+		if srv == nil && mock_lost(m) || stop_waiting(hang) {
 			return mock_held(m) >= want
 		}
 	}
@@ -320,6 +322,7 @@ wait_held :: proc(m: ^Mock, want: int, srv: ^Server = nil) -> bool {
 // socket, or left without the thread that would have held it.
 @(private = "file")
 mock_lost :: proc(m: ^Mock) -> bool {
+	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
 	inode := [1]u64{metrics.socket_inode(int(m.udp_socket))}
 	drops: [1]u64
 	return sync.atomic_load(&m.failed_starts) > 0 || (metrics.socket_drops(inode[:], drops[:]) && drops[0] > 0)
@@ -450,8 +453,9 @@ stop, `srv` being the server that should be asking. No deadline of its own, as
 for `wait_started`. `ready` runs under `m.mu`, so it reads the counts directly.
 */
 mock_wait_for :: proc(m: ^Mock, ready: proc(m: ^Mock, want: int) -> bool, want: int, srv: ^Server) -> bool {
+	hang := wait_on(srv)
 	for !mock_wait_until(m, ready, want, POLL_INTERVAL) {
-		if stop_waiting(srv) {
+		if stop_waiting(hang) {
 			return false
 		}
 	}

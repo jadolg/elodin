@@ -56,51 +56,66 @@ Runner :: struct {
 }
 
 /*
-How long one case, or the setup between two, may wait before it gives up.
+How long one wait may go without what it waits for before it gives up.
 
-The waits in this suite have no deadlines of their own: what a case waits for
+The waits in this suite have no deadlines of their own: what a wait is for
 either happens or the server it waits on ends, and `stop_waiting` sees either at
-once. This is not a guess at how slow a runner can be - no case comes within
-minutes of it - but what is left when something neither happens nor ends: a
-hang. Without it that would hold the run until the CI job's own timeout and end
-it with nothing to say where; with it the wait gives up, the case fails with
-its own message and last reading, and the run goes on.
+once. This is not a guess at how slow a runner can be - the longest wait in the
+suite is ten times shorter - but what is left when something neither happens
+nor ends: a hang. Without it that would hold the run until the CI job's own
+timeout and end it with nothing to say where; with it the wait gives up, says
+so at once on stderr, the case fails with its own message and last reading,
+and the run goes on.
 */
-CASE_HANG :: 10 * time.Minute
+WAIT_HANG :: 5 * time.Minute
 
-// A graceful stop gave up at `CASE_HANG`; see `stop_server`.
+// A graceful stop gave up at `WAIT_HANG`; see `stop_server`.
 @(private)
 graceful_hung: bool
 
-// When the case in progress, or the setup since the last one, began. The waits
-// all run on the main thread, which is the one that moves this.
-@(private)
-case_began: time.Tick
-// Whether a wait in the case in progress gave up at `CASE_HANG`; `end_case` says so.
+// Whether a wait in the case in progress, or in the setup since the last one,
+// gave up at `WAIT_HANG`. Read and moved on the main thread, where every wait runs.
 @(private)
 case_gave_up: bool
 
-// A wait between cases that gave up at `CASE_HANG`, as a failure of the setup.
+// A wait between cases that gave up at `WAIT_HANG`, as a failure of the setup.
 report_setup_gave_up :: proc(r: ^Runner) {
 	if case_gave_up {
-		fail(r, "a wait gave up after %v, so the setup is taken to be hung", CASE_HANG)
+		fail(r, "a wait gave up after %v, so the setup is taken to be hung", WAIT_HANG)
 		case_gave_up = false
 	}
 }
 
+// One wait, for `stop_waiting`: begun when this is made, on `srv` (nil for a
+// wait on a mock alone).
+Wait :: struct {
+	began: time.Tick,
+	srv:   ^Server,
+}
+
+wait_on :: proc(srv: ^Server = nil) -> Wait {
+	return Wait{began = time.tick_now(), srv = srv}
+}
+
 /*
-Whether a wait should stop: `srv` has ended (nil for a wait on a mock alone),
-or the case has been at it for `CASE_HANG`.
+Whether a wait should stop: its server has ended, or it has gone `WAIT_HANG`
+without what it waits for - or an earlier wait in the same case already gave
+up, so a hung case costs one `WAIT_HANG` rather than one per wait.
 */
-stop_waiting :: proc(srv: ^Server = nil) -> bool {
-	if srv != nil && server_ended(srv) {
+stop_waiting :: proc(w: Wait) -> bool {
+	if w.srv != nil && server_ended(w.srv) {
 		return true
 	}
-	if time.tick_since(case_began) >= CASE_HANG {
-		case_gave_up = true
+	if case_gave_up {
 		return true
 	}
-	return false
+	if time.tick_since(w.began) < WAIT_HANG {
+		return false
+	}
+	case_gave_up = true
+	// At once, so a run its job ends before the report still says where.
+	fmt.eprintfln("\nitest: a wait has gone %v without what it waits for; giving it up", WAIT_HANG)
+	return true
 }
 
 /*
@@ -181,7 +196,6 @@ start_case :: proc(r: ^Runner, name: string) {
 	r.current = name
 	r.current_failed = false
 	r.in_case = true
-	case_began = time.tick_now()
 	case_gave_up = false
 	if r.verbose {
 		fmt.printf("  %-52s ", name)
@@ -190,10 +204,9 @@ start_case :: proc(r: ^Runner, name: string) {
 
 end_case :: proc(r: ^Runner) {
 	if case_gave_up {
-		fail(r, "a wait gave up after %v, so the case is taken to be hung", CASE_HANG)
+		fail(r, "a wait gave up after %v, so the case is taken to be hung", WAIT_HANG)
 	}
 	r.in_case = false
-	case_began = time.tick_now()
 	case_gave_up = false
 	if r.current_failed {
 		r.failed += 1
@@ -388,13 +401,14 @@ run_command :: proc(command: []string, env: []string, out_path: string) -> Run_R
 		return {}
 	}
 	state: os.Process_State
+	hang := wait_on()
 	for {
 		werr: os.Error
 		state, werr = os.process_wait(process, POLL_INTERVAL)
 		if werr == nil && state.exited {
 			break
 		}
-		if werr != nil && werr != os.General_Error.Timeout || stop_waiting() {
+		if werr != nil && werr != os.General_Error.Timeout || stop_waiting(hang) {
 			_ = os.process_kill(process) // lint:allow it may have ended on its own meanwhile, and the wait below reaps it either way
 			_, _ = os.process_wait(process) // lint:allow reaped only; the run is reported as not ok
 			os.close(out_file)
@@ -775,7 +789,7 @@ get: a start that downloads its lists, say, answers only once they are in
 under AddressSanitizer in CI outran five seconds. A slow start is waited out. A
 broken one has exited - a configuration refused, a crash, a sanitizer report -
 which the next attempt sees, so it fails at once with the log that says why.
-One that hangs without exiting is given up on at `CASE_HANG`.
+One that hangs without exiting is given up on at `WAIT_HANG`.
 
 The listeners are armed in order - udp, tcp, dot, doh - so each one a case dials
 is probed in turn. DoT is asked the same CHAOS query as the others. DoH only
@@ -787,6 +801,7 @@ one the h2 cases offer, so the probe negotiates what they go on to negotiate.
 @(private)
 wait_started :: proc(srv: ^Server, port: int, over: Probe) -> bool {
 	query := probe_query()
+	hang := wait_on(srv)
 	for {
 		answered: bool
 		{
@@ -810,7 +825,7 @@ wait_started :: proc(srv: ^Server, port: int, over: Probe) -> bool {
 		if answered {
 			return true
 		}
-		if stop_waiting(srv) {
+		if stop_waiting(hang) {
 			return false
 		}
 		if over == .Dot || over == .Doh {
@@ -887,8 +902,9 @@ wait_file_count :: proc(srv: ^Server, path, needle: string, want: int) -> bool {
 		data, err := os.read_entire_file(path, context.temp_allocator)
 		return err == nil && strings.count(string(data), needle) >= want
 	}
+	hang := wait_on(srv)
 	for !holds(path, needle, want) {
-		if stop_waiting(srv) {
+		if stop_waiting(hang) {
 			return holds(path, needle, want)
 		}
 		time.sleep(20 * time.Millisecond) // lint:allow a poll of another process's file, which raises no event
@@ -946,7 +962,7 @@ through `case_gave_up`.
 stop_server :: proc(srv: ^Server) {
 	if srv.running && srv.graceful && !graceful_hung {
 		// Once one shutdown has hung, every later one is killed instead, so a
-		// regression costs the run one `CASE_HANG` rather than one per server.
+		// regression costs the run one `WAIT_HANG` rather than one per server.
 		if _, ok := signal_shutdown(srv); !ok && srv.running {
 			graceful_hung = true
 		}
@@ -983,11 +999,13 @@ signal_shutdown :: proc(srv: ^Server) -> (state: os.Process_State, ok: bool) {
 }
 
 /*
-Wait for `srv`'s process to end, reaping it, until `stop_waiting` says to stop:
-no deadline of its own, as for `wait_started`. `ok` false is a process still
-running, or one whose end could not be read.
+Wait for `srv`'s process to end, reaping it, for up to `WAIT_HANG`: no deadline
+of its own, as for `wait_started`. Its own clock, not cut short by a wait that
+gave up earlier in the case, so the stop after a hung case still gets its turn.
+`ok` false is a process still running, or one whose end could not be read.
 */
 wait_exit :: proc(srv: ^Server) -> (state: os.Process_State, ok: bool) {
+	began := time.tick_now()
 	for srv.running {
 		s, err := os.process_wait(srv.process, POLL_INTERVAL)
 		if err == nil && s.exited {
@@ -995,7 +1013,12 @@ wait_exit :: proc(srv: ^Server) -> (state: os.Process_State, ok: bool) {
 			srv.ended = s
 			return s, true
 		}
-		if err != nil && err != os.General_Error.Timeout || stop_waiting() {
+		if err != nil && err != os.General_Error.Timeout {
+			return {}, false
+		}
+		if time.tick_since(began) >= WAIT_HANG {
+			case_gave_up = true
+			fmt.eprintfln("\nitest: a server has gone %v without exiting; giving the wait up", WAIT_HANG)
 			return {}, false
 		}
 	}
@@ -1672,8 +1695,9 @@ wait_for_handshake :: proc(srv: ^Server, dot_port: int, ca_file, hostname: strin
 		runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
 		return dot_handshake_verifies(dot_port, ca_file, hostname)
 	}
+	hang := wait_on(srv)
 	for !verifies(dot_port, ca_file, hostname) {
-		if stop_waiting(srv) {
+		if stop_waiting(hang) {
 			return false
 		}
 		time.sleep(50 * time.Millisecond) // lint:allow a poll of another process's listener, which raises no event

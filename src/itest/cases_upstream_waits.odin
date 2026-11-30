@@ -117,7 +117,8 @@ its own, as for `wait_started`.
 misses_settled :: proc(srv: ^Server, socket: net.UDP_Socket, metrics_port: int, want: int) -> bool {
 	refused := 0
 	buf: [512]u8
-	for !stop_waiting(srv) {
+	hang := wait_on(srv)
+	for !stop_waiting(hang) {
 		runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
 		// Short reads, so the dropped count is looked at between them.
 		if net.set_option(socket, .Receive_Timeout, 50 * time.Millisecond) != nil {

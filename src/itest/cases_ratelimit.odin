@@ -862,7 +862,8 @@ gets `CLIENT_TIMEOUT` for the answer, as `query_tcp` gives it.
 */
 @(private = "file")
 query_tcp_once_bound :: proc(srv: ^Server, tcp_port: int, query: []u8) -> Query_Result {
-	for !stop_waiting(srv) {
+	hang := wait_on(srv)
+	for !stop_waiting(hang) {
 		conn, dialled := dial_tcp(tcp_port)
 		if !dialled {
 			// Not at once: a refused dial comes back in microseconds, and an

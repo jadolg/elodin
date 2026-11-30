@@ -231,7 +231,8 @@ it sits 24 bytes in, behind eight one-byte fields and four u32s.
 */
 @(private = "file")
 wait_parked :: proc(srv: ^Server, sock: net.TCP_Socket) -> bool {
-	for !stop_waiting(srv) {
+	hang := wait_on(srv)
+	for !stop_waiting(hang) {
 		info: [104]u8
 		size := posix.socklen_t(len(info))
 		if posix.getsockopt(posix.FD(sock), posix.IPPROTO_TCP, posix.Sock_Option(TCP_INFO), &info, &size) == .OK && size >= 28 {
