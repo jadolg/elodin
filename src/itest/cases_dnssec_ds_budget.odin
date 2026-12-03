@@ -11,13 +11,19 @@ Issue #794: every DS naming a zone's key tag costs a digest over the key, and
 the parent may publish as many as fit in a reply, so each digest spends the
 query's verification budget. Served by the binary, each zone's DS set holds
 pads that name its key's tag and algorithm and match nothing, with the genuine
-DS last: behind two (`dbfew.`) the zone validates, behind
-`dnssec.MAX_VERIFICATIONS_PER_QUERY` of them (`dbmany.`, a DS reply too large
-for UDP, so it arrives over TCP) the budget runs out first, and the answer is
-SERVFAIL saying so.
+DS last: behind two (`dbfew.`) the zone validates, behind `DB_MANY_PADS`
+(`dbmany.`, a DS reply too large for UDP, so it arrives over TCP) the budget
+runs out first, and the answer is SERVFAIL saying so.
 
 Generated - `testdata/gen/sign_fixtures.py`, scenario `ds_digest_budget`.
 */
+
+// The pads in front of `dbmany.`'s genuine DS, as the generator writes them.
+// The root's own digest and signatures spend some of the budget first, so
+// this many are enough to run it out.
+@(private = "file")
+DB_MANY_PADS :: 64
+#assert(DB_MANY_PADS >= dnssec.MAX_VERIFICATIONS_PER_QUERY)
 
 @(private = "file")
 DB_ANCHOR :: ". IN DS 60146 15 2 CA110F89AB52E1B3DEDC647D710D99B31677234A2B4332414286E2A63CB30559"

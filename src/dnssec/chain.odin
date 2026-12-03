@@ -867,6 +867,11 @@ find_vouched_key :: proc(
 			set_aside = true
 			continue
 		}
+		// Free rejects first: a digest that is not its type's length matches
+		// no key, so it is not worth a verification apiece.
+		if len(ds.digest) != digest_size(ds.digest_type) {
+			continue
+		}
 		for key in parsed {
 			if key.tag != ds.key_tag || key.algorithm != ds.algorithm || !key_usable(key) {
 				continue

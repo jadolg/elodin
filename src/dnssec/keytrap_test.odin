@@ -516,7 +516,9 @@ A DS digest spends a verification (issue #794). Every DS naming a key's tag and
 algorithm is hashed over that key before any signature is tried, and the DS set
 is the parent's to pad: over a thousand records naming one tag fit in a reply.
 `pads` such records with a digest that matches nothing go in front of the
-genuine DS, which matches the zone's key and vouches for the set.
+genuine DS, which matches the zone's key and vouches for the set. A pad whose
+digest is not its type's length (`short`) is refused without hashing, and so
+spends nothing.
 */
 @(test)
 test_ds_digests_spend_the_verification_budget :: proc(t: ^testing.T) {
@@ -529,12 +531,15 @@ test_ds_digests_spend_the_verification_budget :: proc(t: ^testing.T) {
 	wrong[0] ~= 0xff
 	padding := genuine
 	padding.digest = wrong
+	short := padding
+	short.digest = wrong[1:]
 
 	v := make_validator(kt_query, nil, Options{})
 	defer destroy_validator(v)
 
 	Case :: struct {
 		pads:          int,
+		short:         bool,
 		status:        Status,
 		verifications: int,
 	}
@@ -542,11 +547,12 @@ test_ds_digests_spend_the_verification_budget :: proc(t: ^testing.T) {
 		// Each pad's digest, the genuine one's and the DNSKEY set's signature.
 		{pads = 2, status = .Secure, verifications = 2 + 1 + 1},
 		{pads = MAX_VERIFICATIONS_PER_QUERY, status = .Indeterminate, verifications = MAX_VERIFICATIONS_PER_QUERY},
+		{pads = MAX_VERIFICATIONS_PER_QUERY, short = true, status = .Secure, verifications = 1 + 1},
 	}
 	for c in cases {
 		ds_set := make([]Ds, c.pads + 1, context.temp_allocator)
 		for &ds in ds_set[:c.pads] {
-			ds = padding
+			ds = short if c.short else padding
 		}
 		ds_set[c.pads] = genuine
 

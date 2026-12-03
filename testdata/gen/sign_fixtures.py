@@ -2160,6 +2160,7 @@ def ds_digest_budget():
     root_keys = [RR(".", DNSKEY, root.rdata)]
     print("// anchor: %s" % root.ds_text())
     emit("db_root_dnskey", ".", "DNSKEY", message(".", DNSKEY, root_keys + [sign(root_keys, root)]))
+    # dbmany.'s 64 is DB_MANY_PADS in src/itest/cases_dnssec_ds_budget.odin.
     for zone, pads in (("dbfew.", 2), ("dbmany.", 64)):
         tag = zone[2:-1]
         key = Key(zone, "dsbudget-" + tag)
