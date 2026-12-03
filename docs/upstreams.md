@@ -197,7 +197,8 @@ that; `cookies.upstream: false` is the test, and the fix if it is.
   them would still take up the connection. Names the upstream is slow to
   answer do not shut it, since a server answers them out of order and the
   gauge comes back at once. A gauge not back within the `timeout` counts as
-  having waited all of it. Behind a forwarder that passes `. IN NS` on, such
+  having waited all of it, so against an upstream that drops `. IN NS`, slow
+  names alone shut the gate. Behind a forwarder that passes `. IN NS` on, such
   as dnsmasq, the gauge waits what any uncached name does. While the gate is
   shut, one query at a time still goes, with the next gauge, and a quick
   answer to either opens the gate again. A query with no time left is never

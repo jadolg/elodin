@@ -142,8 +142,8 @@ test_the_gauge_decides_whether_slow_replies_are_a_queue :: proc(t: ^testing.T) {
 /*
 What `pipe_admit` asks of the query it lets on: a gauge when the newest reply
 waited as a queue would make it and none is out or went within
-`PIPE_GAUGE_EVERY`; none otherwise. A gauge out on a connection nobody is on is
-forgotten, since nobody read it.
+`PIPE_GAUGE_EVERY`; none otherwise, nor on a reply from before a quiet spell.
+A gauge that could not be written holds the next one back no longer.
 */
 @(test)
 test_a_slow_window_sends_one_gauge_at_a_time :: proc(t: ^testing.T) {
@@ -189,16 +189,18 @@ test_a_slow_window_sends_one_gauge_at_a_time :: proc(t: ^testing.T) {
 	// Nor with no time left, when nothing would be refused on what it shows.
 	admitted, gauge = pipe_admit(c, &w, 7, 0)
 	testing.expect(t, admitted && !gauge, "a query with no time left took a gauge")
-	pipe_note_wait(c, 10 * time.Millisecond, true)
 
-	// Nobody on it: the gauge out is given up, its ID kept for its reply.
-	g.gauge_out, g.gauge_id = true, 3
-	delete_key(&c.waiters, 2)
+	gauge_id, taken := pipe_gauge_take(c)
+	testing.expect(t, taken, "no ID could be had for a gauge")
+	pipe_gauge_lost(c, taken, gauge_id)
 	admitted, gauge = pipe_admit(c, &w, 7, left)
-	testing.expect(t, admitted, "a query on a connection nobody is on was refused")
-	testing.expect(t, !gauge, "a gauge went out after a quick reply")
-	testing.expect(t, !g.gauge_out, "a gauge nobody could read was still taken as out")
-	testing.expect(t, g.gauge_abandoned, "a gauge nobody could read lost its ID")
+	testing.expect(t, !g.gauge_out, "a gauge that could not be written was taken as out")
+	testing.expect(t, admitted && gauge, "a gauge that could not be written held the next one back")
+
+	g.at = time.tick_add(loop.tick_now(), -c.timeout)
+	admitted, gauge = pipe_admit(c, &w, 7, left)
+	testing.expect(t, admitted, "a query after a quiet spell was turned away")
+	testing.expect(t, !gauge, "a slow reply from before a quiet spell was gauged")
 }
 
 /*
@@ -410,8 +412,8 @@ test_a_backlogged_connection_refuses_fast_and_does_not_park_the_upstream :: proc
 /*
 A gauge out a whole timeout on a connection someone is reading never came: the
 queue it is in is longer than any query waits, or the server dropped it. It is
-given up as having waited the timeout, and the next one goes; a reply to it
-after that is nobody's evidence, and its ID stays the gauge's until then.
+given up as having waited the timeout, and the next one goes. Its ID is nobody
+else's until its reply comes, which is no sample and no verdict.
 */
 @(test)
 test_a_gauge_out_a_whole_timeout_is_given_up :: proc(t: ^testing.T) {
@@ -444,11 +446,14 @@ test_a_gauge_out_a_whole_timeout_is_given_up :: proc(t: ^testing.T) {
 	testing.expect(t, gauge, "a gauge given up kept the next one from going")
 
 	c.next_id = 40
+	gauge_id, taken := pipe_gauge_take(c)
+	testing.expect(t, taken, "no ID could be had for the next gauge")
+	testing.expect_value(t, gauge_id, u16(41))
+	c.next_id = 40
 	id, ok := pipe_take_id(c)
 	testing.expect(t, ok, "no ID could be had")
-	testing.expect_value(t, id, u16(41))
+	testing.expect_value(t, id, u16(42))
 
-	// Its reply, if it comes, is no sample and no verdict.
 	next := g.next
 	late := make([]u8, dns.HEADER_SIZE)
 	late[1], late[2] = 40, 0x80
@@ -456,4 +461,50 @@ test_a_gauge_out_a_whole_timeout_is_given_up :: proc(t: ^testing.T) {
 	testing.expect_value(t, g.next, next)
 	testing.expect_value(t, g.gauge_waited, c.timeout)
 	testing.expect(t, !g.gauge_abandoned, "the late reply did not end the wait for it")
+	testing.expect(t, g.gauge_out, "the given-up gauge's reply was taken for the next one's")
+}
+
+/*
+The last caller off a connection leaves nobody to read the gauge out, whose
+reply is behind every one read: it is given up as having waited at least as
+long as it has. A shut gate whose probe carried the gauge stays shut when the
+probe leaves with its own reply, and a bound from below never makes a fresh
+verdict quicker.
+*/
+@(test)
+test_a_gauge_nobody_is_left_to_read_waited_at_least_its_time :: proc(t: ^testing.T) {
+	left := time.Second
+	b: Backlogged
+	make_backlogged(&b, left)
+	defer free_conn(b.c)
+	c := b.c
+	g := &c.backlog
+	g.gauge_waited = 0
+	g.gauge_back = time.tick_add(loop.tick_now(), -c.timeout)
+	g.gauge_out, g.gauge_id = true, 40
+	g.gauge_sent = time.tick_add(loop.tick_now(), -left)
+
+	// The probe's own reply read: it leaves, and nobody is on the connection.
+	delete_key(&c.waiters, 1)
+	b.probe.done = true
+	testing.expect_value(t, pipe_wait(c, &b.probe, 1), Error.None)
+	testing.expect(t, !g.gauge_out, "a gauge nobody is left to read was still taken as out")
+	testing.expect(t, g.gauge_abandoned && g.abandoned_id == 40, "a gauge nobody is left to read lost its ID")
+	testing.expect(t, g.gauge_waited >= left, "a gauge nobody is left to read was taken as quick")
+
+	w: Pipe_Waiter
+	admitted, gauge := pipe_admit(c, &w, 7, left)
+	testing.expect(t, admitted, "the next probe was refused")
+	testing.expect(t, gauge, "the next probe took no gauge")
+	testing.expect(t, backlogged(c, left), "the gate opened when the probe that carried the gauge left")
+
+	// One given up soon after it went says only that it waited a little.
+	c.waiters[7] = &w
+	g.gauge_out, g.gauge_id = true, 41
+	g.gauge_sent = loop.tick_now()
+	delete_key(&c.waiters, 7)
+	w.done = true
+	testing.expect_value(t, pipe_wait(c, &w, 7), Error.None)
+	testing.expect(t, g.gauge_abandoned && g.abandoned_id == 41, "the second gauge given up lost its ID")
+	testing.expect(t, g.gauge_waited >= left, "a gauge given up unread made a slow verdict quick")
 }

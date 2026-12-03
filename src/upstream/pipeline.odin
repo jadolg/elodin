@@ -219,12 +219,14 @@ Pipe_Backlog :: struct {
 	probe:    ^Pipe_Waiter,
 	probe_id: u16,
 	// Whether a `PIPE_GAUGE` is on the connection, under `gauge_id`, which no
-	// query is given while it is. One given up on (`pipe_admit`) keeps its ID
-	// until its reply comes or the next gauge goes, so that reply is dropped
-	// rather than taken for a query's or sampled.
+	// query is given while it is.
 	gauge_out:       bool,
-	gauge_abandoned: bool,
 	gauge_id:        u16,
+	// The latest gauge given up on (`pipe_gauge_give_up`) keeps its ID, which
+	// no query is given either, until its reply comes: that reply is dropped
+	// rather than taken for a query's or sampled.
+	gauge_abandoned: bool,
+	abandoned_id:    u16,
 	// When the latest gauge went out.
 	gauge_sent:   time.Tick,
 	// What the latest gauge to come back waited, and when it came.
@@ -543,12 +545,13 @@ gate would stay shut as long as anything was on the connection - a run of slow
 names answered out of order (RFC 7766 section 7) would shut out every quick
 one behind them. One at a time rather than one per reply, because a probe
 waits behind the whole queue: admitting as fast as replies come would hold the
-queue where it is rather than let it drain. The probe is also who reads the
-gauge back.
+queue where it is rather than let it drain. The probe also takes the next
+gauge with it.
 
 `gauge` when the query admitted is to take a `PIPE_GAUGE` with it: the newest
-reply waited as long as a queue would make it, none is out, and none went in
-the last `PIPE_GAUGE_EVERY`. The newest rather than the whole window, because a
+reply, within the timeout, waited as long as a queue would make it, none is
+out, and none went in the last `PIPE_GAUGE_EVERY`. A gauge out a whole timeout
+is given up first. The newest rather than the whole window, because a
 queue shows there first: gauged from then, the gauge has waited as long as the
 queue by the time every reply in the window shows it, and the gate shuts then
 rather than half a timeout later.
@@ -556,22 +559,15 @@ rather than half a timeout later.
 @(private)
 pipe_admit :: proc(c: ^Pipe_Conn, w: ^Pipe_Waiter, id: u16, left: time.Duration) -> (admitted, gauge: bool) {
 	b := &c.backlog
-	if b.gauge_out {
-		if len(c.waiters) == 0 {
-			// Nobody on the connection is reading it, so the gauge may be
-			// sitting unread: what it has waited is no longer the connection's.
-			b.gauge_out, b.gauge_abandoned = false, true
-		} else if loop.tick_since(b.gauge_sent) >= c.timeout {
-			// Read for a whole timeout and not back: a queue longer than any
-			// query waits, or a server that dropped it. Taken as the first, so
-			// a lost one costs a slow verdict and the next gauge, never a gauge
-			// out for good.
-			b.gauge_out, b.gauge_abandoned = false, true
-			b.gauge_waited, b.gauge_back = c.timeout, loop.tick_now()
-		}
+	// Not back in a whole timeout: a queue longer than any query waits, or a
+	// server that dropped it. Taken as the first, so a lost gauge costs a slow
+	// verdict and the next gauge, never a gauge out for good.
+	if b.gauge_out && loop.tick_since(b.gauge_sent) >= c.timeout {
+		pipe_gauge_give_up(c, c.timeout)
 	}
 	newest := b.waited[(b.next + PIPE_BACKLOG_SAMPLES - 1) % PIPE_BACKLOG_SAMPLES]
-	gauge = left > 0 && newest - b.floor >= left / 2 && !b.gauge_out && loop.tick_since(b.gauge_sent) >= PIPE_GAUGE_EVERY
+	fresh := loop.tick_since(b.at) < c.timeout
+	gauge = left > 0 && fresh && newest - b.floor >= left / 2 && !b.gauge_out && loop.tick_since(b.gauge_sent) >= PIPE_GAUGE_EVERY
 	if !pipe_window_slow(c, left) || !pipe_gauge_slow(c, left) {
 		return true, gauge
 	}
@@ -956,10 +952,7 @@ pipe_query :: proc(
 	c.waiters[id] = &w
 	gauge_id: u16
 	if gauge {
-		if gauge_id, gauge = pipe_take_id(c); gauge {
-			c.backlog.gauge_out, c.backlog.gauge_abandoned = true, false
-			c.backlog.gauge_id, c.backlog.gauge_sent = gauge_id, loop.tick_now()
-		}
+		gauge_id, gauge = pipe_gauge_take(c)
 	}
 	sync.mutex_unlock(&c.mu)
 
@@ -1029,11 +1022,37 @@ pipe_send_gauge :: proc(c: ^Pipe_Conn, id: u16, deadline: time.Tick) {
 	sync.mutex_unlock(&c.mu)
 }
 
-// The gauge `taken` out as `id` is not on the connection after all. Called with `c.mu`.
+// An ID for a `PIPE_GAUGE`, counted as out from now. Called with `c.mu`.
+@(private)
+pipe_gauge_take :: proc(c: ^Pipe_Conn) -> (id: u16, ok: bool) {
+	id = pipe_take_id(c) or_return
+	b := &c.backlog
+	b.gauge_out, b.gauge_id, b.gauge_sent = true, id, loop.tick_now()
+	return id, true
+}
+
+/*
+The gauge `taken` out as `id` is not on the connection after all, and holds
+the next one back no longer. Called with `c.mu`.
+*/
 @(private)
 pipe_gauge_lost :: proc(c: ^Pipe_Conn, taken: bool, id: u16) {
-	if taken && c.backlog.gauge_out && c.backlog.gauge_id == id {
-		c.backlog.gauge_out = false
+	if b := &c.backlog; taken && b.gauge_out && b.gauge_id == id {
+		b.gauge_out, b.gauge_sent = false, {}
+	}
+}
+
+/*
+Stop waiting for the gauge out, which has waited at least `waited`. A bound
+from below: it can make a fresh verdict slower, never quicker. Called with
+`c.mu`.
+*/
+@(private)
+pipe_gauge_give_up :: proc(c: ^Pipe_Conn, waited: time.Duration) {
+	b := &c.backlog
+	b.gauge_out, b.gauge_abandoned, b.abandoned_id = false, true, b.gauge_id
+	if waited > b.gauge_waited || loop.tick_since(b.gauge_back) >= c.timeout {
+		b.gauge_waited, b.gauge_back = waited, loop.tick_now()
 	}
 }
 
@@ -1048,7 +1067,8 @@ pipe_take_id :: proc(c: ^Pipe_Conn) -> (id: u16, ok: bool) {
 	for _ in 0 ..< 1 << 16 {
 		id = c.next_id
 		c.next_id += 1
-		if id not_in c.waiters && !((c.backlog.gauge_out || c.backlog.gauge_abandoned) && id == c.backlog.gauge_id) {
+		b := &c.backlog
+		if id not_in c.waiters && !(b.gauge_out && id == b.gauge_id) && !(b.gauge_abandoned && id == b.abandoned_id) {
 			return id, true
 		}
 	}
@@ -1082,6 +1102,11 @@ pipe_wait :: proc(c: ^Pipe_Conn, w: ^Pipe_Waiter, id: u16) -> Error {
 	*/
 	defer if !c.reading && !c.dead {
 		pipe_hand_on(c, w)
+	}
+	// The last caller off leaves nobody to read a gauge still out. Its reply
+	// is behind every reply read so far, so it has waited at least this long.
+	defer if len(c.waiters) == 0 && c.backlog.gauge_out {
+		pipe_gauge_give_up(c, loop.tick_since(c.backlog.gauge_sent))
 	}
 	for {
 		// Ahead of `dead`: a reply that landed before the connection went is
@@ -1303,7 +1328,7 @@ pipe_deliver :: proc(c: ^Pipe_Conn, msg: []u8) {
 	c.replies += 1
 	c.silent = 0
 
-	if b := &c.backlog; b.gauge_abandoned && id == b.gauge_id {
+	if b := &c.backlog; b.gauge_abandoned && id == b.abandoned_id {
 		b.gauge_abandoned = false
 		delete(msg, c.allocator)
 		return
