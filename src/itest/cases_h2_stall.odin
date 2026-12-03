@@ -27,10 +27,14 @@ reads.
 */
 @(private = "file")
 IN_FLIGHT_SETTLES :: 30 * time.Second
-// The case's `client_timeout`: past the start of the answers and both waits.
+/*
+The case's `client_timeout`: past the start of the answers, which can run one
+pump of `CLIENT_TIMEOUT` over its deadline, and both waits, each of which can
+run one metrics read of two requests over its bound.
+*/
 @(private = "file")
-STALL_CLIENT_TIMEOUT :: 120 * time.Second
-#assert(CLIENT_TIMEOUT + 2 * time.Second + 2 * IN_FLIGHT_SETTLES < STALL_CLIENT_TIMEOUT)
+STALL_CLIENT_TIMEOUT :: 180 * time.Second
+#assert(2 * CLIENT_TIMEOUT + 2 * time.Second + 2 * (IN_FLIGHT_SETTLES + 2 * CLIENT_TIMEOUT) < STALL_CLIENT_TIMEOUT)
 
 run_h2_stall_case :: proc(r: ^Runner) {
 	fix := fixture("a")
@@ -122,9 +126,7 @@ run_h2_stall_case :: proc(r: ^Runner) {
 	// Taken is not yet answered: the requests behind the parked ones may still
 	// be worked out, so what is waited for is that none is left in flight.
 	settled, inflight := wait_metric_at_most(&srv, metrics_port, "elodin_queries_inflight", 0, within = IN_FLIGHT_SETTLES)
-	if !check(r, settled, "elodin_queries_inflight read %d while the answers waited on a shut window", inflight) {
-		return
-	}
+	check(r, settled, "elodin_queries_inflight read %d while the answers waited on a shut window", inflight)
 
 	res := query_udp(udp_port, query, timeout = time.Second)
 	check(r, res.ok, "a cache hit over UDP went unanswered while one h2 connection kept its window shut")
