@@ -279,11 +279,14 @@ or IPv6 is off. Probed with `core:net` alone, so nothing under test decides it.
 */
 @(private = "file")
 dual_stack_available :: proc() -> bool {
-	server, err := netx.bound_udp_socket(net.IP6_Address{}, 0)
+	server, err := net.make_unbound_udp_socket(.IP6)
 	if err != nil {
 		return false
 	}
 	defer net.close(server)
+	if net.bind(server, {net.IP6_Address{}, 0}) != nil {
+		return false
+	}
 	if net.set_option(server, .Receive_Timeout, WAIT) != nil {
 		return false
 	}
