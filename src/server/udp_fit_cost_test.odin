@@ -189,3 +189,67 @@ test_fitting_a_large_answer_costs_what_fits :: proc(t: ^testing.T) {
 		expect_alike(t, "fit", small, large)
 	}
 }
+
+/*
+An answer with no OPT record whose cut ends an OPT record or less short of the
+limit, for a client that sent one. The answer as stored is over the limit and is
+cut whatever happens, so the record minted for the client goes into it and the
+fit makes room, as on the answer before the cut; the cut alone would read as an
+answer that fits, and a mint that does not fit beside one is given up.
+*/
+@(test)
+test_a_cut_keeps_the_minted_opt_record :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	// One address, a record of `pad` octets, and an RRset the cut runs through.
+	unminted :: proc(pad: int) -> []u8 {
+		additional := make([]dns.Record, 1 + 200, context.temp_allocator)
+		additional[0] = dns.Record {
+			name  = "p.example.com.",
+			type  = dns.Type(65280),
+			class = .IN,
+			ttl   = 300,
+			data  = dns.Rdata_Raw{data = make([]u8, pad, context.temp_allocator)},
+		}
+		copy(additional[1:], a_run("q.example.com.", 200))
+		return test_reply(NAME, .A, a_record(NAME, {192, 0, 2, 1}), additional = additional)
+	}
+	wire: []u8
+	for pad in 0 ..< LIMIT {
+		w := unminted(pad)
+		cut, kept := dns.cut_to_fit(w, LIMIT, context.temp_allocator)
+		if kept < len(w) && len(cut) > LIMIT - dns.EMPTY_OPT_SIZE && len(cut) <= LIMIT {
+			wire = w
+			break
+		}
+	}
+	if !testing.expect(t, wire != nil, "no answer cuts to within an OPT record of the limit") {
+		return
+	}
+	has_opt :: proc(t: ^testing.T, label: string, out: []u8) {
+		m, err := dns.decode_message(out, context.temp_allocator)
+		if testing.expectf(t, err == .None, "%s: the answer does not decode: %v", label, err) {
+			_, found := dns.find_opt(m)
+			testing.expectf(t, found && len(out) <= LIMIT, "%s: %d bytes, OPT record %v", label, len(out), found)
+		}
+	}
+
+	query, err := dns.decode_message(test_query(NAME, opt = opt_record()), context.temp_allocator)
+	if !testing.expectf(t, err == .None, "the query does not decode: %v", err) {
+		return
+	}
+	spent := 0
+	has_opt(t, "forwarded", match_client_opt(wire, query, LIMIT, LIMIT, .Forwarded, &spent, context.temp_allocator))
+
+	h: Harness
+	if !harness_start(t, &h, caching = true) {
+		return
+	}
+	defer harness_stop(&h)
+	if !seed_cache(t, h.answers, NAME, wire) {
+		return
+	}
+	out, outcome, served := handle_query(&h.srv, test_query(NAME, opt = opt_record()), .UDP, TEST_CLIENT, context.temp_allocator)
+	if testing.expectf(t, served && outcome == .Cached, "answered %v, %v", served, outcome) {
+		has_opt(t, "cached", out)
+	}
+}

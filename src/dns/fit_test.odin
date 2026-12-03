@@ -334,3 +334,29 @@ test_cut_to_fit_keeps_additional_rrsets_whole :: proc(t: ^testing.T) {
 		testing.expect(t, !tc, "additional data left out set TC")
 	}
 }
+
+/*
+The addresses left out of a referral are read for glue up to as many as the cut
+keeps; behind those, one more is taken for glue unread and sets TC, so what the
+cut reads follows the limit.
+*/
+@(test)
+test_cut_to_fit_reads_left_out_addresses_up_to_the_bound :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	keep := fit_records(MAX_UDP_SIZE)
+	authority := []Record{ns_at("zone.example.", "ns1.zone.example.")}
+	for tc, extra in ([?]bool{false, true}) {
+		// Addresses at as many owners, so none is read for another, all behind
+		// the cut and none of them glue.
+		n := 2 * keep - 1 + extra
+		additional := make([]Record, n + 1, context.temp_allocator)
+		for i in 0 ..< n {
+			additional[i] = a_at(strings.concatenate({"h", strings.repeat("x", i % 50 + 1, context.temp_allocator), ".example.net."}, context.temp_allocator), i)
+		}
+		additional[n] = make_opt(4096, false)
+		msg := test_wire(fit_message("www.zone.example.", nil, authority, additional))
+		cut, kept := cut_to_fit(msg, MAX_UDP_SIZE, context.temp_allocator)
+		got := len(cut) > 2 && cut[2] & 0x02 != 0
+		testing.expectf(t, kept < len(msg) && got == tc, "%d addresses left out: TC %v, want %v", n - keep + 1, got, tc)
+	}
+}

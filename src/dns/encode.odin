@@ -475,30 +475,30 @@ one; and an address record for neither is ordinary additional data.
 */
 @(private)
 omitted_glue_truncates :: proc(m: Message, rec: Record) -> bool {
-	return (rec.type == .A || rec.type == .AAAA) && in_domain_glue(m, rec.name)
-}
-
-// Whether `m` is a referral naming a server inside the zone it delegates, and,
-// with `owner` given, whether `owner` is that server's name. See
-// `omitted_glue_truncates`.
-@(private)
-in_domain_glue :: proc(m: Message, owner: Maybe(string) = nil) -> bool {
-	if len(m.answer) != 0 {
+	if (rec.type != .A && rec.type != .AAAA) || len(m.answer) != 0 {
 		return false
 	}
 	for ns in m.authority {
-		if ns.type != .NS {
-			continue
-		}
-		target, named := ns.data.(Rdata_Name)
-		if !named || !name_at_or_below(target.name, ns.name) {
-			continue
-		}
-		if name, given := owner.?; !given || name_equal_fold(name, target.name) {
+		target := in_domain_target(ns) or_continue
+		if name_equal_fold(rec.name, target) {
 			return true
 		}
 	}
 	return false
+}
+
+// The name server an NS record names at or below the zone it is for, whose
+// address only glue gives. See `omitted_glue_truncates`.
+@(private)
+in_domain_target :: proc(ns: Record) -> (target: string, ok: bool) {
+	if ns.type != .NS {
+		return
+	}
+	named, is_name := ns.data.(Rdata_Name)
+	if !is_name || !name_at_or_below(named.name, ns.name) {
+		return
+	}
+	return named.name, true
 }
 
 /*

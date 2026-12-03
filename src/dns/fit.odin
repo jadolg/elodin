@@ -27,6 +27,9 @@ it could not have written or that are additional data:
     cut runs through is left out whole, so none goes out in part. Except glue:
     an address left out for an in-domain name server of a referral is a
     truncation (RFC 9471 section 3.3, `omitted_glue_truncates`), and sets TC.
+    So does an address past the first `fit_records(max_size)` left out, which
+    is not read to find out: reading them would cost what the cut saves, and a
+    referral holds a few dozen.
 
 `kept` is how many leading bytes of `msg` the result holds as they were, so a
 caller patching fields at offsets into `msg` patches those below it. `msg`
@@ -77,35 +80,42 @@ cut_to_fit :: proc(
 	}
 
 	// Only a cut in the additional section leaves the authority whole to judge.
-	referral: Maybe(Message)
+	glue: map[string]struct{}
 	if sections.answer == 0 && keep > ahead {
 		r := Reader{msg = msg, pos = start, spent = spent}
 		authority, err := decode_records(&r, sections.authority, allocator)
 		if err != .None {
 			return msg, len(msg)
 		}
-		ref := Message {
-			authority = authority,
-		}
-		if in_domain_glue(ref) {
-			referral = ref
+		listed: bool
+		glue, listed = glue_targets(authority, allocator)
+		if !listed {
+			return msg, len(msg)
 		}
 	}
 
 	opt_at, opt_fixed, opt_end := -1, 0, 0
 	glue_unread := false
+	// Addresses left out of a referral read for glue, up to as many as are kept.
+	read := 0
 	pos := end
 	for i in n ..< total {
 		type, fixed, next, ok := skip_record(msg, pos)
 		if !ok {
 			return msg, len(msg)
 		}
-		if ref, is_referral := referral.?; is_referral && !glue_unread && (type == .A || type == .AAAA) {
-			name, named := owners_read(&owners, msg, pos, allocator)
-			if !named {
-				return msg, len(msg)
+		if len(glue) > 0 && !glue_unread && (type == .A || type == .AAAA) {
+			if read == keep {
+				glue_unread = true
+			} else {
+				name, named := owners_read(&owners, msg, pos, allocator)
+				folded, err := name_fold(name, mem.arena_allocator(&owners.arena))
+				if !named || err != nil {
+					return msg, len(msg)
+				}
+				glue_unread = folded in glue
+				read += 1
 			}
-			glue_unread = in_domain_glue(ref, name)
 		}
 		if i >= ahead && type == .OPT && !opt_kept && opt_at < 0 {
 			opt_at, opt_fixed, opt_end = pos, fixed, next
@@ -214,9 +224,32 @@ key_at :: proc(msg: []u8, at, fixed: int) -> Rr_Key {
 }
 
 /*
+The in-domain name servers a referral's authority section names
+(`in_domain_target`), folded, so an address left out is told for glue
+(`omitted_glue_truncates`) with one lookup rather than one comparison per name
+server. Empty where the message is no referral of that kind.
+*/
+@(private = "file")
+glue_targets :: proc(authority: []Record, allocator: mem.Allocator) -> (targets: map[string]struct{}, ok: bool) {
+	for ns in authority {
+		target := in_domain_target(ns) or_continue
+		if targets == nil {
+			targets = make(map[string]struct{}, len(authority), allocator)
+		}
+		folded, err := name_fold(target, allocator)
+		if err != nil {
+			return targets, false
+		}
+		targets[folded] = {}
+	}
+	return targets, true
+}
+
+/*
 Owner names read to compare, into one buffer taken from the allocator the first
 time one is: `first` is held below `held`, and each other name is read over the
-last, so comparing any number of records costs one name's room beside it.
+last, with its folded form behind it, so comparing any number of records costs
+two names' room beside it.
 */
 @(private = "file")
 Owners :: struct {
@@ -231,7 +264,7 @@ Owners :: struct {
 @(private = "file")
 owners_read :: proc(o: ^Owners, msg: []u8, at: int, allocator: mem.Allocator) -> (name: string, ok: bool) {
 	if !o.ready {
-		buf, made := alloc_slice([]u8, 2 * (MAX_NAME_PRESENTATION + 16), allocator)
+		buf, made := alloc_slice([]u8, 3 * (MAX_NAME_PRESENTATION + 16), allocator)
 		if !made {
 			return "", false
 		}

@@ -446,6 +446,9 @@ handle_query :: proc(
 	account for them are answers an operator has no way to trace back to here.
 	*/
 	ede: u16
+	// How long the answer is as stored, where it came out of the cache cut to
+	// `limit`; see `Resolution.answer_len`.
+	answer_len := 0
 	/*
 	Not for a QUERY asking more than one question, which is FORMERR whatever
 	version it asks in (RFC 9619 section 4): the count is read before the EDNS, as
@@ -465,6 +468,7 @@ handle_query :: proc(
 	} else {
 		r := resolve_query(s, query, msg, proto, client, limit, cookie, started, &spent, allocator, pool = pool)
 		response, outcome, ok, ede = r.response, r.outcome, r.ok, r.ede
+		answer_len = r.answer_len
 	}
 	if ok {
 		/*
@@ -482,7 +486,7 @@ handle_query :: proc(
 		upstream's on exactly two of these paths and this server's own on the
 		rest; see `match_client_opt`, where the difference is argued.
 		*/
-		response = match_client_opt(response, msg, advertise, limit, outcome, &spent, allocator)
+		response = match_client_opt(response, msg, advertise, limit, outcome, &spent, allocator, answer_len = answer_len)
 		response = attach_cookie(live(s).cookies, response, cookie, msg, limit, advertise, &spent, allocator)
 		// And this server's idle timeout, for a client on a connection that
 		// asked what it is. It writes into the same record the cookie does, so
@@ -687,7 +691,9 @@ say it was ever there. So the forwarded and the cached path hand
 their answers over unfitted, and `normalise_client_opt` strips without refitting.
 Issue #281. What they hand over may already be cut by `dns.cut_to_fit`, which
 leaves out records no fit to `limit` could write and additional data, and keeps
-the OPT record.
+the OPT record. A cut may come in within `limit` where the answer it was cut
+from did not, so the answer is judged by `answer_len`, its length before
+`cache.get` cut it, and fitted as that answer would be.
 
 Which direction overflows decides what is given up for it:
 
@@ -737,10 +743,15 @@ match_client_opt :: proc(
 	outcome: Outcome,
 	spent: ^int,
 	allocator: mem.Allocator,
+	// How long `answer` was before `cache.get` cut it; see
+	// `Resolution.answer_len`.
+	answer_len := 0,
 ) -> []u8 {
 	if len(answer) < dns.HEADER_SIZE {
 		return answer
 	}
+	// The answer as it came, which is what is judged against `limit` below.
+	whole := max(answer_len, len(answer))
 	// Each step below walks the message to its OPT record: on an entry of
 	// thousands of records they cost more than the fit does, so they walk what
 	// can reach the client (issue #797). `fit_response` reads the same records.
@@ -768,20 +779,20 @@ match_client_opt :: proc(
 		A record that will not fit is a record not minted; see above.
 
 		Asked of the mint rather than of the answer, which is what the ordering
-		below makes possible: the answer in hand may already be past the limit,
-		and one that is going to be cut whatever happens is one the record goes
+		below makes possible: the answer may already be past the limit, cut or
+		not, and one that is going to be cut whatever happens is one the record goes
 		into - `encode_message` keeps its room behind the cut, and the client
 		reads the payload size it needs for the retry off it. What is abandoned
 		is a mint that would cut an answer which otherwise fits.
 		*/
-		if !ok || (len(out) > limit && len(wire) <= limit) {
+		if !ok || (len(out) > limit && whole <= limit) {
 			out = wire
 		}
 		// On both, so that an answer whose mint was abandoned is still answered
 		// in this server's own version if it turned out to have a record after
 		// all, and so that nothing is left resting on which of the two returned.
 		out = normalise_client_opt(out, query, outcome, spent, allocator)
-		return fit_response(out, limit, query, spent, allocator)
+		return fit_response(out, limit, query, spent, allocator, whole = whole)
 	}
 
 	/*
@@ -806,7 +817,7 @@ match_client_opt :: proc(
 		// inside it is still this server's to own - the same normalisation the
 		// EDNS branch runs, on the one answer this branch does not strip the
 		// record from.
-		return fit_response(normalise_client_opt(wire, query, outcome, spent, allocator), limit, query, spent, allocator)
+		return fit_response(normalise_client_opt(wire, query, outcome, spent, allocator), limit, query, spent, allocator, whole = whole)
 	}
 
 	out, ok := dns.remove_opt(wire, allocator, spent)
@@ -814,7 +825,7 @@ match_client_opt :: proc(
 		// The record stays after all, so its contents are owned as above.
 		out = normalise_client_opt(wire, query, outcome, spent, allocator)
 	}
-	return fit_response(out, limit, query, spent, allocator)
+	return fit_response(out, limit, query, spent, allocator, whole = whole)
 }
 
 /*
@@ -1151,6 +1162,14 @@ Resolution :: struct {
 	against it. See `refresh.odin`.
 	*/
 	unanswered: bool,
+	/*
+	How long the answer was as stored, where `response` came out of the cache
+	(`Cached_Answer.wire_len`), and zero elsewhere. `cache.get` cuts an answer
+	over `limit` to what can be sent (`dns.cut_to_fit`), which may leave it
+	within `limit`; `match_client_opt` and `fit_response` judge the answer by
+	this, so the cut is fitted as the answer it was cut from would be.
+	*/
+	answer_len: int,
 }
 
 /*
@@ -3343,6 +3362,7 @@ stored_answer :: proc(
 		checked  = generation,
 		prefetch = hit.prefetch,
 		signed_until = hit.signed_until,
+		wire_len = hit.wire_len,
 	}
 	return stored, true
 }
@@ -3877,6 +3897,9 @@ Cached_Answer :: struct {
 	// When the entry's first RRSIG expires, zero for one that carries none; see
 	// `upstream_failed`. On `cache.Entry.signed_until`'s clock.
 	signed_until: loop.Moment,
+	// How long the stored answer is, which `wire` is shorter than where
+	// `cache.get` cut it to fit; zero where it is not out of the cache.
+	wire_len:     int,
 }
 
 /*
@@ -4227,6 +4250,7 @@ serve_from_cache :: proc(
 	if hit.stale {
 		cache.note_stale_served(live(st.s).answers)
 	}
+	st.answer_len = hit.wire_len
 	count_answer(&st.s.stats.cached)
 	if hit.coalesced {
 		sync.atomic_add(&st.s.stats.coalesced, 1)
@@ -4285,6 +4309,10 @@ client that asked without EDNS - hands back room the cut had already spent, and
 the records dropped for it are not put back. So a caller that means to change the
 record changes it first and fits second. See `match_client_opt`, which is where
 both happen, and issue #281.
+
+`whole` is how long the answer was where `wire` is a cut of it
+(`dns.cut_to_fit`), which is what is reported and judged against `limit`: a cut
+that already fits is sent as it is, and is still a truncation.
 */
 @(private)
 fit_response :: proc(
@@ -4293,11 +4321,16 @@ fit_response :: proc(
 	query: dns.Message,
 	spent: ^int,
 	allocator: mem.Allocator,
+	whole := 0,
 ) -> []u8 {
+	size := max(whole, len(wire))
+	if size <= limit {
+		return wire
+	}
+	report_udp_ceiling(size, limit, query)
 	if len(wire) <= limit {
 		return wire
 	}
-	report_udp_ceiling(limit, query)
 	// What is read follows `limit`, not the entry: issue #797, `dns.cut_to_fit`.
 	cut, _ := dns.cut_to_fit(wire, limit, allocator, spent)
 	if decoded, err := dns.decode_message(cut, allocator, spent); err == .None {
@@ -4366,7 +4399,7 @@ filters out rather than reads.
 udp_ceiling_reported: bool
 
 @(private)
-report_udp_ceiling :: proc(limit: int, query: dns.Message) {
+report_udp_ceiling :: proc(size, limit: int, query: dns.Message) {
 	// Not our ceiling: the client asked for no more than this, so the
 	// truncation is the client's own arithmetic and not something to change.
 	if limit >= int(dns.edns_udp_size(query)) {
@@ -4375,14 +4408,16 @@ report_udp_ceiling :: proc(limit: int, query: dns.Message) {
 	name := query.question[0].name if len(query.question) > 0 else "?"
 	if sync.atomic_exchange(&udp_ceiling_reported, true) {
 		logx.debugf(
-			"server.max_udp_response truncated an answer for %s to %d bytes",
+			"server.max_udp_response truncated a %d-byte answer for %s to %d bytes",
+			size,
 			name,
 			limit,
 		)
 		return
 	}
 	logx.warnf(
-		"an answer for %s was truncated to %d bytes and the client told to retry over TCP: it asked for %d, and server.max_udp_response is %d",
+		"a %d-byte answer for %s was truncated to %d bytes and the client told to retry over TCP: it asked for %d, and server.max_udp_response is %d",
+		size,
 		name,
 		limit,
 		int(dns.edns_udp_size(query)),

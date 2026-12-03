@@ -174,6 +174,8 @@ Hit :: struct {
 	// waits on an upstream reads it again before serving it, since the wait can
 	// outlast the signature.
 	signed_until: loop.Moment,
+	// How long the entry is, which a copy `get` cut to `fit` is shorter than.
+	wire_len:     int,
 }
 
 Stats :: struct {
@@ -792,6 +794,7 @@ get :: proc(
 	hit.refused = e.refused
 	hit.ede = e.ede
 	hit.signed_until = e.signed_until
+	hit.wire_len = int(e.wire_len)
 
 	stale := now > e.expires
 	copies := (copy_stale || !stale) && (copy_refused || hit.recheck || e.refused == 0)
