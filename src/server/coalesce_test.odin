@@ -266,6 +266,11 @@ Burst :: struct {
 	// And lead the exchange its followers go round for by hand too, landing it
 	// the same way.
 	evicted_twice:  bool,
+	// Lead the burst by hand and land it with a refusal over the name budget
+	// stored, which the cache holds.
+	over_budget:    bool,
+	// `rebind` on, so the question is one its check reads.
+	rebind:         bool,
 	// How long the hand-made leader holds its followers before it lands.
 	land_after:     time.Duration,
 }
@@ -305,6 +310,7 @@ burst_start :: proc(t: ^testing.T, f: ^Burst_Fixture, b: Burst) -> bool {
 	f.socket = socket
 	f.cfg = test_config(loopback_upstream(spec.port))
 	f.cfg.blocking.enabled = b.cloak
+	f.cfg.rebind.enabled = b.rebind
 	f.cfg.cache.enabled = !b.no_cache
 	f.cfg.dnssec.enabled = b.validating
 	f.cfg.upstream.attempts = b.attempts if b.attempts > 0 else 1
@@ -349,7 +355,7 @@ burst_stop :: proc(f: ^Burst_Fixture) {
 // or the leader did not get the flight.
 @(private = "file")
 lead_by_hand :: proc(t: ^testing.T, srv: ^Server, b: Burst, ttl: u32, leader: ^Flight, key_buf: []u8) -> bool {
-	if b.evicted == .None && !b.other_message {
+	if b.evicted == .None && !b.other_message && !b.over_budget {
 		return false
 	}
 	key := cache.make_key(key_buf, QNAME, .A, .IN, false, checking_disabled = false)
@@ -405,6 +411,11 @@ land_by_hand :: proc(t: ^testing.T, srv: ^Server, b: Burst, leaders: ^[2]Flight,
 		testing.expect_value(t, waiting_on(srv), asking)
 		time.sleep(b.land_after) // lint:allow the landing is timed against real deadlines
 		leaders[round].stored = b.evicted
+		// Stored once every client waits, or they would find it before joining.
+		if b.over_budget {
+			remember_over_budget_by_hand(t, srv)
+			leaders[round].stored = .Over_Budget
+		}
 		if b.evicted_twice && round == 0 {
 			land_into(srv, &leaders[0], &leaders[1])
 		} else {
@@ -859,6 +870,51 @@ test_followers_of_a_bogus_leader_are_refused_from_its_verdict :: proc(t: ^testin
 	testing.expect_value(t, st.coalesced, u64(CLIENTS - 1))
 }
 
+// Store the refusal over the name budget a leader of `QNAME` would have, as
+// `refuse_over_budget` stores it.
+@(private = "file")
+remember_over_budget_by_hand :: proc(t: ^testing.T, srv: ^Server) {
+	query := test_query(QNAME, opt = dns.make_opt(config.DEFAULT_MAX_UDP_RESPONSE, false))
+	msg, derr := dns.decode_message(query, context.temp_allocator)
+	if !testing.expectf(t, derr == .None, "the query does not decode: %v", derr) {
+		return
+	}
+	wire, built := upstream_refusal(query, msg, OVER_BUDGET_TEXT, dns.MAX_MESSAGE, context.temp_allocator)
+	key_buf: [cache.KEY_MAX]u8
+	key := cache.make_key(key_buf[:], QNAME, .A, .IN, false, checking_disabled = false, kind = .Over_Budget)
+	testing.expect(t, built && keep_refusal(srv, key, wire, nil, context.temp_allocator), "the refusal was not stored")
+}
+
+// Issue #798: a leader that refused its reply over the name budget leaves its
+// followers to find the refusal in the cache, and none of them asks again.
+@(test)
+test_followers_of_an_over_budget_leader_are_refused_from_its_memory :: proc(t: ^testing.T) {
+	clients: [CLIENTS]Client
+	r := run_burst(t, &clients, {over_budget = true})
+	queries, st := r.queries, r.stats
+	testing.expectf(t, queries == 0, "the upstream saw the question %d times, want none", queries)
+	for c, i in clients {
+		testing.expectf(t, c.ok && c.rcode == .Serv_Fail, "client %d: ok=%v rcode=%v", i, c.ok, c.rcode)
+	}
+	testing.expect_value(t, st.coalesced, u64(CLIENTS))
+	testing.expect_value(t, st.failed, u64(CLIENTS))
+	testing.expect_value(t, st.bogus, u64(0))
+}
+
+// And where the rebinding check reads the question, each gets that check's NODATA.
+@(test)
+test_followers_of_an_over_budget_leader_on_a_rebind_question_get_its_nodata :: proc(t: ^testing.T) {
+	clients: [CLIENTS]Client
+	r := run_burst(t, &clients, {over_budget = true, rebind = true})
+	queries, st := r.queries, r.stats
+	testing.expectf(t, queries == 0, "the upstream saw the question %d times, want none", queries)
+	for c, i in clients {
+		testing.expectf(t, c.ok && c.rcode == .No_Error && c.outcome == .Blocked, "client %d: ok=%v rcode=%v outcome=%v", i, c.ok, c.rcode, c.outcome)
+	}
+	testing.expect_value(t, st.coalesced, u64(CLIENTS))
+	testing.expect_value(t, st.rebind, u64(CLIENTS))
+}
+
 @(test)
 test_followers_of_a_cloaked_leader_are_blocked_from_its_verdict :: proc(t: ^testing.T) {
 	clients: [CLIENTS]Client
@@ -884,7 +940,7 @@ forwarding on its own (issue #428).
 */
 @(test)
 test_followers_of_an_evicted_verdict_rejoin_the_flight :: proc(t: ^testing.T) {
-	for verdict in ([]Stored_Verdict{.Bogus, .Cloak}) {
+	for verdict in ([]Stored_Verdict{.Bogus, .Cloak, .Over_Budget}) {
 		clients: [CLIENTS]Client
 		queries := run_burst(t, &clients, {evicted = verdict}).queries
 		testing.expectf(t, queries == 1, "%v: the upstream saw the question %d times for %d clients, want 1", verdict, queries, CLIENTS)

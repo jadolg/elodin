@@ -31,7 +31,10 @@ beside an SVCB or HTTPS answer the additional section too (RFC 9460 section 5).
 - The refusal is NODATA with an SOA and RFC 8914 extended error 15. Not SERVFAIL,
   which would send a stub to its second server (often the router, which answers
   with the private address).
-- The check runs before the answer is cached; the refusal is not cached.
+- The check runs before the answer is cached; the refusal is not cached. The
+  exception is a reply too costly to read (see [the cache](cache.md)): with the
+  cache on, that is remembered for 60 seconds, and repeats get the same refusal
+  without asking the upstream.
 - The query log shows `detail=rebind` for a private address and
   `detail=unreadable` for an undecodable answer. Refusals count in `rebind=` and
   `elodin_rebind_refused_total`.

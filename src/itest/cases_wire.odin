@@ -3,6 +3,7 @@ package itest
 import "core:fmt"
 import "core:slice"
 import "core:time"
+import "elodin:config"
 import "elodin:dns"
 import "elodin:server"
 import "elodin:testkit"
@@ -92,10 +93,10 @@ per-request counter rather than each reading's, and a reply that spends what a
 single reading may spend is still a reply this server forwards. That is the
 failure mode a per-request budget invites - one made too tight refuses answers
 nobody had a quarrel with - and the only way to see it is through the whole
-server.
+server. `extra` is how many records it carries past that.
 */
 @(private = "file")
-name_bomb_answer :: proc(query: []u8, allocator := context.allocator) -> []u8 {
+name_bomb_answer :: proc(query: []u8, allocator := context.allocator, extra := 0) -> []u8 {
 	long: [256]u8
 	at := 0
 	for l in ([]int{63, 63, 63, 61}) {
@@ -128,7 +129,7 @@ name_bomb_answer :: proc(query: []u8, allocator := context.allocator) -> []u8 {
 	append(&out, 0xc0 | u8(long_at >> 8), u8(long_at))
 
 	count := 1
-	for count * 2 * len(owner) <= dns.NAME_BUDGET {
+	for count * 2 * len(owner) <= dns.NAME_BUDGET + extra * 2 * len(owner) {
 		append(&out, 0xc0 | u8(long_at >> 8), u8(long_at))
 		append(&out, 0, u8(dns.Type.MX), 0, u8(dns.Class.IN))
 		append(&out, 0, 0, 0x0e, 0x10)
@@ -179,6 +180,9 @@ header_pointer_answer :: proc(allocator := context.allocator) -> []u8 {
 	append(&msg, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 9)
 	return msg[:]
 }
+
+@(private = "file")
+OVER_BUDGET_QNAME :: "overbudget.wire.test."
 
 @(private = "file")
 config_passthrough :: proc(udp_port, upstream_port: int, cache := "{ enabled: false }") -> string {
@@ -262,6 +266,16 @@ run_wire_cases :: proc(r: ^Runner) {
 		return
 	}
 	mock_reply(mock, "namebomb.wire.test.", u16(dns.Type.MX), name_bomb)
+	// The same records past a reading's budget, for the cached server below.
+	over_query := build_query(OVER_BUDGET_QNAME, u16(dns.Type.MX), id = 0x5252, allocator = context.allocator)
+	defer delete(over_query)
+	over_bomb := name_bomb_answer(over_query, extra = 1)
+	defer delete(over_bomb)
+	if over_bomb == nil {
+		skip_case(r, "wire", "cannot build the over-budget answer")
+		return
+	}
+	mock_truncate_udp(mock, OVER_BUDGET_QNAME, u16(dns.Type.MX), over_bomb)
 
 	flat := flat_answer(context.allocator)
 	defer delete(flat)
@@ -530,6 +544,43 @@ run_wire_cases :: proc(r: ^Runner) {
 			}
 			check_eq_int(r, asked(r, cached_port, mock, FLAT_QNAME), 1, "upstream queries for a readable answer asked twice")
 			check_eq_int(r, asked(r, cached_port, mock, HEADER_POINTER_QNAME), 2, "upstream queries for an answer pointing into the header asked twice")
+		}
+	}
+	end_case(r)
+
+	start_case(r, "wire: a reply past a reading's name budget is refused, and the refusal answers the repeats")
+	{
+		/*
+		Issue #798. A reply whose names run past `dns.NAME_BUDGET` cannot be
+		read, stored or checked, so it is refused SERVFAIL with extended error 0,
+		and the refusal is remembered: the repeats are answered without asking the
+		upstream, which would hand over the same reply to be read again.
+		*/
+		_, derr := dns.decode_message(over_bomb, context.temp_allocator)
+		check(r, derr == .Name_Budget, "the premise: the reply reads as %v, not past the budget", derr)
+		cached_port := next_port(r)
+		cached_cfg := config_passthrough(cached_port, upstream_port, cache = "{ enabled: true }")
+		cached, started := start_server(r, Server_Options{config = cached_cfg, udp_port = cached_port, tcp_port = cached_port})
+		if started {
+			defer stop_server(&cached)
+			ask := build_query(OVER_BUDGET_QNAME, u16(dns.Type.MX), id = 0x5353, edns_size = config.DEFAULT_MAX_UDP_RESPONSE, allocator = context.temp_allocator)
+			before := mock_total(mock)
+			first_fetch := 0
+			for i in 0 ..< 3 {
+				res := query_tcp(cached_port, ask, context.temp_allocator)
+				if !check(r, res.ok, "query %d: no response", i) {
+					continue
+				}
+				h := parse_header(r, res.wire)
+				check_eq_int(r, h.rcode, int(dns.Rcode.Serv_Fail), fmt.tprintf("query %d: rcode", i))
+				code, text := extended_error_with_text(r, res.wire)
+				check(r, code == 0 && text == server.OVER_BUDGET_TEXT, "query %d: extended error %d %q", i, code, text)
+				if i == 0 {
+					first_fetch = mock_total(mock) - before
+				}
+			}
+			check(r, first_fetch > 0, "the first query never reached the upstream")
+			check_eq_int(r, mock_total(mock) - before, first_fetch, "upstream exchanges after two repeats")
 		}
 	}
 	end_case(r)

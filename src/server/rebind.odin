@@ -2,7 +2,6 @@ package server
 
 import "core:mem"
 import "core:net"
-import "core:sync"
 import "elodin:config"
 import "elodin:dns"
 import "elodin:logx"
@@ -243,6 +242,8 @@ rebind_reads_answer :: proc(s: ^Server, q: dns.Question) -> bool {
 
 // The detail of a rebinding check this server could not read for itself.
 REBIND_UNREAD :: "answer-unread"
+// The detail of an answer refused because it could not be read, and so checked.
+REBIND_UNREADABLE :: "unreadable"
 
 /*
 The answer to send instead, when the upstream's answer cannot be passed on.
@@ -289,9 +290,9 @@ rebind_refusal :: proc(
 		return out, REBIND_UNREAD, true
 	}
 	if !readable {
-		sync.atomic_add(&s.stats.rebind, 1)
+		count_answer(&s.stats.rebind)
 		report_unreadable(q.name, err)
-		return rebind_nodata(s, query, q, limit, allocator), "unreadable", true
+		return rebind_nodata(s, query, q, limit, allocator), REBIND_UNREADABLE, true
 	}
 
 	// Decided once, from the question, rather than read out of the configuration
@@ -305,7 +306,7 @@ rebind_refusal :: proc(
 		return nil, "", false
 	}
 
-	sync.atomic_add(&s.stats.rebind, 1)
+	count_answer(&s.stats.rebind)
 	report_rebind(q.name, addr, v6, allocator)
 	return rebind_nodata(s, query, q, limit, allocator), "rebind", true
 }

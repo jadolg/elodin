@@ -83,13 +83,14 @@ Entry :: struct {
 	*/
 	redirects:   bool,
 	/*
-	The entry is a `Bogus` verdict this server reached and not an answer it was
-	given: the bytes are its own SERVFAIL, and what they say is that the question
-	could not be answered rather than what the answer is.
+	The entry is a refusal this server reached - a `Bogus` verdict, or a reply
+	whose names ran past `dns.NAME_BUDGET` - and not an answer it was given: the
+	bytes are its own SERVFAIL, and what they say is that the question could not
+	be answered rather than what the answer is.
 
-	Nothing here has to tell a caller so, because a verdict is stored under a key
-	of its own (`make_key`'s `verdict`) and is looked up only by a caller that
-	came for one. What this is read for is the entry's own lifetime: `put` gives
+	Nothing here has to tell a caller so, because a refusal is stored under a key
+	of its own (`make_key`'s `kind`) and is looked up only by a caller that came
+	for one. What this is read for is the entry's own lifetime: `put` gives
 	it `BOGUS_TTL` rather than anything the message carried, and `deadline`
 	refuses it the stale window an answer gets.
 	*/
@@ -311,7 +312,8 @@ question rather than two, and this is the answer to the second.
 MAX_STALE :: 24 * time.Hour
 
 /*
-How long a failed DNSSEC verdict is remembered. See `Entry.bogus`.
+How long a failed DNSSEC verdict is remembered, and a reply refused for names
+past `dns.NAME_BUDGET`. See `Entry.bogus`.
 
 Without it, a question whose answer does not validate costs an upstream exchange
 every time anybody asks it - a name with a broken signature is then the cheapest
@@ -628,6 +630,16 @@ destroy :: proc(c: ^Cache) {
 	free(c, c.allocator)
 }
 
+// What an entry under a `make_key` key is: the answer to its question, or a
+// refusal of one this server reached and remembers for `BOGUS_TTL` (`Entry.bogus`).
+Key_Kind :: enum u8 {
+	Answer,
+	// A `Bogus` verdict; see `server.remember_bogus_verdict`.
+	Bogus,
+	// A reply whose names run past `dns.NAME_BUDGET`; see `server.refuse_over_budget`.
+	Over_Budget,
+}
+
 // Longest key `make_key` builds: a presentation name plus `KEY_TAIL`.
 KEY_MAX :: dns.MAX_NAME_PRESENTATION + KEY_TAIL
 // What follows the name in a key: type, class, the three flags and the policy number.
@@ -657,14 +669,14 @@ client is handed an OPT record is decided per request on the way out, by
 `server.match_client_opt`, and what is stored here is an answer either kind of
 client can be served from.
 
-`verdict` is the one thing in here that is not part of the question. It says the
-entry is a `Bogus` verdict rather than an answer to it, and it is a key of its
-own for a reason the caller could not get any other way: an entry replaces what
-is under its key, so a verdict sharing the answer's key would throw away the
-expired answer `serve_stale` is holding for that name - and the two are wanted at
-once. The verdict is what the next minute of queries is answered with; the
-expired answer is what covers the upstream being down after that minute runs
-out. See `server.remember_bogus_verdict`.
+`kind` is the one thing in here that is not part of the question. It says the
+entry is a refusal this server reached rather than an answer to it, and each
+kind is a key of its own for a reason the caller could not get any other way: an
+entry replaces what is under its key, so a refusal sharing the answer's key would
+throw away the expired answer `serve_stale` is holding for that name - and the
+two are wanted at once. The refusal is what the next minute of queries is
+answered with; the expired answer is what covers the upstream being down after
+that minute runs out. See `Key_Kind`.
 
 `policy` is not part of the question either. It is the caller's number for the
 rules an answer was judged by before it was stored - which upstream asked,
@@ -681,7 +693,7 @@ make_key :: proc(
 	class: dns.Class,
 	dnssec_ok: bool,
 	checking_disabled := false,
-	verdict := false,
+	kind := Key_Kind.Answer,
 	policy: u64 = 0,
 ) -> string {
 	folded, _ := dns.fold_into(name[:min(len(name), len(buf) - KEY_TAIL)], buf) // fits: sliced to the buffer
@@ -692,7 +704,7 @@ make_key :: proc(
 	buf[n + 3] = u8(u16(class))
 	buf[n + 4] = 1 if dnssec_ok else 0
 	buf[n + 5] = 1 if checking_disabled else 0
-	buf[n + 6] = 1 if verdict else 0
+	buf[n + 6] = u8(kind)
 	for i in 0 ..< 8 {
 		buf[n + 7 + i] = u8(policy >> uint(56 - 8 * i))
 	}
@@ -723,13 +735,13 @@ caller says are current. A caller with no such notion leaves this at zero, gets
 mechanism.
 
 `probe` is a lookup that is not the query's own, and it is counted in neither
-direction. The one caller is the verdict a question was refused under
-(`make_key`'s `verdict`), which is looked for only once the answer cache has
+direction. The one caller is the refusal a question was answered with
+(`make_key`'s `kind`), which is looked for only once the answer cache has
 already been asked and has already counted what it found - so counting this too
 would put two lookups in `elodin_cache_misses_total` for one query and take the
 identity an operator reads these numbers by, that hits and misses are what the
-queries came to, away from them. What a verdict costs shows as `bogus=` and in
-the query log, which is where a refusal belongs; nothing about it is an answer
+queries came to, away from them. What a refusal costs shows as `bogus=` or
+`failed=` and in the query log, which is where a refusal belongs; nothing about it is an answer
 this cache served.
 
 `prefetch` is the caller saying it will refresh the entry if told to, and it is
@@ -1304,7 +1316,8 @@ put :: proc(
 	/*
 	A transient failure is not an answer to remember - except the one this
 	server reached itself, which is `bogus`: a SERVFAIL built here because the
-	answer did not validate, whose whole point is not to have to ask again. Its
+	answer did not validate or ran past the name budget, whose whole point is not
+	to have to ask again. Its
 	lifetime is `BOGUS_TTL` and nothing the sender chose, which is what keeps a
 	verdict about somebody else's broken zone from being that zone's to extend.
 	*/
