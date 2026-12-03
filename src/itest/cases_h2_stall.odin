@@ -1,0 +1,179 @@
+package itest
+
+import "core:fmt"
+import "core:time"
+import "elodin:testkit"
+
+/*
+Issue #792: a response waiting on a client's flow-control window held its place
+in `server.max_pending` for `client_timeout`, so one HTTP/2 connection that
+never opened its window shed every UDP query, cache hits included.
+
+`max_pending` is `STALL_PLACES`, which is also how many requests one connection
+runs at once (the server's `STREAM_MAX_IN_FLIGHT`), and the connection opens with
+a window of one byte and asks twice that many times for a cached name: every
+answer it is sent stops after its first byte, and waits there.
+*/
+@(private = "file")
+STALL_PLACES :: 16
+
+run_h2_stall_case :: proc(r: ^Runner) {
+	fix := fixture("a")
+	upstream_port := next_port(r)
+	mock := mock_make("h2 stall", upstream_port)
+	mock_reply(mock, fix.qname, fix.qtype, testkit.unhex(fix.response, context.allocator))
+	if !mock_start_or_skip(r, mock, "h2 stall") {
+		return
+	}
+	defer mock_stop(mock)
+
+	udp_port, doh_port, metrics_port := next_port(r), next_port(r), next_port(r)
+	config := base_config(
+		udp_port,
+		upstream_at(upstream_port),
+		log = "{ level: error }",
+		listeners_extra = doh_listener(r, doh_port),
+		cache = "{ enabled: true, max_entries: 100 }",
+		// A write timeout far past the case, so nothing parked is let go during it.
+		extra = fmt.tprintf(
+			"server:\n  max_pending: %d\n  client_timeout: 60s\n  rate_limit: {{ enabled: false }}\nmetrics: {{ enabled: true, address: \"127.0.0.1\", port: %d }}",
+			STALL_PLACES,
+			metrics_port,
+		),
+	)
+	srv, ok := start_server(r, Server_Options{config = config, udp_port = udp_port, doh_port = doh_port})
+	if !ok {
+		return
+	}
+	defer stop_server(&srv)
+
+	start_case(r, "h2: a client that keeps its window shut holds no place in max_pending")
+	defer end_case(r)
+	query := build_query(fix.qname, fix.qtype, id = 0x7920, allocator = context.allocator)
+	defer delete(query)
+	if !check(r, query_udp(udp_port, query).ok, "the cache was not filled") {
+		return
+	}
+	c, cok := h2_connect(doh_port, H2_Settings{initial_window = 1})
+	if !check(r, cok, "cannot open an h2 connection") {
+		return
+	}
+	defer h2_close(c)
+	for i in 0 ..< 2 * STALL_PLACES {
+		if !check(r, h2_send_request(c, u32(2 * i + 1), "POST", "/dns-query", query), "cannot send request %d", i) {
+			return
+		}
+	}
+
+	// Each pump waits at most `CLIENT_TIMEOUT` for a frame, so the deadline is
+	// checked between them.
+	started := 0
+	deadline := time.tick_add(time.tick_now(), CLIENT_TIMEOUT + 2 * time.Second)
+	for started < STALL_PLACES && time.tick_diff(time.tick_now(), deadline) > 0 && h2_pump(c) {
+		started = stalled_answers(c)
+	}
+	if !check(r, started >= STALL_PLACES, "only %d answers started", started) {
+		return
+	}
+	// The premise: the answers are parked on the window, not finished.
+	for _, res in c.results {
+		if res.status == 200 {
+			check(r, !res.done && len(res.body) <= 1, "an answer got past a window of one byte")
+		}
+	}
+
+	res := query_udp(udp_port, query, timeout = time.Second)
+	check(r, res.ok, "a cache hit over UDP went unanswered while one h2 connection kept its window shut")
+	check_eq_int(r, metric_value(metrics_page(&srv, metrics_port), "elodin_queries_inflight"), 0, "queries in flight")
+}
+
+// How many streams have had a 200 begin.
+@(private = "file")
+stalled_answers :: proc(c: ^H2_Client) -> int {
+	n := 0
+	for _, res in c.results {
+		if res.status == 200 {
+			n += 1
+		}
+	}
+	return n
+}
+
+/*
+A cached name asked on an HTTP/2 connection behind `STALL_PLACES` misses is
+answered while the misses are still waiting on their upstream: a connection
+bounds the answers it writes at once, not the questions it has being worked
+out, so a cache hit does not wait out the slowest lookups beside it (#792).
+
+The upstream goes silent after the cache is filled, with a five-second timeout
+and one attempt, so each miss waits that long. `max_pending` is left to the
+default, room for all of them.
+*/
+run_h2_hit_behind_misses_case :: proc(r: ^Runner) {
+	fix := fixture("a")
+	upstream_port := next_port(r)
+	mock := mock_make("h2 behind misses", upstream_port)
+	mock_reply(mock, fix.qname, fix.qtype, testkit.unhex(fix.response, context.allocator))
+	if !mock_start_or_skip(r, mock, "h2 behind misses") {
+		return
+	}
+	defer mock_stop(mock)
+
+	udp_port, doh_port := next_port(r), next_port(r)
+	config := base_config(
+		udp_port,
+		upstream_at(upstream_port),
+		log = "{ level: error }",
+		timeout = "5s",
+		upstream_extra = "  attempts: 1",
+		listeners_extra = doh_listener(r, doh_port),
+		cache = "{ enabled: true, max_entries: 100 }",
+		extra = "server:\n  rate_limit: { enabled: false }",
+	)
+	srv, ok := start_server(r, Server_Options{config = config, udp_port = udp_port, doh_port = doh_port})
+	if !ok {
+		return
+	}
+	defer stop_server(&srv)
+
+	start_case(r, "h2: a cache hit behind slow misses on one connection is answered while they wait")
+	defer end_case(r)
+	hit := build_query(fix.qname, fix.qtype, id = 0x7921, allocator = context.allocator)
+	defer delete(hit)
+	if !check(r, query_udp(udp_port, hit).ok, "the cache was not filled") {
+		return
+	}
+	mock_go_silent(mock)
+	mock_reset_counts(mock)
+	c, cok := h2_connect(doh_port)
+	if !check(r, cok, "cannot open an h2 connection") {
+		return
+	}
+	defer h2_close(c)
+	misses := make([]u32, STALL_PLACES, context.temp_allocator)
+	for i in 0 ..< STALL_PLACES {
+		misses[i] = u32(2 * i + 1)
+		miss := build_query(fmt.tprintf("miss%d.stall.example.", i), fix.qtype, id = u16(i), allocator = context.temp_allocator)
+		if !check(r, h2_send_request(c, misses[i], "POST", "/dns-query", miss), "cannot send miss %d", i) {
+			return
+		}
+	}
+	hit_stream := u32(2 * STALL_PLACES + 1)
+	if !check(r, h2_send_request(c, hit_stream, "POST", "/dns-query", hit), "cannot send the hit") {
+		return
+	}
+	if !check(r, h2_collect(c, []u32{hit_stream}), "the cache hit was never answered") {
+		return
+	}
+	waiting := 0
+	for id in misses {
+		if !h2_all_done(c, []u32{id}) {
+			waiting += 1
+		}
+	}
+	check_eq_int(r, waiting, STALL_PLACES, "misses still waiting when the cache hit was answered")
+	res := stream_result(r, c, hit_stream)
+	check_eq_int(r, res.status, 200, "the cache hit's status")
+	// The premise: every miss went to the silent upstream, so each was slow.
+	check(r, mock_wait_for(mock, asked_more_than, STALL_PLACES - 1, &srv), "fewer than %d misses reached the silent upstream", STALL_PLACES)
+}

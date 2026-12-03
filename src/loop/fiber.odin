@@ -283,7 +283,8 @@ scratch_release :: proc "contextless" (s: ^Scratch) {
 
 /*
 Whether the running fiber is about to wait for work with nothing in hand - a
-connection between queries - so that a park that lasts hands its stack back.
+connection between queries, or an answer waiting on its client to read it - so
+that a park that lasts hands its stack back.
 
 A connection's fiber touches the stack for its deepest query, and left resident
 those pages are most of what a held connection costs between queries: about

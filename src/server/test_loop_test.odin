@@ -1,5 +1,7 @@
 package server
 
+import "base:runtime"
+import "core:mem"
 import "core:testing"
 import "core:thread"
 import "elodin:config"
@@ -129,4 +131,37 @@ tcp_listener_config :: proc() -> config.Config {
 	cfg.blocking.enabled = false
 	cfg.log.queries = false
 	return cfg
+}
+
+/*
+The heap, refusing any allocation of exactly `size` bytes: what a heap with no
+room looks like to the one allocation a case is about, with everything else
+still working. Given to a loop as its context's allocator, it is what that
+loop's fibers allocate with.
+*/
+Refusing_Allocator :: struct {
+	size: int,
+}
+
+refusing_allocator :: proc(r: ^Refusing_Allocator) -> mem.Allocator {
+	return mem.Allocator{refusing_allocator_proc, r}
+}
+
+@(private = "file")
+refusing_allocator_proc :: proc(
+	data: rawptr,
+	mode: mem.Allocator_Mode,
+	size, alignment: int,
+	old_memory: rawptr,
+	old_size: int,
+	loc := #caller_location,
+) -> (
+	[]byte,
+	mem.Allocator_Error,
+) {
+	r := cast(^Refusing_Allocator)data
+	if (mode == .Alloc || mode == .Alloc_Non_Zeroed) && size == r.size {
+		return nil, .Out_Of_Memory
+	}
+	return runtime.heap_allocator_proc(nil, mode, size, alignment, old_memory, old_size, loc)
 }
