@@ -17,8 +17,9 @@ Bind a loopback UDP socket and report the endpoint it landed on.
 bind_loopback_udp :: proc(t: ^testing.T) -> (socket: net.UDP_Socket, endpoint: net.Endpoint, ok: bool) {
 	sock, serr := net.make_bound_udp_socket(net.IP4_Loopback, 0)
 	if serr != nil {
-		// Handed back open by a bind that failed.
-		if sock != 0 {
+		// Handed back open by a bind that failed, which may be fd 0 under
+		// `odin test`; only a socket that was made failed to bind.
+		if _, unbound := serr.(net.Bind_Error); unbound {
 			net.close(sock)
 		}
 		testing.expectf(t, false, "cannot bind a loopback responder: %v", serr)
@@ -299,8 +300,8 @@ Closed_Port :: struct {
 	udp:  linux.Fd,
 }
 
-// How many of the kernel's TCP picks `closed_port` and `loopback_pair` try for
-// one whose UDP twin is free.
+// How many of the kernel's TCP picks `closed_port`, `loopback_pair` and
+// `start_echo` try for one whose UDP twin is free.
 @(private)
 PORT_PICKS :: 16
 
@@ -352,12 +353,12 @@ loopback_pair :: proc(t: ^testing.T) -> (listener: net.TCP_Socket, udp: net.UDP_
 		if uerr == nil {
 			return l, u, bound.port, true
 		}
-		// Handed back open by a bind that failed.
-		if u != 0 {
+		// Handed back open by a bind that failed, as in `bind_loopback_udp`.
+		taken, is_bind := uerr.(net.Bind_Error)
+		if is_bind {
 			net.close(u)
 		}
 		net.close(l)
-		taken, is_bind := uerr.(net.Bind_Error)
 		if !testing.expectf(t, is_bind && taken == .Address_In_Use, "cannot bind udp/%d: %v", bound.port, uerr) {
 			return
 		}

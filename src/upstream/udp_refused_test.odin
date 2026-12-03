@@ -131,7 +131,7 @@ Echo_Fixture :: struct {
 
 @(private = "file")
 start_echo :: proc(t: ^testing.T) -> (f: Echo_Fixture, ok: bool) {
-	for _ in 0 ..< 16 {
+	for _ in 0 ..< PORT_PICKS {
 		listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
 		if !testing.expectf(t, lerr == nil, "cannot listen on loopback: %v", lerr) {
 			return
