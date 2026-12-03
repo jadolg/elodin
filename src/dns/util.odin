@@ -735,6 +735,12 @@ be32 :: #force_inline proc "contextless" (b: []u8, at: int) -> u32 {
 }
 
 @(private)
+put_be16 :: #force_inline proc "contextless" (b: []u8, at: int, v: u16) {
+	b[at] = u8(v >> 8)
+	b[at + 1] = u8(v)
+}
+
+@(private)
 put_be32 :: #force_inline proc "contextless" (b: []u8, at: int, v: u32) {
 	b[at] = u8(v >> 24)
 	b[at + 1] = u8(v >> 16)

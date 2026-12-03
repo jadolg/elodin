@@ -475,25 +475,30 @@ one; and an address record for neither is ordinary additional data.
 */
 @(private)
 omitted_glue_truncates :: proc(m: Message, rec: Record) -> bool {
-	if len(m.answer) != 0 {
-		return false
-	}
-	if rec.type != .A && rec.type != .AAAA {
+	if (rec.type != .A && rec.type != .AAAA) || len(m.answer) != 0 {
 		return false
 	}
 	for ns in m.authority {
-		if ns.type != .NS {
-			continue
-		}
-		target, named := ns.data.(Rdata_Name)
-		if !named || !name_at_or_below(target.name, ns.name) {
-			continue
-		}
-		if name_equal_fold(rec.name, target.name) {
+		target := in_domain_target(ns) or_continue
+		if name_equal_fold(rec.name, target) {
 			return true
 		}
 	}
 	return false
+}
+
+// The name server an NS record names at or below the zone it is for, whose
+// address only glue gives. See `omitted_glue_truncates`.
+@(private)
+in_domain_target :: proc(ns: Record) -> (target: string, ok: bool) {
+	if ns.type != .NS {
+		return
+	}
+	named, is_name := ns.data.(Rdata_Name)
+	if !is_name || !name_at_or_below(named.name, ns.name) {
+		return
+	}
+	return named.name, true
 }
 
 /*

@@ -174,6 +174,8 @@ Hit :: struct {
 	// waits on an upstream reads it again before serving it, since the wait can
 	// outlast the signature.
 	signed_until: loop.Moment,
+	// How long the entry is, which a copy `get` cut to `fit` is shorter than.
+	wire_len:     int,
 }
 
 Stats :: struct {
@@ -741,6 +743,13 @@ fails, and an entry whose recorded refusal is current (`refused` set, no
 back found, with `hit` filled in and `wire` nil. The copy is up to 64 KB taken
 under the shard's lock, so a lookup that throws it away costs every other
 lookup in that shard the wait.
+
+`fit` is the most bytes the answer can go out in, or zero for no bound. An
+entry larger than that is copied as `dns.cut_to_fit` cuts it, so a hit costs
+what can reach the client rather than what the entry holds (issue #797): the
+records left out could not be sent, or are additional data the answer may go
+without. Not for a `hit.recheck`, whose caller reads
+the whole answer against the rules.
 */
 get :: proc(
 	c: ^Cache,
@@ -751,6 +760,7 @@ get :: proc(
 	prefetch := false,
 	copy_stale := true,
 	copy_refused := true,
+	fit := 0,
 ) -> (
 	wire: []u8,
 	hit: Hit,
@@ -784,12 +794,25 @@ get :: proc(
 	hit.refused = e.refused
 	hit.ede = e.ede
 	hit.signed_until = e.signed_until
+	hit.wire_len = int(e.wire_len)
 
 	stale := now > e.expires
 	copies := (copy_stale || !stale) && (copy_refused || hit.recheck || e.refused == 0)
 	elapsed := u32(max(0, time.duration_seconds(time.Duration(now - e.inserted))))
 	out: []u8
-	if copies {
+	offsets, ttls := offsets_of(e), ttls_of(e)
+	kept := int(e.wire_len)
+	if copies && fit > 0 && !hit.recheck && kept > fit {
+		out, kept = dns.cut_to_fit(wire_of(e), fit, allocator)
+	}
+	if copies && kept < int(e.wire_len) {
+		// The TTLs past the cut are not in `out`, and its OPT record is.
+		n := 0
+		for n < len(offsets) && int(offsets[n]) < kept {
+			n += 1
+		}
+		offsets, ttls = offsets[:n], ttls[:n]
+	} else if copies {
 		/*
 		A copy that cannot be had is a miss: the query goes on to an upstream.
 		Found with no bytes would read as a hit the caller asked not to have
@@ -818,7 +841,7 @@ get :: proc(
 		// too (RFC 4034 section 3.1.5).
 		stale_ttl = min(stale_ttl, signature_left(e.signed_until, now))
 		if copies {
-			for off in offsets_of(e) {
+			for off in offsets {
 				dns.write_ttl_at(out, int(off), stale_ttl)
 			}
 		}
@@ -838,7 +861,7 @@ get :: proc(
 		// `min_ttl` floors what records claim, not what their signatures allow
 		// (RFC 4034 section 3.1.5): no copy is told to hold one past it.
 		if copies {
-			dns.patch_ttls(out, offsets_of(e), ttls_of(e), elapsed, min(c.min_ttl, signature_left(e.signed_until, now)))
+			dns.patch_ttls(out, offsets, ttls, elapsed, min(c.min_ttl, signature_left(e.signed_until, now)))
 		}
 		if !probe {
 			s.hits += 1
