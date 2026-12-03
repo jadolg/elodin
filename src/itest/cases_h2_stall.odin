@@ -20,7 +20,10 @@ STALL_PLACES :: 16
 How long the case waits for every request to be taken, and then again for none
 to be in flight. Both together are well short of the case's `client_timeout`,
 at which a parked answer's write gives up and its place goes back anyway, so a
-place held while parked (#792) still fails the case.
+place held while parked (#792) still fails the case. A clock rather than an
+event, because nothing the server says marks a place held for good, and it
+holds only while the metrics endpoint answers, as `within` is checked between
+reads.
 */
 @(private = "file")
 IN_FLIGHT_SETTLES :: 30 * time.Second

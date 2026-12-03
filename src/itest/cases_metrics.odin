@@ -285,7 +285,9 @@ wait_metric_at_most :: proc(
 wait_metric :: proc(srv: ^Server, metrics_port: int, name: string, want: int, at_most: bool, within: time.Duration) -> (reached: bool, last: int) {
 	last = -1
 	hang := wait_on(srv)
-	for time.tick_since(hang.began) < within && !stop_waiting(hang) {
+	// `stop_waiting` first, so a wait that reaches `WAIT_HANG` gives up as every
+	// other wait does.
+	for !stop_waiting(hang) && time.tick_since(hang.began) < within {
 		runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
 		last = metric_value(metrics_page(srv, metrics_port), name)
 		if last >= 0 && (last <= want if at_most else last >= want) {
