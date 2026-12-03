@@ -44,7 +44,7 @@ on the first query into a zone.
 | unsigned zones | insecure: served, no AD bit |
 | a DS question | judged against the parent zone, which holds the DS (RFC 4035 section 5.3.1): its signed proof of no DS gets AD, a proof through an opt-out span does not (RFC 5155 section 9.2), and a DS set signed only by the zone it names, or not at all under a signed parent, is bogus |
 | RSA keys | a modulus of 512 to 4096 bits, 1024 to 4096 for RSA/SHA-512 (RFC 3110 section 3, RFC 5702 section 2), and a public exponent of at most 2^32 + 1, as BIND 9.20 and later take. A signature by a key outside these bounds is treated as one that does not verify |
-| bounds | 32 DS/DNSKEY lookups and 64 signature checks per question, 24 zone cuts of chain, 8 signatures per RRset, 64 keys per zone and 8 KB of them cached, 8 hint targets per answer, 100 NSEC3 iterations |
+| bounds | 32 DS/DNSKEY lookups and 64 signature checks or DS digests per question, 24 zone cuts of chain, 8 signatures per RRset, 64 keys per zone and 8 KB of them cached, 8 hint targets per answer, 100 NSEC3 iterations |
 | a DS set naming nothing we can check | an insecure delegation, whether the algorithm is unimplemented here or refused by the host's crypto policy (RFC 6840 section 5.2) |
 | a DS set naming something we can check | that path has to hold up: a DNSKEY set it does not lead to is bogus, however many uncheckable DS records sit beside it |
 | bad signature, broken chain, missing proof | SERVFAIL, with an extended DNS error saying which |

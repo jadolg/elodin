@@ -754,7 +754,7 @@ Finding that key is three nested loops - the DS records, the keys they match,
 the signatures over the set - and both the DS records and the signatures are
 counts a response chooses, the DS set by padding it with duplicates that survive
 the parent's signature and the DNSKEY set by publishing whatever it likes. So
-the verification sits inside all three and spends
+the DS digest and the verification both sit inside the loops and spend
 `MAX_VERIFICATIONS_PER_QUERY`, and a zone whose allowance ran out is
 `Indeterminate`: see the note on that return for why it must not be `Insecure`.
 */
@@ -870,6 +870,16 @@ find_vouched_key :: proc(
 		for key in parsed {
 			if key.tag != ds.key_tag || key.algorithm != ds.algorithm || !key_usable(key) {
 				continue
+			}
+			/*
+			A digest over up to `MAX_HASHED_KEY_RDATA` bytes, and the number
+			of them is the DS records naming this tag times the keys sharing
+			it, both the response's to choose (issue #794). BIND charges a
+			DS match to the same validation quota as a signature.
+			*/
+			if !spend_verification(budget) {
+				logx.debugf("dnssec: DNSKEY %s ran out of verifications matching DS records; the zone is undecided", dns.name_trim_root(zone))
+				return {}, .Exhausted, set_aside
 			}
 			if !ds_matches(zone, key, ds) {
 				continue

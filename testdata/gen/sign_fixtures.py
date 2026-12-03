@@ -2149,6 +2149,31 @@ def rsa_key_bounds():
         nsec = [RR(www, NSEC, nsec_rdata(zone, [A, RRSIG, NSEC]))]
         emit("rk_%s_www_ds" % tag, www, "DS", message(www, DS, [], nsec + [sign(nsec, ksk)]))
 
+
+@scenario
+def ds_digest_budget():
+    """Cover DS sets padded with records naming the zone's key tag and matching nothing."""
+    # Each pad costs a digest over the key, charged to the query's verification
+    # budget (issue #794). The genuine DS sits last: behind two pads the zone
+    # validates, behind MAX_VERIFICATIONS_PER_QUERY of them the budget runs out.
+    root = Key(".", "dsbudget-root")
+    root_keys = [RR(".", DNSKEY, root.rdata)]
+    print("// anchor: %s" % root.ds_text())
+    emit("db_root_dnskey", ".", "DNSKEY", message(".", DNSKEY, root_keys + [sign(root_keys, root)]))
+    for zone, pads in (("dbfew.", 2), ("dbmany.", 64)):
+        tag = zone[2:-1]
+        key = Key(zone, "dsbudget-" + tag)
+        padding = [digest_ds(key, DIGEST_SHA256, hashlib.sha256(b"pad %d" % i).digest()) for i in range(pads)]
+        ds_set = [RR(zone, DS, rdata) for rdata in padding + [key.ds()]]
+        emit("db_%s_ds" % tag, zone, "DS", message(zone, DS, ds_set + [sign(ds_set, root)]))
+        keys = [RR(zone, DNSKEY, key.rdata)]
+        emit("db_%s_dnskey" % tag, zone, "DNSKEY", message(zone, DNSKEY, keys + [sign(keys, key)]))
+        www = "www." + zone
+        answer = [a_rr(www, "192.0.2.1")]
+        emit("db_%s_answer" % tag, www, "A", message(www, A, answer + [sign(answer, key)]))
+        nsec = [RR(www, NSEC, nsec_rdata(zone, [A, RRSIG, NSEC]))]
+        emit("db_%s_www_ds" % tag, www, "DS", message(www, DS, [], nsec + [sign(nsec, key)]))
+
 if __name__ == "__main__":
     wanted = sys.argv[1:] or list(SCENARIOS)
     for name in wanted:

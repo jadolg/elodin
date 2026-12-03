@@ -511,6 +511,63 @@ test_an_exhausted_key_check_is_not_a_downgrade :: proc(t: ^testing.T) {
 	free_all(context.temp_allocator)
 }
 
+/*
+A DS digest spends a verification (issue #794). Every DS naming a key's tag and
+algorithm is hashed over that key before any signature is tried, and the DS set
+is the parent's to pad: over a thousand records naming one tag fit in a reply.
+`pads` such records with a digest that matches nothing go in front of the
+genuine DS, which matches the zone's key and vouches for the set.
+*/
+@(test)
+test_ds_digests_spend_the_verification_budget :: proc(t: ^testing.T) {
+	genuine, ok := kt_ds(t, "cloudflare.com.")
+	if !ok {
+		return
+	}
+	wrong := make([]u8, len(genuine.digest), context.temp_allocator)
+	copy(wrong, genuine.digest)
+	wrong[0] ~= 0xff
+	padding := genuine
+	padding.digest = wrong
+
+	v := make_validator(kt_query, nil, Options{})
+	defer destroy_validator(v)
+
+	Case :: struct {
+		pads:          int,
+		status:        Status,
+		verifications: int,
+	}
+	cases := []Case {
+		// Each pad's digest, the genuine one's and the DNSKEY set's signature.
+		{pads = 2, status = .Secure, verifications = 2 + 1 + 1},
+		{pads = MAX_VERIFICATIONS_PER_QUERY, status = .Indeterminate, verifications = MAX_VERIFICATIONS_PER_QUERY},
+	}
+	for c in cases {
+		ds_set := make([]Ds, c.pads + 1, context.temp_allocator)
+		for &ds in ds_set[:c.pads] {
+			ds = padding
+		}
+		ds_set[c.pads] = genuine
+
+		budget := query_budget(v)
+		_, status, _, _ := fetch_keys(v, &budget, "cloudflare.com.", ds_set, u32(FIXTURE_TIME), context.temp_allocator) // lint:allow only the status and the budget are under test
+		testing.expectf(t, status == c.status, "%d padded DS records: the zone came back %v, not %v", c.pads, status, c.status)
+		testing.expectf(
+			t,
+			budget.verifications == c.verifications,
+			"%d padded DS records charged %d verifications, not %d",
+			c.pads,
+			budget.verifications,
+			c.verifications,
+		)
+		if c.status == .Indeterminate {
+			testing.expectf(t, budget.walk_stopped == VERIFICATIONS_SPENT, "the step stopped for %q", budget.walk_stopped)
+		}
+	}
+	free_all(context.temp_allocator)
+}
+
 // Arena a padded walk to cloudflare.com. takes, from an empty arena.
 @(private = "file")
 kt_walk_arena :: proc(pads: []Padding) -> (int, Status) {
