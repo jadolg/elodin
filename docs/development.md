@@ -3,7 +3,10 @@
 ## Build
 
 - [mise](https://mise.jdx.dev) pins the toolchain (Odin, clang, and Go for the
-  benchmark) and runs the tasks; `mise install` fetches them
+  benchmark) and runs the tasks; `mise install` fetches them and checks each
+  download against `mise.lock`. After changing a version in `mise.toml`, run
+  `mise lock` and commit both: CI and the image install with `--locked`, which
+  refuses a version the lock does not list
 - OpenSSL 3.x with headers (`openssl-devel` / `libssl-dev`) for DoT, DoH and the
   DNSSEC signature checks
 
@@ -109,9 +112,11 @@ finding. Some rules hold for the whole tree (`strings.equal_fold` and
 `strings.to_lower` outside tests, `strings.trim_space` in HTTP code, `strconv`'s
 integer parsers on config and wire input, a format in `testing.expect`, an
 import of `elodin:testkit` outside tests, a receive timeout tested by hand
-rather than through `netx.timed_out`, a `.odin:<line>` reference, and an exported procedure nothing outside test files
+rather than through `netx.timed_out`, a `.odin:<line>` reference, an exported procedure nothing outside test files
 calls, which belongs in a test file - the itest counts as a caller, a fuzz
-target does not); others only for
+target does not - and, in `.github/`, a third-party action not pinned by full
+commit SHA on its `uses:` line (`actions/*` and `./` are exempt) and an `actions/checkout` whose
+`with:` does not set `persist-credentials: false`); others only for
 lines a branch adds, diffed against `LINT_BASE` (default: the merge base with
 `origin/main`): a discarded error or `ok` in a test, `time.sleep` and `time.now`
 in tests, `strconv`'s integer parsers in tests and the itest, comments

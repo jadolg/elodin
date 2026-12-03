@@ -22,6 +22,8 @@ jobs:
       list: ${{ steps.list.outputs.list }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - id: list
         run: |
           list=$(cd src/fuzz && ls -d */ | tr -d / | grep -vx harness | jq -Rnc '[inputs]')
@@ -37,12 +39,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/core-dumps
         with:
           mode: setup
       - name: Install OpenSSL headers
         run: sudo apt-get update && sudo apt-get install -y libssl-dev
-      - uses: jdx/mise-action@v5
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
         with:
           install: true
           cache: true
@@ -103,10 +107,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/core-dumps
         with:
           mode: setup
-      - uses: jdx/mise-action@v5
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
         with:
           install: true
           cache: true

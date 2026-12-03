@@ -24,15 +24,25 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/core-dumps
         with:
           mode: setup
       - name: Install OpenSSL headers
         run: sudo apt-get update && sudo apt-get install -y libssl-dev
-      - uses: jdx/mise-action@v5
+      # Everything that builds what this job uploads is checked by content: the
+      # action by commit, mise by the minisign key that commit holds, and the
+      # toolchain by mise.lock's checksums, which the action enforces with
+      # `mise install --locked`. mise itself is the newest release, never older
+      # than the one CI keeps cached, and a newer mise reads an older lock where
+      # a pinned one refuses a lock a newer mise wrote. No cache: every run on
+      # main writes one, and a restored toolchain is not checked against
+      # mise.lock again.
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
         with:
           install: true
-          cache: true
+          cache: false
       - run: mise run release
         env:
           # The checkout is shallow and carries no tags, so leave the binary's
@@ -109,13 +119,16 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/core-dumps
         with:
           mode: setup
-      - uses: jdx/mise-action@v5
+      # Pinned and uncached as in `build`.
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
         with:
           install: true
-          cache: true
+          cache: false
       - run: mise run release-static
         env:
           ELODIN_VERSION: ${{ github.event.release.tag_name }}

@@ -7,6 +7,7 @@
 # followed by a reason is exempt from both. `testing.expect` calls are read
 # whole, across lines, since the format sits in the last argument.
 import collections
+import itertools
 import os
 import re
 import subprocess  # nosec B404: fixed argument lists, no shell
@@ -134,10 +135,103 @@ def check_code(path, n, text, code, hits):
         hits.append(f"{path}:{n}: {name}: {message}\n    {text.strip()}")
 
 
+# A third-party action runs with the job's token and builds what a release
+# ships, so it is pinned by commit, which its author cannot move after review.
+# GitHub's own (actions/*) and this repository's (./) are exempt.
+# `uses:` as a block key or inside a flow mapping, its value bare or quoted.
+USES = re.compile(r"""(?:^|[\s{,])uses:\s*(["']?)([^\s"',}>|][^\s"',}]*)\1""")
+# `uses:` whose value is not on its line: a plain scalar on the next, or a block scalar.
+USES_ELSEWHERE = re.compile(r"(?:^|[\s{,])uses:\s*([>|][-+0-9]*)?\s*$")
+PINNED = re.compile(r"[\w.-]+/[\w./-]+@[0-9a-f]{40}|docker://[^@\s]+@sha256:[0-9a-f]{64}")
+WITH = re.compile(r"(?:^|[\s{,])with:\s*")
+CREDENTIALS = re.compile(r"""(?:^|[\s{,])persist-credentials:\s*(["']?)([^\s"',}]*)\1""")
+YAML_COMMENT = re.compile(r"(?:^|\s)#.*")
+
+
+def indent(text):
+    return len(text) - len(text.lstrip())
+
+
+def step_lines(lines, i):
+    """The lines, comments removed, of the list item that holds line `i`."""
+    # From the `-` that opens it to the next line no deeper than that `-`.
+    start = i
+    if not lines[i].lstrip().startswith("-"):
+        while start > 0 and not (lines[start].lstrip().startswith("-") and indent(lines[start]) < indent(lines[i])):
+            start -= 1
+    dash = indent(lines[start])
+    end = start + 1
+    while end < len(lines):
+        code = YAML_COMMENT.sub("", lines[end])
+        if code.strip() and indent(code) <= dash:
+            break
+        end += 1
+    return [YAML_COMMENT.sub("", t) for t in lines[start:end]]
+
+
+def step_keys(step):
+    """The step's lines with its `-` blanked, and the column its own keys sit at."""
+    after = step[0].lstrip()[1:]
+    key = indent(step[0]) + 1 + indent(after)
+    return [" " * key + after.lstrip()] + step[1:], key
+
+
+def step_inputs(step):
+    """The text of the step's own `with:` mapping: its flow form, or its keys' lines."""
+    lines, key = step_keys(step)
+    if lines[0][key:].startswith("{"):
+        m = WITH.search(lines[0])
+        return [lines[0][m.end():]] if m else []
+    for i, text in enumerate(lines):
+        if indent(text) == key and text.lstrip().startswith("with:"):
+            rest = text.lstrip()[len("with:"):].strip()
+            below = itertools.takewhile(lambda t: indent(t) > key, (t for t in lines[i + 1:] if t.strip()))
+            return [rest] if rest.startswith("{") else keys_of(list(below))
+    return []
+
+
+def keys_of(block):
+    """The lines of a block mapping's own keys, those at its first line's depth."""
+    return [t for t in block if indent(t) == indent(block[0])]
+
+
+def keeps_token(step):
+    """Whether a checkout step leaves persist-credentials at its default."""
+    # Every value given must be false: actions/checkout reads anything but
+    # "true" as false, and a loader may keep either of two duplicates.
+    values = [m.group(2) for t in step_inputs(step) for m in CREDENTIALS.finditer(t)]
+    return not values or any(v != "false" for v in values)
+
+
+def workflow_steps(path, source, hits):
+    """Third-party actions pinned by commit, and checkouts that keep no token."""
+    lines = source.splitlines()
+    for i, text in enumerate(lines):
+        if ALLOW.search(text):
+            continue
+        if USES_ELSEWHERE.search(YAML_COMMENT.sub("", text)):
+            hits.append(f"{path}:{i + 1}: unpinned-action: write the action on its `uses:` line, "
+                        f"where the pin is checked\n    {text.strip()}")
+        for m in USES.finditer(YAML_COMMENT.sub("", text)):
+            ref = m.group(2)
+            if not ref.startswith(("./", "actions/")) and not PINNED.fullmatch(ref):
+                hits.append(f"{path}:{i + 1}: unpinned-action: pin a third-party action by full commit SHA, "
+                            f"its version in a comment; a tag can be moved\n    {text.strip()}")
+            if ref.startswith("actions/checkout@") and keeps_token(step_lines(lines, i)):
+                hits.append(f"{path}:{i + 1}: checkout-credentials: actions/checkout keeps the job's token in "
+                            f".git/config for every later step; set persist-credentials: false\n    {text.strip()}")
+
+
+def workflow_files():
+    out = subprocess.run(["git", "ls-files", ".github/*.yml", ".github/*.yaml"], cwd=ROOT,  # nosec B603 B607
+                         capture_output=True, text=True, check=True).stdout
+    return [p for p in out.split() if os.path.exists(os.path.join(ROOT, p))]
+
+
 def odin_files():
     out = subprocess.run(["git", "ls-files", "src/*.odin", "scripts/*.odin"], cwd=ROOT,  # nosec B603 B607
                          capture_output=True, text=True, check=True).stdout
-    return out.split()
+    return [p for p in out.split() if os.path.exists(os.path.join(ROOT, p))]
 
 
 def added_lines(base):
@@ -303,6 +397,9 @@ def main():
             check(TREE, path, n, text, hits)
         expect_formats(path, source, hits)
     test_only_procs(sources, hits)
+    for path in workflow_files():
+        with open(os.path.join(ROOT, path), encoding="utf-8") as f:
+            workflow_steps(path, f.read(), hits)
     code = {}
     for path, n, text in added_lines(resolve_base()):
         check(ADDED, path, n, text, hits)

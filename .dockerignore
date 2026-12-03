@@ -3,5 +3,6 @@
 # key, bin/ above all, which holds host builds the image must not pick up.
 *
 !mise.toml
+!mise.lock
 !src/
 !examples/docker.yaml
