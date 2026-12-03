@@ -345,6 +345,7 @@ main :: proc() {
 		section(&r, "pipelining")
 		run_pipeline_cases(&r)
 		run_pipeline_pending_cases(&r)
+		run_slow_reader_cases(&r)
 	} else {
 		skip_case(&r, "pipelining", "no certificate")
 	}
