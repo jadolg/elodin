@@ -93,6 +93,8 @@ test_an_answer_off_scratch_leaves_the_scratch_empty :: proc(t: ^testing.T) {
 @(private = "file")
 Budget_Run :: struct {
 	waiting: int,
+	// The answer to move.
+	size:    int,
 	moved:   Off_Scratch,
 	owned:   []u8,
 	// Whether the part still pointed at the scratch, and the scratch still held it.
@@ -102,7 +104,7 @@ Budget_Run :: struct {
 @(private = "file")
 over_budget_job :: proc(data: rawptr) {
 	r := cast(^Budget_Run)data
-	part := make([]u8, 2, context.temp_allocator)
+	part := make([]u8, r.size, context.temp_allocator)
 	before := raw_data(part)
 	r.owned, r.moved = answer_off_scratch(&r.waiting, &part)
 	r.kept = raw_data(part) == before && scratch_in_use() > 0
@@ -110,13 +112,18 @@ over_budget_job :: proc(data: rawptr) {
 
 /*
 An answer that would take its connection past `STREAM_MAX_ANSWER_BYTES` waiting
-on the client is not moved, charged or freed, and one that brings it exactly to
-the bound is.
+on the client is not moved, charged or freed; one that brings it exactly to the
+bound is, and so is the second of two of the largest copies an answer comes to.
 */
 @(test)
 test_an_answer_past_the_connection_budget_is_not_moved :: proc(t: ^testing.T) {
 	context.allocator = runtime.heap_allocator()
-	runs := [2]Budget_Run{{waiting = STREAM_MAX_ANSWER_BYTES - 1}, {waiting = STREAM_MAX_ANSWER_BYTES - 2}}
+	runs := [3]Budget_Run {
+		{waiting = STREAM_MAX_ANSWER_BYTES - 1, size = 2},
+		{waiting = STREAM_MAX_ANSWER_BYTES - 2, size = 2},
+		// One of the largest copies already waiting, and a second.
+		{waiting = MAX_ANSWER_COPY, size = MAX_ANSWER_COPY},
+	}
 	tl: Test_Loop
 	if !testing.expect(t, start_test_loop(&tl), "no loop") {
 		return
@@ -132,11 +139,13 @@ test_an_answer_past_the_connection_budget_is_not_moved :: proc(t: ^testing.T) {
 	if !testing.expect_value(t, started, len(runs)) {
 		return
 	}
-	over, fits := runs[0], runs[1]
+	defer delete(runs[2].owned)
+	over, fits, largest := runs[0], runs[1], runs[2]
 	testing.expect_value(t, over.moved, Off_Scratch.Over_Budget)
 	testing.expect_value(t, over.waiting, STREAM_MAX_ANSWER_BYTES - 1)
 	testing.expect(t, over.kept, "an answer over the budget was moved anyway")
 	testing.expect(t, over.owned == nil, "an answer over the budget was copied")
 	testing.expect_value(t, fits.moved, Off_Scratch.Moved)
 	testing.expect_value(t, fits.waiting, STREAM_MAX_ANSWER_BYTES)
+	testing.expect_value(t, largest.moved, Off_Scratch.Moved)
 }

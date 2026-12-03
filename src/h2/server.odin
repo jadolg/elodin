@@ -1773,23 +1773,6 @@ respond :: proc(c: ^Conn, stream_id: u32, resp: Response) -> bool {
 }
 
 /*
-Retire `stream_id`, true, when no response on it can reach the peer - the
-connection has closed or the peer has reset the stream - for a handler that
-then answers nothing; false leaves it to be answered. Safe to call from any
-thread.
-*/
-retire_if_unwanted :: proc(c: ^Conn, stream_id: u32) -> bool {
-	loop.lock(&c.mu)
-	s, found := c.streams[stream_id]
-	unwanted := c.closed || !found || s.cancelled
-	loop.unlock(&c.mu)
-	if unwanted {
-		close_stream(c, stream_id)
-	}
-	return unwanted
-}
-
-/*
 Write a response body, honouring flow control and the peer's frame size limit.
 */
 @(private)

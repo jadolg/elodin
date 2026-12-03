@@ -414,6 +414,8 @@ in the connection's own place - which is not charged - and the second is counted
 */
 @(test)
 test_stream_an_answer_past_the_connection_budget_ends_it :: proc(t: ^testing.T) {
+	// No other test refuses a TCP answer for its budget.
+	sync.atomic_store(&answer_budget_reported[.TCP], false)
 	pair: Stall_Pair
 	defer stall_pair_destroy(&pair)
 	if !stall_pair(t, &pair) {

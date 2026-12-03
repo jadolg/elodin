@@ -29,19 +29,6 @@ config_h2 :: proc(r: ^Runner, udp_port, doh_port, upstream_port: int, upstream_s
 	)
 }
 
-/*
-The result of stream `id`, which `h2_collect` has reported finished; when the
-client holds none, the case fails (`h2_finished`) and an empty result is
-returned, so the reads after it fail their own checks rather than crash.
-*/
-@(private = "file")
-stream_result :: proc(r: ^Runner, c: ^H2_Client, id: u32) -> ^H2_Stream_Result {
-	if res, ok := h2_finished(r, c, id); ok {
-		return res
-	}
-	return new(H2_Stream_Result, context.temp_allocator)
-}
-
 // A name the upstream answers after `GOAWAY_DELAY`, for the GOAWAY case.
 @(private = "file")
 GOAWAY_QNAME :: "goaway.example."

@@ -28,10 +28,17 @@ so one connection cannot take every place in `max_pending` for itself.
 A counted query gives its place back once its answer is built, before the answer
 waits on the client to read it (#792): a client that stops reading holds this
 many fibers on its own connection, and no place anyone else needs. An HTTP/2
-connection runs at most this many requests at once for the same reason; see
-`h2_queue`.
+connection writes at most this many answers at once for the same reason; see
+`h2_take_writer`.
 */
 STREAM_MAX_IN_FLIGHT :: 16
+
+/*
+The most one answer's copy off the scratch can come to: the message, and what is
+moved beside it - TCP's two-byte length, or HTTP/2's `cache-control`, which is
+`max-age=` and a u32 (`doh_cache_control`).
+*/
+MAX_ANSWER_COPY :: dns.MAX_MESSAGE + len("max-age=") + len("4294967295")
 
 /*
 Bytes of answers one TCP, DoT or HTTP/2 connection may have waiting on its
@@ -40,13 +47,15 @@ client to read them, held apart from the scratch they were built in; see
 
 What holds an answer on a connection is its client, and an answer is up to
 `dns.MAX_MESSAGE`, of a name the client chose: without this, a client that
-stops reading would hold `STREAM_MAX_IN_FLIGHT` of the largest it can find. Two
-of the largest, as `h2.MAX_CONN_REQUEST` is two of the largest requests, so any
-one answer fits on a connection with nothing waiting. Past it an HTTP/2 answer
-is replaced by a 503 and a TCP or DoT connection is closed: the client has that
-much unread already.
+stops reading would hold one of the largest it can find for every query it has
+in flight. Two of the largest, as `h2.MAX_CONN_REQUEST` is two of the largest
+requests, so any one answer fits on a connection with nothing waiting. Past it
+an HTTP/2 answer is replaced by a 503 and a TCP or DoT connection is closed.
+What counts is every answer the client has not taken yet, those queued behind
+the ones being written included, so a client reading slowly that asks for
+several large answers at once can reach it as well.
 */
-STREAM_MAX_ANSWER_BYTES :: 2 * dns.MAX_MESSAGE
+STREAM_MAX_ANSWER_BYTES :: 2 * MAX_ANSWER_COPY
 
 /*
 One connection's queries in flight, shared between its reader fiber and the
@@ -223,11 +232,11 @@ stream_answer :: proc(session: ^Stream_Session, message: []u8, pool: dnssec.Walk
 		free_all(context.temp_allocator)
 		query_done(session.server)
 		held = false
-		report_answer_budget(session.proto, session.client)
+		report_answer_budget(session.proto, session.client, waiting = sync.atomic_load(&session.answer_bytes), size = len(framed))
 		stream_end(session)
 		return
 	}
-	// A write the client does not read waits for it; see `h2_answer`.
+	// A write the client does not read waits for it; see `h2_write_answer`.
 	loop.set_idle(true)
 	stream_write(session, framed)
 	loop.set_idle(false)

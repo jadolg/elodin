@@ -98,3 +98,82 @@ stalled_answers :: proc(c: ^H2_Client) -> int {
 	}
 	return n
 }
+
+/*
+A cached name asked on an HTTP/2 connection behind `STALL_PLACES` misses is
+answered while the misses are still waiting on their upstream: a connection
+bounds the answers it writes at once, not the questions it has being worked
+out, so a cache hit does not wait out the slowest lookups beside it (#792).
+
+The upstream goes silent after the cache is filled, with a five-second timeout
+and one attempt, so each miss waits that long. `max_pending` is left to the
+default, room for all of them.
+*/
+run_h2_hit_behind_misses_case :: proc(r: ^Runner) {
+	fix := fixture("a")
+	upstream_port := next_port(r)
+	mock := mock_make("h2 behind misses", upstream_port)
+	mock_reply(mock, fix.qname, fix.qtype, testkit.unhex(fix.response, context.allocator))
+	if !mock_start_or_skip(r, mock, "h2 behind misses") {
+		return
+	}
+	defer mock_stop(mock)
+
+	udp_port, doh_port := next_port(r), next_port(r)
+	config := base_config(
+		udp_port,
+		upstream_at(upstream_port),
+		log = "{ level: error }",
+		timeout = "5s",
+		upstream_extra = "  attempts: 1",
+		listeners_extra = doh_listener(r, doh_port),
+		cache = "{ enabled: true, max_entries: 100 }",
+		extra = "server:\n  rate_limit: { enabled: false }",
+	)
+	srv, ok := start_server(r, Server_Options{config = config, udp_port = udp_port, doh_port = doh_port})
+	if !ok {
+		return
+	}
+	defer stop_server(&srv)
+
+	start_case(r, "h2: a cache hit behind slow misses on one connection is answered while they wait")
+	defer end_case(r)
+	hit := build_query(fix.qname, fix.qtype, id = 0x7921, allocator = context.allocator)
+	defer delete(hit)
+	if !check(r, query_udp(udp_port, hit).ok, "the cache was not filled") {
+		return
+	}
+	mock_go_silent(mock)
+	mock_reset_counts(mock)
+	c, cok := h2_connect(doh_port)
+	if !check(r, cok, "cannot open an h2 connection") {
+		return
+	}
+	defer h2_close(c)
+	misses := make([]u32, STALL_PLACES, context.temp_allocator)
+	for i in 0 ..< STALL_PLACES {
+		misses[i] = u32(2 * i + 1)
+		miss := build_query(fmt.tprintf("miss%d.stall.example.", i), fix.qtype, id = u16(i), allocator = context.temp_allocator)
+		if !check(r, h2_send_request(c, misses[i], "POST", "/dns-query", miss), "cannot send miss %d", i) {
+			return
+		}
+	}
+	hit_stream := u32(2 * STALL_PLACES + 1)
+	if !check(r, h2_send_request(c, hit_stream, "POST", "/dns-query", hit), "cannot send the hit") {
+		return
+	}
+	if !check(r, h2_collect(c, []u32{hit_stream}), "the cache hit was never answered") {
+		return
+	}
+	waiting := 0
+	for id in misses {
+		if !h2_all_done(c, []u32{id}) {
+			waiting += 1
+		}
+	}
+	check_eq_int(r, waiting, STALL_PLACES, "misses still waiting when the cache hit was answered")
+	res := stream_result(r, c, hit_stream)
+	check_eq_int(r, res.status, 200, "the cache hit's status")
+	// The premise: every miss went to the silent upstream, so each was slow.
+	check(r, mock_wait_for(mock, asked_more_than, STALL_PLACES - 1, &srv), "fewer than %d misses reached the silent upstream", STALL_PLACES)
+}

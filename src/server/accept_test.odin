@@ -715,6 +715,8 @@ test_the_map_count_line_is_silent_unless_the_limit_is_short :: proc(t: ^testing.
 	line, short := map_count_line(65530, d)
 	testing.expect(t, short, "the default limit has to be short of a dozen-wide race at the largest derived figures")
 	testing.expect(t, strings.contains(line, "vm.max_map_count"), "the line has to name the setting")
+	// Each connection counts for 1 + `STREAM_MAX_IN_FLIGHT` fibers, so it is the figure most worth lowering.
+	testing.expect(t, strings.contains(line, "server.max_connections"), "the line does not name server.max_connections")
 	_, enough := map_count_line(wanted, d)
 	testing.expect(t, !enough, "a limit that exactly covers the fibers is enough")
 	_, one_short := map_count_line(wanted - 1, d)

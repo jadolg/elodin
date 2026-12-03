@@ -168,12 +168,14 @@ answer_off_scratch :: proc(waiting: ^int, parts: ..^[]u8) -> (owned: []u8, resul
 answer_budget_reported: [Protocol]bool
 
 /*
-Say that an answer was refused for its connection's `STREAM_MAX_ANSWER_BYTES`:
-the first time per transport at `warn`, since nothing else shows it, and at
-`debug` after that, since the client decides how often.
+Say that an answer of `size` bytes was refused because its connection already
+had `waiting` bytes of answers waiting, and the two would pass
+`STREAM_MAX_ANSWER_BYTES`: the first time per transport at `warn`, since
+nothing else shows it, and at `debug` after that, since the client decides how
+often.
 */
 @(private)
-report_answer_budget :: proc(proto: Protocol, client: string) {
+report_answer_budget :: proc(proto: Protocol, client: string, waiting, size: int) {
 	say, first := report_once(&answer_budget_reported[proto], logx.enabled(.Debug))
 	if !say {
 		return
@@ -181,19 +183,22 @@ report_answer_budget :: proc(proto: Protocol, client: string) {
 	refusal := "answering 503" if proto == .DoH else "closing the connection"
 	if first {
 		logx.warnf(
-			"%s: %s to %s, which has %d bytes of answers waiting unread - the most one connection may have; further ones are logged at debug level",
+			"%s: %s to %s instead of a %d-byte answer: %d bytes of answers already wait for it to read them, and one connection may have %d waiting; further ones are logged at debug level",
 			proto_name(proto),
 			refusal,
 			client,
+			size,
+			waiting,
 			STREAM_MAX_ANSWER_BYTES,
 		)
 	} else {
 		logx.debugf(
-			"%s: %s to %s, which has %d bytes of answers waiting unread",
+			"%s: %s to %s instead of a %d-byte answer: %d bytes of answers already wait for it to read them",
 			proto_name(proto),
 			refusal,
 			client,
-			STREAM_MAX_ANSWER_BYTES,
+			size,
+			waiting,
 		)
 	}
 }

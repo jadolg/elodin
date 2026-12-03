@@ -491,3 +491,15 @@ h2_header_value :: proc(r: ^H2_Stream_Result, name: string) -> string {
 	}
 	return ""
 }
+
+/*
+The result of stream `id`, which `h2_collect` has reported finished; when the
+client holds none, the case fails (`h2_finished`) and an empty result is
+returned, so the reads after it fail their own checks rather than crash.
+*/
+stream_result :: proc(r: ^Runner, c: ^H2_Client, id: u32) -> ^H2_Stream_Result {
+	if res, ok := h2_finished(r, c, id); ok {
+		return res
+	}
+	return new(H2_Stream_Result, context.temp_allocator)
+}

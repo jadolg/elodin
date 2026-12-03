@@ -33,8 +33,9 @@ A request's place in `max_pending` is held while its answer is worked out, not
 while it is written: a body waits on the client's flow-control window, and a
 client that never opens it would hold the place for the write timeout (#792).
 What the client can hold instead is its own connection's: at most
-`STREAM_MAX_IN_FLIGHT` requests run at once on one connection, and the rest wait
-their turn in the order they came, holding nothing but the request.
+`STREAM_MAX_IN_FLIGHT` answers being written at once, each on its fiber, and
+the rest built and waiting their turn in the order they were built, holding no
+fiber - their bytes are `STREAM_MAX_ANSWER_BYTES`'s.
 */
 
 @(private)
@@ -78,12 +79,12 @@ H2_Context :: struct {
 	// Set by the reader when `server.allow_from` no longer admits the peer and the
 	// connection is being ended; see `serve_doh2`.
 	refused:       bool,
-	// Guards `running` and the queue, and is never held across a wait.
+	// Guards `writing` and the queue, and is never held across a wait.
 	jobs_mu:       sync.Mutex,
-	// Requests being answered on fibers of their own, at most `STREAM_MAX_IN_FLIGHT`.
-	running:       int,
-	// Requests waiting for one of those to finish, oldest first; only ever
-	// non-empty while `running` is at its bound.
+	// Fibers writing an answer, at most `STREAM_MAX_IN_FLIGHT`; see `h2_take_writer`.
+	writing:       int,
+	// Answers built and waiting for one of those to finish, oldest first; only
+	// ever non-empty while `writing` is at its bound.
 	queue_head:    ^H2_Job,
 	queue_tail:    ^H2_Job,
 	// Bytes of answers waiting on the client; see `STREAM_MAX_ANSWER_BYTES`. Atomic.
@@ -97,6 +98,15 @@ H2_Job :: struct {
 	req:       ^h2.Request,
 	// Counted in `H2_Context.pending`, and stamps `last_question` once answered.
 	asked:     bool,
+	// Filled by `h2_build`: the response, and whether there is one to send.
+	resp:      h2.Response,
+	answered:  bool,
+	// The heap block the response's parts were moved to, charged to
+	// `H2_Context.answer_bytes` until written; see `answer_off_scratch`.
+	owned:     []u8,
+	// Whether the request still holds its place in `max_pending`: its answer
+	// is still on the scratch.
+	held:      bool,
 	// The next in `H2_Context`'s queue.
 	next:      ^H2_Job,
 }
@@ -252,9 +262,6 @@ h2_handler :: proc(hc: ^h2.Conn, req: ^h2.Request) {
 	// The job outlives this call, so it needs its own reference; its fiber may
 	// still be running it after the reader has gone.
 	h2.conn_ref(hc)
-	if h2_queue(ctx, job) {
-		return
-	}
 	/*
 	Shed rather than start once `max_pending` queries are in flight, the same
 	bound the UDP read loop applies before it starts one.
@@ -271,7 +278,6 @@ h2_handler :: proc(hc: ^h2.Conn, req: ^h2.Request) {
 	switch submit_query(ctx.server, h2_job, job, max_pending) {
 	case .Accepted:
 	case .Full:
-		h2_running_end(ctx)
 		h2_job_shed(job, max_pending)
 		h2_job_free(job)
 	case .Stopped:
@@ -283,7 +289,6 @@ h2_handler :: proc(hc: ^h2.Conn, req: ^h2.Request) {
 			for an upstream round trip, and a body past the client's window would
 			park on a WINDOW_UPDATE only this reader could read.
 			*/
-			h2_running_end(ctx)
 			h2_job_shed(job, max_pending, spawn_failed = true)
 			h2_job_free(job)
 			report_query_spawn_failure(.DoH)
@@ -293,32 +298,33 @@ h2_handler :: proc(hc: ^h2.Conn, req: ^h2.Request) {
 		// test's own thread: answered inline, on the connection's own fiber, as a
 		// query `max_pending` does not count, and so one of the connections' for
 		// the chain-walk bound too.
-		h2_answer(job, .Connection)
-		h2_running_end(ctx)
+		h2_build(job, .Connection)
+		h2_write_answer(job)
 		h2_job_free(job)
 	}
 }
 
 /*
-Queue `job` behind the requests `ctx` is already running, true, when
-`STREAM_MAX_IN_FLIGHT` of them are; otherwise count it among them, false, for
-the caller to start.
+Count `job`'s fiber among those writing an answer on `ctx`, true, for it to
+write now; or queue `job`, built, behind them, false, when
+`STREAM_MAX_IN_FLIGHT` are, for one of them to write once it is done.
 
-Queued rather than refused: the peer was told it may open `h2.MAX_CONCURRENT`
-streams (RFC 9113 6.5.2 recommends no fewer than 100), and a client within that
-is owed an answer. Queued rather than started: a request answered holds a fiber
-until its body is through the client's window, and a connection that keeps it
-shut would otherwise hold `h2.MAX_CONCURRENT` of them; the bound is what it can
-hold instead. A queued request holds its stream and its bytes, which
-`h2.MAX_HELD_STREAMS` and `h2.MAX_CONN_REQUEST` bound already.
+What is bounded is the answers waiting on the client, not the questions being
+worked out: those hold places in `max_pending`, and a cache hit on a connection
+does not wait out the slow lookups beside it. A writer holds a fiber until its
+body is through the client's window, and a connection that keeps it shut would
+otherwise hold one for every stream it opened; the bound is what it can hold
+instead. A queued answer holds no fiber: its bytes are charged to
+`STREAM_MAX_ANSWER_BYTES`, its stream and request to `h2.MAX_HELD_STREAMS` and
+`h2.MAX_CONN_REQUEST`.
 */
 @(private)
-h2_queue :: proc(ctx: ^H2_Context, job: ^H2_Job) -> (queued: bool) {
+h2_take_writer :: proc(ctx: ^H2_Context, job: ^H2_Job) -> (now: bool) {
 	sync.mutex_lock(&ctx.jobs_mu)
 	defer sync.mutex_unlock(&ctx.jobs_mu)
-	if ctx.running < STREAM_MAX_IN_FLIGHT {
-		ctx.running += 1
-		return false
+	if ctx.writing < STREAM_MAX_IN_FLIGHT {
+		ctx.writing += 1
+		return true
 	}
 	if ctx.queue_tail == nil {
 		ctx.queue_head = job
@@ -326,23 +332,23 @@ h2_queue :: proc(ctx: ^H2_Context, job: ^H2_Job) -> (queued: bool) {
 		ctx.queue_tail.next = job
 	}
 	ctx.queue_tail = job
-	return true
+	return false
 }
 
 /*
-The oldest queued request, which takes over the caller's place among those
-`ctx` is running; nil, with none queued, gives the place back.
+The oldest queued answer, which the caller writes as one of `ctx`'s writers;
+nil, with none queued, gives the caller's place among them back.
 
 Called before the caller lets go of its own job's reference to the connection,
 which may be what keeps `ctx` alive.
 */
 @(private)
-h2_dequeue :: proc(ctx: ^H2_Context) -> ^H2_Job {
+h2_next_answer :: proc(ctx: ^H2_Context) -> ^H2_Job {
 	sync.mutex_lock(&ctx.jobs_mu)
 	defer sync.mutex_unlock(&ctx.jobs_mu)
 	job := ctx.queue_head
 	if job == nil {
-		ctx.running -= 1
+		ctx.writing -= 1
 		return nil
 	}
 	ctx.queue_head = job.next
@@ -350,19 +356,6 @@ h2_dequeue :: proc(ctx: ^H2_Context) -> ^H2_Job {
 		ctx.queue_tail = nil
 	}
 	return job
-}
-
-/*
-Give back a place `h2_queue` counted, for a request that was never started.
-
-Nothing can be queued behind it: only the reader queues, and it took the place
-with one to spare, which nothing but this gives back.
-*/
-@(private)
-h2_running_end :: proc(ctx: ^H2_Context) {
-	sync.mutex_lock(&ctx.jobs_mu)
-	defer sync.mutex_unlock(&ctx.jobs_mu)
-	ctx.running -= 1
 }
 
 // Turn `job` away as `h2_shed` does, and stop counting its question as awaited.
@@ -485,64 +478,46 @@ h2_rate_limited :: proc(ctx: ^H2_Context, hc: ^h2.Conn, req: ^h2.Request) {
 }
 
 /*
-Answer the request `submit_query` started this fiber for, in its place in
-`max_pending`, and then each one its connection queued behind it; see
-`h2_answer_queued`.
+Answer the request `submit_query` started this fiber for: work it out in its
+place in `max_pending`, then write it - here, as one of the connection's
+writers, and then each answer queued behind them in turn - or queue it, built,
+for one of them to write, and end.
 */
 @(private)
 h2_job :: proc(data: rawptr) {
 	job := cast(^H2_Job)data
-	h2_answer(job, counted = true)
-	for {
-		free_all(context.temp_allocator)
-		next := h2_dequeue(job.ctx)
+	h2_build(job, counted = true)
+	// Still on the scratch, so written on this fiber, in the place it holds.
+	if job.held {
+		h2_write_answer(job)
 		h2_job_free(job)
-		if next == nil {
-			return
-		}
-		job = next
-		h2_answer_queued(job)
-	}
-}
-
-/*
-Answer a request whose turn has come, in a place in `max_pending` of its own:
-shed, as at the reader, where `max_pending` has none, and let go unanswered where
-nothing could receive the answer - the connection has closed or the peer reset
-the stream while it waited - so a client gone with requests queued costs no
-lookups.
-*/
-@(private)
-h2_answer_queued :: proc(job: ^H2_Job) {
-	if h2.retire_if_unwanted(job.h2conn, job.req.stream_id) {
-		if job.asked {
-			sync.atomic_sub(&job.ctx.pending, 1)
-		}
-		h2.request_destroy(job.h2conn, job.req)
 		return
 	}
-	s := job.ctx.server
-	max_pending: int
-	placed: bool
-	{
-		pin_scope(s)
-		max_pending = live(s).cfg.server.max_pending
-		placed = take_place(&s.pending, max_pending)
+	if !h2_take_writer(job.ctx, job) {
+		return
 	}
-	if placed {
-		h2_answer(job, counted = true)
-	} else {
-		h2_job_shed(job, max_pending)
+	for job != nil {
+		// One that outlived its stream or its connection is retired by
+		// `h2.respond`, which writes nothing for it.
+		h2_write_answer(job)
+		free_all(context.temp_allocator)
+		next := h2_next_answer(job.ctx)
+		h2_job_free(job)
+		job = next
 	}
 }
 
 /*
-Answer one request, leaving the job for the caller to free.
+Work out the response to `job`'s request into `job.resp`; `job.answered` is
+false where there is none to send.
 
 With `counted`, the request holds a place in `max_pending`, given back once the
-answer is built and moved off the fiber's scratch (`answer_off_scratch`): what is
-left to do is wait on the client, which is not work the bound is for. Where there
-is no room to move it, the place is held until it is written instead.
+answer is built and moved off the fiber's scratch into `job.owned`
+(`answer_off_scratch`): what is left to do is wait on the client, which is not
+work the bound is for. Where there is no room to move it, `job.held` keeps the
+place until it is written. An answer that would take the connection past
+`STREAM_MAX_ANSWER_BYTES` is replaced by a 503, as a shed is: a status and no
+body, so nothing waits on the window.
 
 Not `counted` on the no-loop path in `h2_handler` (a `Server` built as a
 literal, in tests), which runs it inline on the connection's reader fiber, whose
@@ -550,60 +525,70 @@ scratch holds the frame `h2.serve` is still working through — resetting it
 there would free the ground from under it.
 */
 @(private)
-h2_answer :: proc(job: ^H2_Job, pool := dnssec.Walk_Pool.Shared, counted := false) {
-	hc := job.h2conn
-	req := job.req
+h2_build :: proc(job: ^H2_Job, pool := dnssec.Walk_Pool.Shared, counted := false) {
 	ctx := job.ctx
-	held := counted
-	defer {
-		if held {
-			query_done(ctx.server)
-		}
-		if job.asked {
-			sync.atomic_store(&ctx.last_question._nsec, loop.tick_now()._nsec)
-			sync.atomic_sub(&ctx.pending, 1)
-		}
-		h2.request_destroy(hc, req)
-	}
-
-	resp, ok := build_h2_response(ctx, req, pool)
+	job.held = counted
+	resp, ok := build_h2_response(ctx, job.req, pool)
+	job.answered = ok
 	if !ok {
 		return
 	}
-	resp.head = req.method == "HEAD"
-	owned: []u8
-	moved := Off_Scratch.No_Room
-	defer delete(owned)
-	if counted {
-		// The body and the `cache-control` are what of `resp` may be on the scratch.
-		owned, moved = answer_off_scratch(&ctx.answer_bytes, &resp.body, cast(^[]u8)&resp.cache_control)
-		switch moved {
-		case .Moved:
-			query_done(ctx.server)
-			held = false
-		case .No_Room:
-		case .Over_Budget:
-			// As a shed is: a status and no body, so nothing waits on the window.
-			free_all(context.temp_allocator)
-			query_done(ctx.server)
-			held = false
-			report_answer_budget(.DoH, ctx.client)
-			resp = h2.Response{status = 503}
-		}
+	resp.head = job.req.method == "HEAD"
+	// `h2.respond` sends no body for HEAD, so none is kept or charged for one.
+	if resp.head {
+		resp.body = nil
 	}
-	/*
-	A body waits on the client's flow-control credit, up to the write timeout,
-	parked: a client that stops reading holds its fiber, one of the
-	connection's `STREAM_MAX_IN_FLIGHT`, the answer and the frame its headers
-	went out in - and of the fiber, once the wait has lasted
-	`loop.IDLE_TRIM_AFTER`, not the stack the answer took to work out.
-	*/
-	loop.set_idle(true)
-	h2_respond(ctx, hc, req.stream_id, resp)
-	loop.set_idle(false)
-	if moved == .Moved {
-		sync.atomic_sub(&ctx.answer_bytes, len(owned))
+	job.resp = resp
+	if !counted {
+		return
 	}
+	// The body and the `cache-control` are what of `resp` may be on the scratch.
+	moved: Off_Scratch
+	job.owned, moved = answer_off_scratch(&ctx.answer_bytes, &job.resp.body, cast(^[]u8)&job.resp.cache_control)
+	switch moved {
+	case .Moved:
+		query_done(ctx.server)
+		job.held = false
+	case .No_Room:
+	case .Over_Budget:
+		size := len(resp.body) + len(resp.cache_control)
+		free_all(context.temp_allocator)
+		query_done(ctx.server)
+		job.held = false
+		report_answer_budget(.DoH, ctx.client, waiting = sync.atomic_load(&ctx.answer_bytes), size = size)
+		job.resp = h2.Response{status = 503}
+	}
+}
+
+/*
+Write `job`'s response, and finish its request: the place it still holds, its
+question, its request and its answer's bytes go back. The caller frees the job.
+
+A body waits on the client's flow-control credit, up to the write timeout,
+parked: a client that stops reading holds this fiber, one of its connection's
+`STREAM_MAX_IN_FLIGHT` writers, the answer and the frame its headers went out
+in - and of the fiber, once the wait has lasted `loop.IDLE_TRIM_AFTER`, not the
+stack the answer took to work out.
+*/
+@(private)
+h2_write_answer :: proc(job: ^H2_Job) {
+	ctx := job.ctx
+	if job.answered {
+		loop.set_idle(true)
+		h2_respond(ctx, job.h2conn, job.req.stream_id, job.resp)
+		loop.set_idle(false)
+	}
+	if job.held {
+		query_done(ctx.server)
+		job.held = false
+	}
+	if job.asked {
+		sync.atomic_store(&ctx.last_question._nsec, loop.tick_now()._nsec)
+		sync.atomic_sub(&ctx.pending, 1)
+	}
+	h2.request_destroy(job.h2conn, job.req)
+	sync.atomic_sub(&ctx.answer_bytes, len(job.owned))
+	delete(job.owned)
 }
 
 /*

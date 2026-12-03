@@ -612,7 +612,7 @@ map_count_line :: proc(limit: int, d: Descriptor_Demand) -> (line: string, short
 		return "", false
 	}
 	return fmt.tprintf(
-		"memory mappings: vm.max_map_count is %d, short of the %d this configuration can want (%d fibers - queries in flight, race legs, connections and the answers waiting on them, and readers - at %d each, and %d over). Past it a fiber cannot be started, so a query is dropped or shed and a connection refused as conn_failed=; raise vm.max_map_count (sysctl) or lower server.max_pending",
+		"memory mappings: vm.max_map_count is %d, short of the %d this configuration can want (%d fibers - queries in flight, race legs, connections and the answers waiting on them, and readers - at %d each, and %d over). Past it a fiber cannot be started, so a query is dropped or shed and a connection refused as conn_failed=; raise vm.max_map_count (sysctl), or lower server.max_connections or server.max_pending",
 		limit,
 		wanted,
 		fibers,

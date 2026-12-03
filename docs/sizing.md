@@ -109,14 +109,15 @@ or DoT connection falls back to one query at a time until a place frees.
 An answer waiting for its client to read it holds no place: a TCP, DoT or
 HTTP/2 client that stops reading holds its own connection's queries, never the
 places a UDP query needs. What one connection can hold is bounded on its own: 16
-queries answered at once (an HTTP/2 connection queues the rest of its requests in
-the order they came) and 128 KiB of answers waiting on the client, behind its
-window or behind the answers ahead of them. Past that an HTTP/2 answer is
-replaced by a `503` and a TCP or DoT connection is closed; the first time on each
-transport says so at `warn`:
+answers being written at once, each on a fiber (a TCP or DoT connection has at
+most 16 queries in flight; an HTTP/2 one works out all its requests at once and
+queues the answers past 16, built, in the order they were built), and 128 KiB of
+answers waiting on the client, behind its window or behind the answers ahead of
+them. Past that an HTTP/2 answer is replaced by a `503` and a TCP or DoT
+connection is closed; the first time on each transport says so at `warn`:
 
 ```
-doh: answering 503 to 192.0.2.7, which has 131070 bytes of answers waiting unread - the most one connection may have; further ones are logged at debug level
+doh: answering 503 to 192.0.2.7 instead of a 4210-byte answer: 128000 bytes of answers already wait for it to read them, and one connection may have 131106 waiting; further ones are logged at debug level
 ```
 
 Each TCP or DoT connection keeps one query in flight outside `max_pending`, and
@@ -270,8 +271,9 @@ waiting (Android's Private DNS does). Each is answered as soon as it is ready,
 in whatever order that is (RFC 7766 section 7), so a cache hit is not held up
 behind a miss sent before it. At most 16 are in flight per connection; past
 that elodin stops reading the connection until one is answered. An HTTP/2
-connection answers 16 at once too, and queues the rest of its requests rather
-than refusing them.
+connection works out every request it is sent at once, each in a place in
+`max_pending`, and writes 16 answers at once; the rest wait built, without a
+fiber, so a cache hit is not held up behind slow misses on the same connection.
 
 ## Descriptors
 
