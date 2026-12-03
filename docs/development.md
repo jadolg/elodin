@@ -115,7 +115,7 @@ import of `elodin:testkit` outside tests, a receive timeout tested by hand
 rather than through `netx.timed_out`, a `.odin:<line>` reference, an exported procedure nothing outside test files
 calls, which belongs in a test file - the itest counts as a caller, a fuzz
 target does not - and, in `.github/`, a third-party action not pinned by full
-commit SHA (`actions/*` and `./` are exempt) and an `actions/checkout` whose
+commit SHA on its `uses:` line (`actions/*` and `./` are exempt) and an `actions/checkout` whose
 `with:` does not set `persist-credentials: false`); others only for
 lines a branch adds, diffed against `LINT_BASE` (default: the merge base with
 `origin/main`): a discarded error or `ok` in a test, `time.sleep` and `time.now`

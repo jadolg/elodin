@@ -158,7 +158,7 @@ for sources, want in PROCS:
 
 SHA = "@" + "0123456789" * 4
 CHECKOUT = "      - uses: actions/checkout@v7\n"
-NO_TOKEN = "        with:\n          persist-credentials: false\n"
+NO_PERSIST = "        with:\n          persist-credentials: false\n"
 # (workflow source, rules expected to fire, in order)
 WORKFLOWS = [
     ("      - uses: jdx/mise-action@v5\n", ["unpinned-action"]),
@@ -175,13 +175,13 @@ WORKFLOWS = [
     ("      - uses: actions/upload-artifact@v7\n", []),
     ("      - uses: jdx/mise-action@v5 # lint:allow a test of the exemption\n", []),
     (CHECKOUT, ["checkout-credentials"]),
-    (CHECKOUT + NO_TOKEN, []),
+    (CHECKOUT + NO_PERSIST, []),
     (CHECKOUT + "        with:\n          fetch-depth: 2\n\n          persist-credentials: false  # no token\n", []),
     (CHECKOUT + "        with:\n          persist-credentials: true\n", ["checkout-credentials"]),
-    (CHECKOUT + "      - uses: x/y" + SHA + "\n" + NO_TOKEN, ["checkout-credentials"]),
+    (CHECKOUT + "      - uses: x/y" + SHA + "\n" + NO_PERSIST, ["checkout-credentials"]),
     (CHECKOUT + "      # persist-credentials: false\n", ["checkout-credentials"]),
     (CHECKOUT + "        with:\n          persist-credentials: falsehood\n", ["checkout-credentials"]),
-    ("      - name: Check out\n        uses: actions/checkout@v7\n" + NO_TOKEN, []),
+    ("      - name: Check out\n        uses: actions/checkout@v7\n" + NO_PERSIST, []),
     ("      - name: Check out\n        uses: actions/checkout@v7\n      - run: true\n", ["checkout-credentials"]),
 ]
 WORKFLOWS += [
@@ -205,6 +205,7 @@ WORKFLOWS += [
 ]
 WORKFLOWS += [
     (CHECKOUT + "        env:\n          persist-credentials: false\n", ["checkout-credentials"]),
+    (CHECKOUT + "        with:\n      - run: true\n", ["checkout-credentials"]),
     (CHECKOUT + "        env:\n          persist-credentials: false\n        with:\n          fetch-depth: 2\n",
      ["checkout-credentials"]),
     (CHECKOUT + "        with:\n          persist-credentials: false\n          persist-credentials: true\n",
@@ -214,6 +215,18 @@ WORKFLOWS += [
      ["checkout-credentials"]),
     ("      - with:\n          persist-credentials: false\n        uses: actions/checkout@v7\n", []),
     ("      - {uses: actions/checkout@v7, env: {persist-credentials: false}}\n", ["checkout-credentials"]),
+]
+WORKFLOWS += [
+    ("      - name: Check out with: history\n        uses: actions/checkout@v7\n"
+     "        with: {persist-credentials: false}\n", []),
+    (CHECKOUT + "        env:\n          with:\n            persist-credentials: false\n", ["checkout-credentials"]),
+    ("      -   uses: actions/checkout@v7\n          with:\n            persist-credentials: false\n", []),
+    ("      - with: {persist-credentials: false}\n        uses: actions/checkout@v7\n", []),
+    ("      - uses:\n          jdx/mise-action@v5\n", ["unpinned-action"]),
+    (f"      - uses:\n          jdx/mise-action{SHA}\n", ["unpinned-action"]),
+    ("      - uses: >-\n          jdx/mise-action@v5\n", ["unpinned-action"]),
+    ("      - uses: # the action\n          jdx/mise-action@v5\n", ["unpinned-action"]),
+    ("      - run: echo reuses:\n", []),
 ]
 for source, want in WORKFLOWS:
     hits = []

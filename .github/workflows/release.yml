@@ -34,9 +34,11 @@ jobs:
       # Everything that builds what this job uploads is checked by content: the
       # action by commit, mise by the minisign key that commit holds, and the
       # toolchain by mise.lock's checksums, which the action enforces with
-      # `mise install --locked`. mise itself is the newest release, as in CI, so
-      # it reads the lock CI did. No cache: every run on main writes one, and a
-      # restored toolchain is not checked against mise.lock again.
+      # `mise install --locked`. mise itself is the newest release, never older
+      # than the one CI keeps cached, and a newer mise reads an older lock where
+      # a pinned one refuses a lock a newer mise wrote. No cache: every run on
+      # main writes one, and a restored toolchain is not checked against
+      # mise.lock again.
       - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
         with:
           install: true
