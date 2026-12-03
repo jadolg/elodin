@@ -122,8 +122,16 @@ cookie_mock_reply :: proc(m: ^Cookie_Mock, query: []u8, count: int) -> (reply: [
 }
 
 @(private = "file")
-start_cookie_mock :: proc(t: ^testing.T, m: ^Cookie_Mock, port := 0) -> (u: ^Upstream, worker: ^thread.Thread, ok: bool) {
-	return start_udp_mock(t, m, cookie_mock_loop, cookies = true, port = port)
+start_cookie_mock :: proc(
+	t: ^testing.T,
+	m: ^Cookie_Mock,
+	held: Maybe(net.UDP_Socket) = nil,
+) -> (
+	u: ^Upstream,
+	worker: ^thread.Thread,
+	ok: bool,
+) {
+	return start_udp_mock(t, m, cookie_mock_loop, cookies = true, held = held)
 }
 
 @(private = "file")
@@ -596,16 +604,12 @@ tcp_answerer_serve :: proc(m: ^Tcp_Answerer) {
 	}
 }
 
-// A loopback TCP listener on `port`, any free one for zero, with a bounded
-// accept and an answerer serving it; `bound` is the port it holds.
+// A loopback TCP listener on any free port, with a bounded accept and an
+// answerer serving it; `bound` is the port it holds.
 @(private = "file")
-start_tcp_answerer :: proc(t: ^testing.T, m: ^Tcp_Answerer, port: int) -> (server: ^thread.Thread, bound: int, ok: bool) {
-	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = port})
-	if !testing.expectf(t, lerr == nil, "cannot listen on TCP %d: %v", port, lerr) {
-		return nil, 0, false
-	}
-	if !testing.expect(t, net.set_option(listener, .Receive_Timeout, 2 * time.Second) == nil, "cannot bound the accept") {
-		net.close(listener)
+start_tcp_answerer :: proc(t: ^testing.T, m: ^Tcp_Answerer) -> (server: ^thread.Thread, bound: int, ok: bool) {
+	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
+	if !testing.expectf(t, lerr == nil, "cannot listen on TCP: %v", lerr) {
 		return nil, 0, false
 	}
 	endpoint, berr := net.bound_endpoint(listener)
@@ -613,13 +617,25 @@ start_tcp_answerer :: proc(t: ^testing.T, m: ^Tcp_Answerer, port: int) -> (serve
 		net.close(listener)
 		return nil, 0, false
 	}
+	server = serve_tcp_answerer(t, m, listener) or_return
+	return server, endpoint.port, true
+}
+
+// An answerer serving `listener`, with a bounded accept. On a failed start the
+// listener is closed.
+@(private = "file")
+serve_tcp_answerer :: proc(t: ^testing.T, m: ^Tcp_Answerer, listener: net.TCP_Socket) -> (server: ^thread.Thread, ok: bool) {
+	if !testing.expect(t, net.set_option(listener, .Receive_Timeout, 2 * time.Second) == nil, "cannot bound the accept") {
+		net.close(listener)
+		return nil, false
+	}
 	m.listener = listener
 	server = thread.create_and_start_with_poly_data(m, tcp_answerer_serve)
 	if !testing.expect(t, server != nil, "cannot start the TCP responder") {
 		net.close(listener)
-		return nil, 0, false
+		return nil, false
 	}
-	return server, endpoint.port, true
+	return server, true
 }
 
 // The upstream first: closing its connection ends the answerer's read.
@@ -645,19 +661,19 @@ test_a_second_badcookie_is_asked_again_over_tcp :: proc(t: ^testing.T) {
 		always_bad = true,
 		rotate     = true,
 	}
-	// The TCP listener takes a port first and the UDP mock its number: every
-	// connection the suite makes holds a TCP port, so a number the kernel chose
-	// for UDP is the likelier of the two to be taken for TCP.
-	// shortcut: a live UDP socket on that very number still refuses the mock;
-	// retry on a fresh port if this test is ever seen failing there.
 	tcp := Tcp_Answerer {
 		server = m.server,
 	}
-	server, port, started := start_tcp_answerer(t, &tcp, 0)
-	if !started {
+	listener, udp, _, bound := bind_loopback_tcp_and_udp(t)
+	if !bound {
 		return
 	}
-	u, worker, ok := start_cookie_mock(t, &m, port = port)
+	server, started := serve_tcp_answerer(t, &tcp, listener)
+	if !started {
+		net.close(udp)
+		return
+	}
+	u, worker, ok := start_cookie_mock(t, &m, held = udp)
 	if !ok {
 		stop_tcp_answerer(&tcp, server, nil)
 		return
@@ -694,7 +710,7 @@ test_a_tcp_member_refusing_twice_is_not_asked_a_third_time :: proc(t: ^testing.T
 		server = {9, 9, 9, 9, 9, 9, 9, 9},
 		bad    = true,
 	}
-	server, port, started := start_tcp_answerer(t, &tcp, 0)
+	server, port, started := start_tcp_answerer(t, &tcp)
 	if !started {
 		return
 	}

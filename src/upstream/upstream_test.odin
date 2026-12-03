@@ -1611,28 +1611,13 @@ test_udp_answer_over_the_advertised_size_falls_back_to_tcp :: proc(t: ^testing.T
 	ADVERTISED :: 1232
 	REPLY :: 3000
 
-	// The TCP listener binds first so the UDP socket can take the same port
-	// number; the two live in separate namespaces.
-	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
-	if lerr != nil {
-		testing.expectf(t, false, "cannot listen on loopback: %v", lerr)
-		return
-	}
-	bound, berr := net.bound_endpoint(listener)
-	if berr != nil {
-		net.close(listener)
-		testing.expectf(t, false, "cannot read the listener's port: %v", berr)
+	listener, udp, port, bound := bind_loopback_tcp_and_udp(t)
+	if !bound {
 		return
 	}
 	// So the accept below gives up on its own if the retry never comes, rather
 	// than turning a regression into a hung test.
 	_ = net.set_option(listener, .Receive_Timeout, 3 * time.Second)
-	udp, uerr2 := net.make_bound_udp_socket(net.IP4_Loopback, bound.port)
-	if uerr2 != nil {
-		net.close(listener)
-		testing.expectf(t, false, "cannot bind udp/%d: %v", bound.port, uerr2)
-		return
-	}
 	set_socket_timeouts(udp, 50 * time.Millisecond)
 
 	m := Overrun_Mock {
@@ -1666,7 +1651,7 @@ test_udp_answer_over_the_advertised_size_falls_back_to_tcp :: proc(t: ^testing.T
 	}
 
 	u, uerr := make_upstream(
-		config.Upstream_Spec{name = "mock", kind = .UDP, address = "127.0.0.1", port = bound.port},
+		config.Upstream_Spec{name = "mock", kind = .UDP, address = "127.0.0.1", port = port},
 		0,
 		2 * time.Second,
 		context.allocator,
