@@ -303,6 +303,7 @@ These name a withheld or failed answer that no list explains:
 | `cname-deep` | the `blocking.response` | the chain ran past the sixteenth name, so where it ends was never checked |
 | `cname-unreadable` | SERVFAIL | a CNAME's target could not be parsed, or did not end where its RDLENGTH says; beside NS and no SOA it is a [referral](upstreams.md#rcodes-and-the-rest-of-the-group) instead, `detail=referral` |
 | `answer-unreadable` | SERVFAIL | the upstream's reply could not be parsed at all |
+| `answer-over-budget` | SERVFAIL | the upstream's reply was too costly to read; also with blocking off whenever the cache or `rebind` reads replies (see [the cache](cache.md)) |
 | `cache-unreadable` | SERVFAIL | a stored answer could not be parsed on the way back out |
 
 The `-unreadable` ones answer SERVFAIL, not `blocking.response`, because an

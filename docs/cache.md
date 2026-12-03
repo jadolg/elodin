@@ -60,6 +60,16 @@ rewritten in place on each hit.
   than the first of them stays valid, and no copy, fresh, stale or forwarded, is
   told a longer TTL. `min_ttl` extends neither. One whose signature has already
   expired is not kept (RFC 4034 section 3.1.5).
+- **Replies too costly to read.** A reply whose names, written out, come to more
+  than 640 KiB (a few kilobytes of compression pointers at long binary names
+  reach that) is not read, stored or checked. It is answered SERVFAIL with RFC
+  8914 extended error 0, `upstream answer over the name budget`, and the query
+  log shows `outcome=failed detail=answer-over-budget`. With the cache on, the
+  refusal is remembered for 60 seconds, so repeats of the question are refused
+  without asking the upstream (`detail=answer-over-budget:cache`), as a [DNSSEC
+  failure](dnssec.md#logging) is; a question DNSSEC validates is refused as that
+  failure instead. With the cache, blocking and `rebind` all off nothing reads
+  the reply, and it is forwarded as it arrived.
 
 ## Prefetching
 
@@ -112,7 +122,8 @@ go to the upstream once. The first forwards and the rest wait for it:
   upstream](edns.md#what-reaches-the-upstream)), so every waiter matches unless
   a reload in between changed whether the question is validated (DNSSEC
   settings, trust anchors, zone routes); those ask for themselves.
-- **A cached refusal** (a DNSSEC failure, or a CNAME into a blocked name) refuses
+- **A cached refusal** (a DNSSEC failure, a reply too costly to read, or a CNAME
+  into a blocked name) refuses
   the waiters without asking. Exceptions: a list reload during the wait that
   lifted the listing serves the answer; an entry evicted or expired meanwhile
   makes them ask once more, coalesced among themselves and on a fresh budget.

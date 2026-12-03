@@ -6,48 +6,6 @@ import "core:testing"
 import "elodin:dns"
 
 /*
-A reply of MX records whose owner and exchange are both two-byte pointers to one
-255-octet name of unprintable bytes, which is the shape of issue #298: every
-name costs four characters an octet and every record buys two fresh copies.
-*/
-@(private = "file")
-name_budget_bomb :: proc(records := 0, trailing_authority := false) -> []u8 {
-	msg := make([dynamic]u8, 0, dns.MAX_MESSAGE)
-	append(&msg, 0x12, 0x34, 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0)
-	for l in ([]int{63, 63, 63, 61}) {
-		append(&msg, u8(l))
-		for _ in 0 ..< l {
-			append(&msg, 0x01)
-		}
-	}
-	append(&msg, 0)
-	append(&msg, 0, u8(dns.Type.MX), 0, u8(dns.Class.IN))
-
-	count := 0
-	for len(msg) + 16 <= dns.MAX_MESSAGE && (records == 0 || count < records) {
-		append(&msg, 0xc0, 0x0c)
-		append(&msg, 0, u8(dns.Type.MX), 0, u8(dns.Class.IN))
-		append(&msg, 0, 0, 0x0e, 0x10)
-		append(&msg, 0, 4, 0, 10)
-		append(&msg, 0xc0, 0x0c)
-		count += 1
-	}
-	msg[6] = u8(count >> 8)
-	msg[7] = u8(count)
-
-	if trailing_authority {
-		// One authority record whose RDLENGTH runs off the end, which is the
-		// ordinary malformed-tail case `decode_through_answer` exists for.
-		msg[8], msg[9] = 0, 1
-		append(&msg, 0xc0, 0x0c)
-		append(&msg, 0, u8(dns.Type.A), 0, u8(dns.Class.IN))
-		append(&msg, 0, 0, 0x0e, 0x10)
-		append(&msg, 0xff, 0xff)
-	}
-	return msg[:]
-}
-
-/*
 What the arena may hold after `decode_answer`: two readings, each costing a name
 budget and a record array with the RDATA copies beside it.
 
@@ -91,16 +49,12 @@ free_arena :: proc(arena: ^mem.Arena) {
 }
 
 /*
-What both readings of one reply may come to.
-
-`decode_answer` falls back to the answer section alone when the whole message
-will not read, and both readings expand the same message into the one arena the
-request is served from - which therefore holds both expansions at once. Each is
-given `dns.NAME_BUDGET`, so this is the ceiling on the pair, and it is what the
-issue's fixture costs.
+A reply over the budget is read once. `finish_answer` refuses it whole
+(`refuse_over_budget`), so the answer-section reading would have no reader, and
+the arena holds one budget's expansion where it held two.
 */
 @(test)
-test_reading_a_reply_twice_costs_two_budgets_at_most :: proc(t: ^testing.T) {
+test_a_reply_over_the_budget_is_read_once :: proc(t: ^testing.T) {
 	msg := name_budget_bomb()
 	defer delete(msg)
 
@@ -110,8 +64,15 @@ test_reading_a_reply_twice_costs_two_budgets_at_most :: proc(t: ^testing.T) {
 
 	testing.expect(t, !out.full && !out.partial, "the reply should not have read at all")
 	testing.expect_value(t, out.full_err, dns.Decode_Error.Name_Budget)
-	testing.expect_value(t, out.partial_err, dns.Decode_Error.Name_Budget)
-	expect_within_ceiling(t, msg, &arena)
+	testing.expect_value(t, out.partial_err, dns.Decode_Error.None)
+	// One reading, which overshoots by at most a name.
+	testing.expectf(
+		t,
+		arena.offset <= budget_ceiling(len(msg)) / 2 + dns.MAX_NAME_PRESENTATION,
+		"reading a %d-byte reply cost %d bytes of arena, more than one reading",
+		len(msg),
+		arena.offset,
+	)
 }
 
 /*
@@ -154,31 +115,32 @@ test_a_near_budget_answer_read_twice_stays_within_the_pair :: proc(t: ^testing.T
 }
 
 /*
-A reply whose answer section is cheap still gets its shorter reading.
-
-The budget is spent in the additional section here, so the whole message will not
-read - but the answer section is a few hundred bytes and reading it costs almost
-nothing. Refusing it would be refusing an answer this server had no opinion
-about, which is the thing `decode_through_answer` was added to stop.
+A cheap answer section does not earn a reply over the budget its shorter reading:
+the reply cannot be stored, so serving the answer section would have every
+repeat of the question fetch and read it again (issue #798). The shorter reading
+stays for a malformed tail, above.
 */
 @(test)
-test_a_cheap_answer_survives_an_expensive_additional_section :: proc(t: ^testing.T) {
+test_a_cheap_answer_over_an_expensive_additional_section_is_not_read :: proc(t: ^testing.T) {
 	bomb := name_budget_bomb()
 	defer delete(bomb)
 
 	// The same bytes, with the answer count moved to the additional count: one
-	// MX record answers, the rest of the reply is somebody else's problem.
+	// MX record answers, the rest of the reply is past the budget.
 	msg := slice.clone(bomb)
 	defer delete(msg)
 	an := (int(msg[6]) << 8 | int(msg[7])) - 1
 	msg[6], msg[7] = 0, 1
 	msg[10], msg[11] = u8(an >> 8), u8(an)
+	// The premise: the answer section reads on its own.
+	_, aerr := dns.decode_through_answer(msg, context.temp_allocator)
+	testing.expect_value(t, aerr, dns.Decode_Error.None)
 
 	arena: mem.Arena
 	out := read_answer(msg, &arena)
 	defer free_arena(&arena)
 
 	testing.expect_value(t, out.full_err, dns.Decode_Error.Name_Budget)
-	testing.expect(t, out.partial, "the answer section should have read on its own")
-	testing.expect_value(t, len(out.msg.answer), 1)
+	testing.expect(t, !out.partial, "the answer section was read on its own")
+	free_all(context.temp_allocator)
 }

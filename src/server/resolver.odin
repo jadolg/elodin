@@ -1223,6 +1223,7 @@ Query_State :: struct {
 	validating:       bool,
 	key:              string,
 	verdict_key:      string,
+	over_budget_key:  string,
 	generation:       u64,
 	stale_hit:        Cached_Answer,
 	// Built by `shape_forwarded`.
@@ -1627,13 +1628,13 @@ answer_from_cache :: proc(st: ^Query_State) -> bool {
 	/*
 	In the request's arena rather than in `Query_State`, whose frame a query
 	waiting on an upstream holds for the whole wait: the keys are the name and
-	fifteen bytes, so they cost what the name does and not two `cache.KEY_MAX`
-	of every parked query's stack (#614). One allocation for both.
+	fifteen bytes, so they cost what the name does and not a `cache.KEY_MAX`
+	each of every parked query's stack (#614). One allocation for all of them.
 
 	An arena that cannot give them is out of memory (`answered_dry`).
 	*/
 	size := cache.key_size(st.q.name)
-	keys, keys_built := dns.alloc_slice([]u8, 2 * size, st.allocator)
+	keys, keys_built := dns.alloc_slice([]u8, 3 * size, st.allocator)
 	if !keys_built {
 		return answered_dry(st, "query")
 	}
@@ -1642,13 +1643,25 @@ answer_from_cache :: proc(st: ^Query_State) -> bool {
 	// reached. A key of its own so that the memory costs the answer under the
 	// question's own key nothing; see `remember_bogus_verdict`.
 	st.verdict_key = cache.make_key(
-		keys[size:],
+		keys[size:2 * size],
 		st.q.name,
 		st.q.type,
 		st.q.class,
 		dns.edns_do(st.msg),
 		st.msg.flags.cd,
-		verdict = true,
+		kind = .Bogus,
+		policy = policy,
+	)
+	// And where a reply refused for running past the name budget is; see
+	// `refuse_over_budget`.
+	st.over_budget_key = cache.make_key(
+		keys[2 * size:],
+		st.q.name,
+		st.q.type,
+		st.q.class,
+		dns.edns_do(st.msg),
+		st.msg.flags.cd,
+		kind = .Over_Budget,
 		policy = policy,
 	)
 
@@ -1767,8 +1780,16 @@ answer_from_cache :: proc(st: ^Query_State) -> bool {
 	*/
 	if st.validating {
 		if remembered, found := stored_verdict(st.s, st.verdict_key, st.allocator); found {
-			return answered(st, serve_bogus_verdict(st.s, remembered, st.query, st.msg, st.q, st.proto, st.client, st.started))
+			return answered(st, serve_verdict(st.s, remembered, .Bogus, st.query, st.msg, st.q, st.proto, st.client, st.started))
 		}
+	}
+	/*
+	A reply refused for running past the name budget, in the same place for the
+	same reason, and for any request: the refusal is about the bytes this question
+	brings back, which every reader of them refuses alike (`refuse_over_budget`).
+	*/
+	if remembered, found := stored_verdict(st.s, st.over_budget_key, st.allocator); found {
+		return answered(st, serve_verdict(st.s, remembered, .Over_Budget, st.query, st.msg, st.q, st.proto, st.client, st.started))
 	}
 
 	/*
@@ -2162,10 +2183,10 @@ join_flight :: proc(st: ^Query_State) -> bool {
 				The leader stored a verdict, which the cache now answers with: a
 				cloaking refusal under the question's own key, which `serve_from_cache`
 				refuses from the entry - against the rule sets as they stand after the
-				wait, so a reload during it re-walks the chain - or a Bogus one under
-				its verdict key. Evicted or expired already, and this query goes
-				round to the table again, above - or, the second time, forwards
-				on its own.
+				wait, so a reload during it re-walks the chain - or a Bogus one, or
+				a refusal over the name budget, under its own key. Evicted or
+				expired already, and this query goes round to the table again,
+				above - or, the second time, forwards on its own.
 				*/
 				#partial switch landed_with.stored {
 				case .Cloak:
@@ -2184,13 +2205,15 @@ join_flight :: proc(st: ^Query_State) -> bool {
 						}
 						return answered(st, out, served, built)
 					}
-				case .Bogus:
+				case .Bogus, .Over_Budget:
 					// Not gated on `validating`: the leader reached this verdict for
 					// the same key, and a reload that has since turned this query's
-					// validation off is no reason to forward what was just proved Bogus.
-					if remembered, found := stored_verdict(st.s, st.verdict_key, st.allocator); found {
+					// validation off is no reason to forward what was just refused.
+					kind := cache.Key_Kind.Bogus if landed_with.stored == .Bogus else .Over_Budget
+					key := st.verdict_key if kind == .Bogus else st.over_budget_key
+					if remembered, found := stored_verdict(st.s, key, st.allocator); found {
 						sync.atomic_add(&st.s.stats.coalesced, 1)
-						return answered(st, serve_bogus_verdict(st.s, remembered, st.query, st.msg, st.q, st.proto, st.client, st.started))
+						return answered(st, serve_verdict(st.s, remembered, kind, st.query, st.msg, st.q, st.proto, st.client, st.started))
 					}
 				}
 				if landed_with.stored != .None && !rejoined {
@@ -2988,13 +3011,18 @@ finish_answer :: proc(st: ^Query_State) {
 
 	The answer-section fallback is attempted only for the two readers that can
 	use one. With the cache the only reader, a message that would not decode in
-	full is simply not stored, and a second attempt at it buys nothing.
+	full is not stored, and a second attempt at it buys nothing.
 	*/
 	checking_rebind := rebind_reads_answer(st.s, st.q)
 	walking := live(st.s).cfg.blocking.enabled && st.s.filters != nil
 	decoded: Decoded_Answer
 	if live(st.s).cfg.cache.enabled || walking || checking_rebind {
 		decoded = decode_answer(st.resp, walking || checking_rebind, st.spent, st.allocator)
+	}
+	// Above every reader, which would each refuse it; see `refuse_over_budget`.
+	if decoded.full_err == .Name_Budget {
+		refuse_over_budget(st)
+		return
 	}
 
 	/*
@@ -3573,8 +3601,8 @@ Decoded_Answer :: struct {
 	msg:         dns.Message,
 	// The whole message read.
 	full:        bool,
-	// The answer section alone, read because the whole message would not.
-	// Never set together with `full`.
+	// The answer section alone, read because the whole message would not, for
+	// a reason other than its name budget. Never set together with `full`.
 	partial:     bool,
 	// What stopped the whole-message decode, and what stopped the shorter one.
 	// `.None` where the decode was not attempted.
@@ -3589,16 +3617,16 @@ Read the response as far as this query's readers need it.
 own, which is the chain walk and the rebinding check. It is what decides whether
 the shorter decode is worth attempting: with the cache the only reader there is
 nothing to fall back to, since an entry is built out of the whole message or not
-made at all.
+made at all. Nor is it attempted after the whole message ran past
+`dns.NAME_BUDGET`, which `finish_answer` refuses whole (`refuse_over_budget`).
 
 Both readings expand the same message into the same arena, and each gets
-`dns.NAME_BUDGET` to itself, so the names are bounded at twice that. What the
-arena holds is more: each reading also builds its own record array and its own
-RDATA copies, which are outside the budget and do not need to be in it - a
-record is at least eleven wire bytes, so both are already a fixed multiple of
-the message. Measured, a 64 KB reply built to spend the budget costs 2,031,200
-bytes across the pair, against the 8,550,616 one reading of it reached before
-there was a budget at all.
+`dns.NAME_BUDGET` to itself, so the names are bounded at twice that - reached by
+an answer section that spends most of a budget followed by a malformed record.
+What the arena holds is more: each reading also builds its own record array and
+its own RDATA copies, which are outside the budget and do not need to be in it -
+a record is at least eleven wire bytes, so both are already a fixed multiple of
+the message.
 
 That is this procedure's figure and not the request's, and the request has one
 of its own: `spent` is `handle_query`'s counter against
@@ -3638,7 +3666,8 @@ decode_answer :: proc(
 		return out
 	}
 	out.full_err = err
-	if !answer_section {
+	// Refused whole by `refuse_over_budget`, so the shorter reading has no reader.
+	if !answer_section || err == .Name_Budget {
 		return out
 	}
 	answer, answer_err := dns.decode_through_answer(resp, allocator, spent)
@@ -4002,10 +4031,21 @@ remember_bogus_verdict :: proc(
 	if !live(s).cfg.cache.enabled || result.status != .Bogus || unproven_apex_ds {
 		return
 	}
-	asked := msg
 	// On the stack, as in `answer_special_use`: the build below is its only
 	// reader, and an allocation here is one a dry arena would trap indexing.
 	opt: [1]dns.Record
+	wire, built := dnssec_failure_response(asked_with_opt(msg, &opt), result, allocator, dns.MAX_MESSAGE)
+	return built && keep_refusal(s, verdict_key, wire, spent, allocator)
+}
+
+/*
+`msg` as the question a stored refusal is built for: with an OPT record, written
+into `opt`, where it carries none, so the copy kept has somewhere to put its
+extended error whichever client caused it. See `remember_bogus_verdict`.
+*/
+@(private)
+asked_with_opt :: proc(msg: dns.Message, opt: ^[1]dns.Record) -> dns.Message {
+	asked := msg
 	if _, has := dns.find_opt(msg); !has {
 		// The payload size is this server's to state and `advertise_udp_size`
 		// writes its own over it on the way out, so what is in here only has to
@@ -4014,19 +4054,60 @@ remember_bogus_verdict :: proc(
 		opt[0] = dns.make_opt(UPSTREAM_UDP_SIZE, dns.edns_do(msg))
 		asked.additional = opt[:]
 	}
-	wire, built := dnssec_failure_response(asked, result, allocator, dns.MAX_MESSAGE)
-	if !built {
-		return
-	}
+	return asked
+}
+
+// `wire`, a SERVFAIL this server built, kept under `key` for `cache.BOGUS_TTL`.
+// False where it would not decode or the cache would not keep it.
+@(private)
+keep_refusal :: proc(s: ^Server, key: string, wire: []u8, spent: ^int, allocator: mem.Allocator) -> bool {
 	refusal, derr := dns.decode_message(wire, allocator, spent)
 	if derr != .None {
-		return
+		return false
 	}
-	return cache.put(live(s).answers, verdict_key, wire, refusal, bogus = true)
+	return cache.put(live(s).answers, key, wire, refusal, bogus = true)
+}
+
+// The extended error text a reply refused by `refuse_over_budget` carries.
+OVER_BUDGET_TEXT :: "upstream answer over the name budget"
+// The query log's detail for one; `:cache` follows it where the memory answered.
+OVER_BUDGET_DETAIL :: "answer-over-budget"
+
+/*
+Refuse the upstream's reply because its names run past `dns.NAME_BUDGET`, and
+remember the refusal under `over_budget_key` for `cache.BOGUS_TTL`.
+
+SERVFAIL with RFC 8914 extended error 0, on every road that reads the reply -
+the cache, the chain walk, the rebinding check - and the same verdict the
+validator reaches on the same bytes ("unparseable response"), which is Bogus and
+remembered as one. A reply that reads only past the budget is not an answer this
+server can store or check, so serving it would make every repeat of the question
+cost the upstream exchange and the reading again; the budget is a property of
+the bytes, so every upstream relaying the same records is refused alike, and the
+memory is keyed by the question as `remember_bogus_verdict`'s is. RFC 2308
+section 7.1 holds a cached failure to five minutes at most; `BOGUS_TTL` is one.
+
+Not remembered for an apex `DS` the route answered in the parent's place
+(`unproven_apex_ds`), for the reason that answer is never stored.
+*/
+@(private)
+refuse_over_budget :: proc(st: ^Query_State) {
+	count_answer(&st.s.stats.failed)
+	out, built := upstream_refusal(st.query, st.msg, OVER_BUDGET_TEXT, st.limit, st.allocator)
+	if live(st.s).cfg.cache.enabled && !st.unproven_apex_ds {
+		opt: [1]dns.Record
+		wire, kept := upstream_refusal(st.query, asked_with_opt(st.msg, &opt), OVER_BUDGET_TEXT, dns.MAX_MESSAGE, st.allocator)
+		if kept && keep_refusal(st.s, st.over_budget_key, wire, st.spent, st.allocator) && st.flight != nil {
+			st.flight.stored = .Over_Budget
+		}
+	}
+	log_query(st.s, st.client, st.proto, st.q, .Failed, OVER_BUDGET_DETAIL, st.started)
+	answered(st, out, .Failed, built)
 }
 
 /*
-Hand back a `Bogus` verdict this server reached earlier.
+Hand back a refusal this server reached earlier: a `Bogus` verdict, or a reply
+over the name budget, as `kind` says.
 
 The stored bytes are the SERVFAIL the refusal was answered with, so serving them
 again is the same two fixes a cached answer needs - the client's own transaction
@@ -4040,12 +4121,14 @@ path that reached the verdict, so the counters go on saying how many queries wer
 refused for failing to validate rather than how many upstream exchanges it took
 to refuse them - and the query log says `detail=dnssec:cache`, which is the same
 `dnssec:` prefix an operator greps for with the upstream replaced by the truth
-about this one: no server was asked.
+about this one: no server was asked. A refusal over the budget moves `failed=`
+alone, as `refuse_over_budget` does, and logs `OVER_BUDGET_DETAIL` with `:cache`.
 */
 @(private)
-serve_bogus_verdict :: proc(
+serve_verdict :: proc(
 	s: ^Server,
 	hit: Cached_Answer,
+	kind: cache.Key_Kind,
 	query: []u8,
 	msg: dns.Message,
 	q: dns.Question,
@@ -4059,7 +4142,9 @@ serve_bogus_verdict :: proc(
 ) {
 	// Both are this client's refusal, replayed rather than reached, so a
 	// prefetch that lands here counts in neither; see `prefetching`.
-	count_answer(&s.stats.bogus)
+	if kind == .Bogus {
+		count_answer(&s.stats.bogus)
+	}
 	count_answer(&s.stats.failed)
 	/*
 	Not counted as `cached`, and nothing to reconcile: the client was refused
@@ -4072,7 +4157,7 @@ serve_bogus_verdict :: proc(
 	wire := hit.wire
 	dns.set_id_in_place(wire, msg.id)
 	dns.copy_question_case(wire, query)
-	log_query(s, client, proto, q, .Failed, "dnssec:cache", started)
+	log_query(s, client, proto, q, .Failed, "dnssec:cache" if kind == .Bogus else OVER_BUDGET_DETAIL + ":cache", started)
 	return wire, .Failed, true
 }
 

@@ -9,10 +9,10 @@ import "elodin:dnssec"
 Issue #354: a request reads far more than one message, so the decoder's budget
 is the request's, not each reading's.
 
-`decode_answer` reads the upstream's reply for the cache and again for the
-answer section alone, `fit_response` reads it a third time when it passes the
-client's limit, and the validator reads a reply of its own for every step of the
-chain - about thirty-five readings, all into the one arena the request is served
+`decode_answer` reads the upstream's reply for the cache and, when a malformed
+record past the answer section stops that, again for the answer section alone;
+`fit_response` reads it a third time when it passes the client's limit, and the
+validator reads a reply of its own for every step of the chain - about thirty-five readings, all into the one arena the request is served
 from. A fresh `dns.NAME_BUDGET` for each, with nothing bounding what it
 allocated besides names, would let five kilobytes of wire reach 23 MB of names
 and a full-length TXT record reach 37 MB of `string` headers, in a single
@@ -33,54 +33,15 @@ READINGS :: 2 + 1 + dnssec.MAX_LOOKUPS_PER_QUERY
 #assert(READINGS % 2 == 1)
 
 /*
-A reply that spends a whole reading's budget out of a few kilobytes of wire.
-
-MX records whose owner and exchange are both two-byte pointers at one 255-octet
-name of unprintable bytes - issue #298's shape, where sixteen wire bytes buy two
-expansions of about `dns.MAX_NAME_PRESENTATION`. Short on purpose: a 64 KB reply
-spends the same budget and buries it under the record arrays every reading also
-builds, and it is the names this is about.
+The most a reply can make `decode_answer` spend: as many MX records of
+`name_budget_bomb` as a reading's budget holds, then an authority record cut
+short. The whole-message reading spends all but the last name of a budget and
+fails on the tail, and the answer section is read again, as dear.
 */
 @(private = "file")
-budget_bomb :: proc(answer_records := 0) -> []u8 {
-	msg := make([dynamic]u8, 0, 8192)
-	append(&msg, 0x12, 0x34, 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0)
-	for l in ([]int{63, 63, 63, 61}) {
-		append(&msg, u8(l))
-		for _ in 0 ..< l {
-			append(&msg, 0x01)
-		}
-	}
-	append(&msg, 0)
-	append(&msg, 0, u8(dns.Type.MX), 0, u8(dns.Class.IN))
-
-	// What one of these names costs once escaped, read rather than written
-	// down, so the fixture follows `dns.NAME_BUDGET` wherever the escaping
-	// goes. Two a record, and one record past the budget.
-	owner, _, nerr := dns.decode_name(msg[dns.HEADER_SIZE:], 0)
-	if nerr != .None {
-		panic("the bomb's owner name does not decode")
-	}
-	defer delete(owner)
-
-	count := 0
-	for count * 2 * len(owner) <= dns.NAME_BUDGET {
-		append(&msg, 0xc0, 0x0c)
-		append(&msg, 0, u8(dns.Type.MX), 0, u8(dns.Class.IN))
-		append(&msg, 0, 0, 0x0e, 0x10)
-		append(&msg, 0, 4, 0, 10)
-		append(&msg, 0xc0, 0x0c)
-		count += 1
-	}
-	// Which section they land in. The default puts the lot in the answer, so
-	// both of `decode_answer`'s readings pay for them; a caller asking for
-	// fewer leaves the rest in the additional section, where the answer-only
-	// reading does not go.
-	an := count if answer_records == 0 else answer_records
-	msg[6], msg[7] = u8(an >> 8), u8(an)
-	ar := count - an
-	msg[10], msg[11] = u8(ar >> 8), u8(ar)
-	return msg[:]
+request_bomb :: proc(t: ^testing.T) -> (msg: []u8, ok: bool) {
+	records := name_bomb_records_within(t) or_return
+	return name_budget_bomb(records = records, trailing_authority = true), true
 }
 
 @(private = "file")
@@ -108,7 +69,10 @@ counter this is 23 MB of arena for a reply of five kilobytes.
 */
 @(test)
 test_the_readings_of_one_request_share_one_name_budget :: proc(t: ^testing.T) {
-	msg := budget_bomb()
+	msg, built := request_bomb(t)
+	if !built {
+		return
+	}
 	defer delete(msg)
 
 	backing := make([]u8, 64 << 20)
@@ -156,17 +120,20 @@ The shorter reading still gets a budget of its own to work with.
 
 This is the failure mode a shared counter has, and the reason the request's
 figure is several times the reading's rather than equal to it: `decode_answer`
-falls back to the answer section alone precisely when the whole message would
-not parse, so a counter the first reading can empty refuses the second one too -
-and that is refusing an answer this server had no opinion about, which is the
-thing the fallback exists to stop.
+falls back to the answer section alone when a malformed record past it stops the
+whole message, so a counter the first reading can empty refuses the second one
+too - and that is refusing an answer this server had no opinion about, which is
+the thing the fallback exists to stop.
 
-The reply here spends a reading's whole budget in its additional section and
-holds one cheap record in its answer.
+The first reading here spends all but the last name of a reading's budget before
+it reaches the malformed tail.
 */
 @(test)
 test_an_expensive_first_reading_does_not_take_the_shorter_one_with_it :: proc(t: ^testing.T) {
-	msg := budget_bomb(answer_records = 1)
+	msg, built := request_bomb(t)
+	if !built {
+		return
+	}
 	defer delete(msg)
 
 	backing := make([]u8, 8 << 20)
@@ -176,7 +143,8 @@ test_an_expensive_first_reading_does_not_take_the_shorter_one_with_it :: proc(t:
 
 	spent: int
 	out := decode_answer(msg, true, &spent, mem.arena_allocator(&arena))
-	testing.expect_value(t, out.full_err, dns.Decode_Error.Name_Budget)
+	testing.expect_value(t, out.full_err, dns.Decode_Error.Short_Buffer)
 	testing.expect(t, out.partial, "the answer section should have read on its own")
-	testing.expect_value(t, len(out.msg.answer), 1)
+	testing.expect_value(t, len(out.msg.answer), int(msg[6]) << 8 | int(msg[7]))
+	testing.expectf(t, spent > dns.NAME_BUDGET, "both readings came to %d, so the one counter was not charged for both", spent)
 }

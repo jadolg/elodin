@@ -133,6 +133,8 @@ Stored_Verdict :: enum u8 {
 	Cloak,
 	// A Bogus refusal, under the question's verdict key.
 	Bogus,
+	// A refusal over the name budget, under its own key; see `refuse_over_budget`.
+	Over_Budget,
 }
 
 /*

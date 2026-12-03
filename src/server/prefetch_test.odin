@@ -285,12 +285,12 @@ test_a_prefetch_does_not_count_a_replayed_verdict :: proc(t: ^testing.T) {
 	{
 		prefetching = true
 		defer prefetching = false
-		serve_bogus_verdict(&s, hit, query, msg, msg.question[0], .UDP, TEST_CLIENT, time.tick_now())
+		serve_verdict(&s, hit, .Bogus, query, msg, msg.question[0], .UDP, TEST_CLIENT, time.tick_now())
 	}
 	testing.expect_value(t, s.stats.bogus, 0)
 	testing.expect_value(t, s.stats.failed, 0)
 
-	serve_bogus_verdict(&s, hit, query, msg, msg.question[0], .UDP, TEST_CLIENT, time.tick_now())
+	serve_verdict(&s, hit, .Bogus, query, msg, msg.question[0], .UDP, TEST_CLIENT, time.tick_now())
 	testing.expect_value(t, s.stats.bogus, 1)
 	testing.expect_value(t, s.stats.failed, 1)
 	free_all(context.temp_allocator)

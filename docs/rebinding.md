@@ -27,7 +27,9 @@ beside an SVCB or HTTPS answer the additional section too (RFC 9460 section 5).
 **What the client gets:**
 
 - One offending record refuses the whole answer. An answer to those five
-  question types that elodin cannot decode is refused too.
+  question types that elodin cannot decode is refused too, except one too
+  costly to read, which is SERVFAIL whatever reads it (see
+  [the cache](cache.md)).
 - The refusal is NODATA with an SOA and RFC 8914 extended error 15. Not SERVFAIL,
   which would send a stub to its second server (often the router, which answers
   with the private address).

@@ -64,7 +64,7 @@ test_cache_keys_are_as_long_as_the_name :: proc(t: ^testing.T) {
 		testing.expect_value(t, len(st.key), len(name) + cache.KEY_TAIL)
 
 		want_verdict_buf: [cache.KEY_MAX]u8
-		want_verdict := cache.make_key(want_verdict_buf[:], name, .AAAA, .IN, false, checking_disabled = true, verdict = true, policy = live(&s).policy)
+		want_verdict := cache.make_key(want_verdict_buf[:], name, .AAAA, .IN, false, checking_disabled = true, kind = .Bogus, policy = live(&s).policy)
 		testing.expect_value(t, st.verdict_key, want_verdict)
 	}
 }

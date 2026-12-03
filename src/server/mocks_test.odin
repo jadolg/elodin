@@ -1452,3 +1452,68 @@ set_wait :: proc(t: ^testing.T, socket: net.Any_Socket, option: net.Socket_Optio
 	err := net.set_option(socket, option, d)
 	return testing.expectf(t, err == nil, "cannot bound the wait with %v: %v", option, err, loc = loc)
 }
+
+/*
+A reply whose names cost more than a reading may spend, which is the shape of
+issue #298: `records` records of `type` (all that fit in `dns.MAX_MESSAGE` for
+zero), each sixteen wire bytes, whose owner - and an MX's exchange - is a
+two-byte pointer at one 255-octet name of unprintable octets. Every such name
+costs four characters an octet, so each pointer buys a fresh 1004-byte copy.
+An A record's address is 1.2.3.4, which no rebinding check refuses. Allocated with `context.allocator`.
+*/
+@(private)
+name_budget_bomb :: proc(records := 0, trailing_authority := false, type := dns.Type.MX) -> []u8 {
+	msg := make([dynamic]u8, 0, dns.MAX_MESSAGE)
+	append(&msg, 0x12, 0x34, 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0)
+	for l in ([]int{63, 63, 63, 61}) {
+		append(&msg, u8(l))
+		for _ in 0 ..< l {
+			append(&msg, 0x01)
+		}
+	}
+	append(&msg, 0)
+	append(&msg, u8(u16(type) >> 8), u8(type), 0, u8(dns.Class.IN))
+
+	count := 0
+	for len(msg) + 16 <= dns.MAX_MESSAGE && (records == 0 || count < records) {
+		append(&msg, 0xc0, 0x0c)
+		append(&msg, u8(u16(type) >> 8), u8(type), 0, u8(dns.Class.IN))
+		append(&msg, 0, 0, 0x0e, 0x10)
+		if type == .MX {
+			append(&msg, 0, 4, 0, 10, 0xc0, 0x0c)
+		} else {
+			append(&msg, 0, 4, 1, 2, 3, 4)
+		}
+		count += 1
+	}
+	msg[6] = u8(count >> 8)
+	msg[7] = u8(count)
+
+	if trailing_authority {
+		// One authority record whose RDLENGTH runs off the end, which is the
+		// ordinary malformed-tail case `decode_through_answer` exists for.
+		msg[8], msg[9] = 0, 1
+		append(&msg, 0xc0, 0x0c)
+		append(&msg, 0, u8(dns.Type.A), 0, u8(dns.Class.IN))
+		append(&msg, 0, 0, 0x0e, 0x10)
+		append(&msg, 0xff, 0xff)
+	}
+	return msg[:]
+}
+
+/*
+The most MX records `name_budget_bomb` can carry with a whole reading still
+within `dns.NAME_BUDGET`: the question's name, then two a record, each costing
+what the name decodes to, read rather than written down. One more stops the
+reading on `.Name_Budget`.
+*/
+@(private)
+name_bomb_records_within :: proc(t: ^testing.T) -> (records: int, ok: bool) {
+	one := name_budget_bomb(records = 1)
+	defer delete(one)
+	name, _, err := dns.decode_name(one, dns.HEADER_SIZE, context.temp_allocator)
+	if !testing.expectf(t, err == .None, "the bomb's question does not decode: %v", err) {
+		return 0, false
+	}
+	return (dns.NAME_BUDGET - len(name)) / (2 * len(name)), true
+}
