@@ -95,6 +95,21 @@ many_a_answer :: proc(name: string, allocator := context.allocator) -> []u8 {
 	return encode_reply(name, .A, {answer = answers, additional = []dns.Record{dns.make_opt(4096, false)}}, allocator)
 }
 
+// One address, over `config.DEFAULT_MAX_UDP_RESPONSE` only by the padding in the
+// upstream's OPT record (RFC 7830), which no client is handed.
+@(private = "file")
+PADDING :: 1200
+
+@(private = "file")
+padded_answer :: proc(name: string, allocator := context.allocator) -> []u8 {
+	opt := dns.make_opt(4096, false)
+	opt.data = dns.Rdata_OPT {
+		options = []dns.EDNS_Option{{code = u16(dns.EDNS_Option_Code.Padding), data = make([]u8, PADDING, context.temp_allocator)}},
+	}
+	addr := dns.Record{name = name, type = .A, class = .IN, ttl = 300, data = dns.Rdata_A{addr = {192, 0, 2, 7}}}
+	return encode_reply(name, .A, {answer = []dns.Record{addr}, additional = []dns.Record{opt}}, allocator)
+}
+
 run_udp_size_cases :: proc(r: ^Runner) {
 	upstream_port := next_port(r)
 	mock := mock_make("udpsize", upstream_port)
@@ -109,6 +124,9 @@ run_udp_size_cases :: proc(r: ^Runner) {
 	many := many_a_answer("many.example.", context.allocator)
 	defer delete(many)
 	mock_reply(mock, "many.example.", u16(dns.Type.A), many)
+	padded := padded_answer("padded.example.", context.allocator)
+	defer delete(padded)
+	mock_reply(mock, "padded.example.", u16(dns.Type.A), padded)
 	// For the last case below, which is about the query going out rather than
 	// the answer coming back and wants a small one. Registered here with the
 	// rest: `mock_synth` appends to the rule list without a lock, and the
@@ -239,6 +257,25 @@ run_udp_size_cases :: proc(r: ^Runner) {
 		if ok {
 			defer stop_server(&srv)
 			/*
+			An answer over the ceiling only by the upstream's EDNS options goes out
+			whole once they are taken out, and is not reported as truncated: the
+			report is once at warn, so the case below finds it naming its own
+			answer only where this one did not take it.
+			*/
+			start_case(r, "max_udp_response: an answer over it only by the upstream's EDNS options is not reported truncated")
+			{
+				q := build_query("padded.example.", u16(dns.Type.A), id = 0x63, edns_size = 4096, allocator = context.temp_allocator)
+				if check(r, len(padded) > config.DEFAULT_MAX_UDP_RESPONSE, "the mock's answer is %d bytes, within the ceiling", len(padded)) {
+					res := query_udp(udp_port, q, context.temp_allocator)
+					if check(r, res.ok, "no answer came back") {
+						m, merr := dns.decode_message(res.wire, context.temp_allocator)
+						check(r, merr == .None && len(m.answer) == 1 && !m.flags.tc, "%v, %d answer records, TC %v", merr, len(m.answer), m.flags.tc)
+					}
+				}
+			}
+			end_case(r)
+
+			/*
 			An answer of thousands of records goes out over UDP as the records that
 			fit, in the upstream's order and as many as the whole answer fitted to
 			the ceiling holds, whether it was forwarded or read from the cache - and
@@ -265,6 +302,10 @@ run_udp_size_cases :: proc(r: ^Runner) {
 						}
 						// The premise: the first was asked of the mock and the second not.
 						check(r, mock_total(mock) == before + 1, "%s: the mock was asked %d times", road, mock_total(mock) - before)
+						if road == "forwarded" {
+							// Logged in `fit_response`, before the answer is sent.
+							check(r, log_contains(&srv, "answer for many.example. was truncated"), "the truncation was not reported for this answer")
+						}
 						m, merr := dns.decode_message(res.wire, context.temp_allocator)
 						if !check(r, merr == .None, "%s: the answer does not decode: %v", road, merr) {
 							continue

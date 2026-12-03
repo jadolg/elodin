@@ -756,9 +756,14 @@ match_client_opt :: proc(
 	// thousands of records they cost more than the fit does, so they walk what
 	// can reach the client (issue #797). `fit_response` reads the same records.
 	wire := answer
+	kept := len(answer)
 	if len(answer) > limit {
-		wire, _ = dns.cut_to_fit(answer, limit, allocator, spent)
+		wire, kept = dns.cut_to_fit(answer, limit, allocator, spent)
 	}
+	// Where records were cut, the answer they came from, which the fit reports
+	// as truncated even where the cut fits. An answer over the limit only by
+	// the options `normalise_client_opt` strips loses nothing.
+	cut_from := whole if kept < len(answer) || answer_len > len(answer) else 0
 
 	if dns.edns_present(query) {
 		out, ok := dns.ensure_opt(wire, advertise, allocator, spent)
@@ -792,7 +797,7 @@ match_client_opt :: proc(
 		// in this server's own version if it turned out to have a record after
 		// all, and so that nothing is left resting on which of the two returned.
 		out = normalise_client_opt(out, query, outcome, spent, allocator)
-		return fit_response(out, limit, query, spent, allocator, whole = whole)
+		return fit_response(out, limit, query, spent, allocator, cut_from = cut_from)
 	}
 
 	/*
@@ -817,7 +822,7 @@ match_client_opt :: proc(
 		// inside it is still this server's to own - the same normalisation the
 		// EDNS branch runs, on the one answer this branch does not strip the
 		// record from.
-		return fit_response(normalise_client_opt(wire, query, outcome, spent, allocator), limit, query, spent, allocator, whole = whole)
+		return fit_response(normalise_client_opt(wire, query, outcome, spent, allocator), limit, query, spent, allocator, cut_from = cut_from)
 	}
 
 	out, ok := dns.remove_opt(wire, allocator, spent)
@@ -825,7 +830,7 @@ match_client_opt :: proc(
 		// The record stays after all, so its contents are owned as above.
 		out = normalise_client_opt(wire, query, outcome, spent, allocator)
 	}
-	return fit_response(out, limit, query, spent, allocator, whole = whole)
+	return fit_response(out, limit, query, spent, allocator, cut_from = cut_from)
 }
 
 /*
@@ -4310,7 +4315,7 @@ the records dropped for it are not put back. So a caller that means to change th
 record changes it first and fits second. See `match_client_opt`, which is where
 both happen, and issue #281.
 
-`whole` is how long the answer was where `wire` is a cut of it
+`cut_from` is how long the answer was where `wire` is a cut of it
 (`dns.cut_to_fit`), which is what is reported and judged against `limit`: a cut
 that already fits is sent as it is, and is still a truncation.
 */
@@ -4321,9 +4326,9 @@ fit_response :: proc(
 	query: dns.Message,
 	spent: ^int,
 	allocator: mem.Allocator,
-	whole := 0,
+	cut_from := 0,
 ) -> []u8 {
-	size := max(whole, len(wire))
+	size := max(cut_from, len(wire))
 	if size <= limit {
 		return wire
 	}
