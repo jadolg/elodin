@@ -14,6 +14,8 @@ fuzz_one :: proc "c" (data: [^]u8, size: uint) -> i32 {
 
 	// `decode_message`, and the re-encode `fit_response` runs on what it read.
 	reencode(data[:size])
+	// And the cut that comes before it, which walks the bytes as they arrived.
+	cut_then_fit(data[:size])
 	// Reached from the UDP read loop for a rate-limited query, on the bytes as
 	// they arrived and without decoding them first, so it is its own parser of
 	// hostile input and gets its own turn here.
@@ -86,6 +88,45 @@ reencode :: proc(raw: []u8) {
 		panic("the TC bit disagrees with the cut")
 	}
 	check_cut(m, again, truncated, limit)
+}
+
+/*
+The cut `fit_response` and `cache.get` make before anything is read
+(`dns.cut_to_fit`), at a limit chosen as `reencode` chooses it. A message that
+reads whole reads cut, `kept` says whether anything was cut, and the cut fits to
+the answer and authority records and the rcode the whole message fits to: the
+records it leaves out are ones no fit to the limit writes.
+*/
+cut_then_fit :: proc(raw: []u8) {
+	m, err := dns.decode_message(raw)
+	if err != .None {
+		return
+	}
+	limit := dns.MAX_UDP_SIZE + int(m.id) % max(1, len(raw) - dns.MAX_UDP_SIZE)
+	cut, kept := dns.cut_to_fit(raw, limit)
+	if kept > len(raw) || (raw_data(cut) == raw_data(raw)) != (kept == len(raw)) {
+		panic("the cut misreports what it kept")
+	}
+	c, cut_err := dns.decode_message(cut)
+	if cut_err != .None {
+		panic("the cut of a message that reads does not read")
+	}
+	whole, _, whole_err := dns.encode_message(m, max_size = limit)
+	part, _, part_err := dns.encode_message(c, max_size = limit)
+	if whole_err != .None {
+		return
+	}
+	if part_err != .None {
+		panic("the cut of a message that encodes does not encode")
+	}
+	a, a_err := dns.decode_message(whole)
+	b, b_err := dns.decode_message(part)
+	if a_err != .None || b_err != .None {
+		return
+	}
+	if len(a.answer) != len(b.answer) || len(a.authority) != len(b.authority) || dns.rcode_of(a) != dns.rcode_of(b) {
+		panic("the cut fits to other records than the whole message")
+	}
 }
 
 /*

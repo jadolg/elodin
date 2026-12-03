@@ -684,8 +684,9 @@ out under by exactly the length of the options stripped afterwards, and nothing
 would put back the records dropped for the difference: a client sent to TCP for
 records that fit its datagram, or an additional address lost with no TC bit to
 say it was ever there. So the forwarded and the cached path hand
-their answers over unfitted, at whatever size the upstream or the entry made them,
-and `normalise_client_opt` strips without refitting. Issue #281.
+their answers over unfitted, and `normalise_client_opt` strips without refitting.
+Issue #281. What they hand over may already be cut by `dns.cut_to_fit`, which
+leaves out only records no fit to `limit` could write and keeps the OPT record.
 
 Which direction overflows decides what is given up for it:
 
@@ -728,7 +729,7 @@ argued.
 */
 @(private)
 match_client_opt :: proc(
-	wire: []u8,
+	answer: []u8,
 	query: dns.Message,
 	advertise: u16,
 	limit: int,
@@ -736,8 +737,15 @@ match_client_opt :: proc(
 	spent: ^int,
 	allocator: mem.Allocator,
 ) -> []u8 {
-	if len(wire) < dns.HEADER_SIZE {
-		return wire
+	if len(answer) < dns.HEADER_SIZE {
+		return answer
+	}
+	// Each step below walks the message to its OPT record: on an entry of
+	// thousands of records they cost more than the fit does, so they walk what
+	// can reach the client (issue #797). `fit_response` reads the same records.
+	wire := answer
+	if len(answer) > limit {
+		wire, _ = dns.cut_to_fit(answer, limit, allocator, spent)
 	}
 
 	if dns.edns_present(query) {
@@ -1663,7 +1671,7 @@ answer_from_cache :: proc(st: ^Query_State) -> bool {
 	*/
 	if !prefetching {
 		wants_prefetch := !st.refresh && st.msg.flags.rd
-		if stored, found := stored_answer(st.s, st.key, st.generation, st.allocator, wants_prefetch); found {
+		if stored, found := stored_answer(st.s, st.key, st.generation, st.allocator, wants_prefetch, fit = st.limit); found {
 			if !stored.stale {
 				if stored.prefetch {
 					start_prefetch(st.s, st.key, st.query, st.proto, st.client, st.limit, stored.serial)
@@ -2136,7 +2144,7 @@ join_flight :: proc(st: ^Query_State) -> bool {
 				*/
 				#partial switch landed_with.stored {
 				case .Cloak:
-					stored, found := stored_answer(st.s, st.key, rules_generation(st.s), st.allocator)
+					stored, found := stored_answer(st.s, st.key, rules_generation(st.s), st.allocator, fit = st.limit)
 					if found && stored.stale {
 						// Expired already: the fallback for this query's own forward.
 						st.stale_hit = stored
@@ -3295,6 +3303,8 @@ stored_answer :: proc(
 	// The stale fallback being read for serving, which the query's own lookup
 	// already counted; see `lend_stale`.
 	lending := false,
+	// The most bytes the answer can go out in; see `cache.get`.
+	fit := 0,
 ) -> (
 	stored: Cached_Answer,
 	found: bool,
@@ -3316,6 +3326,7 @@ stored_answer :: proc(
 		prefetch = prefetch,
 		copy_stale = lending,
 		copy_refused = !cloak_refusal_stands(s),
+		fit = fit,
 	)
 	if !got {
 		return
@@ -3345,11 +3356,11 @@ no fallback, as there would have been none at the lookup. Matched against the
 rule sets as they stand now, since the wait can outlast a list reload.
 */
 @(private)
-lend_stale :: proc(s: ^Server, stale_hit: Cached_Answer, allocator: mem.Allocator) -> (lent: Cached_Answer, found: bool) {
+lend_stale :: proc(s: ^Server, stale_hit: Cached_Answer, allocator: mem.Allocator, fit := 0) -> (lent: Cached_Answer, found: bool) {
 	if !stale_hit.stale {
 		return
 	}
-	return stored_answer(s, stale_hit.key, rules_generation(s), allocator, lending = true)
+	return stored_answer(s, stale_hit.key, rules_generation(s), allocator, lending = true, fit = fit)
 }
 
 // A live Bogus verdict under `verdict_key`, looked up as a `probe` - see where
@@ -3500,7 +3511,7 @@ upstream_failed :: proc(
 	Outcome,
 	bool,
 ) {
-	if lent, found := lend_stale(st.s, st.stale_hit, st.allocator); found && stale_usable(lent) {
+	if lent, found := lend_stale(st.s, st.stale_hit, st.allocator, fit = st.limit); found && stale_usable(lent) {
 		return serve_from_cache(st, lent)
 	}
 	count_answer(&st.s.stats.failed)
@@ -4285,8 +4296,10 @@ fit_response :: proc(
 	if len(wire) <= limit {
 		return wire
 	}
-	report_udp_ceiling(wire, limit, query)
-	if decoded, err := dns.decode_message(wire, allocator, spent); err == .None {
+	report_udp_ceiling(limit, query)
+	// What is read follows `limit`, not the entry: issue #797, `dns.cut_to_fit`.
+	cut, _ := dns.cut_to_fit(wire, limit, allocator, spent)
+	if decoded, err := dns.decode_message(cut, allocator, spent); err == .None {
 		if out, _, enc_err := dns.encode_message(decoded, allocator, limit); enc_err == .None {
 			return out
 		}
@@ -4303,9 +4316,10 @@ fit_response :: proc(
 
 	The re-encode is not reachable from a well-formed answer - a message that
 	decoded re-encodes - but the decode is, because names have a budget. A reply
-	that spends `dns.NAME_BUDGET` arrives here well formed: nothing upstream of
-	this refused it, because with blocking off and the cache on it is forwarded
-	without the answer section ever being read on its own. It is answered TC with
+	whose records ahead of the cut spend `dns.NAME_BUDGET` arrives here well
+	formed: nothing upstream of this refused it, because with blocking off and
+	the cache on it is forwarded without the answer section ever being read on
+	its own. It is answered TC with
 	an empty answer section, which is the same answer one byte too large would
 	get and costs the client a round trip rather than an answer. That is the
 	trade a budget is: the reply has to be read to be cut down, and reading it is
@@ -4351,7 +4365,7 @@ filters out rather than reads.
 udp_ceiling_reported: bool
 
 @(private)
-report_udp_ceiling :: proc(wire: []u8, limit: int, query: dns.Message) {
+report_udp_ceiling :: proc(limit: int, query: dns.Message) {
 	// Not our ceiling: the client asked for no more than this, so the
 	// truncation is the client's own arithmetic and not something to change.
 	if limit >= int(dns.edns_udp_size(query)) {
@@ -4360,16 +4374,14 @@ report_udp_ceiling :: proc(wire: []u8, limit: int, query: dns.Message) {
 	name := query.question[0].name if len(query.question) > 0 else "?"
 	if sync.atomic_exchange(&udp_ceiling_reported, true) {
 		logx.debugf(
-			"server.max_udp_response truncated a %d-byte answer for %s to %d bytes",
-			len(wire),
+			"server.max_udp_response truncated an answer for %s to %d bytes",
 			name,
 			limit,
 		)
 		return
 	}
 	logx.warnf(
-		"a %d-byte answer for %s was truncated to %d bytes and the client told to retry over TCP: it asked for %d, and server.max_udp_response is %d",
-		len(wire),
+		"an answer for %s was truncated to %d bytes and the client told to retry over TCP: it asked for %d, and server.max_udp_response is %d",
 		name,
 		limit,
 		int(dns.edns_udp_size(query)),

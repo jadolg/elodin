@@ -475,10 +475,15 @@ one; and an address record for neither is ordinary additional data.
 */
 @(private)
 omitted_glue_truncates :: proc(m: Message, rec: Record) -> bool {
+	return (rec.type == .A || rec.type == .AAAA) && in_domain_glue(m, rec.name)
+}
+
+// Whether `m` is a referral naming a server inside the zone it delegates, and,
+// with `owner` given, whether `owner` is that server's name. See
+// `omitted_glue_truncates`.
+@(private)
+in_domain_glue :: proc(m: Message, owner: Maybe(string) = nil) -> bool {
 	if len(m.answer) != 0 {
-		return false
-	}
-	if rec.type != .A && rec.type != .AAAA {
 		return false
 	}
 	for ns in m.authority {
@@ -489,7 +494,7 @@ omitted_glue_truncates :: proc(m: Message, rec: Record) -> bool {
 		if !named || !name_at_or_below(target.name, ns.name) {
 			continue
 		}
-		if name_equal_fold(rec.name, target.name) {
+		if name, given := owner.?; !given || name_equal_fold(name, target.name) {
 			return true
 		}
 	}
