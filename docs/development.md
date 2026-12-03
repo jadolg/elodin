@@ -112,18 +112,17 @@ finding. Some rules hold for the whole tree (`strings.equal_fold` and
 `strings.to_lower` outside tests, `strings.trim_space` in HTTP code, `strconv`'s
 integer parsers on config and wire input, a format in `testing.expect`, an
 import of `elodin:testkit` outside tests, a receive timeout tested by hand
-rather than through `netx.timed_out`, a `.odin:<line>` reference, and an exported procedure nothing outside test files
+rather than through `netx.timed_out`, a `.odin:<line>` reference, an exported procedure nothing outside test files
 calls, which belongs in a test file - the itest counts as a caller, a fuzz
-target does not); others only for
+target does not - and, in `.github/`, a third-party action not pinned by full
+commit SHA (`actions/*` and `./` are exempt) and an `actions/checkout` whose
+`with:` does not set `persist-credentials: false`); others only for
 lines a branch adds, diffed against `LINT_BASE` (default: the merge base with
 `origin/main`): a discarded error or `ok` in a test, `time.sleep` and `time.now`
 in tests, `strconv`'s integer parsers in tests and the itest, comments
 narrating history, and a bare `512`, `1232` or `65535` in code, where a named
 size belongs, outside a scalar constant's own declaration (`NAME :: 512`,
-`NAME : T : 512`); a type, a procedure or a composite literal is not exempt. In
-`.github/`, it refuses a third-party action not pinned by full commit SHA
-(`actions/*` and `./` are exempt) and an `actions/checkout` without
-`persist-credentials: false`. A deliberate exception carries
+`NAME : T : 512`); a type, a procedure or a composite literal is not exempt. A deliberate exception carries
 `lint:allow <reason>` on its line. `scripts/lint_test.py` holds each rule to what
 it refuses and allows, and `.claude/hooks/guard_test.py` does the same for the
 Claude Code hook; `check` runs both.

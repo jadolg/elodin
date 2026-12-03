@@ -140,8 +140,8 @@ def check_code(path, n, text, code, hits):
 # `uses:` as a block key or inside a flow mapping, its value bare or quoted.
 USES = re.compile(r"""(?:^|[\s{,])uses:\s*(["']?)([^\s"',}]+)\1""")
 PINNED = re.compile(r"[\w.-]+/[\w./-]+@[0-9a-f]{40}|docker://[^@\s]+@sha256:[0-9a-f]{64}")
-# actions/checkout reads the input as false unless it is the string "true".
-NO_CREDENTIALS = re.compile(r"""(?:^|[\s{,])persist-credentials:\s*(["']?)false\1\s*(?:[,}]|$)""")
+WITH = re.compile(r"(?:^|[\s{,])with:\s*")
+CREDENTIALS = re.compile(r"""(?:^|[\s{,])persist-credentials:\s*(["']?)([^\s"',}]*)\1""")
 YAML_COMMENT = re.compile(r"(?:^|\s)#.*")
 
 
@@ -166,6 +166,34 @@ def step_lines(lines, i):
     return [YAML_COMMENT.sub("", t) for t in lines[start:end]]
 
 
+def step_inputs(step):
+    """The text of the step's `with:` mapping: its flow form, or the lines of
+    its keys, one level below `with:`."""
+    for i, text in enumerate(step):
+        m = WITH.search(text)
+        if not m:
+            continue
+        if text[m.end():].startswith("{"):
+            return [text[m.end():]]
+        column = m.start() + (text[m.start()] in " \t{,")
+        inputs = []
+        for t in step[i + 1:]:
+            if t.strip() and indent(t) <= column:
+                break
+            if t.strip():
+                inputs.append(t)
+        return [t for t in inputs if indent(t) == indent(inputs[0])] if inputs else []
+    return []
+
+
+def keeps_token(step):
+    """Whether a checkout step leaves persist-credentials at its default. Every
+    value the key is given must be false: actions/checkout reads anything but
+    "true" as false, and a loader may keep either of two duplicates."""
+    values = [m.group(2) for t in step_inputs(step) for m in CREDENTIALS.finditer(t)]
+    return not values or any(v != "false" for v in values)
+
+
 def workflow_steps(path, source, hits):
     """The rules on workflow and action YAML: a third-party action is pinned by
     commit, and a checkout leaves no token in .git/config for later steps."""
@@ -178,7 +206,7 @@ def workflow_steps(path, source, hits):
             if not ref.startswith(("./", "actions/")) and not PINNED.fullmatch(ref):
                 hits.append(f"{path}:{i + 1}: unpinned-action: pin a third-party action by full commit SHA, "
                             f"its version in a comment; a tag can be moved\n    {text.strip()}")
-            if ref.startswith("actions/checkout@") and not any(NO_CREDENTIALS.search(t) for t in step_lines(lines, i)):
+            if ref.startswith("actions/checkout@") and keeps_token(step_lines(lines, i)):
                 hits.append(f"{path}:{i + 1}: checkout-credentials: actions/checkout keeps the job's token in "
                             f".git/config for every later step; set persist-credentials: false\n    {text.strip()}")
 

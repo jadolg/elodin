@@ -198,10 +198,22 @@ WORKFLOWS += [
     ("      - name: c\n        with:\n          persist-credentials: false\n        uses: actions/checkout@v7\n", []),
     ("      - name: c\n        with:\n          persist-credentials: false\n      - uses: actions/checkout@v7\n",
      ["checkout-credentials"]),
-    ("      - name: c\n        with:\n          paths:\n            - a\n        uses: actions/checkout@v7\n"
-     "        # note\n      # next step\n          persist-credentials: false\n", []),
+    ("      - name: c\n        with:\n          paths:\n            - a\n          # note\n\n"
+     "          persist-credentials: false\n        uses: actions/checkout@v7\n        # note\n      # next step\n", []),
     ("      - name: c\n        with:\n          paths:\n            - a\n        uses: actions/checkout@v7\n"
      "      - with:\n          persist-credentials: false\n", ["checkout-credentials"]),
+]
+WORKFLOWS += [
+    (CHECKOUT + "        env:\n          persist-credentials: false\n", ["checkout-credentials"]),
+    (CHECKOUT + "        env:\n          persist-credentials: false\n        with:\n          fetch-depth: 2\n",
+     ["checkout-credentials"]),
+    (CHECKOUT + "        with:\n          persist-credentials: false\n          persist-credentials: true\n",
+     ["checkout-credentials"]),
+    (CHECKOUT + "        with:\n          persist-credentials: false\n        env:\n          persist-credentials: true\n", []),
+    (CHECKOUT + "        with:\n          ref: main\n          extra:\n            persist-credentials: false\n",
+     ["checkout-credentials"]),
+    ("      - with:\n          persist-credentials: false\n        uses: actions/checkout@v7\n", []),
+    ("      - {uses: actions/checkout@v7, env: {persist-credentials: false}}\n", ["checkout-credentials"]),
 ]
 for source, want in WORKFLOWS:
     hits = []
