@@ -22,8 +22,8 @@ root and the TLDs with it and leave every client re-walking from the top.
 // refuses): what they exercise is the cache itself, reached through `cache_put`
 // and `cache_get` directly.
 
-// The worst key set the rest of the validator will admit: as many keys as a
-// zone may publish, each as large as the RSA parser will read.
+// As many keys as a zone may publish, each the largest RSA key `rsa_spki` will
+// verify with: several times `MAX_CACHED_ZONE_KEY_BYTES` together.
 @(private = "file")
 huge_key_set :: proc() -> []Dnskey {
 	huge := make([]Dnskey, MAX_KEYS_PER_ZONE, context.temp_allocator)
@@ -82,9 +82,9 @@ cached_key_bytes :: proc(v: ^Validator, zone: string) -> int {
 /*
 One zone cannot take an unbounded share of the cache.
 
-`fetch_keys` admits `MAX_KEYS_PER_ZONE` records and the RSA parser reads a
-modulus of `MAX_MODULUS_BYTES`, so without a byte bound what a single apex could
-hand the cache would be bounded only by what fits in a DNS message. Multiply
+`fetch_keys` admits `MAX_KEYS_PER_ZONE` records and `parse_dnskey` bounds none
+of them, so without a byte bound what a single apex could hand the cache would
+be bounded only by what fits in a DNS message. Multiply
 that by `DEFAULT_MAX_CACHED_ZONES` and the cache alone is larger than the
 machines this runs on.
 */

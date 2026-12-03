@@ -89,7 +89,7 @@ MIN_MODULUS_BITS :: 512
 MIN_RSASHA512_MODULUS_BITS :: 1024
 
 /*
-The largest RSA public exponent verified with: 2^32 + 1, BIND's ceiling.
+The largest RSA public exponent verified with: 2^32 + 1, BIND's ceiling from 9.20.
 
 RFC 3110 section 2 lets the exponent run to 4096 bits, and a verification costs
 in proportion to its length: one near the modulus' width costs a hundred times
