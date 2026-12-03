@@ -203,11 +203,12 @@ them again for its next record. A loop
 keeps the stacks of finished connections and queries warm for the next ones,
 never more than it had in use at once, and every second gives back as many as
 it did not need in that second, down to eight. `--check` and startup warn when
-`max_connections` at 128 KB each is more
-than a quarter of the memory elodin may use:
+`max_connections` at 192 KiB each (128 KiB, and one 64 KiB answer waiting on
+the client, below) is more than a quarter of the memory elodin may use; the
+default 512 does below 384 MB:
 
 ```
-server.max_connections is 4096: with every connection open that is about 512.0 MiB, more than a quarter of the 1.0 GiB this process may use
+server.max_connections is 4096: with every connection open that is about 768.0 MiB, more than a quarter of the 1.0 GiB this process may use
 ```
 
 Lower `max_connections`, or give elodin more memory (`MemoryMax=`). elodin turns
@@ -257,12 +258,16 @@ that elodin stops reading the connection until one is answered.
 
 An answer that is built waits for the client to read the one ahead of it, and
 holds no `max_pending` place while it does, so a client that stops reading stalls
-its own connection and nobody else's queries. Each connection may hold about
-256 KiB of such answers (four at the 64 KiB maximum). An answer that would go
-past that closes the connection, since its client is not reading what it asked
-for, and is logged at debug (`tcp: ending the connection from <client>: the
-answers it has not read are past 262148 bytes`). The client asks again on a new
-connection (RFC 7766 section 6.2.4).
+its own connection and nobody else's queries. Each connection may hold one such
+answer at the 64 KiB maximum, which its 192 KiB above counts. Past that, its
+answers share a pool of one 64 KiB answer per `max_pending` place: 4 MiB at the
+smallest derived `max_pending`, 64. An answer with no room in either closes its
+connection, since its client is not reading what it asked for while the server
+is short, and is logged at debug (`tcp: ending the connection from <client>: no
+room for the answers it has not read`). The client asks again on a new
+connection (RFC 7766 section 6.2.4). A client that reads is closed only once
+other connections hold the whole pool, and one that asks a question at a time
+never is.
 
 ## Descriptors
 

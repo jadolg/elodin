@@ -2,6 +2,7 @@ package itest
 
 import "core:fmt"
 import "core:net"
+import "elodin:config"
 import "elodin:dns"
 import "elodin:server"
 import "elodin:testkit"
@@ -10,10 +11,11 @@ import "elodin:testkit"
 A TCP or DoT client that pipelines queries for a large answer and never reads
 them (issue #796).
 
-Its answers are built and wait on the client, which is its connection's cost:
-they hold no `server.max_pending` place, so datagrams from everyone else are
-still admitted, and the answers its connection may hold unread are bounded
-(`server.STREAM_MAX_WAITING`), past which the connection is ended.
+Its answers are built and wait on the client: they hold no `server.max_pending`
+place, so datagrams from everyone else are still admitted. Their bytes come
+from the connection's share and then from a pool one answer at its largest per
+`max_pending` place (`server.Stream_Answer_Pool`); an answer with no room in
+either ends the connection, and a client whose answers have room keeps it.
 
 The client advertises a window of a few KB and an internet path's segment size
 (`testkit.stall_dial`), so the server's first write stalls well inside the
@@ -33,16 +35,17 @@ HELD_ID :: 0xffff
 // stalled connection's window and send buffer.
 @(private = "file")
 BIG_RECORDS :: 230
-// `max_pending` for the case that holds every place: a counted place for each
-// of the queries beside the connection's own.
+// `max_pending` for the cases that hold every place and run out of room: a
+// counted place for each of the queries beside the connection's own, and a pool
+// of as many large answers.
 @(private = "file")
 PENDING :: 2
-// Answers whose waiting ones are well past `server.STREAM_MAX_WAITING`.
+// As many answers as a connection may have in flight, far past a pool of
+// `PENDING` large answers and the connection's share.
 @(private = "file")
 OVER :: server.STREAM_MAX_IN_FLIGHT
-// `max_pending` for the case past the bound: room for every query the
-// connection may have in flight, so none waits for the connection's own place,
-// which the stalled write holds.
+// `max_pending` for the case that has room: a pool that holds `OVER` large
+// answers.
 @(private = "file")
 ROOMY :: 4 * server.STREAM_MAX_IN_FLIGHT
 // Long enough that a stalled write is still stalled while each case looks.
@@ -82,21 +85,26 @@ run_slow_reader_cases :: proc(r: ^Runner) {
 	defer mock_stop(mock)
 
 	tight: Slow_Server
-	if slow_server_start(r, &tight, upstream_port, PENDING) {
+	// At debug, for the line that says a connection was ended.
+	if slow_server_start(r, &tight, upstream_port, PENDING, log = "{ level: debug }") {
 		for transport in Slow_Reader_Transport {
 			start_case(r, fmt.tprintf("%v: answers waiting on a client that does not read hold no max_pending place", transport))
 			holds_no_place(r, &tight, mock, transport)
+			end_case(r)
+		}
+		for transport in Slow_Reader_Transport {
+			start_case(r, fmt.tprintf("%v: a client whose answers have no room left has its connection ended", transport))
+			ended_past_the_room(r, &tight, transport)
 			end_case(r)
 		}
 		stop_server(&tight.srv)
 	}
 
 	roomy: Slow_Server
-	// At debug, for the line that says a connection was ended past the bound.
-	if slow_server_start(r, &roomy, upstream_port, ROOMY, log = "{ level: debug }") {
+	if slow_server_start(r, &roomy, upstream_port, ROOMY) {
 		for transport in Slow_Reader_Transport {
-			start_case(r, fmt.tprintf("%v: a client that falls past the waiting bound has its connection ended", transport))
-			ended_past_the_bound(r, &roomy, transport)
+			start_case(r, fmt.tprintf("%v: a client whose large answers have room in the pool keeps its connection", transport))
+			kept_with_room(r, &roomy, transport)
 			end_case(r)
 		}
 		stop_server(&roomy.srv)
@@ -161,6 +169,15 @@ stall_queries :: proc(r: ^Runner, transport: Slow_Reader_Transport, port: int, q
 		return
 	}
 	c = Test_Conn{socket = socket}
+	// Bounded, so a case whose answers never come fails rather than hangs.
+	if !check(
+		r,
+		net.set_option(socket, .Receive_Timeout, CLIENT_TIMEOUT) == nil && net.set_option(socket, .Send_Timeout, CLIENT_TIMEOUT) == nil,
+		"cannot bound the stalling connection's reads and writes",
+	) {
+		net.close(socket)
+		return
+	}
 	if transport == .DoT {
 		if c, ok = tls_over(socket); !check(r, ok, "the TLS handshake failed") {
 			return
@@ -271,15 +288,14 @@ holds_no_place :: proc(r: ^Runner, s: ^Slow_Server, mock: ^Mock, transport: Slow
 }
 
 /*
-Answers built faster than the client reads them, past what one connection may
-hold waiting, end the connection: fewer than were asked for arrive.
+Answers built faster than the client reads them, past the connection's share
+and the pool, end the connection: fewer than were asked for arrive.
 */
 @(private = "file")
-ended_past_the_bound :: proc(r: ^Runner, s: ^Slow_Server, transport: Slow_Reader_Transport) {
+ended_past_the_room :: proc(r: ^Runner, s: ^Slow_Server, transport: Slow_Reader_Transport) {
 	ended := fmt.tprintf("%s: ending the connection from", "tcp" if transport == .TCP else "dot")
 	before := log_count(&s.srv, ended)
-	// Enough answers that the waiting ones, all but the one being written, pass the bound.
-	if !check(r, (OVER - 1) * s.answer_size > server.STREAM_MAX_WAITING, "%d answers of %d bytes do not pass the bound", OVER, s.answer_size) {
+	if !check(r, OVER * s.answer_size > server.stream_pool_limit(PENDING) + config.CONNECTION_ANSWER_BYTES, "%d answers of %d bytes fit the room", OVER, s.answer_size) {
 		return
 	}
 	c, ok := stall_queries(r, transport, s.tcp_port if transport == .TCP else s.dot_port, big_queries(OVER))
@@ -289,7 +305,7 @@ ended_past_the_bound :: proc(r: ^Runner, s: ^Slow_Server, transport: Slow_Reader
 	defer close_slow(&c)
 	// Before anything is read, so the client's reads cannot be what drains the
 	// waiting answers.
-	if !check(r, wait_for_log_count(&s.srv, ended, before + 1), "the server did not end the connection past the bound") {
+	if !check(r, wait_for_log_count(&s.srv, ended, before + 1), "the server did not end the connection with no room left") {
 		return
 	}
 	arrived := 0
@@ -297,4 +313,41 @@ ended_past_the_bound :: proc(r: ^Runner, s: ^Slow_Server, transport: Slow_Reader
 		arrived += 1
 	}
 	check(r, arrived < OVER, "all %d answers arrived: the connection was not ended", OVER)
+}
+
+/*
+A client that reads, more slowly than its large answers are built, has them
+wait in the pool and gets every one: with all of them built and none read, they
+are far past the connection's share.
+*/
+@(private = "file")
+kept_with_room :: proc(r: ^Runner, s: ^Slow_Server, transport: Slow_Reader_Transport) {
+	srv, metrics_port := &s.srv, s.metrics_port
+	if !check(r, (OVER - 1) * s.answer_size <= server.stream_pool_limit(ROOMY), "%d answers of %d bytes do not fit the pool", OVER, s.answer_size) {
+		return
+	}
+	before := metric_value(metrics_page(srv, metrics_port), "elodin_queries_total")
+	if !check(r, before >= 0, "elodin_queries_total is not in the scrape") {
+		return
+	}
+	c, ok := stall_queries(r, transport, s.tcp_port if transport == .TCP else s.dot_port, big_queries(OVER))
+	if !ok {
+		return
+	}
+	defer close_slow(&c)
+	// The premise: every query is in, and every counted one's answer built, so
+	// the answers are waiting before the first read.
+	if !check(r, wait_metric_at_least(srv, metrics_port, "elodin_queries_total", before + OVER), "the server did not take all %d queries", OVER) {
+		return
+	}
+	if !check(r, wait_metric_at_most(srv, metrics_port, "elodin_queries_inflight", 0), "queries stayed in flight while their answers waited on the client") {
+		return
+	}
+	for i in 0 ..< OVER {
+		answer := stream_read_answer(&c, context.temp_allocator)
+		if !check(r, answer.ok, "answer %d of %d did not arrive: the connection was ended with room for it", i + 1, OVER) {
+			return
+		}
+		check_eq_int(r, len(answer.wire), s.answer_size, "answer length")
+	}
 }

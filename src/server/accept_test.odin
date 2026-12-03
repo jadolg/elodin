@@ -709,8 +709,10 @@ test_the_map_count_line_is_silent_unless_the_limit_is_short :: proc(t: ^testing.
 		udp_readers     = 8,
 		loops           = 8,
 	}
-	fibers := d.max_connections * FIBERS_PER_CONNECTION + d.in_flight + d.racers + d.udp_readers + d.loops
-	wanted := fibers * MAPPINGS_PER_FIBER + MAPPING_RESERVE
+	// Written out rather than computed the way `map_count_line` does, so a term
+	// it drops or miscounts shows: three fibers per connection, three mappings
+	// per fiber, 2048 over.
+	wanted := (512 * 3 + 4096 + 4096 * 12 + 8 + 8) * 3 + 2048 // lint:allow 512 is the connection count above, not a size
 	line, short := map_count_line(65530, d)
 	testing.expect(t, short, "the default limit has to be short of a dozen-wide race at the largest derived figures")
 	testing.expect(t, strings.contains(line, "vm.max_map_count"), "the line has to name the setting")

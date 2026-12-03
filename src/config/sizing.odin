@@ -83,6 +83,16 @@ MAX_DERIVED_HEAVY_DECODES :: 128
 DEFAULT_HEAVY_DECODES :: 16
 
 /*
+The bytes of built answers a TCP or DoT connection may hold waiting on its
+client, being written or queued, without drawing on what the server shares
+between connections (`server.Stream_Answer_Pool`): one answer at its largest,
+behind its length. A connection with no other answer held always has room for
+the next, so a client that asks one question at a time is never refused for
+want of the pool.
+*/
+CONNECTION_ANSWER_BYTES :: 2 + dns.MAX_MESSAGE
+
+/*
 Memory charged to each connection `server.max_connections` lets the server hold.
 
 Every TCP, DoT and DoH connection has a fiber of its own. Held open after one
@@ -93,16 +103,17 @@ OpenSSL's objects for the connection, with its record buffers released while
 idle (#595; bench/results/2026-11-06-held-memory.md,
 bench/results/2026-11-06-idle-tcp.md); this rounds up for the stack and the
 scratch a query touches (#526, #547), which a connection holds while it is
-answering and gives back once it has idled for `loop.IDLE_TRIM_AFTER`.
+answering and gives back once it has idled for `loop.IDLE_TRIM_AFTER`. And on top
+of that the answers it may hold waiting on its client, `CONNECTION_ANSWER_BYTES`.
 */
-CONNECTION_MEMORY_BYTES :: 128 * 1024
+CONNECTION_MEMORY_BYTES :: 128 * 1024 + CONNECTION_ANSWER_BYTES
 
 /*
 The share of memory past which a full connection table is worth a warning.
 
 The table is configured rather than derived, so nothing here lowers it; a
 quarter of memory held by connections alone is worth an operator hearing about.
-The default 512 reaches it on a machine of less than 256 MB.
+The default 512 reaches it on a machine of less than 384 MB.
 */
 CONNECTION_MEMORY_SHARE :: 4
 

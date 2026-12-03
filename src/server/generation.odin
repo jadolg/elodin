@@ -519,6 +519,9 @@ build_live :: proc(s: ^Server, l: ^Live, prev: ^Live) -> (built, carried: Parts,
 	so a reload refused above leaves it at the figure in effect.
 	*/
 	sync.atomic_store(&s.racers.limit, cfg.server.max_pending * max(race_width(cfg.upstream), 1))
+	// Follows `max_pending` for the same reason; answers already held keep their
+	// bytes, and a smaller limit only turns away the next.
+	sync.atomic_store(&s.answer_pool.limit, stream_pool_limit(cfg.server.max_pending))
 	/*
 	Groups kept from the last generation keep their connections, health and
 	learned ceilings; what each connection may carry follows `max_pending`, set

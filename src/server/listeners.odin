@@ -2062,6 +2062,7 @@ has been answered.
 serve_dns_stream :: proc(s: ^Server, conn: Conn, proto: Protocol, client: string) {
 	session := Stream_Session {
 		server = s,
+		pool   = &s.answer_pool,
 		conn   = conn,
 		proto  = proto,
 		client = client,

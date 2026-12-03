@@ -5,6 +5,7 @@ import "core:sync"
 import "core:testing"
 import "core:thread"
 import "core:time"
+import "elodin:config"
 import "elodin:dns"
 import "elodin:loop"
 import "elodin:testkit"
@@ -150,7 +151,12 @@ test_stream_answers_written_at_once_arrive_whole :: proc(t: ^testing.T) {
 	if !testing.expect(t, start_test_loop(&tl), "no loop") {
 		return
 	}
+	// Past the first, each answer is past the connection's share and the pool's.
+	pool := Stream_Answer_Pool {
+		limit = STALL_WRITERS * (2 + STALL_ANSWER),
+	}
 	session := Stream_Session {
+		pool = &pool,
 		conn = Conn{socket = pair.writer.socket, tls = pair.writer},
 	}
 	jobs: [STALL_WRITERS]Write_Job
@@ -198,7 +204,8 @@ test_stream_answers_written_at_once_arrive_whole :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, stream_answered(&session), "no answer was counted as written")
 	testing.expect(t, !sync.atomic_load(&session.broken), "a write failed")
-	testing.expectf(t, !session.writing && session.queue == nil && session.queued == 0, "the writer's turn did not end with the queue empty: writing %v, %d bytes queued", session.writing, session.queued)
+	testing.expectf(t, !session.writing && session.queue == nil, "the writer's turn did not end with the queue empty: writing %v", session.writing)
+	testing.expectf(t, session.held == 0 && pool.held == 0, "%d bytes still charged to the share and %d to the pool once every answer was written", session.held, pool.held)
 }
 
 /*
@@ -280,55 +287,106 @@ test_a_failed_write_ends_the_reads :: proc(t: ^testing.T) {
 }
 
 /*
-While a writer has the connection, answers queue behind it up to
-`STREAM_MAX_WAITING` and no further: one byte past it ends the connection, and
-the answer that would have gone past is not queued.
+Another fiber's turn to write on `session`: `writer` is its answer, charged to
+the share and holding a place, so everything sent waits behind it.
+*/
+@(private = "file")
+begin_writer :: proc(t: ^testing.T, session: ^Stream_Session) -> ^Stream_Answer {
+	one := [1]u8{0}
+	writer := stream_hold(session, one[:])
+	if !testing.expect(t, writer != nil, "the writer's answer was not held") {
+		return nil
+	}
+	session.writing = true
+	session.in_flight = 1
+	session.held = len(writer.wire)
+	return writer
+}
+
+// The writer's turn played out without writing: `writer` and the queue behind it
+// freed in order, as written.
+@(private = "file")
+drain_writer :: proc(session: ^Stream_Session, writer: ^Stream_Answer) {
+	for answer := stream_next_queued(session, writer); answer != nil; answer = stream_next_queued(session, answer) {
+	}
+}
+
+/*
+Answers waiting on a client fill the connection's share, then draw on the pool;
+an answer neither has room for ends the connection and is not queued, and every
+byte is given back as the answers are written.
 */
 @(test)
-test_answers_past_the_waiting_bound_end_the_connection :: proc(t: ^testing.T) {
+test_answers_past_the_share_and_the_pool_end_the_connection :: proc(t: ^testing.T) {
 	client, accepted, ok := loopback_tcp_pair(t)
 	if !ok {
 		return
 	}
 	defer net.close(client)
 	defer net.close(accepted)
-	// Another fiber's turn to write, so everything sent here waits; its own
-	// answer holds a place.
+	largest :: 2 + dns.MAX_MESSAGE
+	pool := Stream_Answer_Pool {
+		limit = 2 * largest,
+	}
 	session := Stream_Session {
-		conn      = Conn{socket = accepted},
-		writing   = true,
-		in_flight = 1,
+		pool = &pool,
+		conn = Conn{socket = accepted},
 	}
-	defer for answer := stream_next_queued(&session); answer != nil; answer = stream_next_queued(&session) {
-		free(answer)
+	writer := begin_writer(t, &session)
+	if writer == nil {
+		return
 	}
-
-	largest := make([]u8, dns.MAX_MESSAGE, context.temp_allocator)
-	defer free_all(context.temp_allocator)
-	for queued := 0; queued + 2 + len(largest) <= STREAM_MAX_WAITING; queued += 2 + len(largest) {
-		own := stream_take_place(&session)
-		answer := stream_hold(&session, largest)
+	send :: proc(t: ^testing.T, session: ^Stream_Session, size: int) -> bool {
+		own := stream_take_place(session)
+		answer := stream_hold(session, make([]u8, size - 2, context.temp_allocator))
 		if !testing.expect(t, answer != nil, "an answer was not held") {
+			return false
+		}
+		stream_send(session, answer, own)
+		return true
+	}
+	defer free_all(context.temp_allocator)
+
+	// The share to the byte.
+	if !send(t, &session, config.CONNECTION_ANSWER_BYTES - session.held) {
+		drain_writer(&session, writer)
+		return
+	}
+	testing.expectf(t, session.held == config.CONNECTION_ANSWER_BYTES && pool.held == 0, "with the share just full, %d bytes in the share and %d in the pool", session.held, pool.held)
+	// The pool to the byte.
+	for _ in 0 ..< 2 {
+		if !send(t, &session, largest) {
+			drain_writer(&session, writer)
 			return
 		}
-		stream_send(&session, answer, own)
 	}
-	if !testing.expectf(t, session.queued == STREAM_MAX_WAITING, "%d bytes queued, not the bound's %d", session.queued, STREAM_MAX_WAITING) {
-		return
-	}
-	testing.expect(t, !sync.atomic_load(&session.broken), "the connection was ended with its queue at the bound and no further")
+	testing.expectf(t, pool.held == pool.limit, "%d bytes in the pool, not its limit of %d", pool.held, pool.limit)
+	testing.expect(t, !sync.atomic_load(&session.broken), "the connection was ended with the share and the pool full and no further")
 
-	one := [1]u8{0}
-	own := stream_take_place(&session)
-	past := stream_hold(&session, one[:])
-	if !testing.expect(t, past != nil, "the answer past the bound was not held") {
+	if !send(t, &session, 3) {
+		drain_writer(&session, writer)
 		return
 	}
-	stream_send(&session, past, own)
-	testing.expect(t, sync.atomic_load(&session.broken), "an answer past the bound did not end the connection")
-	testing.expectf(t, session.queued == STREAM_MAX_WAITING, "%d bytes queued: the answer past the bound was queued", session.queued)
+	testing.expect(t, sync.atomic_load(&session.broken), "an answer with no room in the share or the pool did not end the connection")
+	queued := 0
+	for a := session.queue; a != nil; a = a.next {
+		queued += 1
+	}
+	testing.expectf(t, queued == 3, "%d answers queued, not the three that had room", queued)
 	got, err := read_until_close(client, STALL_TIMEOUT)
 	testing.expectf(t, err == nil && got == "", "the peer did not see the connection end: read %d bytes, %v", len(got), err)
+
+	drain_writer(&session, writer)
+	testing.expectf(t, session.held == 0 && pool.held == 0 && session.in_flight == 0, "once written, %d bytes in the share, %d in the pool, %d in flight", session.held, pool.held, session.in_flight)
+}
+
+// The pool's limit, one answer at its largest per place, holds at the largest
+// int rather than wrap.
+@(test)
+test_the_answer_pool_limit :: proc(t: ^testing.T) {
+	testing.expect_value(t, stream_pool_limit(64), 64 * (2 + dns.MAX_MESSAGE))
+	testing.expect_value(t, stream_pool_limit(max(int) / 2), max(int))
+	testing.expect_value(t, stream_pool_limit(0), 0)
 }
 
 /*
@@ -344,21 +402,24 @@ test_a_queued_answer_keeps_its_place_until_written :: proc(t: ^testing.T) {
 	}
 	defer net.close(client)
 	defer net.close(accepted)
-	// Another fiber is writing an answer of its own, which holds a place.
 	session := Stream_Session {
-		conn      = Conn{socket = accepted},
-		writing   = true,
-		in_flight = 1,
+		conn = Conn{socket = accepted},
+	}
+	writer := begin_writer(t, &session)
+	if writer == nil {
+		return
 	}
 	own := stream_take_place(&session)
 	counted := stream_take_place(&session)
 	if !testing.expect(t, own && !counted, "the first place was not the own one and the second a counted one") {
+		drain_writer(&session, writer)
 		return
 	}
 	one := [1]u8{0}
 	for is_own in ([2]bool{own, counted}) {
 		answer := stream_hold(&session, one[:])
 		if !testing.expect(t, answer != nil, "an answer was not held") {
+			drain_writer(&session, writer)
 			return
 		}
 		stream_send(&session, answer, own = is_own)
@@ -366,9 +427,7 @@ test_a_queued_answer_keeps_its_place_until_written :: proc(t: ^testing.T) {
 	testing.expectf(t, session.in_flight == 3, "%d in flight with the writer's answer and two queued unwritten", session.in_flight)
 	testing.expect(t, !session.own_busy, "the own place is still taken once its query's answer is queued")
 
-	for answer := stream_next_queued(&session); answer != nil; answer = stream_next_queued(&session) {
-		free(answer)
-	}
+	drain_writer(&session, writer)
 	testing.expectf(t, session.in_flight == 0 && !session.writing, "%d in flight, writing %v, once the queue is written", session.in_flight, session.writing)
 }
 
@@ -394,6 +453,6 @@ test_an_answer_on_an_ended_connection_is_dropped :: proc(t: ^testing.T) {
 		return
 	}
 	stream_send(&session, answer, own = true)
-	testing.expectf(t, session.queue == nil && session.queued == 0, "%d bytes queued on an ended connection", session.queued)
+	testing.expectf(t, session.queue == nil && session.held == 0, "an answer queued on an ended connection, %d bytes charged", session.held)
 	testing.expectf(t, session.in_flight == 0, "%d in flight after the dropped answer", session.in_flight)
 }

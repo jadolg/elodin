@@ -4,7 +4,7 @@ import "core:mem"
 import "core:net"
 import "core:sync"
 import "core:time"
-import "elodin:dns"
+import "elodin:config"
 import "elodin:dnssec"
 import "elodin:logx"
 import "elodin:loop"
@@ -31,18 +31,35 @@ in `max_pending` for itself.
 STREAM_MAX_IN_FLIGHT :: 16
 
 /*
-The most bytes of built answers one connection may hold waiting for the answer
-being written ahead of them: four at their largest, each behind its length.
+The bytes of built answers waiting on clients - being written or queued behind
+the one that is - that the server holds past each connection's share
+(`config.CONNECTION_ANSWER_BYTES`), for every connection together.
 
-An answer waiting on its client is that connection's cost and not the server's,
-so it holds no `max_pending` place - one would let a client that stops reading
-park the places every other client's datagrams need - and this bounds it
-instead, beside the one answer being written. An answer that would go past it
-ends the connection: its client has stopped reading what it asked for (RFC 7766
-section 6.2.4 lets either end close a connection to defend against an attack),
-and the queries it has left unanswered are its to ask again.
+An answer waiting on its client holds no `max_pending` place: one would let a
+client that stops reading park the places every other client's datagrams need.
+Its bytes come from the connection's share, which the connection's memory
+estimate counts, and past it from here. `limit` is one answer at its largest per
+`max_pending` place (`stream_pool_limit`), the room those answers would have had
+in it. An answer neither has room for ends its connection: its client has asked
+for more than it reads while the server is short (RFC 7766 section 6.2.4 lets
+either end close a connection to defend against an attack), and the queries it
+has left unanswered are its to ask again. A client that reads is closed only
+when other connections hold the whole pool.
 */
-STREAM_MAX_WAITING :: 4 * (2 + dns.MAX_MESSAGE)
+Stream_Answer_Pool :: struct {
+	held:  int,
+	limit: int,
+}
+
+// `Stream_Answer_Pool.limit` for `max_pending`: one answer at its largest per
+// place, held at the largest int where the product would wrap.
+stream_pool_limit :: proc(max_pending: int) -> int {
+	largest :: config.CONNECTION_ANSWER_BYTES
+	if max_pending > max(int) / largest {
+		return max(int)
+	}
+	return max(max_pending, 0) * largest
+}
 
 /*
 One connection's queries in flight, shared between its reader fiber and the
@@ -52,6 +69,8 @@ every query to finish (`stream_settle`) before it returns.
 @(private)
 Stream_Session :: struct {
 	server:    ^Server,
+	// Where an answer past `held` gets its bytes; nil is nowhere.
+	pool:      ^Stream_Answer_Pool,
 	conn:      Conn,
 	proto:     Protocol,
 	client:    string,
@@ -68,11 +87,12 @@ Stream_Session :: struct {
 	// query in flight until it is written, so `stream_settle` waits for the
 	// queue too.
 	writing:     bool,
-	// Answers waiting for the writer, oldest first, and their bytes, which
-	// `STREAM_MAX_WAITING` bounds.
+	// Answers waiting for the writer, oldest first.
 	queue:       ^Stream_Answer,
 	queue_tail:  ^Stream_Answer,
-	queued:      int,
+	// The bytes of the answers held in the connection's share, at most
+	// `config.CONNECTION_ANSWER_BYTES`; see `Stream_Answer_Pool`.
+	held:        int,
 	// Whether nothing more is to be written: a write failed, or the connection
 	// was ended (`stream_end`). And when the last answer went out - zero before
 	// the first (`stream_answered`). Atomic, the tick by `_nsec`.
@@ -87,8 +107,10 @@ trailing the struct in one block, as `new_with_bytes` lays a query out: a plain
 */
 @(private)
 Stream_Answer :: struct {
-	next: ^Stream_Answer,
-	wire: []u8,
+	next:   ^Stream_Answer,
+	wire:   []u8,
+	// Its bytes come from `Stream_Session.pool` rather than the share.
+	pooled: bool,
 }
 
 // A query and its message in one block (`new_with_bytes`).
@@ -187,7 +209,7 @@ stream_query_job :: proc(data: rawptr) {
 	free(q)
 	free_all(context.temp_allocator)
 	if !own {
-		// Everything after this waits on the client; see `STREAM_MAX_WAITING`.
+		// Everything after this waits on the client; see `Stream_Answer_Pool`.
 		query_done(session.server)
 	}
 	stream_send(session, answer, own)
@@ -242,8 +264,9 @@ answered and unread. Nil is nothing to send.
 Writes `answer` and frees it, or queues it for the fiber already writing to the
 connection, which writes it in turn and frees it. One fiber writes at a time, so
 answers from several never interleave, and an answer that waits holds its bytes
-and no fiber. An answer that would put the queue past `STREAM_MAX_WAITING` ends
-the connection, and one sent once it has ended is dropped.
+and no fiber. An answer with no room in the connection's share or the pool
+(`Stream_Answer_Pool`) ends the connection, and one sent once it has ended is
+dropped.
 */
 @(private)
 stream_send :: proc(session: ^Stream_Session, answer: ^Stream_Answer, own: bool) {
@@ -256,29 +279,31 @@ stream_send :: proc(session: ^Stream_Session, answer: ^Stream_Answer, own: bool)
 	case answer == nil:
 	case sync.atomic_load(&session.broken):
 		free(answer)
+	case !stream_charge(session, answer):
+		// Unlocked for the log and the shutdown; the place this answer holds
+		// keeps the session alive until it is given back below.
+		sync.mutex_unlock(&session.mu)
+		free(answer)
+		// At debug: a peer can make one of these per connection it opens.
+		logx.debugf("%s: ending the connection from %s: no room for the answers it has not read", proto_name(session.proto), session.client)
+		stream_end(session)
+		sync.mutex_lock(&session.mu)
 	case !session.writing:
 		session.writing = true
 		sync.mutex_unlock(&session.mu)
-		for next := answer; next != nil; next = stream_next_queued(session) {
+		for next := answer; next != nil; next = stream_next_queued(session, next) {
 			stream_write(session, next.wire)
-			free(next)
 		}
 		return
-	case session.queued + len(answer.wire) <= STREAM_MAX_WAITING:
+	case:
 		if session.queue_tail == nil {
 			session.queue = answer
 		} else {
 			session.queue_tail.next = answer
 		}
 		session.queue_tail = answer
-		session.queued += len(answer.wire)
 		sync.mutex_unlock(&session.mu)
 		return
-	case:
-		free(answer)
-		// At debug: a peer can make one of these per connection it opens.
-		logx.debugf("%s: ending the connection from %s: the answers it has not read are past %d bytes", proto_name(session.proto), session.client, STREAM_MAX_WAITING)
-		stream_end(session)
 	}
 	session.in_flight -= 1
 	loop.cond_broadcast(&session.done)
@@ -286,15 +311,48 @@ stream_send :: proc(session: ^Stream_Session, answer: ^Stream_Answer, own: bool)
 }
 
 /*
-Give back the place of the answer the writer has just written or dropped, and
-take the oldest one waiting off the queue; nil, with the writer's turn over,
-when none is. The last use of `session` when that is nil: the reader may return
-once it is signalled.
+Charge `answer`'s bytes to the connection's share, or past it to the pool;
+false where neither has room. Called holding `session.mu`.
 */
 @(private)
-stream_next_queued :: proc(session: ^Stream_Session) -> ^Stream_Answer {
+stream_charge :: proc(session: ^Stream_Session, answer: ^Stream_Answer) -> bool {
+	n := len(answer.wire)
+	if session.held + n <= config.CONNECTION_ANSWER_BYTES {
+		session.held += n
+		return true
+	}
+	pool := session.pool
+	if pool == nil {
+		return false
+	}
+	for {
+		held := sync.atomic_load(&pool.held)
+		if n > sync.atomic_load(&pool.limit) - held {
+			return false
+		}
+		if _, taken := sync.atomic_compare_exchange_weak(&pool.held, held, held + n); taken {
+			answer.pooled = true
+			return true
+		}
+	}
+}
+
+/*
+Free `done`, the answer the writer has just written or dropped, give back its
+bytes and its place, and take the oldest answer waiting off the queue; nil, with
+the writer's turn over, when none is. The last use of `session` when that is
+nil: the reader may return once it is signalled.
+*/
+@(private)
+stream_next_queued :: proc(session: ^Stream_Session, done: ^Stream_Answer) -> ^Stream_Answer {
 	sync.mutex_lock(&session.mu)
 	defer sync.mutex_unlock(&session.mu)
+	if done.pooled {
+		sync.atomic_sub(&session.pool.held, len(done.wire))
+	} else {
+		session.held -= len(done.wire)
+	}
+	free(done)
 	session.in_flight -= 1
 	loop.cond_broadcast(&session.done)
 	answer := session.queue
@@ -306,7 +364,6 @@ stream_next_queued :: proc(session: ^Stream_Session) -> ^Stream_Answer {
 	if session.queue == nil {
 		session.queue_tail = nil
 	}
-	session.queued -= len(answer.wire)
 	return answer
 }
 

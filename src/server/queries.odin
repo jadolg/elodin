@@ -16,7 +16,7 @@ how many can be in flight at once is not a count of threads. What bounds it is
 admitted until its fiber returns, which is the whole of the time it holds memory
 - its stack, its scratch, the buffers it reads its answers into. A TCP or DoT
 query is counted until its answer is built: what is left waits on its client,
-and is its connection's to hold (`STREAM_MAX_WAITING`). Past the bound
+and its bytes are bounded apart (`Stream_Answer_Pool`). Past the bound
 a datagram is dropped, an HTTP/2 request answered 503, and a TCP or DoT query
 waits for its connection's own place (see `max_pending` in `docs/sizing.md`).
 

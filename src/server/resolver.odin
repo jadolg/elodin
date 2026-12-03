@@ -255,6 +255,8 @@ Server :: struct {
 	next_loop:    uint,
 	// Race legs in flight in every group, against `max_pending`; see `build_upstreams`.
 	racers:       upstream.Racer_Budget,
+	// Answers waiting on TCP and DoT clients past their connections' shares.
+	answer_pool:  Stream_Answer_Pool,
 	/*
 	The expired entries being refreshed right now, one slot per cache key.
 

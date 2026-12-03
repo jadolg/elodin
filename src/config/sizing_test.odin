@@ -3,6 +3,7 @@ package config
 import "core:fmt"
 import "core:mem"
 import "core:testing"
+import "elodin:dns"
 
 /*
 What may be in flight is sized by memory alone: a query waiting on an upstream
@@ -341,20 +342,20 @@ test_the_zone_cache_bound_is_configurable :: proc(t: ^testing.T) {
 
 /*
 A full connection table is said when it would take more than a quarter of the
-memory (#526): the default 512 at the boundary of 256 MB, a raised table on a
+memory (#526): the default 512 at its boundary, a little over 384 MiB, a raised table on a
 machine that cannot hold it, and nothing where the memory is not known.
 */
 @(test)
 test_connection_memory_warning_at_a_quarter_of_memory :: proc(t: ^testing.T) {
-	_, say := connection_memory_warning(DEFAULT_MAX_CONNECTIONS, Machine{memory = 256 * mem.Megabyte})
-	testing.expect(t, !say, "512 connections at a quarter of 256 MB")
+	_, say := connection_memory_warning(DEFAULT_MAX_CONNECTIONS, Machine{memory = DEFAULT_MAX_CONNECTIONS * (128 * mem.Kilobyte + 2 + dns.MAX_MESSAGE) * 4})
+	testing.expect(t, !say, "512 connections at a quarter of memory")
 	text: string
-	text, say = connection_memory_warning(DEFAULT_MAX_CONNECTIONS, Machine{memory = 256 * mem.Megabyte - 1})
-	testing.expect(t, say, "512 connections past a quarter of 256 MB")
-	testing.expect_value(t, text, "server.max_connections is 512: with every connection open that is about 64.0 MiB, more than a quarter of the 256.0 MiB this process may use")
+	text, say = connection_memory_warning(DEFAULT_MAX_CONNECTIONS, Machine{memory = DEFAULT_MAX_CONNECTIONS * (128 * mem.Kilobyte + 2 + dns.MAX_MESSAGE) * 4 - 1})
+	testing.expect(t, say, "512 connections past a quarter of memory")
+	testing.expect_value(t, text, "server.max_connections is 512: with every connection open that is about 96.0 MiB, more than a quarter of the 384.0 MiB this process may use")
 	text, say = connection_memory_warning(4096, Machine{memory = 1 * mem.Gigabyte})
 	testing.expect(t, say, "4096 connections on 1 GiB")
-	testing.expect_value(t, text, "server.max_connections is 4096: with every connection open that is about 512.0 MiB, more than a quarter of the 1.0 GiB this process may use")
+	testing.expect_value(t, text, "server.max_connections is 4096: with every connection open that is about 768.0 MiB, more than a quarter of the 1.0 GiB this process may use")
 	_, say = connection_memory_warning(DEFAULT_MAX_CONNECTIONS, Machine{memory = 1 * mem.Gigabyte})
 	testing.expect(t, !say, "the default on 1 GiB")
 	_, say = connection_memory_warning(1 << 20, Machine{})

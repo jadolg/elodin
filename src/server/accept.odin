@@ -600,7 +600,7 @@ MAPPING_RESERVE :: 2048
 The fibers one connection may run outside `server.max_pending`: a TCP or DoT
 connection's reader, the query in its own place, and the one writing its
 answers, which may be a query that has left `max_pending` with its answer built
-(`STREAM_MAX_WAITING`).
+(`Stream_Answer_Pool`).
 */
 FIBERS_PER_CONNECTION :: 3
 
