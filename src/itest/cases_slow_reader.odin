@@ -176,30 +176,6 @@ big_queries :: proc(count: int) -> [][]u8 {
 	return queries
 }
 
-// Wait until the metric `name` is `want` or more, or `stop_waiting` says to stop.
-@(private = "file")
-wait_metric_at_least :: proc(srv: ^Server, metrics_port: int, name: string, want: int) -> bool {
-	hang := wait_on(srv)
-	for !stop_waiting(hang) {
-		if metric_value(metrics_page(srv, metrics_port), name) >= want {
-			return true
-		}
-	}
-	return false
-}
-
-// Wait until the metric `name` is `want` or less, or `stop_waiting` says to stop.
-@(private = "file")
-wait_metric_at_most :: proc(srv: ^Server, metrics_port: int, name: string, want: int) -> bool {
-	hang := wait_on(srv)
-	for !stop_waiting(hang) {
-		if v := metric_value(metrics_page(srv, metrics_port), name); v >= 0 && v <= want {
-			return true
-		}
-	}
-	return false
-}
-
 /*
 A query held at the mock keeps the connection's own place, so every answer
 behind it is a counted query's: the first stalls writing, the rest wait behind

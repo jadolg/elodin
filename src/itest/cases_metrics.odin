@@ -244,6 +244,31 @@ metrics_page :: proc(srv: ^Server, metrics_port: int) -> string {
 	return string(http_request(metrics_port, "GET", "/metrics", context.temp_allocator).body)
 }
 
+// Wait until the metric `name` is `want` or more, or `stop_waiting` says to stop.
+wait_metric_at_least :: proc(srv: ^Server, metrics_port: int, name: string, want: int) -> bool {
+	hang := wait_on(srv)
+	for !stop_waiting(hang) {
+		if metric_value(metrics_page(srv, metrics_port), name) >= want {
+			return true
+		}
+	}
+	return false
+}
+
+/*
+Wait until the metric `name` is `want` or less, for no longer than `within`, or
+until `stop_waiting` says to stop.
+*/
+wait_metric_at_most :: proc(srv: ^Server, metrics_port: int, name: string, want: int, within := WAIT_HANG) -> bool {
+	hang := wait_on(srv)
+	for time.tick_since(hang.began) < within && !stop_waiting(hang) {
+		if v := metric_value(metrics_page(srv, metrics_port), name); v >= 0 && v <= want {
+			return true
+		}
+	}
+	return false
+}
+
 // The sample `name` on `page`, or -1 when it is not there or not a plain count,
 // which no counter on the page can be.
 metric_value :: proc(page: string, name: string) -> int {

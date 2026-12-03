@@ -16,6 +16,8 @@ answer it is sent stops after its first byte, and waits there.
 */
 @(private = "file")
 STALL_PLACES :: 16
+@(private = "file")
+IN_FLIGHT_SETTLES :: 10 * time.Second
 
 run_h2_stall_case :: proc(r: ^Runner) {
 	fix := fixture("a")
@@ -84,7 +86,15 @@ run_h2_stall_case :: proc(r: ^Runner) {
 
 	res := query_udp(udp_port, query, timeout = time.Second)
 	check(r, res.ok, "a cache hit over UDP went unanswered while one h2 connection kept its window shut")
-	check_eq_int(r, metric_value(metrics_page(&srv, metrics_port), "elodin_queries_inflight"), 0, "queries in flight")
+	// The requests behind the parked answers may still be on their way through
+	// when the last of those starts, so what is waited for is that none is left:
+	// within `IN_FLIGHT_SETTLES`, well short of the `client_timeout` that would
+	// let a parked answer's place go anyway.
+	check(
+		r,
+		wait_metric_at_most(&srv, metrics_port, "elodin_queries_inflight", 0, within = IN_FLIGHT_SETTLES),
+		"queries stayed in flight while their answers waited on a shut window",
+	)
 }
 
 // How many streams have had a 200 begin.
