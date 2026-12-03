@@ -1500,20 +1500,3 @@ name_budget_bomb :: proc(records := 0, trailing_authority := false, type := dns.
 	}
 	return msg[:]
 }
-
-/*
-The most MX records `name_budget_bomb` can carry with a whole reading still
-within `dns.NAME_BUDGET`: the question's name, then two a record, each costing
-what the name decodes to, read rather than written down. One more stops the
-reading on `.Name_Budget`.
-*/
-@(private)
-name_bomb_records_within :: proc(t: ^testing.T) -> (records: int, ok: bool) {
-	one := name_budget_bomb(records = 1)
-	defer delete(one)
-	name, _, err := dns.decode_name(one, dns.HEADER_SIZE, context.temp_allocator)
-	if !testing.expectf(t, err == .None, "the bomb's question does not decode: %v", err) {
-		return 0, false
-	}
-	return (dns.NAME_BUDGET - len(name)) / (2 * len(name)), true
-}

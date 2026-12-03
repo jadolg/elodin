@@ -1583,8 +1583,8 @@ answer_locally :: proc(st: ^Query_State) -> bool {
 
 /*
 Everything that answers without an upstream once the tables have had their turn:
-a fresh cache hit, the RD=0 gate, a remembered Bogus verdict, and the wait on
-an expired entry's refresh. Settles the cache keys and `validating` for the
+a fresh cache hit, the RD=0 gate, a remembered refusal (a Bogus verdict or a
+reply over the name budget), and the wait on an expired entry's refresh. Settles the cache keys and `validating` for the
 stages after it.
 */
 @(private)
@@ -1789,7 +1789,7 @@ answer_from_cache :: proc(st: ^Query_State) -> bool {
 	brings back, which every reader of them refuses alike (`refuse_over_budget`).
 	*/
 	if remembered, found := stored_verdict(st.s, st.over_budget_key, st.allocator); found {
-		return answered(st, serve_verdict(st.s, remembered, .Over_Budget, st.query, st.msg, st.q, st.proto, st.client, st.started))
+		return serve_over_budget(st, remembered)
 	}
 
 	/*
@@ -2213,6 +2213,9 @@ join_flight :: proc(st: ^Query_State) -> bool {
 					key := st.verdict_key if kind == .Bogus else st.over_budget_key
 					if remembered, found := stored_verdict(st.s, key, st.allocator); found {
 						sync.atomic_add(&st.s.stats.coalesced, 1)
+						if kind == .Over_Budget {
+							return serve_over_budget(st, remembered)
+						}
 						return answered(st, serve_verdict(st.s, remembered, kind, st.query, st.msg, st.q, st.proto, st.client, st.started))
 					}
 				}
@@ -3019,8 +3022,8 @@ finish_answer :: proc(st: ^Query_State) {
 	if live(st.s).cfg.cache.enabled || walking || checking_rebind {
 		decoded = decode_answer(st.resp, walking || checking_rebind, st.spent, st.allocator)
 	}
-	// Above every reader, which would each refuse it; see `refuse_over_budget`.
-	if decoded.full_err == .Name_Budget {
+	// Above every reader, wherever the refusal is remembered; see `refuse_over_budget`.
+	if decoded.full_err == .Name_Budget && live(st.s).cfg.cache.enabled && !st.unproven_apex_ds {
 		refuse_over_budget(st)
 		return
 	}
@@ -3417,12 +3420,12 @@ lend_stale :: proc(s: ^Server, stale_hit: Cached_Answer, allocator: mem.Allocato
 	return stored_answer(s, stale_hit.key, rules_generation(s), allocator, lending = true, fit = fit)
 }
 
-// A live Bogus verdict under `verdict_key`, looked up as a `probe` - see where
-// `resolve_query` first asks for one.
+// A live refusal under `key` (`verdict_key` or `over_budget_key`), looked up as
+// a `probe` - see where `answer_from_cache` first asks for one.
 @(private)
 stored_verdict :: proc(
 	s: ^Server,
-	verdict_key: string,
+	key: string,
 	allocator: mem.Allocator,
 ) -> (
 	remembered: Cached_Answer,
@@ -3431,11 +3434,11 @@ stored_verdict :: proc(
 	if !live(s).cfg.cache.enabled {
 		return
 	}
-	wire, hit, got := cache.get(live(s).answers, verdict_key, allocator, probe = true)
+	wire, hit, got := cache.get(live(s).answers, key, allocator, probe = true)
 	if !got || hit.stale {
 		return
 	}
-	return Cached_Answer{wire = wire, key = verdict_key, serial = hit.serial}, true
+	return Cached_Answer{wire = wire, key = key, serial = hit.serial}, true
 }
 
 // Whether a held copy's signatures, if it carries any, still verify now.
@@ -3601,8 +3604,8 @@ Decoded_Answer :: struct {
 	msg:         dns.Message,
 	// The whole message read.
 	full:        bool,
-	// The answer section alone, read because the whole message would not, for
-	// a reason other than its name budget. Never set together with `full`.
+	// The answer section alone, read because the whole message would not.
+	// Never set together with `full`.
 	partial:     bool,
 	// What stopped the whole-message decode, and what stopped the shorter one.
 	// `.None` where the decode was not attempted.
@@ -3617,16 +3620,16 @@ Read the response as far as this query's readers need it.
 own, which is the chain walk and the rebinding check. It is what decides whether
 the shorter decode is worth attempting: with the cache the only reader there is
 nothing to fall back to, since an entry is built out of the whole message or not
-made at all. Nor is it attempted after the whole message ran past
-`dns.NAME_BUDGET`, which `finish_answer` refuses whole (`refuse_over_budget`).
+made at all.
 
 Both readings expand the same message into the same arena, and each gets
-`dns.NAME_BUDGET` to itself, so the names are bounded at twice that - reached by
-an answer section that spends most of a budget followed by a malformed record.
-What the arena holds is more: each reading also builds its own record array and
-its own RDATA copies, which are outside the budget and do not need to be in it -
-a record is at least eleven wire bytes, so both are already a fixed multiple of
-the message.
+`dns.NAME_BUDGET` to itself, so the names are bounded at twice that. What the
+arena holds is more: each reading also builds its own record array and its own
+RDATA copies, which are outside the budget and do not need to be in it - a
+record is at least eleven wire bytes, so both are already a fixed multiple of
+the message. Measured, a 64 KB reply built to spend the budget costs 2,031,200
+bytes across the pair, against the 8,550,616 one reading of it reached before
+there was a budget at all.
 
 That is this procedure's figure and not the request's, and the request has one
 of its own: `spent` is `handle_query`'s counter against
@@ -3666,8 +3669,7 @@ decode_answer :: proc(
 		return out
 	}
 	out.full_err = err
-	// Refused whole by `refuse_over_budget`, so the shorter reading has no reader.
-	if !answer_section || err == .Name_Budget {
+	if !answer_section {
 		return out
 	}
 	answer, answer_err := dns.decode_through_answer(resp, allocator, spent)
@@ -4077,32 +4079,62 @@ OVER_BUDGET_DETAIL :: "answer-over-budget"
 Refuse the upstream's reply because its names run past `dns.NAME_BUDGET`, and
 remember the refusal under `over_budget_key` for `cache.BOGUS_TTL`.
 
-SERVFAIL with RFC 8914 extended error 0, on every road that reads the reply -
-the cache, the chain walk, the rebinding check - and the same verdict the
-validator reaches on the same bytes ("unparseable response"), which is Bogus and
-remembered as one. A reply that reads only past the budget is not an answer this
-server can store or check, so serving it would make every repeat of the question
-cost the upstream exchange and the reading again; the budget is a property of
-the bytes, so every upstream relaying the same records is refused alike, and the
-memory is keyed by the question as `remember_bogus_verdict`'s is. RFC 2308
-section 7.1 holds a cached failure to five minutes at most; `BOGUS_TTL` is one.
+A reply that reads only past the budget is not an answer this server can store,
+so serving it would make every repeat of the question cost the upstream exchange
+and the reading again. The budget is a property of the bytes, so every upstream
+relaying the same records is refused alike, and the memory is keyed by the
+question as `remember_bogus_verdict`'s is. RFC 2308 section 7.1 holds a cached
+failure to five minutes at most; `BOGUS_TTL` is one. The validator reaches the
+same verdict on the same bytes ("unparseable response"), Bogus and remembered as
+one.
 
-Not remembered for an apex `DS` the route answered in the parent's place
-(`unproven_apex_ds`), for the reason that answer is never stored.
+`finish_answer` calls this only where the refusal is remembered: with the cache
+off nothing is saved by refusing, and an apex `DS` the route answered in the
+parent's place (`unproven_apex_ds`) is never stored. There the readers decide,
+as for any reply.
+
+The memory is the SERVFAIL, with RFC 8914 extended error 0, which is what the
+client gets - except for a question the rebinding check reads, which gets that
+check's NODATA for an answer it cannot read (`over_budget_nodata`).
 */
 @(private)
 refuse_over_budget :: proc(st: ^Query_State) {
+	opt: [1]dns.Record
+	wire, kept := upstream_refusal(st.query, asked_with_opt(st.msg, &opt), OVER_BUDGET_TEXT, dns.MAX_MESSAGE, st.allocator)
+	if kept && keep_refusal(st.s, st.over_budget_key, wire, st.spent, st.allocator) && st.flight != nil {
+		st.flight.stored = .Over_Budget
+	}
+	if rebind_reads_answer(st.s, st.q) {
+		report_unreadable(st.q.name, .Name_Budget)
+		over_budget_nodata(st)
+		return
+	}
 	count_answer(&st.s.stats.failed)
 	out, built := upstream_refusal(st.query, st.msg, OVER_BUDGET_TEXT, st.limit, st.allocator)
-	if live(st.s).cfg.cache.enabled && !st.unproven_apex_ds {
-		opt: [1]dns.Record
-		wire, kept := upstream_refusal(st.query, asked_with_opt(st.msg, &opt), OVER_BUDGET_TEXT, dns.MAX_MESSAGE, st.allocator)
-		if kept && keep_refusal(st.s, st.over_budget_key, wire, st.spent, st.allocator) && st.flight != nil {
-			st.flight.stored = .Over_Budget
-		}
-	}
 	log_query(st.s, st.client, st.proto, st.q, .Failed, OVER_BUDGET_DETAIL, st.started)
 	answered(st, out, .Failed, built)
+}
+
+/*
+The rebinding check's refusal of an answer it cannot read (`rebind_refusal`),
+for a reply over the name budget. NODATA rather than the SERVFAIL the memory
+holds: a stub that sees SERVFAIL asks its other server; see `rebind.odin`.
+*/
+@(private)
+over_budget_nodata :: proc(st: ^Query_State) -> bool {
+	sync.atomic_add(&st.s.stats.rebind, 1)
+	out := rebind_nodata(st.s, st.msg, st.q, st.limit, st.allocator)
+	log_query(st.s, st.client, st.proto, st.q, .Blocked, REBIND_UNREADABLE, st.started)
+	return answered(st, out, .Blocked, true)
+}
+
+// A repeat of a question whose reply is remembered as over the name budget.
+@(private)
+serve_over_budget :: proc(st: ^Query_State, remembered: Cached_Answer) -> bool {
+	if rebind_reads_answer(st.s, st.q) {
+		return over_budget_nodata(st)
+	}
+	return answered(st, serve_verdict(st.s, remembered, .Over_Budget, st.query, st.msg, st.q, st.proto, st.client, st.started))
 }
 
 /*

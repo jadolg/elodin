@@ -7,10 +7,12 @@ import "elodin:dns"
 import "elodin:filter"
 
 /*
-Issue #798: an upstream answer whose names run past `dns.NAME_BUDGET` is refused
-on every road that reads it, and the refusal is remembered under a key of its own
-(`cache.Key_Kind.Over_Budget`), so a repeat of the question is answered from that
-memory instead of fetching and reading the same reply again.
+Issue #798: with the cache on, an upstream answer whose names run past
+`dns.NAME_BUDGET` is refused on every road that reads it, and the refusal is
+remembered under a key of its own (`cache.Key_Kind.Over_Budget`), so a repeat of
+the question is answered from that memory instead of fetching and reading the
+same reply again. A question the rebinding check reads gets its NODATA instead
+of the SERVFAIL.
 */
 
 // Which of the answer's readers are on, and the reply they read.
@@ -64,11 +66,12 @@ bomb_query :: proc(t: ^testing.T, bomb: []u8, type: dns.Type) -> (query: []u8, m
 	return query, msg, true
 }
 
-// A server with a cache and a mock upstream, with `road`'s readers on. The
-// caller keeps `h` where it declared it and stops it, and destroys `engine`.
+// A server with a mock upstream, and a cache unless `uncached`, with `road`'s
+// readers on. The caller keeps `h` where it declared it and stops it, and
+// destroys `engine`.
 @(private = "file")
-road_start :: proc(t: ^testing.T, h: ^Harness, road: Road) -> (engine: ^filter.Engine, ok: bool) {
-	if !harness_start(t, h, caching = true) {
+road_start :: proc(t: ^testing.T, h: ^Harness, road: Road, uncached := false) -> (engine: ^filter.Engine, ok: bool) {
+	if !harness_start(t, h, caching = !uncached) {
 		return
 	}
 	h.cfg.rebind.enabled = road.rebind
@@ -78,6 +81,25 @@ road_start :: proc(t: ^testing.T, h: ^Harness, road: Road) -> (engine: ^filter.E
 		h.srv.filters = engine
 	}
 	return engine, true
+}
+
+/*
+Whether `response` is the refusal of a reply over the budget `road` gets: the
+rebinding check's NODATA where it reads the question, the SERVFAIL with its
+extended error elsewhere.
+*/
+@(private = "file")
+expect_refusal :: proc(t: ^testing.T, road: Road, response: []u8, outcome: Outcome, what: string) {
+	code, text := extended_error(response)
+	if road.rebind {
+		testing.expectf(t, outcome == .Blocked, "%s: %s outcome %v", road.name, what, outcome)
+		testing.expectf(t, dns.peek_rcode(response) == .No_Error, "%s: %s answered %v", road.name, what, dns.peek_rcode(response))
+		testing.expectf(t, code == EDE_BLOCKED && text == "rebind", "%s: %s extended error %d %q", road.name, what, code, text)
+		return
+	}
+	testing.expectf(t, outcome == .Failed, "%s: %s outcome %v", road.name, what, outcome)
+	testing.expectf(t, dns.peek_rcode(response) == .Serv_Fail, "%s: %s answered %v", road.name, what, dns.peek_rcode(response))
+	testing.expectf(t, code == EDE_OTHER && text == OVER_BUDGET_TEXT, "%s: %s extended error %d %q", road.name, what, code, text)
 }
 
 // `bomb` handed to `finish_answer` as the upstream's reply to the question
@@ -125,10 +147,8 @@ test_an_answer_over_the_name_budget_is_refused_and_remembered :: proc(t: ^testin
 		if !staged {
 			return
 		}
-		testing.expectf(t, st.ok && st.outcome == .Failed, "%s: ok=%v outcome=%v", road.name, st.ok, st.outcome)
-		testing.expectf(t, dns.peek_rcode(st.response) == .Serv_Fail, "%s: answered %v", road.name, dns.peek_rcode(st.response))
-		code, text := extended_error(st.response)
-		testing.expectf(t, code == EDE_OTHER && text == OVER_BUDGET_TEXT, "%s: extended error %d %q", road.name, code, text)
+		testing.expectf(t, st.ok, "%s: nothing was answered", road.name)
+		expect_refusal(t, road, st.response, st.outcome, "the first answer")
 
 		stored, _, found := cache.get(h.answers, st.over_budget_key, context.temp_allocator, probe = true)
 		if testing.expectf(t, found, "%s: the refusal was not remembered", road.name) {
@@ -140,18 +160,13 @@ test_an_answer_over_the_name_budget_is_refused_and_remembered :: proc(t: ^testin
 
 		// The repeat, asked of the whole server: answered from the memory,
 		// with nothing sent upstream.
+		rebind_before := h.srv.stats.rebind
 		again, outcome, served := handle_query(&h.srv, query, .UDP, TEST_CLIENT, context.temp_allocator)
-		testing.expectf(t, served && outcome == .Failed, "%s: repeat served=%v outcome=%v", road.name, served, outcome)
-		testing.expectf(t, dns.peek_rcode(again) == .Serv_Fail, "%s: repeat answered %v", road.name, dns.peek_rcode(again))
-		again_code, again_text := extended_error(again)
-		testing.expectf(
-			t,
-			again_code == EDE_OTHER && again_text == OVER_BUDGET_TEXT,
-			"%s: repeat extended error %d %q",
-			road.name,
-			again_code,
-			again_text,
-		)
+		testing.expectf(t, served, "%s: the repeat was not answered", road.name)
+		expect_refusal(t, road, again, outcome, "the repeat")
+		if road.rebind {
+			testing.expectf(t, h.srv.stats.rebind == rebind_before + 1, "%s: the repeat counted %d in rebind=", road.name, h.srv.stats.rebind - rebind_before)
+		}
 		again_id, has_id := dns.peek_id(again)
 		testing.expectf(t, has_id && again_id == 0x4242, "%s: the repeat carries transaction ID %04x", road.name, again_id)
 		testing.expectf(t, mock_untouched(h.socket, query), "%s: the repeat was forwarded", road.name)
@@ -175,10 +190,16 @@ test_an_answer_within_the_name_budget_is_stored :: proc(t: ^testing.T) {
 	}
 	defer harness_stop(&h)
 
-	within, counted := name_bomb_records_within(t)
-	if !counted {
+	// What the bomb's name costs once escaped, read rather than written down:
+	// the question's copy, then two a record, so one record past `within` is
+	// past the budget.
+	one := road_bomb(road, records = 1)
+	defer delete(one)
+	name, _, nerr := dns.decode_name(one, dns.HEADER_SIZE, context.temp_allocator)
+	if !testing.expectf(t, nerr == .None, "the bomb's question does not decode: %v", nerr) {
 		return
 	}
+	within := (dns.NAME_BUDGET - len(name)) / (2 * len(name))
 	bomb := road_bomb(road, records = within)
 	defer delete(bomb)
 	over := road_bomb(road, records = within + 1)
@@ -259,8 +280,9 @@ test_a_validated_answer_over_the_budget_is_remembered_as_bogus :: proc(t: ^testi
 }
 
 /*
-A routed apex `DS` the route answered in the parent's place is refused like any
-reply over the budget, and not remembered, as that answer is never stored.
+A routed apex `DS` the route answered in the parent's place is never stored, so
+a reply over the budget is not refused there either: its readers decide, and
+with the cache the only one it is forwarded unread.
 */
 @(test)
 test_an_unproven_apex_ds_over_the_budget_is_not_remembered :: proc(t: ^testing.T) {
@@ -289,7 +311,44 @@ test_an_unproven_apex_ds_over_the_budget_is_not_remembered :: proc(t: ^testing.T
 	st.resp = bomb
 	st.unproven_apex_ds = true
 	finish_answer(&st)
-	testing.expectf(t, dns.peek_rcode(st.response) == .Serv_Fail, "answered %v", dns.peek_rcode(st.response))
+	testing.expectf(t, st.ok && st.outcome == .Forwarded, "ok=%v outcome=%v", st.ok, st.outcome)
 	_, _, over := cache.get(h.answers, st.over_budget_key, context.temp_allocator, probe = true)
 	testing.expect(t, !over, "the refusal of an unproven apex DS was remembered")
+}
+
+/*
+With the cache off a reply over the budget is not refused, because nothing could
+remember it: an answer section the walk or the rebinding check reads on its own
+is served, as for a reply with a malformed tail.
+*/
+@(test)
+test_with_the_cache_off_a_cheap_answer_over_the_budget_is_served :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	for road in ROADS {
+		if !road.cheap {
+			continue
+		}
+		h: Harness
+		engine, started := road_start(t, &h, road, uncached = true)
+		if !started {
+			return
+		}
+		defer harness_stop(&h)
+		defer if engine != nil {filter.engine_destroy(engine)}
+
+		bomb := road_bomb(road)
+		defer delete(bomb)
+		_, msg, built := bomb_query(t, bomb, road.type)
+		if !built {
+			return
+		}
+		spent: int
+		st, staged := answer_with(t, &h.srv, msg, bomb, &spent)
+		if !staged {
+			return
+		}
+		testing.expectf(t, st.ok && st.outcome == .Forwarded, "%s: ok=%v outcome=%v", road.name, st.ok, st.outcome)
+		testing.expectf(t, dns.peek_rcode(st.response) == .No_Error, "%s: answered %v", road.name, dns.peek_rcode(st.response))
+		testing.expectf(t, int(st.response[6]) << 8 | int(st.response[7]) >= 1, "%s: the answer section was not served", road.name)
+	}
 }

@@ -269,6 +269,8 @@ Burst :: struct {
 	// Lead the burst by hand and land it with a refusal over the name budget
 	// stored, which the cache holds.
 	over_budget:    bool,
+	// `rebind` on, so the question is one its check reads.
+	rebind:         bool,
 	// How long the hand-made leader holds its followers before it lands.
 	land_after:     time.Duration,
 }
@@ -308,6 +310,7 @@ burst_start :: proc(t: ^testing.T, f: ^Burst_Fixture, b: Burst) -> bool {
 	f.socket = socket
 	f.cfg = test_config(loopback_upstream(spec.port))
 	f.cfg.blocking.enabled = b.cloak
+	f.cfg.rebind.enabled = b.rebind
 	f.cfg.cache.enabled = !b.no_cache
 	f.cfg.dnssec.enabled = b.validating
 	f.cfg.upstream.attempts = b.attempts if b.attempts > 0 else 1
@@ -896,6 +899,20 @@ test_followers_of_an_over_budget_leader_are_refused_from_its_memory :: proc(t: ^
 	testing.expect_value(t, st.coalesced, u64(CLIENTS))
 	testing.expect_value(t, st.failed, u64(CLIENTS))
 	testing.expect_value(t, st.bogus, u64(0))
+}
+
+// And where the rebinding check reads the question, each gets that check's NODATA.
+@(test)
+test_followers_of_an_over_budget_leader_on_a_rebind_question_get_its_nodata :: proc(t: ^testing.T) {
+	clients: [CLIENTS]Client
+	r := run_burst(t, &clients, {over_budget = true, rebind = true})
+	queries, st := r.queries, r.stats
+	testing.expectf(t, queries == 0, "the upstream saw the question %d times, want none", queries)
+	for c, i in clients {
+		testing.expectf(t, c.ok && c.rcode == .No_Error && c.outcome == .Blocked, "client %d: ok=%v rcode=%v outcome=%v", i, c.ok, c.rcode, c.outcome)
+	}
+	testing.expect_value(t, st.coalesced, u64(CLIENTS))
+	testing.expect_value(t, st.rebind, u64(CLIENTS))
 }
 
 @(test)

@@ -62,14 +62,16 @@ rewritten in place on each hit.
   expired is not kept (RFC 4034 section 3.1.5).
 - **Replies too costly to read.** A reply whose names, written out, come to more
   than 640 KiB (a few kilobytes of compression pointers at long binary names
-  reach that) is not read, stored or checked. It is answered SERVFAIL with RFC
-  8914 extended error 0, `upstream answer over the name budget`, and the query
-  log shows `outcome=failed detail=answer-over-budget`. With the cache on, the
-  refusal is remembered for 60 seconds, so repeats of the question are refused
-  without asking the upstream (`detail=answer-over-budget:cache`), as a [DNSSEC
-  failure](dnssec.md#logging) is; a question DNSSEC validates is refused as that
-  failure instead. With the cache, blocking and `rebind` all off nothing reads
-  the reply, and it is forwarded as it arrived.
+  reach that) can't be stored. With the cache on it is refused rather than
+  fetched again for every repeat: SERVFAIL with RFC 8914 extended error 0,
+  `upstream answer over the name budget`, logged `outcome=failed
+  detail=answer-over-budget`, and the refusal is remembered for 60 seconds, so
+  repeats are refused without asking the upstream
+  (`detail=answer-over-budget:cache`), as a [DNSSEC failure](dnssec.md#logging)
+  is. A question [`rebind`](rebinding.md) checks gets that check's NODATA
+  (`outcome=blocked detail=unreadable`) instead, and one DNSSEC validates is
+  refused as a DNSSEC failure. With the cache off it is handled as any reply
+  that won't read in full.
 
 ## Prefetching
 
