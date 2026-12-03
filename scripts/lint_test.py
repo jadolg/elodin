@@ -156,6 +156,41 @@ for sources, want in PROCS:
     if got != want:
         failures.append(f"test-only on {sources!r}: got {got}, want {want}")
 
+SHA = "@" + "0123456789" * 4
+CHECKOUT = "      - uses: actions/checkout@v7\n"
+NO_TOKEN = "        with:\n          persist-credentials: false\n"
+# (workflow source, rules expected to fire, in order)
+WORKFLOWS = [
+    ("      - uses: jdx/mise-action@v5\n", ["unpinned-action"]),
+    (f"      - uses: jdx/mise-action{SHA} # v5.5.0\n", []),
+    (f"      - uses: 'jdx/mise-action{SHA}'\n", []),
+    ("      - uses: jdx/mise-action@0123456789\n", ["unpinned-action"]),
+    (f"      - uses: jdx/mise-action{SHA}0\n", ["unpinned-action"]),
+    ("      - uses: docker/login-action@main # 0123456789012345678901234567890123456789\n", ["unpinned-action"]),
+    ("    uses: org/repo/.github/workflows/x.yml@v1\n", ["unpinned-action"]),
+    (f"    uses: org/repo/.github/workflows/x.yml{SHA}\n", []),
+    ("      - uses: docker://alpine:3.24\n", ["unpinned-action"]),
+    ("      - uses: docker://alpine:3.24@sha256:" + "ab" * 32 + "\n", []),
+    ("        uses: ./.github/actions/core-dumps\n", []),
+    ("      - uses: actions/upload-artifact@v7\n", []),
+    ("      - uses: jdx/mise-action@v5 # lint:allow a test of the exemption\n", []),
+    (CHECKOUT, ["checkout-credentials"]),
+    (CHECKOUT + NO_TOKEN, []),
+    (CHECKOUT + "        with:\n          fetch-depth: 2\n\n          persist-credentials: false  # no token\n", []),
+    (CHECKOUT + "        with:\n          persist-credentials: true\n", ["checkout-credentials"]),
+    (CHECKOUT + "      - uses: x/y" + SHA + "\n" + NO_TOKEN, ["checkout-credentials"]),
+    (CHECKOUT + "      # persist-credentials: false\n", ["checkout-credentials"]),
+    (CHECKOUT + "        with:\n          persist-credentials: falsehood\n", ["checkout-credentials"]),
+    ("      - name: Check out\n        uses: actions/checkout@v7\n" + NO_TOKEN, []),
+    ("      - name: Check out\n        uses: actions/checkout@v7\n      - run: true\n", ["checkout-credentials"]),
+]
+for source, want in WORKFLOWS:
+    hits = []
+    lint.workflow_steps(".github/workflows/x.yml", source, hits)
+    got = [h.split(": ")[1] for h in hits]
+    if got != want:
+        failures.append(f"workflow on {source!r}: got {got}, want {want}")
+
 for f in failures:
     print(f, file=sys.stderr)
 sys.exit(1 if failures else 0)

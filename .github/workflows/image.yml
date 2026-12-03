@@ -49,6 +49,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          persist-credentials: false
           ref: ${{ inputs.tag }}
       # Only the pins: each `FROM <image> AS <stage>` line of the release's
       # Dockerfile takes the image the ref names for that stage. The rest of

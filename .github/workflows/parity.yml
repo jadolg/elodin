@@ -29,19 +29,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/core-dumps
         with:
           mode: setup
       - name: Install OpenSSL headers
         run: sudo apt-get update && sudo apt-get install -y libssl-dev
-      # Pinned to a commit rather than to `v4`, which the other workflows here
-      # still use. A tag can be moved and a commit cannot, so an action pinned
-      # by tag is one whose contents its author can change after review. The
-      # quality gate counts new code only, which is what makes this the file
-      # that meets the bar; moving the eight existing uses over is a sweep of
-      # its own, and worth doing, since pinning one workflow out of four buys
-      # nothing against someone who can move the tag.
-      - uses: jdx/mise-action@236a21c3b91f5db6d4e174b348674a0f0caac06d # v5.2.9
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
         with:
           install: true
           cache: true
@@ -107,19 +102,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/core-dumps
         with:
           mode: setup
       - name: Install OpenSSL headers
         run: sudo apt-get update && sudo apt-get install -y libssl-dev
-      # Pinned to a commit rather than to `v4`, which the other workflows here
-      # still use. A tag can be moved and a commit cannot, so an action pinned
-      # by tag is one whose contents its author can change after review. The
-      # quality gate counts new code only, which is what makes this the file
-      # that meets the bar; moving the eight existing uses over is a sweep of
-      # its own, and worth doing, since pinning one workflow out of four buys
-      # nothing against someone who can move the tag.
-      - uses: jdx/mise-action@236a21c3b91f5db6d4e174b348674a0f0caac06d # v5.2.9
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
         with:
           install: true
           cache: true

@@ -47,9 +47,10 @@ WORKDIR /src
 ENV MISE_TRUSTED_CONFIG_PATHS=/src \
 	MISE_DISABLE_TOOLS=clang,go \
 	MISE_YES=1
-# The toolchain, in a layer of its own that only a change to mise.toml rebuilds.
-COPY mise.toml ./
-RUN mise install odin
+# The toolchain, in a layer of its own that only a change to mise.toml or
+# mise.lock rebuilds, checked against mise.lock's checksum.
+COPY mise.toml mise.lock ./
+RUN mise install --locked odin
 
 FROM toolchain AS build
 COPY src/ src/

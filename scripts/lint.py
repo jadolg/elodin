@@ -7,6 +7,7 @@
 # followed by a reason is exempt from both. `testing.expect` calls are read
 # whole, across lines, since the format sits in the last argument.
 import collections
+import itertools
 import os
 import re
 import subprocess  # nosec B404: fixed argument lists, no shell
@@ -132,6 +133,40 @@ def check_code(path, n, text, code, hits):
         return
     if re.search(pattern, SEPARATOR.sub("", code[n - 1])):
         hits.append(f"{path}:{n}: {name}: {message}\n    {text.strip()}")
+
+
+# A third-party action runs with the job's token and builds what a release
+# ships, so it is pinned by commit, which its author cannot move after review.
+# GitHub's own (actions/*) and this repository's (./) are exempt.
+USES = re.compile(r"^(\s*)(- )?uses:\s*([^\s#]+)")
+PINNED = re.compile(r"[\w.-]+/[\w./-]+@[0-9a-f]{40}|docker://[^@\s]+@sha256:[0-9a-f]{64}")
+NO_CREDENTIALS = re.compile(r"^\s*persist-credentials:\s*false\s*(#.*)?$")
+
+
+def workflow_steps(path, source, hits):
+    """The rules on workflow and action YAML: a third-party action is pinned by
+    commit, and a checkout leaves no token in .git/config for later steps."""
+    lines = source.splitlines()
+    for i, text in enumerate(lines):
+        m = USES.match(text)
+        if not m or ALLOW.search(text):
+            continue
+        ref = m.group(3).strip("'\"")
+        if not ref.startswith(("./", "actions/")) and not PINNED.fullmatch(ref):
+            hits.append(f"{path}:{i + 1}: unpinned-action: pin a third-party action by full commit SHA, "
+                        f"its version in a comment; a tag can be moved\n    {text.strip()}")
+        if ref.startswith("actions/checkout@"):
+            key = len(m.group(1)) + len(m.group(2) or "")
+            step = itertools.takewhile(lambda t: not t.strip() or len(t) - len(t.lstrip()) >= key, lines[i + 1:])
+            if not any(NO_CREDENTIALS.match(t) for t in step):
+                hits.append(f"{path}:{i + 1}: checkout-credentials: actions/checkout keeps the job's token in "
+                            f".git/config for every later step; set persist-credentials: false\n    {text.strip()}")
+
+
+def workflow_files():
+    out = subprocess.run(["git", "ls-files", ".github/*.yml", ".github/*.yaml"], cwd=ROOT,  # nosec B603 B607
+                         capture_output=True, text=True, check=True).stdout
+    return out.split()
 
 
 def odin_files():
@@ -303,6 +338,9 @@ def main():
             check(TREE, path, n, text, hits)
         expect_formats(path, source, hits)
     test_only_procs(sources, hits)
+    for path in workflow_files():
+        with open(os.path.join(ROOT, path), encoding="utf-8") as f:
+            workflow_steps(path, f.read(), hits)
     code = {}
     for path, n, text in added_lines(resolve_base()):
         check(ADDED, path, n, text, hits)

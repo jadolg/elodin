@@ -3,7 +3,10 @@
 ## Build
 
 - [mise](https://mise.jdx.dev) pins the toolchain (Odin, clang, and Go for the
-  benchmark) and runs the tasks; `mise install` fetches them
+  benchmark) and runs the tasks; `mise install` fetches them and checks each
+  download against `mise.lock`. After changing a version in `mise.toml`, run
+  `mise lock` and commit both: CI and the image install with `--locked`, which
+  refuses a version the lock does not list
 - OpenSSL 3.x with headers (`openssl-devel` / `libssl-dev`) for DoT, DoH and the
   DNSSEC signature checks
 
@@ -117,7 +120,10 @@ lines a branch adds, diffed against `LINT_BASE` (default: the merge base with
 in tests, `strconv`'s integer parsers in tests and the itest, comments
 narrating history, and a bare `512`, `1232` or `65535` in code, where a named
 size belongs, outside a scalar constant's own declaration (`NAME :: 512`,
-`NAME : T : 512`); a type, a procedure or a composite literal is not exempt. A deliberate exception carries
+`NAME : T : 512`); a type, a procedure or a composite literal is not exempt. In
+`.github/`, it refuses a third-party action not pinned by full commit SHA
+(`actions/*` and `./` are exempt) and an `actions/checkout` without
+`persist-credentials: false`. A deliberate exception carries
 `lint:allow <reason>` on its line. `scripts/lint_test.py` holds each rule to what
 it refuses and allows, and `.claude/hooks/guard_test.py` does the same for the
 Claude Code hook; `check` runs both.

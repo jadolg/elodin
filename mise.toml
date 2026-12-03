@@ -1,3 +1,6 @@
+# mise.lock holds each tool's download URL and checksum for linux-x64 and
+# linux-arm64, and CI installs with `--locked`, which refuses a version the lock
+# does not list. After changing a version here, run `mise lock` and commit both.
 [tools]
 odin = "dev-2026-10"
 # Odin shells out to `clang` as its linker driver. Pinning it here keeps the
@@ -40,8 +43,10 @@ ELODIN_DEFINES = "-define:DEFAULT_TEMP_ALLOCATOR_BACKING_SIZE=262144 -define:ELO
 
 # The Alpine release the static build's musl and OpenSSL come from (see
 # scripts/build-static.sh), and that `itest-static` runs the suite on. Its
-# packages take security fixes within the release, so a rebuild picks them up.
-ELODIN_ALPINE = "alpine:3.24"
+# packages take security fixes within the release, so a rebuild picks them up;
+# the image itself is pinned by digest, since the static release links in what
+# it holds.
+ELODIN_ALPINE = "alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf"
 
 # `odin test` already wraps each test in a tracking allocator and prints what it
 # was still holding when it returned. It does not fail the run over it, though:
