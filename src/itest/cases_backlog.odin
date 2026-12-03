@@ -106,3 +106,162 @@ paced_big_queries :: proc(udp_port: int) -> (answered: int) {
 	}
 	return
 }
+
+/*
+One client's slow names do not shut a `tcp` upstream's connection to everybody
+else (issue #799).
+
+The mock answers names under `slow.test.` after `SLOW_NAME` and everything else
+at once, out of order on the one connection (RFC 7766 section 7), so
+nothing queues on it: a slow name holds up only its own answer. An attacker
+asks `ATTACKS` slow names, a victim `VICTIMS` quick ones in among them, and
+every one of the victim's must be answered. The gauge query the gate measures
+the connection with is the premise: it goes out only once the slow replies
+have filled the gate's window.
+*/
+
+@(private = "file")
+SLOW_NAME :: 1500 * time.Millisecond
+@(private = "file")
+ATTACK_PACE :: 10 * time.Millisecond
+@(private = "file")
+ATTACKS :: 300
+@(private = "file")
+VICTIM_PACE :: 100 * time.Millisecond
+@(private = "file")
+VICTIMS :: int(ATTACKS * ATTACK_PACE / VICTIM_PACE)
+@(private = "file")
+VICTIM_ID :: 0x8000
+
+run_slow_name_gate_cases :: proc(r: ^Runner) {
+	slow_name_gate_case(r, tls = false)
+	if r.cert_file == "" {
+		skip_case(r, "upstream: one client's slow names do not shut a tls connection to others", "no certificate")
+		return
+	}
+	slow_name_gate_case(r, tls = true)
+}
+
+@(private = "file")
+slow_name_gate_case :: proc(r: ^Runner, tls: bool) {
+	transport := "tls" if tls else "tcp"
+	name := fmt.tprintf("upstream: one client's slow names do not shut a %s connection to others", transport)
+	upstream_port := next_port(r)
+	mock := mock_make("slownames", upstream_port)
+	mock_synth_all(mock, {192, 0, 2, 1})
+	// Freed after `mock_stop`, whose defer comes later and so runs first.
+	slow_names: [ATTACKS]string
+	defer for n in slow_names {
+		delete(n)
+	}
+	for &n, i in slow_names {
+		n = fmt.aprintf("a%d.slow.test.", i)
+		mock_delay(mock, n, u16(dns.Type.A), SLOW_NAME, nil)
+	}
+	mock_tcp_out_of_order(mock)
+	started := mock_start_or_skip(r, mock, name, r.cert_file, r.key_file) if tls else mock_start_or_skip(r, mock, name)
+	if !started {
+		return
+	}
+	defer mock_stop(mock)
+
+	udp_port := next_port(r)
+	metrics_port := next_port(r)
+	// verify: false, because the mock uses the suite's self-signed certificate.
+	tls_extra := ", hostname: elodin.local, verify: false" if tls else ""
+	config := base_config(
+		udp_port,
+		fmt.tprintf("[{{ name: piped, type: %s, address: 127.0.0.1, port: %d%s }}]", transport, upstream_port, tls_extra),
+		timeout = "2s",
+		extra = fmt.tprintf("metrics: {{ enabled: true, address: 127.0.0.1, port: %d }}", metrics_port),
+	)
+	srv, ok := start_server(r, Server_Options{config = config, udp_port = udp_port})
+	if !ok {
+		return
+	}
+	defer stop_server(&srv)
+
+	start_case(r, name)
+	answered, slow, failed := attack_and_victim(udp_port)
+	if !check(r, answered >= 0, "the client socket could not be opened, bounded or sent from") {
+		end_case(r)
+		return
+	}
+	check(r, slow >= PIPE_WINDOW, "only %d slow names were answered: the gate's window never filled", slow)
+	check(r, mock_saw_type(mock, int(dns.Type.NS)), "no gauge query reached the upstream, so the gate was never in question")
+	backlogged := metric_value(
+		metrics_page(&srv, metrics_port),
+		`elodin_upstream_failure_kind_total{upstream="piped",error="backlogged"}`,
+	)
+	check(
+		r,
+		answered == VICTIMS,
+		"%d of the victim's %d quick names were answered, %d failed (%d refused as backlogged)",
+		answered,
+		VICTIMS,
+		failed,
+		backlogged,
+	)
+	end_case(r)
+}
+
+// The gate's window, `upstream.PIPE_BACKLOG_SAMPLES`, which is private to its package.
+@(private = "file")
+PIPE_WINDOW :: 8
+
+/*
+The attacker's slow names one every `ATTACK_PACE`, the victim's quick ones one
+every `VICTIM_PACE`, from one socket told apart by ID. `answered` is -1 when the
+client socket cannot be opened, bounded or sent from.
+*/
+@(private = "file")
+attack_and_victim :: proc(udp_port: int) -> (answered, slow, failed: int) {
+	socket, err := net.make_unbound_udp_socket(.IP4)
+	if err != nil {
+		return -1, 0, 0
+	}
+	defer net.close(socket)
+	if net.set_option(socket, .Receive_Timeout, 5 * time.Millisecond) != nil {
+		return -1, 0, 0
+	}
+	endpoint := net.Endpoint{address = net.IP4_Loopback, port = udp_port}
+
+	attacks, victims := 0, 0
+	start := time.tick_now()
+	buf := make([]u8, dns.MAX_MESSAGE, context.temp_allocator)
+	// Every reply is in by the last query plus the timeout; the slack is the
+	// server's own.
+	for time.tick_since(start) < ATTACKS * ATTACK_PACE + 3 * time.Second {
+		since := time.tick_since(start)
+		if attacks < ATTACKS && since >= time.Duration(attacks) * ATTACK_PACE {
+			query := build_query(fmt.tprintf("a%d.slow.test.", attacks), u16(dns.Type.A), id = u16(attacks))
+			if _, serr := net.send_udp(socket, query, endpoint); serr != nil {
+				return -1, 0, 0
+			}
+			attacks += 1
+		}
+		if victims < VICTIMS && since >= time.Duration(victims) * VICTIM_PACE {
+			query := build_query(fmt.tprintf("v%d.quick.test.", victims), u16(dns.Type.A), id = u16(VICTIM_ID + victims))
+			if _, serr := net.send_udp(socket, query, endpoint); serr != nil {
+				return -1, 0, 0
+			}
+			victims += 1
+		}
+		n, _, rerr := net.recv_udp(socket, buf)
+		if rerr != nil || n < dns.HEADER_SIZE {
+			continue
+		}
+		id := int(buf[0]) << 8 | int(buf[1])
+		victim := id >= VICTIM_ID && id < VICTIM_ID + VICTIMS
+		ok := dns.Rcode(buf[3] & 0x0f) == .No_Error
+		switch {
+		case victim && ok:
+			answered += 1
+		case victim:
+			failed += 1
+		case id < ATTACKS && ok:
+			slow += 1
+		}
+	}
+	return
+}

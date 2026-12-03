@@ -134,6 +134,13 @@ Mock :: struct {
 	*/
 	hold_until:  int,
 	held:        int,
+	/*
+	Set to answer a `Delayed` rule over TCP and TLS out of order, as RFC 7766
+	section 7 lets a server: the reply waits on its connection while the
+	queries behind it are answered. Unset, a connection answers one query at a
+	time, so a delay holds up everything behind it.
+	*/
+	tcp_out_of_order: bool,
 	// Threads the mock could not start, each handled on the thread that asked.
 	failed_starts: int,
 
@@ -223,6 +230,11 @@ mock_delay_all :: proc(m: ^Mock, delay: time.Duration, payload: []u8) {
 		delay     = delay,
 		payload   = payload,
 	}
+}
+
+// A `Delayed` answer over TCP or TLS holds up no other. See `Mock.tcp_out_of_order`.
+mock_tcp_out_of_order :: proc(m: ^Mock) {
+	m.tcp_out_of_order = true
 }
 
 // From here on, hold delayed UDP replies until `n` are waiting. See `Mock.hold_until`.
@@ -1053,7 +1065,17 @@ mock_tcp_conn :: proc(conn: ^Mock_Conn) {
 	// An idle connection must survive that: elodin pools upstream connections
 	// and expects to reuse one minutes later, so a timeout only means "nothing
 	// yet", and the loop keeps waiting until the peer actually goes away.
-	read_full :: proc(conn: ^Mock_Conn, tls: ^tlsx.Conn, buf: []u8, deadline: time.Tick) -> bool {
+	// Replies a `tcp_out_of_order` connection holds back until they are due,
+	// framed, on the heap: the per-query temp allocator is freed under them.
+	held: [dynamic]Held_Tcp_Reply
+	defer {
+		for h in held {
+			delete(h.framed)
+		}
+		delete(held)
+	}
+
+	read_full :: proc(conn: ^Mock_Conn, tls: ^tlsx.Conn, held: ^[dynamic]Held_Tcp_Reply, buf: []u8, deadline: time.Tick) -> bool {
 		got := 0
 		for got < len(buf) {
 			if sync.atomic_load(&conn.mock.stop) {
@@ -1066,6 +1088,9 @@ mock_tcp_conn :: proc(conn: ^Mock_Conn) {
 			if tls != nil {
 				v, err := tlsx.read(tls, buf[got:])
 				if err == .Timeout {
+					if !send_due(conn, tls, held) {
+						return false
+					}
 					continue
 				}
 				if err != .None || v <= 0 {
@@ -1075,6 +1100,9 @@ mock_tcp_conn :: proc(conn: ^Mock_Conn) {
 			} else {
 				v, err := net.recv_tcp(conn.socket, buf[got:])
 				if netx.timed_out(err) {
+					if !send_due(conn, tls, held) {
+						return false
+					}
 					continue
 				}
 				if err != nil {
@@ -1093,7 +1121,7 @@ mock_tcp_conn :: proc(conn: ^Mock_Conn) {
 	for !sync.atomic_load(&m.stop) {
 		deadline := time.tick_add(time.tick_now(), m.idle_close)
 		length_buf: [2]u8
-		if !read_full(conn, tls_conn, length_buf[:], deadline) {
+		if !read_full(conn, tls_conn, &held, length_buf[:], deadline) {
 			idled = m.idle_close > 0 && time.tick_diff(time.tick_now(), deadline) < 0
 			return
 		}
@@ -1102,7 +1130,7 @@ mock_tcp_conn :: proc(conn: ^Mock_Conn) {
 			return
 		}
 		query := make([]u8, length, context.temp_allocator)
-		if !read_full(conn, tls_conn, query, time.tick_add(time.tick_now(), 5 * time.Second)) {
+		if !read_full(conn, tls_conn, &held, query, time.tick_add(time.tick_now(), 5 * time.Second)) {
 			return
 		}
 
@@ -1116,30 +1144,75 @@ mock_tcp_conn :: proc(conn: ^Mock_Conn) {
 		sync.mutex_unlock(&m.mu)
 
 		rule := match_rule(m, query)
+		due := time.tick_now()
+		if m.tcp_out_of_order && rule.behaviour == .Delayed {
+			due = time.tick_add(due, rule.delay)
+			rule.delay = 0
+		}
 		reply, ok := build_reply(m, query, rule, true, context.temp_allocator)
 		if !ok {
 			free_all(context.temp_allocator)
 			continue
 		}
-
 		framed := frame_all({reply})
-
-		if tls_conn != nil {
-			if _, err := tlsx.write(tls_conn, framed); err != .None {
+		if time.tick_diff(time.tick_now(), due) > 0 {
+			kept, cerr := slice.clone(framed)
+			if cerr != nil {
 				return
 			}
-		} else {
-			sent := 0
-			for sent < len(framed) {
-				n, err := net.send_tcp(conn.socket, framed[sent:])
-				if err != nil || n <= 0 {
-					return
-				}
-				sent += n
-			}
+			append(&held, Held_Tcp_Reply{due = due, framed = kept})
+		} else if !send_framed(conn, tls_conn, framed) {
+			return
 		}
+		ok = send_due(conn, tls_conn, &held)
 		free_all(context.temp_allocator)
+		if !ok {
+			return
+		}
 	}
+}
+
+@(private = "file")
+Held_Tcp_Reply :: struct {
+	due:    time.Tick,
+	framed: []u8,
+}
+
+// Send every held reply whose time has come; false once the connection is gone.
+@(private = "file")
+send_due :: proc(conn: ^Mock_Conn, tls: ^tlsx.Conn, held: ^[dynamic]Held_Tcp_Reply) -> bool {
+	now := time.tick_now()
+	for i := 0; i < len(held); {
+		if time.tick_diff(now, held[i].due) > 0 {
+			i += 1
+			continue
+		}
+		h := held[i]
+		ordered_remove(held, i)
+		sent := send_framed(conn, tls, h.framed)
+		delete(h.framed)
+		if !sent {
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file")
+send_framed :: proc(conn: ^Mock_Conn, tls: ^tlsx.Conn, framed: []u8) -> bool {
+	if tls != nil {
+		_, err := tlsx.write(tls, framed)
+		return err == .None
+	}
+	sent := 0
+	for sent < len(framed) {
+		n, err := net.send_tcp(conn.socket, framed[sent:])
+		if err != nil || n <= 0 {
+			return false
+		}
+		sent += n
+	}
+	return true
 }
 
 @(private = "file")
