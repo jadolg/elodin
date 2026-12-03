@@ -7,7 +7,6 @@
 # followed by a reason is exempt from both. `testing.expect` calls are read
 # whole, across lines, since the format sits in the last argument.
 import collections
-import itertools
 import os
 import re
 import subprocess  # nosec B404: fixed argument lists, no shell
@@ -138,9 +137,33 @@ def check_code(path, n, text, code, hits):
 # A third-party action runs with the job's token and builds what a release
 # ships, so it is pinned by commit, which its author cannot move after review.
 # GitHub's own (actions/*) and this repository's (./) are exempt.
-USES = re.compile(r"^(\s*)(- )?uses:\s*([^\s#]+)")
+# `uses:` as a block key or inside a flow mapping, its value bare or quoted.
+USES = re.compile(r"""(?:^|[\s{,])uses:\s*(["']?)([^\s"',}]+)\1""")
 PINNED = re.compile(r"[\w.-]+/[\w./-]+@[0-9a-f]{40}|docker://[^@\s]+@sha256:[0-9a-f]{64}")
-NO_CREDENTIALS = re.compile(r"^\s*persist-credentials:\s*false\s*(#.*)?$")
+# actions/checkout reads the input as false unless it is the string "true".
+NO_CREDENTIALS = re.compile(r"""(?:^|[\s{,])persist-credentials:\s*(["']?)false\1\s*(?:[,}]|$)""")
+YAML_COMMENT = re.compile(r"(?:^|\s)#.*")
+
+
+def indent(text):
+    return len(text) - len(text.lstrip())
+
+
+def step_lines(lines, i):
+    """The lines, comments removed, of the list item that holds line `i`: back
+    to the `-` that opens it, on to the next line no deeper than that `-`."""
+    start = i
+    if not lines[i].lstrip().startswith("-"):
+        while start > 0 and not (lines[start].lstrip().startswith("-") and indent(lines[start]) < indent(lines[i])):
+            start -= 1
+    dash = indent(lines[start])
+    end = start + 1
+    while end < len(lines):
+        code = YAML_COMMENT.sub("", lines[end])
+        if code.strip() and indent(code) <= dash:
+            break
+        end += 1
+    return [YAML_COMMENT.sub("", t) for t in lines[start:end]]
 
 
 def workflow_steps(path, source, hits):
@@ -148,17 +171,14 @@ def workflow_steps(path, source, hits):
     commit, and a checkout leaves no token in .git/config for later steps."""
     lines = source.splitlines()
     for i, text in enumerate(lines):
-        m = USES.match(text)
-        if not m or ALLOW.search(text):
+        if ALLOW.search(text):
             continue
-        ref = m.group(3).strip("'\"")
-        if not ref.startswith(("./", "actions/")) and not PINNED.fullmatch(ref):
-            hits.append(f"{path}:{i + 1}: unpinned-action: pin a third-party action by full commit SHA, "
-                        f"its version in a comment; a tag can be moved\n    {text.strip()}")
-        if ref.startswith("actions/checkout@"):
-            key = len(m.group(1)) + len(m.group(2) or "")
-            step = itertools.takewhile(lambda t: not t.strip() or len(t) - len(t.lstrip()) >= key, lines[i + 1:])
-            if not any(NO_CREDENTIALS.match(t) for t in step):
+        for m in USES.finditer(YAML_COMMENT.sub("", text)):
+            ref = m.group(2)
+            if not ref.startswith(("./", "actions/")) and not PINNED.fullmatch(ref):
+                hits.append(f"{path}:{i + 1}: unpinned-action: pin a third-party action by full commit SHA, "
+                            f"its version in a comment; a tag can be moved\n    {text.strip()}")
+            if ref.startswith("actions/checkout@") and not any(NO_CREDENTIALS.search(t) for t in step_lines(lines, i)):
                 hits.append(f"{path}:{i + 1}: checkout-credentials: actions/checkout keeps the job's token in "
                             f".git/config for every later step; set persist-credentials: false\n    {text.strip()}")
 
@@ -166,13 +186,13 @@ def workflow_steps(path, source, hits):
 def workflow_files():
     out = subprocess.run(["git", "ls-files", ".github/*.yml", ".github/*.yaml"], cwd=ROOT,  # nosec B603 B607
                          capture_output=True, text=True, check=True).stdout
-    return out.split()
+    return [p for p in out.split() if os.path.exists(os.path.join(ROOT, p))]
 
 
 def odin_files():
     out = subprocess.run(["git", "ls-files", "src/*.odin", "scripts/*.odin"], cwd=ROOT,  # nosec B603 B607
                          capture_output=True, text=True, check=True).stdout
-    return out.split()
+    return [p for p in out.split() if os.path.exists(os.path.join(ROOT, p))]
 
 
 def added_lines(base):

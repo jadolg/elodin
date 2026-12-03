@@ -184,6 +184,25 @@ WORKFLOWS = [
     ("      - name: Check out\n        uses: actions/checkout@v7\n" + NO_TOKEN, []),
     ("      - name: Check out\n        uses: actions/checkout@v7\n      - run: true\n", ["checkout-credentials"]),
 ]
+WORKFLOWS += [
+    ("      -   uses: jdx/mise-action@v5\n", ["unpinned-action"]),
+    ("      - {uses: jdx/mise-action@v5, with: {cache: true}}\n", ["unpinned-action"]),
+    ("      - run: echo uses: x/y@v1 # uses: a/b@v1\n", ["unpinned-action"]),
+    ("      - run: true # uses: jdx/mise-action@v5\n", []),
+    (CHECKOUT + "        with:\n          persist-credentials: 'false'\n", []),
+    (CHECKOUT + '        with:\n          persist-credentials: "false"\n', []),
+    (CHECKOUT + "        with: {fetch-depth: 2, persist-credentials: false}\n", []),
+    (CHECKOUT + "        with: {persist-credentials: false-ish}\n", ["checkout-credentials"]),
+    (CHECKOUT + "        with:\n          no-persist-credentials: false\n", ["checkout-credentials"]),
+    ("      - {uses: actions/checkout@v7, with: {persist-credentials: false}}\n", []),
+    ("      - name: c\n        with:\n          persist-credentials: false\n        uses: actions/checkout@v7\n", []),
+    ("      - name: c\n        with:\n          persist-credentials: false\n      - uses: actions/checkout@v7\n",
+     ["checkout-credentials"]),
+    ("      - name: c\n        with:\n          paths:\n            - a\n        uses: actions/checkout@v7\n"
+     "        # note\n      # next step\n          persist-credentials: false\n", []),
+    ("      - name: c\n        with:\n          paths:\n            - a\n        uses: actions/checkout@v7\n"
+     "      - with:\n          persist-credentials: false\n", ["checkout-credentials"]),
+]
 for source, want in WORKFLOWS:
     hits = []
     lint.workflow_steps(".github/workflows/x.yml", source, hits)

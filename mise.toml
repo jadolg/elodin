@@ -43,9 +43,10 @@ ELODIN_DEFINES = "-define:DEFAULT_TEMP_ALLOCATOR_BACKING_SIZE=262144 -define:ELO
 
 # The Alpine release the static build's musl and OpenSSL come from (see
 # scripts/build-static.sh), and that `itest-static` runs the suite on. Its
-# packages take security fixes within the release, so a rebuild picks them up;
-# the image itself is pinned by digest, since the static release links in what
-# it holds.
+# packages take security fixes within the release, so a rebuild picks them up:
+# `apk add` installs the current musl and OpenSSL whatever the image holds. The
+# image is pinned by digest because it holds the keys apk checks them against.
+# Bump it by hand; Dependabot reads only Dockerfiles.
 ELODIN_ALPINE = "alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf"
 
 # `odin test` already wraps each test in a tracking allocator and prints what it
