@@ -1773,6 +1773,17 @@ respond :: proc(c: ^Conn, stream_id: u32, resp: Response) -> bool {
 }
 
 /*
+Whether a response on `stream_id` can still reach the peer: the connection is
+open and the peer has not reset the stream. Safe to call from any thread.
+*/
+stream_wanted :: proc(c: ^Conn, stream_id: u32) -> bool {
+	loop.lock(&c.mu)
+	defer loop.unlock(&c.mu)
+	s, found := c.streams[stream_id]
+	return !c.closed && found && !s.cancelled
+}
+
+/*
 Write a response body, honouring flow control and the peer's frame size limit.
 */
 @(private)

@@ -679,13 +679,15 @@ Server_Config :: struct {
 	/*
 	Queries that may be in flight at once before new ones are turned away.
 
-	A query is counted from the moment it is admitted until it is answered, the
-	whole of the time it holds memory: its fiber's stack and scratch, and the
-	buffers its answers are read into. Past this point the server is behind,
-	and taking more only adds latency to answers whose clients have already
-	given up. DNS clients retry, so shedding is the better failure: it keeps
-	latency bounded for the queries that are still being served instead of
-	making every one of them slow.
+	A query is counted from the moment it is admitted until its answer is
+	built, which is when it holds what this bounds: its fiber's stack and
+	scratch, and the buffers its answers are read into. An answer waiting for
+	its client to read it is held against its connection instead, as the
+	server's `STREAM_MAX_IN_FLIGHT` and `STREAM_MAX_ANSWER_BYTES` say. Past this
+	point the server is behind, and taking more only adds latency to answers
+	whose clients have already given up. DNS clients retry, so shedding is the
+	better failure: it keeps latency bounded for the queries that are still
+	being served instead of making every one of them slow.
 
 	Zero derives it from memory: an eighth of what this process may use,
 	divided by what one query can come to hold (`QUERY_MEMORY_BYTES`), between

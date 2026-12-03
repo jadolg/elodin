@@ -1,11 +1,13 @@
 package server
 
+import "base:runtime"
 import "core:mem"
 import "core:net"
 import "core:sync"
 import "core:testing"
 import "core:thread"
 import "core:time"
+import "elodin:config"
 import "elodin:loop"
 import "elodin:testkit"
 import "elodin:tlsx"
@@ -285,4 +287,173 @@ test_a_failed_write_ends_the_reads :: proc(t: ^testing.T) {
 	start := time.tick_now()
 	_, err := tlsx.read(pair.writer, buf[:])
 	testing.expectf(t, err != .None && err != .Timeout, "the read ended %v after %v, not at once", err, time.tick_since(start))
+}
+
+@(private = "file")
+Stall_Dispatch :: struct {
+	session: ^Stream_Session,
+	message: []u8,
+}
+
+// The connection's reader: `STREAM_MAX_IN_FLIGHT` queries, pipelined.
+@(private = "file")
+stall_dispatch :: proc(data: rawptr) {
+	d := cast(^Stall_Dispatch)data
+	for _ in 0 ..< STREAM_MAX_IN_FLIGHT {
+		stream_dispatch(d.session, d.message)
+	}
+}
+
+/*
+A pipelined answer waiting on a client that does not read holds no place in
+`server.max_pending` (#792).
+
+An answer far past what the stalled buffers hold is written first, so every
+answer after it waits on the peer, and the connection pipelines as many queries
+as it may. Each answer is built by the time it waits, and a place held across
+that wait is one a UDP query - a cache hit included - is dropped for: one
+connection would hold all but one of its queries' places for the write timeout,
+and `max_connections_per_prefix` of them every place there is.
+*/
+@(test)
+test_stream_a_stalled_reader_holds_no_place :: proc(t: ^testing.T) {
+	pair: Stall_Pair
+	defer stall_pair_destroy(&pair)
+	if !stall_pair(t, &pair) {
+		return
+	}
+	// The queries are allocated on the reader and freed on their own fibers.
+	context.allocator = runtime.heap_allocator()
+	tl: Test_Loop
+	if !testing.expect(t, start_test_loop(&tl), "no loop") {
+		return
+	}
+	defer stop_test_loop(&tl)
+	cfg := config.default_config()
+	cfg.cache.enabled = false
+	cfg.blocking.enabled = false
+	// Room for the connection's whole burst, so nothing waits for work in progress.
+	cfg.server.max_pending = STREAM_MAX_IN_FLIGHT
+	s := Server {
+		cfg   = &cfg,
+		loops = tl.loops[:],
+	}
+	session := Stream_Session {
+		server = &s,
+		conn   = Conn{socket = pair.writer.socket, tls = pair.writer},
+		proto  = .TCP,
+		client = "127.0.0.1",
+	}
+	// Spawned first, so on a loop that runs its fibers in order it holds the
+	// write lock, parked on the peer, before any query is read.
+	blocker: [STALL_ANSWER]u8
+	blocking := Write_Job{&session, blocker[:], false}
+	// A bare DNS header: answered FORMERR with nothing behind the resolver.
+	header: [12]u8
+	reader := Stall_Dispatch{&session, header[:]}
+	_, blocked := loop.spawn(tl.loops[0], write_job, &blocking)
+	_, reading := loop.spawn(tl.loops[0], stall_dispatch, &reader)
+	if !testing.expect(t, blocked && reading, "the writer or the reader did not start") {
+		tlsx.close(pair.reader)
+		pair.reader = nil
+		return
+	}
+
+	deadline := time.tick_add(time.tick_now(), STALL_TIMEOUT / 2)
+	in_flight, pending: int
+	for {
+		sync.mutex_lock(&session.mu)
+		in_flight = session.in_flight
+		sync.mutex_unlock(&session.mu)
+		pending = queries_pending(&s)
+		if in_flight == STREAM_MAX_IN_FLIGHT && pending == 0 {
+			break
+		}
+		if time.tick_diff(time.tick_now(), deadline) <= 0 {
+			break
+		}
+		time.sleep(time.Millisecond) // lint:allow a poll with a deadline: nothing signals a query taking its place
+	}
+	// The premise is in the first: a query is out of `in_flight` only once its
+	// answer is written, so all of them in it are all of them waiting.
+	testing.expectf(t, in_flight == STREAM_MAX_IN_FLIGHT, "%d of %d queries in flight, the reader waiting on a place", in_flight, STREAM_MAX_IN_FLIGHT)
+	testing.expectf(t, pending == 0, "%d of max_pending held by answers waiting on the client", pending)
+
+	// The peer goes, which fails the stalled write and every one behind it.
+	tlsx.close(pair.reader)
+	pair.reader = nil
+}
+
+@(private = "file")
+Two_Queries :: struct {
+	session: ^Stream_Session,
+	message: []u8,
+}
+
+// The connection's reader: two queries, the second beside the first's own place.
+@(private = "file")
+two_queries :: proc(data: rawptr) {
+	d := cast(^Two_Queries)data
+	stream_dispatch(d.session, d.message)
+	stream_dispatch(d.session, d.message)
+}
+
+/*
+A connection whose answers would go past `STREAM_MAX_ANSWER_BYTES` waiting on its
+client is closed, and the place of the answer that found it full given back: the
+client has that much unread already.
+
+The answers already waiting are charged before the connection opens, and an
+answer far past the stalled buffers holds the write, so the first query waits
+in the connection's own place - which is not charged - and the second is counted.
+*/
+@(test)
+test_stream_an_answer_past_the_connection_budget_ends_it :: proc(t: ^testing.T) {
+	pair: Stall_Pair
+	defer stall_pair_destroy(&pair)
+	if !stall_pair(t, &pair) {
+		return
+	}
+	context.allocator = runtime.heap_allocator()
+	tl: Test_Loop
+	if !testing.expect(t, start_test_loop(&tl), "no loop") {
+		return
+	}
+	defer stop_test_loop(&tl)
+	cfg := config.default_config()
+	cfg.cache.enabled = false
+	cfg.blocking.enabled = false
+	s := Server {
+		cfg   = &cfg,
+		loops = tl.loops[:],
+	}
+	session := Stream_Session {
+		server       = &s,
+		conn         = Conn{socket = pair.writer.socket, tls = pair.writer},
+		proto        = .TCP,
+		client       = "127.0.0.1",
+		answer_bytes = STREAM_MAX_ANSWER_BYTES,
+	}
+	blocker: [STALL_ANSWER]u8
+	blocking := Write_Job{&session, blocker[:], false}
+	header: [12]u8
+	reader := Two_Queries{&session, header[:]}
+	_, blocked := loop.spawn(tl.loops[0], write_job, &blocking)
+	_, reading := loop.spawn(tl.loops[0], two_queries, &reader)
+	if !testing.expect(t, blocked && reading, "the writer or the reader did not start") {
+		tlsx.close(pair.reader)
+		pair.reader = nil
+		return
+	}
+
+	deadline := time.tick_add(time.tick_now(), STALL_TIMEOUT / 2)
+	for !sync.atomic_load(&session.broken) && time.tick_diff(time.tick_now(), deadline) > 0 {
+		time.sleep(time.Millisecond) // lint:allow a poll with a deadline: nothing signals a connection marked broken
+	}
+	testing.expect(t, sync.atomic_load(&session.broken), "a connection past its answer budget was kept")
+	testing.expect_value(t, queries_pending(&s), 0)
+	testing.expect_value(t, sync.atomic_load(&session.answer_bytes), STREAM_MAX_ANSWER_BYTES)
+	// Ending it fails the stalled write; the peer going does as well, should it not.
+	tlsx.close(pair.reader)
+	pair.reader = nil
 }

@@ -19,9 +19,13 @@ listeners:
   `application/dns-message` body, and `GET` with a base64url `dns` parameter.
   Any other method gets a **405** with `Allow: GET, POST`; on
   `mobileconfig_path` it is `Allow: GET`.
-- Requests on one HTTP/2 connection are answered in parallel, each on a fiber of
-  its own counted against `server.max_pending`, so a browser's A and AAAA
-  lookups run at the same time.
+- Requests on one HTTP/2 connection are answered in parallel, up to 16 at once
+  and the rest queued in the order they came, each on a fiber of its own
+  counted against `server.max_pending` until its answer is built, so a
+  browser's A and AAAA lookups run at the same time. An answer waiting on the
+  client's flow-control window holds no place in `max_pending`; a connection
+  with 128 KiB of answers waiting gets `503` for the next. See
+  [queries in flight](sizing.md#queries-in-flight).
 - `Cache-Control: max-age` is the smallest TTL in the response as sent, after
   `cache.max_ttl` (7 days with the cache off). For a denial (NXDOMAIN, NODATA, or NODATA after a CNAME) it
   is also capped by the SOA's MINIMUM (RFC 8484 section 5.1), and it is 0 when

@@ -3,7 +3,9 @@ package server
 import "core:net"
 import "core:sync"
 import "core:time"
+import "elodin:dns"
 import "elodin:dnssec"
+import "elodin:logx"
 import "elodin:loop"
 
 /*
@@ -23,8 +25,29 @@ queries beside it are counted in `max_pending`, as an HTTP/2 stream's are, so a
 flood of pipelined queries is shed with the datagrams rather than beside them.
 Past this many on one connection the reader stops reading until one is answered,
 so one connection cannot take every place in `max_pending` for itself.
+
+A counted query gives its place back once its answer is built, before the answer
+waits on the client to read it (#792): a client that stops reading holds this
+many fibers on its own connection, and no place anyone else needs. An HTTP/2
+connection runs at most this many requests at once for the same reason; see
+`h2_queue`.
 */
 STREAM_MAX_IN_FLIGHT :: 16
+
+/*
+Bytes of answers one TCP, DoT or HTTP/2 connection may have waiting on its
+client to read them, held apart from the scratch they were built in; see
+`answer_off_scratch`.
+
+What holds an answer on a connection is its client, and an answer is up to
+`dns.MAX_MESSAGE`, of a name the client chose: without this, a client that
+stops reading would hold `STREAM_MAX_IN_FLIGHT` of the largest it can find. Two
+of the largest, as `h2.MAX_CONN_REQUEST` is two of the largest requests, so any
+one answer fits on a connection with nothing waiting. Past it an HTTP/2 answer
+is replaced by a 503 and a TCP or DoT connection is closed: the client has that
+much unread already.
+*/
+STREAM_MAX_ANSWER_BYTES :: 2 * dns.MAX_MESSAGE
 
 /*
 One connection's queries in flight, shared between its reader fiber and the
@@ -51,6 +74,8 @@ Stream_Session :: struct {
 	// zero before the first (`stream_answered`). Atomic, the tick by `_nsec`.
 	broken:      bool,
 	last_answer: time.Tick,
+	// Bytes of answers waiting on the client; see `STREAM_MAX_ANSWER_BYTES`. Atomic.
+	answer_bytes: int,
 }
 
 // A query and its message in one block (`new_with_bytes`).
@@ -146,19 +171,26 @@ stream_query_job :: proc(data: rawptr) {
 	q := cast(^Stream_Query)data
 	session := q.session
 	own := q.own
-	s := session.server
-	stream_answer(session, q.message, .Connection if own else .Shared)
+	stream_answer(session, q.message, .Connection if own else .Shared, counted = !own)
 	free(q)
 	free_all(context.temp_allocator)
-	if !own {
-		query_done(s)
-	}
 	stream_release(session, own)
 }
 
-// Answer one query on `session`; see `stream_write_answer`.
+/*
+Answer one query on `session`; see `stream_write_answer`.
+
+With `counted`, the query holds a place in `max_pending`, given back once the
+answer is built and moved off the fiber's scratch (`answer_off_scratch`): what is
+left is waiting on the client, which is not work the bound is for. Where there is
+no room to move it, the place is held until it is written instead.
+*/
 @(private)
-stream_answer :: proc(session: ^Stream_Session, message: []u8, pool: dnssec.Walk_Pool) {
+stream_answer :: proc(session: ^Stream_Session, message: []u8, pool: dnssec.Walk_Pool, counted := false) {
+	held := counted
+	defer if held {
+		query_done(session.server)
+	}
 	response, _, ok := handle_query(
 		session.server,
 		message,
@@ -167,9 +199,38 @@ stream_answer :: proc(session: ^Stream_Session, message: []u8, pool: dnssec.Walk
 		context.temp_allocator,
 		pool = pool,
 	)
-	if ok && len(response) > 0 {
-		stream_write_answer(session, response)
+	if !ok || len(response) == 0 {
+		return
 	}
+	if !counted {
+		stream_write_answer(session, response)
+		return
+	}
+	owned, moved := answer_off_scratch(&session.answer_bytes, &response)
+	defer delete(owned)
+	switch moved {
+	case .Moved:
+		query_done(session.server)
+		held = false
+	case .No_Room:
+	case .Over_Budget:
+		free_all(context.temp_allocator)
+		query_done(session.server)
+		held = false
+		logx.debugf(
+			"%s: closing the connection from %s, which has %d bytes of answers unread (the most a connection may have waiting)",
+			proto_name(session.proto),
+			session.client,
+			STREAM_MAX_ANSWER_BYTES,
+		)
+		stream_end(session)
+		return
+	}
+	// A write the client does not read waits for it; see `h2_answer`.
+	loop.set_idle(true)
+	stream_write_answer(session, response)
+	loop.set_idle(false)
+	sync.atomic_sub(&session.answer_bytes, len(owned))
 }
 
 /*
@@ -201,11 +262,18 @@ stream_write_answer :: proc(session: ^Stream_Session, response: []u8) {
 		sync.atomic_store(&session.last_answer._nsec, loop.tick_now()._nsec)
 		return
 	}
+	stream_end(session)
+}
+
+/*
+Write nothing more on `session`, and read nothing more: the reader, parked on the
+client's next message, sees the end of the stream at once rather than at the end
+of its idle wait. Answers already waiting on the write fail where they wait.
+*/
+@(private)
+stream_end :: proc(session: ^Stream_Session) {
 	sync.atomic_store(&session.broken, true)
-	// Nothing more can be written, so nothing more is read: the reader, parked
-	// on the client's next message, sees the end of the stream at once rather than
-	// at the end of its idle wait.
-	net.shutdown(session.conn.socket, .Receive)
+	net.shutdown(session.conn.socket, .Both)
 }
 
 // Whether an answer has gone out on the connection.

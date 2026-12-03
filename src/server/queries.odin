@@ -3,6 +3,7 @@ package server
 import "core:sync"
 import "core:time"
 import "elodin:config"
+import "elodin:dns"
 import "elodin:loop"
 
 /*
@@ -89,16 +90,17 @@ upstream_wait_begin :: proc(s: ^Server, ceiling: int) -> bool {
 	return take_place(&s.upstream_waits, ceiling)
 }
 
-// One more on `counter` unless it is at `limit` already, zero or less being no
-// limit: `submit_query`'s and `upstream_wait_begin`'s check-and-count.
+// `n` more on `counter` unless that takes it past `limit`, zero or less being no
+// limit: `submit_query`'s, `upstream_wait_begin`'s and `answer_off_scratch`'s
+// check-and-count.
 @(private)
-take_place :: proc(counter: ^int, limit: int) -> bool {
+take_place :: proc(counter: ^int, limit: int, n := 1) -> bool {
 	for {
 		held := sync.atomic_load(counter)
-		if limit > 0 && held >= limit {
+		if limit > 0 && held + n > limit {
 			return false
 		}
-		if _, taken := sync.atomic_compare_exchange_weak(counter, held, held + 1); taken {
+		if _, taken := sync.atomic_compare_exchange_weak(counter, held, held + n); taken {
 			return true
 		}
 	}
@@ -112,6 +114,52 @@ upstream_wait_end :: proc(s: ^Server) {
 // The end of a query `submit_query` started.
 query_done :: proc(s: ^Server) {
 	sync.atomic_sub(&s.pending, 1)
+}
+
+// What `answer_off_scratch` made of an answer.
+Off_Scratch :: enum {
+	Moved,
+	// No room on the heap for the copy.
+	No_Room,
+	// The connection has `STREAM_MAX_ANSWER_BYTES` waiting on its client already.
+	Over_Budget,
+}
+
+/*
+Copy `parts` into one block of the heap, point each at its copy, and free the
+calling fiber's scratch, for an answer that is built and has only to wait on its
+client: what the wait holds is then the answer, not every byte it took to work it
+out (#792). The copy is charged to `waiting`, the answer bytes the connection has
+waiting on its client, which the caller takes `len(owned)` back off once the
+answer is written, and frees `owned`.
+
+Anything but `.Moved` changes nothing: `.No_Room` with no room for the block,
+`.Over_Budget` where the copy would take `waiting` past
+`STREAM_MAX_ANSWER_BYTES`.
+
+Only on a fiber of the query's own, whose scratch nothing else is using.
+*/
+answer_off_scratch :: proc(waiting: ^int, parts: ..^[]u8) -> (owned: []u8, result: Off_Scratch) {
+	total := 0
+	for part in parts {
+		total += len(part^)
+	}
+	if !take_place(waiting, STREAM_MAX_ANSWER_BYTES, n = total) {
+		return nil, .Over_Budget
+	}
+	built: bool
+	if owned, built = dns.alloc_slice([]u8, total, context.allocator); !built {
+		sync.atomic_sub(waiting, total)
+		return nil, .No_Room
+	}
+	at := 0
+	for part in parts {
+		n := copy(owned[at:], part^)
+		part^ = owned[at:][:n]
+		at += n
+	}
+	free_all(context.temp_allocator)
+	return owned, .Moved
 }
 
 // Queries in flight on fibers of their own, for the metrics endpoint and `max_pending`.

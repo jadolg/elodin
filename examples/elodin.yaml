@@ -35,7 +35,8 @@ server:
   # pinned. Takes a restart. See docs/sizing.md.
   pin_loops: false
   # Queries in flight at once - every UDP query and DoH/2 request from arrival
-  # to answer, and every TCP/DoT query beyond a connection's first in flight -
+  # until its answer is built, and every TCP/DoT query beyond a connection's
+  # first in flight -
   # before new ones are dropped (DoH/2: answered 503; TCP/DoT: the connection
   # waits and answers one at a time). A query
   # waiting on an upstream holds no thread, so this is about memory, not cores:

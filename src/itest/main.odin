@@ -326,6 +326,7 @@ main :: proc() {
 		section(&r, "doh over http/2")
 		run_h2_cases(&r)
 		run_h2_large_response_case(&r)
+		run_h2_stall_case(&r)
 	} else {
 		skip_case(&r, "doh over http/2", "no certificate")
 	}

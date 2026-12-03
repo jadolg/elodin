@@ -7,6 +7,7 @@ import "core:sync"
 import "core:testing"
 import "core:time"
 import "elodin:config"
+import "elodin:dns"
 import "elodin:h2"
 import "elodin:loop"
 
@@ -28,12 +29,25 @@ Script :: struct {
 	output:  [dynamic]u8,
 	// Signalled by every write, under `mu`.
 	written: sync.Cond,
+	// Called on the reader each time every frame of `input` has been handled;
+	// what it returns is read next, and once it returns nothing it is not called
+	// again and the wait for `await` begins. Nil for none.
+	spent:   proc(script: ^Script, data: rawptr) -> (more: []u8),
+	spent_data: rawptr,
 }
 
 @(private = "file")
 script_read :: proc(user: rawptr, buf: []u8) -> (n: int, ok: bool) {
 	s := cast(^Script)user
 	if s.read >= len(s.input) {
+		if s.spent != nil {
+			if more := s.spent(s, s.spent_data); len(more) > 0 {
+				s.input = more
+				s.read = 0
+				return script_read(user, buf)
+			}
+			s.spent = nil
+		}
 		deadline := time.tick_add(time.tick_now(), 2 * time.Second)
 		sync.mutex_lock(&s.mu)
 		for !strings.contains(string(s.output[:]), s.await) {
@@ -63,9 +77,10 @@ script_write :: proc(user: rawptr, buf: []u8) -> bool {
 }
 
 // Everything a client sends for `requests` complete GETs: the preface, the
-// SETTINGS it opens with, and a HEADERS frame carrying each whole request.
+// SETTINGS it opens with - SETTINGS_INITIAL_WINDOW_SIZE among them when
+// `initial_window` is given - and a HEADERS frame carrying each whole request.
 @(private = "file")
-one_get_request :: proc(path: string, requests := 1) -> [dynamic]u8 {
+one_get_request :: proc(path: string, requests := 1, initial_window: Maybe(u32) = nil) -> [dynamic]u8 {
 	block := make([dynamic]u8, 0, 128, context.allocator)
 	defer delete(block)
 	h2.encode_header(&block, ":method", "GET")
@@ -75,7 +90,13 @@ one_get_request :: proc(path: string, requests := 1) -> [dynamic]u8 {
 
 	out := make([dynamic]u8, 0, 256, context.allocator)
 	append(&out, ..transmute([]u8)string(h2.PREFACE))
-	h2.write_frame_header(&out, 0, .Settings, 0, 0)
+	if window, set := initial_window.?; set {
+		h2.write_frame_header(&out, 6, .Settings, 0, 0)
+		append(&out, 0, u8(h2.Setting.Initial_Window_Size))
+		h2.append_u32(&out, window)
+	} else {
+		h2.write_frame_header(&out, 0, .Settings, 0, 0)
+	}
 	for i in 0 ..< requests {
 		// A complete request in one frame.
 		h2.write_frame_header(&out, len(block), .Headers, h2.FLAG_END_STREAM | h2.FLAG_END_HEADERS, u32(2 * i + 1))
@@ -297,16 +318,21 @@ serve_script :: proc(
 	await: string,
 	peer: net.Endpoint,
 ) -> ^h2.Conn {
+	// The hook is the caller's, set before the call.
 	script^ = Script {
-		input  = input,
-		await  = await,
-		output = make([dynamic]u8, 0, 256, context.allocator),
+		input      = input,
+		await      = await,
+		output     = make([dynamic]u8, 0, 256, context.allocator),
+		spent      = script.spent,
+		spent_data = script.spent_data,
 	}
+	// The answer bytes already waiting are the caller's, set before the call.
 	ctx^ = H2_Context {
-		server = s,
-		client = "127.0.0.1",
-		peer   = peer,
-		path   = s.cfg.listeners.doh.path,
+		server       = s,
+		client       = "127.0.0.1",
+		peer         = peer,
+		path         = s.cfg.listeners.doh.path,
+		answer_bytes = ctx.answer_bytes,
 	}
 	io := h2.IO {
 		user  = script,
@@ -656,4 +682,334 @@ test_doh2_only_a_question_keeps_the_connection :: proc(t: ^testing.T) {
 	testing.expect_value(t, queried.pending, 0)
 	// As over HTTP/1.1: the time a question takes is not time spent asking nothing.
 	testing.expect(t, queried.stamped_after_gate, "the answer did not restart the connection's window")
+}
+
+@(private = "file")
+Stall_Probe :: struct {
+	server:  ^Server,
+	ctx:     ^H2_Context,
+	// HEADERS frames out when the probe looked, and of those how many were 503.
+	headers: int,
+	shed:    int,
+	// `queries_pending` then, and the connection's requests running and queued.
+	pending: int,
+	running: int,
+	queued:  int,
+	met:     bool,
+}
+
+// How many of the HEADERS frames in `out` carry `status`.
+@(private = "file")
+statuses_of :: proc(out: []u8, status: string) -> (count: int) {
+	table: h2.Dynamic_Table
+	h2.dynamic_table_init(&table, 4096, context.temp_allocator)
+	rest := out
+	for {
+		h, ok := h2.parse_frame_header(rest)
+		if !ok || h2.FRAME_HEADER_SIZE + h.length > len(rest) {
+			return
+		}
+		if h.type == .Headers {
+			fields, err := h2.decode(&table, rest[h2.FRAME_HEADER_SIZE:][:h.length], context.temp_allocator)
+			for f in fields {
+				if err == .None && f.name == ":status" && f.value == status {
+					count += 1
+				}
+			}
+		}
+		rest = rest[h2.FRAME_HEADER_SIZE + h.length:]
+	}
+}
+
+// Waits, on the reader with every request dispatched, for `STREAM_MAX_IN_FLIGHT`
+// responses to have started, and notes what the server holds while their
+// bodies wait on a window the peer never opens.
+@(private = "file")
+stall_probe :: proc(script: ^Script, data: rawptr) -> []u8 {
+	p := cast(^Stall_Probe)data
+	deadline := time.tick_add(time.tick_now(), 2 * time.Second)
+	sync.mutex_lock(&script.mu)
+	defer sync.mutex_unlock(&script.mu)
+	for {
+		p.headers, _ = frames_of(script.output[:], .Headers) // lint:allow the first payload, not an error
+		if p.headers >= STREAM_MAX_IN_FLIGHT {
+			p.met = true
+			break
+		}
+		left := time.tick_diff(time.tick_now(), deadline)
+		if left <= 0 || !sync.cond_wait_with_timeout(&script.written, &script.mu, left) {
+			break
+		}
+	}
+	p.shed = statuses_of(script.output[:], "503")
+	p.pending = queries_pending(p.server)
+	sync.mutex_lock(&p.ctx.jobs_mu)
+	defer sync.mutex_unlock(&p.ctx.jobs_mu)
+	p.running = p.ctx.running
+	for job := p.ctx.queue_head; job != nil; job = job.next {
+		p.queued += 1
+	}
+	return nil
+}
+
+/*
+A response waiting on the client's flow-control window holds no place in
+`server.max_pending` (#792).
+
+The peer opens with SETTINGS_INITIAL_WINDOW_SIZE 0 and asks more than
+`max_pending` times, so every answer's HEADERS goes out and its body waits on
+credit that never comes. Each answer is already built by then, and a place held
+across that wait is one a UDP query - a cache hit included - is dropped for.
+
+What the connection holds instead is its own: `STREAM_MAX_IN_FLIGHT` requests
+running, parked on its window, and the rest queued behind them rather than each
+parked on a fiber of its own.
+*/
+@(test)
+test_doh2_a_stalled_window_holds_no_place :: proc(t: ^testing.T) {
+	// Room for a connection's whole burst, so nothing is shed for work in
+	// progress, and twice as many requests as either bound.
+	REQUESTS :: 2 * STREAM_MAX_IN_FLIGHT
+	cfg := doh2_config(STREAM_MAX_IN_FLIGHT)
+	context.allocator = runtime.heap_allocator()
+	tl: Test_Loop
+	if !testing.expect(t, start_test_loop(&tl), "no loop") {
+		return
+	}
+	defer stop_test_loop(&tl)
+	s := Server {
+		cfg   = &cfg,
+		loops = tl.loops[:],
+	}
+	input := one_get_request("/not-the-endpoint", REQUESTS, initial_window = 0)
+	defer delete(input)
+
+	script: Script
+	ctx: H2_Context
+	probe := Stall_Probe {
+		server = &s,
+		ctx    = &ctx,
+	}
+	script.spent = stall_probe
+	script.spent_data = &probe
+	hc := serve_script(&script, &ctx, &s, input[:], "", H2_PEER)
+	h2.conn_wait_idle(hc)
+	h2.conn_unref(hc)
+	defer delete(script.output)
+
+	if !testing.expectf(t, probe.met, "only %d responses started", probe.headers) {
+		return
+	}
+	// The premise: the bodies wait on the window.
+	testing.expect(t, !wrote_a_body(script.output[:]), "a body went out through a window of 0")
+	testing.expectf(t, probe.pending == 0, "%d of max_pending held by responses waiting on the client's window", probe.pending)
+	testing.expectf(t, probe.shed == 0, "%d requests were shed while the server held nothing but parked responses", probe.shed)
+	testing.expectf(t, probe.running == STREAM_MAX_IN_FLIGHT, "%d requests running on one connection", probe.running)
+	testing.expectf(t, probe.queued == REQUESTS - STREAM_MAX_IN_FLIGHT, "%d requests queued", probe.queued)
+	// Every queued request is answered or let go once the connection ends.
+	testing.expect_value(t, ctx.pending, 0)
+	testing.expect_value(t, ctx.running, 0)
+	testing.expect(t, ctx.queue_head == nil && ctx.queue_tail == nil, "requests left queued on a finished connection")
+}
+
+/*
+A connection's queued requests are answered as the ones ahead of them finish:
+twice `STREAM_MAX_IN_FLIGHT` at once, through a window wide enough for every
+answer, are all answered and none shed.
+*/
+@(test)
+test_doh2_queued_requests_are_answered :: proc(t: ^testing.T) {
+	REQUESTS :: 2 * STREAM_MAX_IN_FLIGHT
+	cfg := doh2_config(STREAM_MAX_IN_FLIGHT)
+	context.allocator = runtime.heap_allocator()
+	tl: Test_Loop
+	if !testing.expect(t, start_test_loop(&tl), "no loop") {
+		return
+	}
+	defer stop_test_loop(&tl)
+	s := Server {
+		cfg   = &cfg,
+		loops = tl.loops[:],
+	}
+	input := one_get_request("/not-the-endpoint", REQUESTS)
+	defer delete(input)
+
+	script: Script
+	ctx: H2_Context
+	probe := Stall_Probe {
+		server = &s,
+		ctx    = &ctx,
+	}
+	script.spent = all_answered_probe
+	script.spent_data = &probe
+	hc := serve_script(&script, &ctx, &s, input[:], "", H2_PEER)
+	h2.conn_wait_idle(hc)
+	h2.conn_unref(hc)
+	defer delete(script.output)
+
+	testing.expectf(t, probe.met, "%d of %d requests answered", probe.headers, REQUESTS)
+	testing.expect_value(t, statuses_of(script.output[:], "404"), REQUESTS)
+	testing.expect_value(t, probe.shed, 0)
+}
+
+// Waits, on the reader with every request dispatched, for an answer to each.
+@(private = "file")
+all_answered_probe :: proc(script: ^Script, data: rawptr) -> []u8 {
+	p := cast(^Stall_Probe)data
+	deadline := time.tick_add(time.tick_now(), 2 * time.Second)
+	sync.mutex_lock(&script.mu)
+	defer sync.mutex_unlock(&script.mu)
+	for {
+		p.headers, _ = frames_of(script.output[:], .Headers) // lint:allow the first payload, not an error
+		if p.headers >= 2 * STREAM_MAX_IN_FLIGHT {
+			p.met = true
+			break
+		}
+		left := time.tick_diff(time.tick_now(), deadline)
+		if left <= 0 || !sync.cond_wait_with_timeout(&script.written, &script.mu, left) {
+			break
+		}
+	}
+	p.shed = statuses_of(script.output[:], "503")
+	return nil
+}
+
+// Holds every place left in `max_pending`, once `STREAM_MAX_IN_FLIGHT` requests
+// are parked on the window: the gates stand in for queries waiting on an
+// upstream. With `release`, then opens stream 1's window and waits for every
+// queued request to come up.
+@(private = "file")
+Full_Probe :: struct {
+	stall:    Stall_Probe,
+	gates:    []Gate,
+	filled:   int,
+	release:  bool,
+	released: bool,
+	// 503s out once the queued requests have come up.
+	shed:     int,
+	update:   [h2.FRAME_HEADER_SIZE + 4]u8,
+}
+
+@(private = "file")
+fill_probe :: proc(script: ^Script, data: rawptr) -> []u8 {
+	p := cast(^Full_Probe)data
+	if p.released {
+		p.shed = await_statuses(script, "503", REQUESTS_QUEUED)
+		return nil
+	}
+	stall_probe(script, &p.stall)
+	for &gate in p.gates {
+		gate.server = p.stall.server
+		if submit_query(p.stall.server, gate_job, &gate, live(p.stall.server).cfg.server.max_pending) != .Accepted {
+			break
+		}
+		p.filled += 1
+	}
+	if !p.release {
+		return nil
+	}
+	// Stream 1's window, opened by as much as any answer: its body goes out, its
+	// fiber turns to the queue, and the queue finds `max_pending` full.
+	out := make([dynamic]u8, 0, len(p.update), context.temp_allocator)
+	h2.write_frame_header(&out, 4, .Window_Update, 0, 1)
+	h2.append_u32(&out, u32(dns.MAX_MESSAGE))
+	copy(p.update[:], out[:])
+	p.released = true
+	return p.update[:]
+}
+
+// Requests queued behind the running ones, in the cases that ask twice
+// `STREAM_MAX_IN_FLIGHT`.
+@(private = "file")
+REQUESTS_QUEUED :: STREAM_MAX_IN_FLIGHT
+
+// Waits, holding `script.mu`'s turn, for `want` responses of `status`; how many came.
+@(private = "file")
+await_statuses :: proc(script: ^Script, status: string, want: int) -> (got: int) {
+	deadline := time.tick_add(time.tick_now(), 2 * time.Second)
+	sync.mutex_lock(&script.mu)
+	defer sync.mutex_unlock(&script.mu)
+	for {
+		got = statuses_of(script.output[:], status)
+		if got >= want {
+			return
+		}
+		left := time.tick_diff(time.tick_now(), deadline)
+		if left <= 0 || !sync.cond_wait_with_timeout(&script.written, &script.mu, left) {
+			return
+		}
+	}
+}
+
+/*
+The connection ends with `STREAM_MAX_IN_FLIGHT` responses parked, as many
+requests queued and `max_pending` full (`release` false), or has one of the
+parked responses let out first (`release`): what each queued request then comes
+to.
+*/
+@(private = "file")
+queue_meets_full_bound :: proc(t: ^testing.T, release: bool) -> (probe: Full_Probe, dropped: u64, pending: int) {
+	REQUESTS :: 2 * STREAM_MAX_IN_FLIGHT
+	cfg := doh2_config(STREAM_MAX_IN_FLIGHT)
+	context.allocator = runtime.heap_allocator()
+	tl: Test_Loop
+	if !testing.expect(t, start_test_loop(&tl), "no loop") {
+		return
+	}
+	defer stop_test_loop(&tl)
+	s := Server {
+		cfg   = &cfg,
+		loops = tl.loops[:],
+	}
+	// A bare 12-byte DNS header: a query, so a shed one is counted in `dropped`.
+	input := one_get_request("/dns-query?dns=AAAAAAAAAAAAAAAA", REQUESTS, initial_window = 0)
+	defer delete(input)
+
+	gates: [STREAM_MAX_IN_FLIGHT]Gate
+	script: Script
+	ctx: H2_Context
+	probe = Full_Probe {
+		stall   = {server = &s, ctx = &ctx},
+		gates   = gates[:],
+		release = release,
+	}
+	script.spent = fill_probe
+	script.spent_data = &probe
+	hc := serve_script(&script, &ctx, &s, input[:], "", H2_PEER)
+	h2.conn_wait_idle(hc)
+	h2.conn_unref(hc)
+	delete(script.output)
+	for &gate in gates[:probe.filled] {
+		loop.sema_post(&gate.open)
+	}
+	// The premise: every place was taken, and every queued request still waited.
+	testing.expectf(t, probe.stall.met, "only %d responses started", probe.stall.headers)
+	testing.expect_value(t, probe.filled, STREAM_MAX_IN_FLIGHT)
+	testing.expect_value(t, probe.stall.queued, REQUESTS_QUEUED)
+	return probe, sync.atomic_load(&s.stats.dropped), ctx.pending
+}
+
+/*
+A queued request takes a place in `max_pending` of its own when its turn comes,
+and is shed 503 where there is none, as at the reader: the place it would have
+held at the reader is one it never took.
+*/
+@(test)
+test_doh2_a_queued_request_is_shed_when_max_pending_is_full :: proc(t: ^testing.T) {
+	probe, dropped, pending := queue_meets_full_bound(t, release = true)
+	testing.expect_value(t, probe.shed, REQUESTS_QUEUED)
+	testing.expect_value(t, dropped, u64(REQUESTS_QUEUED))
+	testing.expect_value(t, pending, 0)
+}
+
+/*
+A queued request whose turn comes after its connection has closed is let go
+without a lookup, without a place and without being counted as shed: nothing
+could receive its answer.
+*/
+@(test)
+test_doh2_a_queued_request_nobody_can_receive_is_let_go :: proc(t: ^testing.T) {
+	_, dropped, pending := queue_meets_full_bound(t, release = false)
+	testing.expect_value(t, dropped, u64(0))
+	testing.expect_value(t, pending, 0)
 }

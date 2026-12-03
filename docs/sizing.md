@@ -100,11 +100,18 @@ elodin's.
 ## Queries in flight
 
 `server.max_pending` bounds the queries in flight on fibers of their own: every
-UDP query and DoH-over-HTTP/2 request from the moment it is admitted until it is
-answered, every TCP or DoT query beyond the first one in flight on its
+UDP query and DoH-over-HTTP/2 request from the moment it is admitted until its
+answer is built, every TCP or DoT query beyond the first one in flight on its
 connection, and every cache refresh. Past it a datagram is dropped - the client
 retries - and an HTTP/2 request is answered `503`, counted as `dropped=`; a TCP
 or DoT connection falls back to one query at a time until a place frees.
+
+An answer waiting for its client to read it holds no place: a TCP, DoT or
+HTTP/2 client that stops reading holds its own connection's queries, never the
+places a UDP query needs. What one connection can hold is bounded on its own: 16
+queries answered at once (an HTTP/2 connection queues the rest of its requests in
+the order they came) and 128 KiB of answers waiting on the client. Past that an
+HTTP/2 answer is replaced by a `503` and a TCP or DoT connection is closed.
 
 Each TCP or DoT connection keeps one query in flight outside `max_pending`, and
 each DoH-over-HTTP/1.1 connection answers one query at a time, so
@@ -197,7 +204,10 @@ A held TCP connection costs about 5 KB resident after a query - the page of
 stack its fiber is parked on and the fiber itself, since a connection that has
 waited a quarter of a second for its next query hands the rest of its stack and
 its scratch back - and a DoT or DoH/2 one about 39 KB, most of it OpenSSL's
-session. An idle TLS
+session. A client that stops reading holds more: its 16 answers waiting, each on
+a fiber that hands the rest of its stack back after a quarter of a second, and
+their bytes, up to 128 KiB - about 200 KB for an HTTP/2 connection with 32 small
+answers asked for and none read. An idle TLS
 connection hands its record buffers back (`SSL_MODE_RELEASE_BUFFERS`) and takes
 them again for its next record. A loop
 keeps the stacks of finished connections and queries warm for the next ones,
@@ -253,7 +263,9 @@ A client may send several queries down one TCP or DoT connection without
 waiting (Android's Private DNS does). Each is answered as soon as it is ready,
 in whatever order that is (RFC 7766 section 7), so a cache hit is not held up
 behind a miss sent before it. At most 16 are in flight per connection; past
-that elodin stops reading the connection until one is answered.
+that elodin stops reading the connection until one is answered. An HTTP/2
+connection answers 16 at once too, and queues the rest of its requests rather
+than refusing them.
 
 ## Descriptors
 
@@ -266,8 +278,9 @@ that (`LimitNOFILE=` in the systemd unit, 65536 as shipped).
 
 ## Memory mappings
 
-Every query in flight, race query and connection runs on a fiber, and a fiber
-holds three memory mappings (its stack, the 64 KiB guard under it - 256 KiB under AddressSanitizer - and its scratch),
+Every query in flight, race query and connection runs on a fiber, and so does
+each of the 16 answers a TCP, DoT or HTTP/2 connection may have waiting on its
+client. A fiber holds three memory mappings (its stack, the 64 KiB guard under it - 256 KiB under AddressSanitizer - and its scratch),
 and one more for each further 16 KiB a query's scratch grows to. Startup warns when `vm.max_map_count` (65530 by default) cannot hold
 all of them, which the derived figures reach on a large machine racing a wide
 group:
@@ -278,7 +291,8 @@ memory mappings: vm.max_map_count is 65530, short of the 163376 this configurati
 
 Past it no stack can be mapped: a query is dropped or shed and a connection
 refused as `conn_failed=`. Raise it (`sysctl vm.max_map_count=262144`) or lower
-`server.max_pending`.
+`server.max_pending` or `server.max_connections`: 2048 connections whose clients
+stop reading can want some 105,000 mappings on their own.
 
 A query whose scratch cannot grow, past this limit, `RLIMIT_AS` or the
 machine's memory, fails on its own and the server keeps running. It is
