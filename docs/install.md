@@ -335,8 +335,8 @@ server:
 | Mode | What it applies |
 |---|---|
 | `off` | nothing |
-| `basic` | `no_new_privs`, and [Landlock](https://docs.kernel.org/userspace-api/landlock.html) on writes: the process can create, write and remove files only in `blocking.cache_dir` (with blocking on, or when the directory exists at startup), and create and write them only there and in the directory `log.file` is in (the directory of the file it resolves to, not of a symlink's name). Only for a regular file: a log on a device, FIFO or socket, such as `/dev/stdout`, is written through the descriptor already open, and a `SIGHUP` keeps it. Nothing can be executed. Reads are not confined. On Landlock ABI 6 kernels it also cannot signal another process or connect to an abstract unix socket outside itself |
-| `strict` | `basic`, with Landlock on reads too, and a seccomp allowlist of system calls installed after the privilege drop and before any listener is read |
+| `basic` | `no_new_privs`, and [Landlock](https://docs.kernel.org/userspace-api/landlock.html) on writes: the process can create, write and remove files only in `blocking.cache_dir` (with blocking on, or when the directory exists at startup), and create and write them only there and in the directory `log.file` is in (the directory of the file it resolves to, not of a symlink's name). Only for a regular file: a log on a device, FIFO or socket, such as `/dev/stdout`, is written through the descriptor already open, and a `SIGHUP` keeps it. Nothing can be executed. Reads are not confined. On Linux 6.3 and later, no memory can be writable and executable at once, or made executable after it was mapped (`PR_SET_MDWE`, as the unit's `MemoryDenyWriteExecute=yes`). On Landlock ABI 6 kernels it also cannot signal another process or connect to an abstract unix socket outside itself |
+| `strict` | `basic`, with Landlock on reads too, and a seccomp allowlist of system calls installed after the privilege drop and before any listener is read. The allowlist refuses any `mmap` or `mprotect` asking for executable memory with `EPERM`, on every kernel, a file's pages included |
 
 Both layers are set before the event loops start, so every thread has them,
 and they last for the life of the process: `server.sandbox` takes a restart.
@@ -365,6 +365,11 @@ the rest applies and startup warns:
 ts=2026-11-19T08:59:48Z level=warn msg="server.sandbox: Landlock is unavailable (Operation not supported), so writing files is not confined; it needs Linux 5.13 with landlock among the lsm= modules, and a container runtime that allows its system calls"
 ```
 
+Without Landlock the process can also open `/proc/self/mem` for writing, which
+writes into its own memory whatever the page's protection, so neither MDWE nor
+the `strict` allowlist keeps written bytes from being run. Linux 6.12's
+`proc_mem.force_override=never` boot parameter closes that on its own.
+
 A path the sandbox would grant that cannot be opened at startup is named in a
 warning with the reason, and stays out of reach until a restart, even once it
 can be. Under `strict`, startup lists every path reads are granted on
@@ -372,7 +377,7 @@ can be. Under `strict`, startup lists every path reads are granted on
 force:
 
 ```
-ts=2026-11-19T08:59:48Z level=info msg=sandbox mode=strict no_new_privs=true landlock_abi=6 seccomp=true
+ts=2026-11-19T08:59:48Z level=info msg=sandbox mode=strict no_new_privs=true landlock_abi=6 mdwe=true seccomp=true
 ```
 
 Under `strict`, reading is confined to these:
@@ -413,7 +418,8 @@ sockets, no SCTP), scheduling policies other than the default and the one the
 process was started under, signals to another process, socket options other
 than the read and write timeouts and `TCP_NODELAY`, and `fcntl` commands other
 than reading and setting the descriptor and file status flags (no `F_SETOWN`,
-`F_SETSIG` or `O_ASYNC`, with which the kernel would signal another process).
+`F_SETSIG` or `O_ASYNC`, with which the kernel would signal another process),
+and `mmap` or `mprotect` asking for executable memory.
 An `Operation not permitted` under `strict` that `basic` does not give is the
 filter's; report it too.
 `strict` refuses to start where the filter cannot be installed, which includes

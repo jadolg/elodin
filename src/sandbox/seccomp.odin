@@ -33,6 +33,10 @@ call is fine with other arguments:
 - `fcntl` returns EPERM for any command but F_GETFD, F_SETFD, F_GETFL and
   F_SETFL, and for F_SETFL with O_ASYNC: an owner (F_SETOWN) and O_ASYNC have
   the kernel signal any process of the same uid when the descriptor is ready.
+- `mmap` and `mprotect` naming PROT_EXEC return EPERM: no memory becomes
+  executable once serving, so a write into it cannot be run. Wider than
+  systemd's `MemoryDenyWriteExecute`, which lets a file be mapped executable -
+  one the process wrote, in the cache, among them - as OpenSSH's filter is.
 
 Returns the errno of the `seccomp` call, or ENOSYS on an architecture the
 list is not written for.
@@ -137,6 +141,9 @@ when ODIN_ARCH == .amd64 {
 CLONE_THREAD :: 0x00010000
 @(private)
 CLONE_NAMESPACES :: 0x00000080 | 0x00020000 | 0x02000000 | 0x04000000 | 0x08000000 | 0x10000000 | 0x20000000 | 0x40000000
+
+@(private)
+PROT_EXEC :: 0x4
 
 // The type's bits in `socket`'s second argument; the flags are above them.
 @(private)
@@ -261,6 +268,14 @@ build_program :: proc(out: []Sock_Filter, pid: u32, policy: u32) -> int {
 		ret(out, &n, RET_ALLOW)
 	}
 
+	for nr in ([2]uintptr{linux.SYS_mmap, linux.SYS_mprotect}) {
+		emit(out, &n, BPF_JEQ_K, u32(nr), jf = 4)
+		emit(out, &n, BPF_LD_W_ABS, DATA_ARG2_LOW)
+		emit(out, &n, BPF_JSET_K, PROT_EXEC, jf = 1)
+		ret(out, &n, errno(.EPERM))
+		ret(out, &n, RET_ALLOW)
+	}
+
 	emit(out, &n, BPF_JEQ_K, u32(linux.SYS_sched_setscheduler), jf = 5)
 	emit(out, &n, BPF_LD_W_ABS, DATA_ARG1_LOW)
 	emit(out, &n, BPF_JEQ_K, u32(linux.Sched_Policy.OTHER), jt = 2)
@@ -343,10 +358,8 @@ ALLOWED :: [?]uintptr {
 	linux.SYS_openat2,
 	// Memory.
 	linux.SYS_brk,
-	linux.SYS_mmap,
 	linux.SYS_munmap,
 	linux.SYS_mremap,
-	linux.SYS_mprotect,
 	linux.SYS_madvise,
 	// Threads, signals and time.
 	linux.SYS_futex,

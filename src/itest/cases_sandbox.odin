@@ -13,7 +13,7 @@ import "elodin:testkit"
 `server.sandbox` on the shipped binary (#417): which layers each mode puts on
 every thread of the process, as each thread's `status` under `/proc` shows
 them, what
-the startup line says about Landlock against what this kernel offers, and that
+the startup line says about Landlock and MDWE against what this kernel offers, and that
 a reload cannot take the sandbox off. The rest of the suite runs under `strict`
 (`with_sandbox`, `suite_sandbox`), which is what shows the allowlist and the Landlock
 rules cover the paths a serving process takes.
@@ -28,6 +28,9 @@ run_sandbox_cases :: proc(r: ^Runner) {
 		return
 	}
 	abi := max(linux.syscall(linux.SYS_landlock_create_ruleset, uintptr(0), uintptr(0), uintptr(1)), 0)
+	// Whether the kernel has MDWE to set: PR_GET_MDWE is EINVAL before 6.3.
+	PR_GET_MDWE :: 66
+	mdwe := linux.syscall(linux.SYS_prctl, uintptr(PR_GET_MDWE), uintptr(0), uintptr(0), uintptr(0), uintptr(0)) >= 0
 
 	Case :: struct {
 		name, setting: string,
@@ -64,7 +67,7 @@ run_sandbox_cases :: proc(r: ^Runner) {
 		}
 
 		if mode != "off" {
-			line := fmt.tprintf("msg=sandbox mode=%s no_new_privs=true landlock_abi=%d seccomp=%v", mode, abi, mode == "strict")
+			line := fmt.tprintf("msg=sandbox mode=%s no_new_privs=true landlock_abi=%d mdwe=%v seccomp=%v", mode, abi, mdwe, mode == "strict")
 			check(r, strings.contains(read_log(&srv), line), "no %q in the log:\n%s", line, read_log(&srv))
 		} else {
 			check(r, !strings.contains(read_log(&srv), "msg=sandbox"), "a sandbox line with the sandbox off:\n%s", read_log(&srv))
