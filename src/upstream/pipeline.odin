@@ -180,12 +180,12 @@ an upstream is slow on fills the window as well.
 PIPE_BACKLOG_SAMPLES :: 8
 
 /*
-The query a connection is gauged with (`pipe_gauge_slow`): `. IN NS`, which a
+The query a connection is gauged with (`pipe_gauge_quick`): `. IN NS`, which a
 recursive server answers from the root priming it keeps (RFC 8109) and an
 authoritative one answers or refuses itself, so what it waits is the
 connection's and not a name's. A forwarder that caches no NS (dnsmasq) passes
-it on, and there it waits what an uncached name does: the gate then shuts no
-sooner than on the replies alone. Sent under an ID of the connection's own.
+it on, and there it is as quick as an uncached name. Sent under an ID of the
+connection's own.
 */
 @(private)
 PIPE_GAUGE :: [17]u8{0, 0, 0x01, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, u8(dns.Type.NS), 0, u8(dns.Class.IN)}
@@ -464,8 +464,11 @@ pipe_state :: proc(c: ^Pipe_Conn, idle_timeout: time.Duration, limit: int) -> Pi
 }
 
 /*
-Whether the gauge says a query with `left` to wait would only join a queue it
-cannot get to the front of in time. Called with `c.mu`.
+Whether the connection's own `PIPE_GAUGE` says it queues nothing, which keeps
+the gate (`pipe_admit`) open to a query with `left` to wait however slow the
+replies are: one came back within `pipe_gauge_lasts` having waited less than
+half of `left` beyond the floor, and none has been out longer than that since.
+Called with `c.mu`.
 
 One connection carries a server's queries (RFC 7766 section 6.2.2), and on a
 lossy path its window shrinks to a few segments, so the answers it can carry
@@ -487,24 +490,32 @@ retransmission holds up every message behind it. On the path #551 was measured
 on, at ten truncated answers a second this keeps 62% of them answered against
 37% with no gate, and at twenty 19% against 3.5%.
 
-Shut only on the connection's own `PIPE_GAUGE` having waited that long, out
-now or back within the timeout: the replies to clients' queries are no
-evidence, because the clients choose the names, and a server answers a name it
-is slow on out of order (RFC 7766 section 7), holding up nobody else's.
-Those replies say only when to gauge (`pipe_window_slow`), and a gauge back
-quickly is a connection that queues nothing, however slow the names on it are
-(issue #799). Never for a query with no time left, which goes on and fails as
-the timeout it is.
-
-The gate (`pipe_admit`) is shut when `pipe_window_slow` holds too.
+The replies to clients' queries (`pipe_window_slow`) show a queue only until a
+gauge says otherwise: the clients choose the names, and a server answers a name
+it is slow on out of order (RFC 7766 section 7), holding up nobody else's. A
+gauge back quickly is a connection that queues nothing, however slow the names
+on it are (issue #799). A gauge not back, given up or never sent says nothing
+either way, so a queue shuts the gate as soon as the replies show it rather
+than once a gauge has waited as long, and a server that never answers
+`. IN NS` is judged on its replies alone.
 */
 @(private)
-pipe_gauge_slow :: proc(c: ^Pipe_Conn, left: time.Duration) -> bool {
+pipe_gauge_quick :: proc(c: ^Pipe_Conn, left: time.Duration) -> bool {
 	b := &c.backlog
 	if b.gauge_out && loop.tick_since(b.gauge_sent) - b.floor >= left / 2 {
-		return true
+		return false
 	}
-	return loop.tick_since(b.gauge_back) < c.timeout && b.gauge_waited - b.floor >= left / 2
+	return loop.tick_since(b.gauge_back) < pipe_gauge_lasts(c) && b.gauge_waited - b.floor < left / 2
+}
+
+/*
+How long a gauge back quickly keeps the gate open: until the next one has had
+the time to go and to wait out the longest a query does, so a timeout shorter
+than `PIPE_GAUGE_EVERY` leaves no gap between them.
+*/
+@(private)
+pipe_gauge_lasts :: proc(c: ^Pipe_Conn) -> time.Duration {
+	return PIPE_GAUGE_EVERY + c.timeout
 }
 
 /*
@@ -555,15 +566,14 @@ rather than half a timeout later.
 pipe_admit :: proc(c: ^Pipe_Conn, w: ^Pipe_Waiter, id: u16, left: time.Duration) -> (admitted, gauge: bool) {
 	b := &c.backlog
 	// Not back in a whole timeout: a queue longer than any query waits, or a
-	// server that dropped it. Taken as the first, so a lost gauge costs a slow
-	// verdict and the next gauge, never a gauge out for good.
+	// server that dropped it. Either way the next one may go.
 	if b.gauge_out && loop.tick_since(b.gauge_sent) >= c.timeout {
-		pipe_gauge_give_up(c, c.timeout)
+		pipe_gauge_give_up(c)
 	}
 	newest := b.waited[(b.next + PIPE_BACKLOG_SAMPLES - 1) % PIPE_BACKLOG_SAMPLES]
-	fresh := loop.tick_since(b.at) < c.timeout
-	gauge = left > 0 && fresh && newest - b.floor >= left / 2 && !b.gauge_out && loop.tick_since(b.gauge_sent) >= PIPE_GAUGE_EVERY
-	if !pipe_window_slow(c, left) || !pipe_gauge_slow(c, left) {
+	// The clock last: a healthy connection's newest reply is quick.
+	gauge = left > 0 && newest - b.floor >= left / 2 && !b.gauge_out && loop.tick_since(b.at) < c.timeout && loop.tick_since(b.gauge_sent) >= PIPE_GAUGE_EVERY
+	if !pipe_window_slow(c, left) || pipe_gauge_quick(c, left) {
 		return true, gauge
 	}
 	if b.probe != nil && c.waiters[b.probe_id] == b.probe {
@@ -1023,17 +1033,12 @@ pipe_gauge_lost :: proc(c: ^Pipe_Conn, taken: bool, id: u16) {
 }
 
 /*
-Stop waiting for the gauge out, which has waited at least `waited`. A bound
-from below: it can make a fresh verdict slower, never quicker. Its reply, if it
-comes, is no sample (`pipe_deliver`). Called with `c.mu`.
+Stop waiting for the gauge out, so the next one may go. It is no verdict: its
+reply, if it comes, is dropped unsampled (`pipe_deliver`). Called with `c.mu`.
 */
 @(private)
-pipe_gauge_give_up :: proc(c: ^Pipe_Conn, waited: time.Duration) {
-	b := &c.backlog
-	b.gauge_out = false
-	if waited > b.gauge_waited || loop.tick_since(b.gauge_back) >= c.timeout {
-		b.gauge_waited, b.gauge_back = waited, loop.tick_now()
-	}
+pipe_gauge_give_up :: proc(c: ^Pipe_Conn) {
+	c.backlog.gauge_out = false
 }
 
 // An ID nothing else on this connection is waiting on, nor the gauge. Called with `c.mu`.
@@ -1082,10 +1087,9 @@ pipe_wait :: proc(c: ^Pipe_Conn, w: ^Pipe_Waiter, id: u16) -> Error {
 	defer if !c.reading && !c.dead {
 		pipe_hand_on(c, w)
 	}
-	// The last caller off leaves nobody to read a gauge still out. Its reply
-	// is behind every reply read so far, so it has waited at least this long.
+	// The last caller off leaves nobody to read a gauge still out.
 	defer if len(c.waiters) == 0 && c.backlog.gauge_out {
-		pipe_gauge_give_up(c, loop.tick_since(c.backlog.gauge_sent))
+		pipe_gauge_give_up(c)
 	}
 	for {
 		// Ahead of `dead`: a reply that landed before the connection went is
@@ -1328,7 +1332,7 @@ pipe_deliver :: proc(c: ^Pipe_Conn, msg: []u8) {
 		// the connection is still in frame and everyone else's replies are
 		// still coming. It waited longer than its caller had, and the
 		// connection's whole timeout stands for that; a gauge's given up on
-		// (`pipe_gauge_give_up`) has had its say, and is no sample.
+		// (`pipe_gauge_give_up`) was nobody's query, and is no sample.
 		gauge := PIPE_GAUGE
 		dns.set_id_in_place(gauge[:], id)
 		if !response_matches(gauge[:], msg) {

@@ -117,12 +117,15 @@ at once, out of order on the one connection (RFC 7766 section 7), so
 nothing queues on it: a slow name holds up only its own answer. An attacker
 asks `ATTACKS` slow names, a victim `VICTIMS` quick ones in among them, and
 every one of the victim's must be answered. The gauge query the gate measures
-the connection with is the premise: it goes out only once the slow replies
-have filled the gate's window.
+the connection with is the premise: it goes out only once a slow reply is back.
+Slow names take past half the timeout, as a queue would make them, and come
+back a whole second inside it. The victim starts once the first of them can be
+back with a gauge behind it: until a gauge is back, the gate is judged on the
+replies alone, as a queue is.
 */
 
 @(private = "file")
-SLOW_NAME :: 1500 * time.Millisecond
+SLOW_NAME :: 2 * time.Second
 @(private = "file")
 ATTACK_PACE :: 10 * time.Millisecond
 @(private = "file")
@@ -131,6 +134,8 @@ ATTACKS :: 300
 VICTIM_PACE :: 100 * time.Millisecond
 @(private = "file")
 VICTIMS :: int(ATTACKS * ATTACK_PACE / VICTIM_PACE)
+@(private = "file")
+VICTIM_START :: SLOW_NAME + 250 * time.Millisecond
 @(private = "file")
 VICTIM_ID :: 0x8000
 
@@ -173,7 +178,7 @@ slow_name_gate_case :: proc(r: ^Runner, tls: bool) {
 	config := base_config(
 		udp_port,
 		fmt.tprintf("[{{ name: piped, type: %s, address: 127.0.0.1, port: %d%s }}]", transport, upstream_port, tls_extra),
-		timeout = "2s",
+		timeout = "3s",
 		extra = fmt.tprintf("metrics: {{ enabled: true, address: 127.0.0.1, port: %d }}", metrics_port),
 	)
 	srv, ok := start_server(r, Server_Options{config = config, udp_port = udp_port})
@@ -235,7 +240,7 @@ attack_and_victim :: proc(udp_port: int) -> (answered, slow, failed: int) {
 	buf := make([]u8, dns.MAX_MESSAGE, context.temp_allocator)
 	// Every reply is in by the last query plus the timeout; the slack is the
 	// server's own.
-	for time.tick_since(start) < ATTACKS * ATTACK_PACE + 3 * time.Second {
+	for time.tick_since(start) < VICTIM_START + time.Duration(VICTIMS) * VICTIM_PACE + 3 * time.Second {
 		since := time.tick_since(start)
 		if attacks < ATTACKS && since >= time.Duration(attacks) * ATTACK_PACE {
 			query := build_query(fmt.tprintf("a%d.slow.test.", attacks), u16(dns.Type.A), id = u16(attacks))
@@ -244,7 +249,7 @@ attack_and_victim :: proc(udp_port: int) -> (answered, slow, failed: int) {
 			}
 			attacks += 1
 		}
-		if victims < VICTIMS && since >= time.Duration(victims) * VICTIM_PACE {
+		if victims < VICTIMS && since >= VICTIM_START + time.Duration(victims) * VICTIM_PACE {
 			query := build_query(fmt.tprintf("v%d.quick.test.", victims), u16(dns.Type.A), id = u16(VICTIM_ID + victims))
 			if _, serr := net.send_udp(socket, query, endpoint); serr != nil {
 				return -1, 0, 0

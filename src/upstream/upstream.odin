@@ -71,9 +71,9 @@ Error :: enum u8 {
 	*/
 	Deadline,
 	/*
-	The pipelined connection's recent replies, and the gauge of it, all queued
-	for at least half of what this query had left, so it was not put on it
-	(issues #551 and #799; see `pipe_gauge_slow`).
+	The pipelined connection's recent replies all queued for at least half of
+	what this query had left, and no gauge of it came back quicker, so it was
+	not put on it (issues #551 and #799; see `pipe_gauge_quick`).
 	A statement about the path to the upstream rather than the upstream, and
 	not charged towards its cooldown: a `udp` member's datagram answers are
 	still arriving.

@@ -186,25 +186,26 @@ that; `cookies.upstream: false` is the test, and the fix if it is.
 - `tcp://` and `tls://` upstreams pipeline every query onto one shared
   connection (RFC 7766 section 6.2.1.1), and so does a `udp://` upstream's TCP
   retry of a truncated answer.
-- When a reply on that connection waited at least half of what a new query has
-  left of its `timeout` longer than the connection's quickest reply, elodin
-  gauges the connection: it sends `. IN NS` on it, at most once a second,
-  which a recursive server answers from its own root data. Only when the gauge
-  waits as long, too, and so did the last eight replies, is a new query not
-  put on the connection; it fails at once as `backlogged`. That happens when
-  the path carries fewer answers than are asked for, most often large answers
-  over a lossy link. Queued queries would only time out, and the answers to
-  them would still take up the connection. Names the upstream is slow to
-  answer do not shut it, since a server answers them out of order and the
-  gauge comes back at once. A gauge not back within the `timeout` counts as
-  having waited all of it, so against an upstream that drops `. IN NS`, slow
-  names alone shut the gate. Behind a forwarder that passes `. IN NS` on, such
-  as dnsmasq, the gauge waits what any uncached name does. While the gate is
-  shut, one query at a time still goes, with the next gauge, and a quick
-  answer to either opens the gate again. A query with no time left is never
-  refused, and fails as `timeout`. A `backlogged` failure does not count
-  towards the cooldown, and the group moves on to its next member as for any
-  other failure.
+- When the last eight replies on that connection all waited at least half of
+  what a new query has left of its `timeout` longer than the connection's
+  quickest reply, a new query is not put on the connection; it fails at once
+  as `backlogged`. That happens when the path carries fewer answers than are
+  asked for, most often large answers over a lossy link. Queued queries would
+  only time out, and the answers to them would still take up the connection.
+  Names the upstream is slow to answer look the same, so elodin gauges the
+  connection: once a reply waits that long, it sends `. IN NS` on it, at most
+  once a second, which a recursive server answers from its own root data. A
+  gauge back quicker than that keeps the connection open for a second plus the
+  `timeout`, however slow the names on it are, since a server answers them out
+  of order. One out longer than that, or none back, leaves it to the replies:
+  against an upstream that never answers `. IN NS`, slow names shut the gate
+  as a queue does, and when slow names start, they shut it until the first
+  gauge is back. Behind a forwarder that passes `. IN NS` on, such as dnsmasq,
+  the gauge is as quick as an uncached name. While the gate is shut, one query
+  at a time still goes, and a quick answer to it opens the gate again. A query
+  with no time left is never refused, and fails as `timeout`. A `backlogged`
+  failure does not count towards the cooldown, and the group moves on to its
+  next member as for any other failure.
 - `https://` picks HTTP/2 or HTTP/1.1 by ALPN, preferring h2, and remembers the
   choice from the first connection. h2 multiplexes onto one connection; HTTP/1.1
   pools up to `max_idle` idle connections. An h2 connection the upstream sends
