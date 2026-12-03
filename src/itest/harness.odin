@@ -12,6 +12,7 @@ import "core:time"
 import "elodin:dns"
 import "elodin:metrics"
 import "elodin:tlsx"
+import "elodin:netx"
 
 /*
 Test harness.
@@ -181,12 +182,12 @@ port_is_free :: proc(port: int) -> bool {
 		return false
 	}
 	net.close(tcp)
-	udp, uerr := net.make_bound_udp_socket(net.IP4_Loopback, port)
-	// Handed back still open when the bind is refused.
-	if udp != 0 {
-		net.close(udp)
+	udp, uerr := netx.bound_udp_socket(net.IP4_Loopback, port)
+	if uerr != nil {
+		return false
 	}
-	return uerr == nil
+	net.close(udp)
+	return true
 }
 
 // --- case bookkeeping ------------------------------------------------------

@@ -750,7 +750,7 @@ dual_stack_available :: proc() -> bool {
 	if v6only, rerr := os.read_entire_file("/proc/sys/net/ipv6/bindv6only", context.temp_allocator); rerr == nil && strings.trim_space(string(v6only)) == "1" {
 		return false
 	}
-	server, err := net.make_bound_udp_socket(net.IP6_Address{}, 0)
+	server, err := netx.bound_udp_socket(net.IP6_Address{}, 0)
 	if err != nil {
 		return false
 	}
@@ -784,12 +784,12 @@ Asked before a case that needs one, so a container without IPv6 skips it rather
 than failing it: that is a property of the machine, not of the server.
 */
 ipv6_loopback_available :: proc() -> bool {
-	// The socket comes back open even when the bind fails.
-	socket, err := net.make_bound_udp_socket(net.IP6_Loopback, 0)
-	if socket != 0 {
-		net.close(socket)
+	socket, err := netx.bound_udp_socket(net.IP6_Loopback, 0)
+	if err != nil {
+		return false
 	}
-	return err == nil
+	net.close(socket)
+	return true
 }
 
 /*

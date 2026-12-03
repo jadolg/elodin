@@ -112,9 +112,9 @@ finding. Some rules hold for the whole tree (`strings.equal_fold` and
 `strings.to_lower` outside tests, `strings.trim_space` in HTTP code, `strconv`'s
 integer parsers on config and wire input, a format in `testing.expect`, an
 import of `elodin:testkit` outside tests, a receive timeout tested by hand
-rather than through `netx.timed_out`, a `net.make_bound_udp_socket` on a chosen
-port whose socket is not closed before the first way out after it (the bind
-hands back a socket it could not bind, still open), a `.odin:<line>` reference, an exported procedure nothing outside test files
+rather than through `netx.timed_out`, `net.make_bound_udp_socket` outside `src/netx`
+(it hands back a socket it could not bind, still open; `netx.bound_udp_socket`
+does not), a `.odin:<line>` reference, an exported procedure nothing outside test files
 calls, which belongs in a test file - the itest counts as a caller, a fuzz
 target does not - and, in `.github/`, a third-party action not pinned by full
 commit SHA on its `uses:` line (`actions/*` and `./` are exempt) and an `actions/checkout` whose

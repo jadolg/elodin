@@ -7,6 +7,7 @@ import "core:testing"
 import "core:thread"
 import "core:time"
 import "elodin:config"
+import "elodin:netx"
 
 /*
 What the limiter owes, stated as tests.
@@ -467,7 +468,7 @@ test_a_real_v4_client_on_a_wildcard_bind_is_judged_by_its_v4_address :: proc(t: 
 		log.info("skipped: net.ipv6.bindv6only keeps IPv4 clients off a `::` socket here")
 		return
 	}
-	server_socket, serr := net.make_bound_udp_socket(net.IP6_Any, 0)
+	server_socket, serr := netx.bound_udp_socket(net.IP6_Any, 0)
 	if serr != nil {
 		log.infof("skipped: this machine cannot bind `::` (%v)", serr)
 		return
@@ -1326,7 +1327,7 @@ address is refused too.
 */
 @(test)
 test_implausible_sources_are_refused :: proc(t: ^testing.T) {
-	socket, err := net.make_bound_udp_socket(net.IP4_Loopback, 0)
+	socket, err := netx.bound_udp_socket(net.IP4_Loopback, 0)
 	if err != nil {
 		testing.expectf(t, false, "cannot bind a loopback socket: %v", err)
 		return
@@ -1426,7 +1427,7 @@ test_a_reply_to_the_unspecified_address_comes_home :: proc(t: ^testing.T) {
 		return
 	}
 	check :: proc(t: ^testing.T, loopback, unspecified: net.Address) {
-		rx, err := net.make_bound_udp_socket(loopback, 0)
+		rx, err := netx.bound_udp_socket(loopback, 0)
 		if err != nil {
 			log.infof("no socket on %v (%v), skipped", loopback, err)
 			return

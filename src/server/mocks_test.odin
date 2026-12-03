@@ -16,6 +16,7 @@ import "elodin:filter"
 import "elodin:loop"
 import "elodin:testkit"
 import "elodin:upstream"
+import "elodin:netx"
 
 /*
 The fixtures the package's tests share: a mock upstream on a loopback socket,
@@ -123,7 +124,7 @@ bind_mock :: proc(
 	spec: config.Upstream_Spec,
 	ok: bool,
 ) {
-	sock, serr := net.make_bound_udp_socket(net.IP4_Loopback, 0)
+	sock, serr := netx.bound_udp_socket(net.IP4_Loopback, 0)
 	if !testing.expectf(t, serr == nil, "cannot bind the mock upstream: %v", serr, loc = loc) {
 		return {}, {}, false
 	}

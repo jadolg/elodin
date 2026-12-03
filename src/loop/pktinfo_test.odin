@@ -223,7 +223,7 @@ test_a_source_the_kernel_refuses_falls_back_to_the_route :: proc(t: ^testing.T) 
 				continue
 			}
 		}
-		server, err := net.make_bound_udp_socket(c.wildcard, 0)
+		server, err := netx.bound_udp_socket(c.wildcard, 0)
 		if !testing.expectf(t, err == nil, "socket: %v", err) {
 			return
 		}
@@ -231,7 +231,7 @@ test_a_source_the_kernel_refuses_falls_back_to_the_route :: proc(t: ^testing.T) 
 		if serr := net.set_blocking(server, false); !testing.expectf(t, serr == nil, "set_blocking: %v", serr) {
 			return
 		}
-		client, cerr := net.make_bound_udp_socket(c.loopback, 0)
+		client, cerr := netx.bound_udp_socket(c.loopback, 0)
 		if !testing.expectf(t, cerr == nil, "client socket: %v", cerr) {
 			return
 		}
@@ -279,7 +279,7 @@ or IPv6 is off. Probed with `core:net` alone, so nothing under test decides it.
 */
 @(private = "file")
 dual_stack_available :: proc() -> bool {
-	server, err := net.make_bound_udp_socket(net.IP6_Address{}, 0)
+	server, err := netx.bound_udp_socket(net.IP6_Address{}, 0)
 	if err != nil {
 		return false
 	}

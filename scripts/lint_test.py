@@ -26,6 +26,11 @@ LINES = [
     (lint.TREE, TEST, 'if err == .Timeout || err == .Would_Block {', "timed-out"),
     (lint.TREE, PROD, 'return e == .Would_Block || e == .Timeout', "timed-out"),
     (lint.TREE, "src/netx/addr.odin", 'return err == .Timeout || err == .Would_Block', None),
+    (lint.TREE, "src/upstream/x_test.odin", 'u, err := net.make_bound_udp_socket(a, port)', "bound-udp"),
+    (lint.TREE, "src/server/x.odin", 'probe, err := net.make_bound_udp_socket(a, 0) // probe', "bound-udp"),
+    (lint.TREE, "src/netx/udp.odin", 'socket, err := net.make_bound_udp_socket(address, port)', None),
+    (lint.TREE, "src/server/x.odin", 'u, err := netx.bound_udp_socket(a, port)', None),
+    (lint.TREE, "src/server/x.odin", 'u, err := net.make_bound_udp_socket(a, port) // lint:allow a reason', None),
     (lint.TREE, PROD, 'if err == .Timeout {', None),
     (lint.TREE, PROD, 'import tk "elodin:testkit"', "testkit-import"),
     (lint.TREE, TEST, 'import "elodin:testkit"', None),
@@ -234,21 +239,6 @@ for source, want in WORKFLOWS:
     got = [h.split(": ")[1] for h in hits]
     if got != want:
         failures.append(f"workflow on {source!r}: got {got}, want {want}")
-
-# (source, bound-udp-leak expected)
-BOUND_UDP = [
-    ("u, err := net.make_bound_udp_socket(a, port)\nif err != nil {\n\treturn false\n}\nnet.close(u)\n", True),
-    ("u, err := net.make_bound_udp_socket(a, port)\nif u != 0 {\n\tnet.close(u)\n}\nreturn err == nil\n", False),
-    ("u, err := net.make_bound_udp_socket(a, port)\nif err != nil {\n\tif u != 0 {\n\t\tnet.close(u)\n\t}\n\tcontinue\n}\n", False),
-    ("u, err := net.make_bound_udp_socket(a, 0)\nif err != nil {\n\treturn\n}\n", False),
-    ("u, err := net.make_bound_udp_socket(a, port) // lint:allow the process exits\nreturn\n", False),
-    ("u, err := net.make_bound_udp_socket(a, port)\nx := f() or_return\nnet.close(u)\n", True),
-]
-for source, want in BOUND_UDP:
-    hits = []
-    lint.bound_udp_closed(TEST, source, hits)
-    if bool(hits) != want:
-        failures.append(f"bound-udp-leak on {source!r}: got {bool(hits)}, want {want}")
 
 for f in failures:
     print(f, file=sys.stderr)

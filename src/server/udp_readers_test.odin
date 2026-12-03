@@ -8,6 +8,7 @@ import "core:testing"
 import "core:time"
 import "elodin:dns"
 import "elodin:loop"
+import "elodin:netx"
 
 /*
 Several readers, one port.
@@ -132,7 +133,7 @@ test_the_kernel_spreads_datagrams_over_the_readers :: proc(t: ^testing.T) {
 		// Bound rather than unbound, so each client has a source port of its
 		// own: the kernel picks a reader by hashing the 4-tuple, and datagrams
 		// sharing a source port are one client as far as that hash is concerned.
-		socket, err := net.make_bound_udp_socket(net.IP4_Loopback, 0)
+		socket, err := netx.bound_udp_socket(net.IP4_Loopback, 0)
 		if err != nil {
 			testing.expectf(t, false, "cannot open client socket %d: %v", i, err)
 			return
@@ -524,12 +525,12 @@ test_a_udp_socket_closes_with_its_last_user :: proc(t: ^testing.T) {
 		destroy_listeners(&l)
 	}
 	held :: proc(at: net.Endpoint) -> bool {
-		probe, err := net.make_bound_udp_socket(at.address, at.port)
-		// Handed back still open when the bind is refused.
-		if probe != 0 {
-			net.close(probe)
+		probe, err := netx.bound_udp_socket(at.address, at.port)
+		if err != nil {
+			return true
 		}
-		return err != nil
+		net.close(probe)
+		return false
 	}
 	testing.expect(t, held(l.udp_bound), "the port is not held while the reader runs")
 

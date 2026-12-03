@@ -9,18 +9,15 @@ import "core:thread"
 import "core:time"
 import "elodin:config"
 import "elodin:dns"
+import "elodin:netx"
 
 /*
 Bind a loopback UDP socket and report the endpoint it landed on.
 */
 @(private)
 bind_loopback_udp :: proc(t: ^testing.T) -> (socket: net.UDP_Socket, endpoint: net.Endpoint, ok: bool) {
-	sock, serr := net.make_bound_udp_socket(net.IP4_Loopback, 0)
+	sock, serr := netx.bound_udp_socket(net.IP4_Loopback, 0)
 	if serr != nil {
-		// `make_bound_udp_socket` hands back the socket it could not bind, still open.
-		if sock != 0 {
-			net.close(sock)
-		}
 		testing.expectf(t, false, "cannot bind a loopback responder: %v", serr)
 		return {}, {}, false
 	}
@@ -54,12 +51,8 @@ bind_loopback_tcp_and_udp :: proc(t: ^testing.T) -> (listener: net.TCP_Socket, u
 			err = berr
 			continue
 		}
-		u, uerr := net.make_bound_udp_socket(net.IP4_Loopback, bound.port)
+		u, uerr := netx.bound_udp_socket(net.IP4_Loopback, bound.port)
 		if uerr != nil {
-			// Handed back still open, unbound.
-			if u != 0 {
-				net.close(u)
-			}
 			net.close(l)
 			err = uerr
 			continue
@@ -70,8 +63,10 @@ bind_loopback_tcp_and_udp :: proc(t: ^testing.T) -> (listener: net.TCP_Socket, u
 	return {}, {}, 0, false
 }
 
-// Each try's UDP side is taken only by a socket some other test or process
-// holds on the same number, so a handful of tries is far past enough.
+// How many of the kernel's TCP picks a test tries for one whose UDP number is
+// free too (`bind_loopback_tcp_and_udp`, `closed_port`). A pick is lost only to
+// a UDP socket something else holds on that number, so a handful is far past
+// enough.
 @(private)
 PORT_PAIR_TRIES :: 16
 
@@ -345,7 +340,7 @@ Closed_Port :: struct {
 closed_port :: proc(t: ^testing.T) -> (c: Closed_Port, ok: bool) {
 	// The TCP port is the kernel's pick; its UDP twin is usually free too, and
 	// a few picks find one that is.
-	for _ in 0 ..< 16 {
+	for _ in 0 ..< PORT_PAIR_TRIES {
 		fd, err := linux.socket(.INET, .STREAM, {.CLOEXEC}, .TCP)
 		if !testing.expectf(t, err == .NONE, "cannot open a tcp socket: %v", err) {
 			return
