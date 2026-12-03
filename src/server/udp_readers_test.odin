@@ -525,11 +525,11 @@ test_a_udp_socket_closes_with_its_last_user :: proc(t: ^testing.T) {
 	}
 	held :: proc(at: net.Endpoint) -> bool {
 		probe, err := net.make_bound_udp_socket(at.address, at.port)
-		if err != nil {
-			return true
+		// Handed back still open when the bind is refused.
+		if probe != 0 {
+			net.close(probe)
 		}
-		net.close(probe)
-		return false
+		return err != nil
 	}
 	testing.expect(t, held(l.udp_bound), "the port is not held while the reader runs")
 

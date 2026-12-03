@@ -376,6 +376,29 @@ def checked_proc(lines, i):
     return m.group(1)
 
 
+# `net.make_bound_udp_socket` hands back the socket it could not bind still
+# open. A bind on port 0 is not refused for a taken port; one on a chosen port
+# is, so its socket is closed before the first way out after the call.
+BOUND_UDP = re.compile(r"(\w+),\s*\w+\s*:?=\s*net\.make_bound_udp_socket\((.*)\)\s*$")
+WAY_OUT = re.compile(r"\b(return|continue|break)\b|\bor_return\b")
+
+
+def bound_udp_closed(path, source, hits):
+    lines = source.splitlines()
+    for i, line in enumerate(lines):
+        m = BOUND_UDP.search(line)
+        if not m or ALLOW.search(line) or re.search(r",\s*0$", m.group(2).strip()):
+            continue
+        close = f"net.close({m.group(1)})"
+        for later in lines[i + 1:]:
+            if close in later:
+                break
+            if WAY_OUT.search(later):
+                hits.append(f"{path}:{i + 1}: bound-udp-leak: make_bound_udp_socket hands back a socket it "
+                            f"could not bind still open; close it before leaving on the error\n    {line.strip()}")
+                break
+
+
 def resolve_base():
     base = os.environ.get("LINT_BASE")
     if not base:
@@ -396,6 +419,7 @@ def main():
         for n, text in enumerate(source.splitlines(), 1):
             check(TREE, path, n, text, hits)
         expect_formats(path, source, hits)
+        bound_udp_closed(path, source, hits)
     test_only_procs(sources, hits)
     for path in workflow_files():
         with open(os.path.join(ROOT, path), encoding="utf-8") as f:

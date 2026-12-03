@@ -14,9 +14,13 @@ import "elodin:dns"
 Bind a loopback UDP socket and report the endpoint it landed on.
 */
 @(private)
-bind_loopback_udp :: proc(t: ^testing.T, port := 0) -> (socket: net.UDP_Socket, endpoint: net.Endpoint, ok: bool) {
-	sock, serr := net.make_bound_udp_socket(net.IP4_Loopback, port)
+bind_loopback_udp :: proc(t: ^testing.T) -> (socket: net.UDP_Socket, endpoint: net.Endpoint, ok: bool) {
+	sock, serr := net.make_bound_udp_socket(net.IP4_Loopback, 0)
 	if serr != nil {
+		// `make_bound_udp_socket` hands back the socket it could not bind, still open.
+		if sock != 0 {
+			net.close(sock)
+		}
 		testing.expectf(t, false, "cannot bind a loopback responder: %v", serr)
 		return {}, {}, false
 	}
@@ -52,6 +56,10 @@ bind_loopback_tcp_and_udp :: proc(t: ^testing.T) -> (listener: net.TCP_Socket, u
 		}
 		u, uerr := net.make_bound_udp_socket(net.IP4_Loopback, bound.port)
 		if uerr != nil {
+			// Handed back still open, unbound.
+			if u != 0 {
+				net.close(u)
+			}
 			net.close(l)
 			err = uerr
 			continue

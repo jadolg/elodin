@@ -496,11 +496,14 @@ start_udp :: proc(s: ^Server, l: ^Listeners) -> bool {
 	*/
 	if endpoint.port != 0 {
 		probe, perr := net.make_bound_udp_socket(endpoint.address, endpoint.port)
+		// Handed back still open when the bind is refused.
+		if probe != 0 {
+			net.close(probe)
+		}
 		if perr != nil {
 			report_bind_failure("listeners.udp", cfg.address, cfg.port, perr)
 			return false
 		}
-		net.close(probe)
 	}
 
 	/*

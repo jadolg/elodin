@@ -182,11 +182,11 @@ port_is_free :: proc(port: int) -> bool {
 	}
 	net.close(tcp)
 	udp, uerr := net.make_bound_udp_socket(net.IP4_Loopback, port)
-	if uerr != nil {
-		return false
+	// Handed back still open when the bind is refused.
+	if udp != 0 {
+		net.close(udp)
 	}
-	net.close(udp)
-	return true
+	return uerr == nil
 }
 
 // --- case bookkeeping ------------------------------------------------------

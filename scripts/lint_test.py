@@ -235,6 +235,21 @@ for source, want in WORKFLOWS:
     if got != want:
         failures.append(f"workflow on {source!r}: got {got}, want {want}")
 
+# (source, bound-udp-leak expected)
+BOUND_UDP = [
+    ("u, err := net.make_bound_udp_socket(a, port)\nif err != nil {\n\treturn false\n}\nnet.close(u)\n", True),
+    ("u, err := net.make_bound_udp_socket(a, port)\nif u != 0 {\n\tnet.close(u)\n}\nreturn err == nil\n", False),
+    ("u, err := net.make_bound_udp_socket(a, port)\nif err != nil {\n\tif u != 0 {\n\t\tnet.close(u)\n\t}\n\tcontinue\n}\n", False),
+    ("u, err := net.make_bound_udp_socket(a, 0)\nif err != nil {\n\treturn\n}\n", False),
+    ("u, err := net.make_bound_udp_socket(a, port) // lint:allow the process exits\nreturn\n", False),
+    ("u, err := net.make_bound_udp_socket(a, port)\nx := f() or_return\nnet.close(u)\n", True),
+]
+for source, want in BOUND_UDP:
+    hits = []
+    lint.bound_udp_closed(TEST, source, hits)
+    if bool(hits) != want:
+        failures.append(f"bound-udp-leak on {source!r}: got {bool(hits)}, want {want}")
+
 for f in failures:
     print(f, file=sys.stderr)
 sys.exit(1 if failures else 0)
