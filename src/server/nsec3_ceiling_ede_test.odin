@@ -115,8 +115,8 @@ ceiling_mock_serve :: proc(m: ^Ceiling_Mock) {
 			if f.type != query.question[0].type || !dns.name_equal_fold(f.name, query.question[0].name) {
 				continue
 			}
-			wire, ok := hex.decode(transmute([]u8)f.wire, context.temp_allocator)
-			if ok {
+			wire, err := hex.decode(transmute([]u8)f.wire, context.temp_allocator)
+			if err == nil {
 				wire[0], wire[1] = buf[0], buf[1]
 				_, _ = net.send_udp(m.socket, wire, remote)
 			}

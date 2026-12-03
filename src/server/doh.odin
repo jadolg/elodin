@@ -1236,7 +1236,7 @@ decode_dns_param :: proc(encoded: string) -> (data: []u8, ok: bool) {
 		}
 		padded = strings.to_string(b)
 	}
-	decoded, err := base64.decode(padded, base64.DEC_URL_TABLE, nil, context.temp_allocator)
+	decoded, err := base64.decode(padded, base64.DEC_URL_TABLE, context.temp_allocator)
 	if err != nil {
 		return nil, false
 	}

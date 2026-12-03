@@ -979,14 +979,18 @@ pipe_query :: proc(
 		return nil, .IO_Error
 	}
 	w.asked = loop.tick_now()
-	admitted, gauge := pipe_admit(c, &w, id, time.tick_diff(w.asked, deadline))
+	// `c.waiters` and the backlog's probe hold it only while this waits: `pipe_wait`
+	// or the reader takes it out of `c.waiters`, and the probe is only ever compared
+	// against what `c.waiters` holds. Through `rawptr` so the escape analysis takes that.
+	wp := (^Pipe_Waiter)(rawptr(&w))
+	admitted, gauge := pipe_admit(c, wp, id, time.tick_diff(w.asked, deadline))
 	if !admitted {
 		sync.mutex_unlock(&c.mu)
 		return nil, .Backlogged
 	}
 	dns.set_id_in_place(asked, id)
 	w.seen = c.replies
-	c.waiters[id] = &w
+	c.waiters[id] = wp
 	gauge_id: u16
 	if gauge {
 		gauge_id, gauge = pipe_gauge_take(c)

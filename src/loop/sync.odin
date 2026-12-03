@@ -186,7 +186,9 @@ lock :: proc(m: ^Mutex) {
 	}
 	w: Waiter
 	waiter_init(&w)
-	list_push(&m.waiters, &w)
+	// Unlinked before this returns; through `rawptr` so the escape analysis takes that.
+	wp := (^Waiter)(rawptr(&w))
+	list_push(&m.waiters, wp)
 	for {
 		// Ended only by `unlock`, which sets `signalled`.
 		for !waiter_block(&w, &m.mu, {}, false) {
@@ -199,7 +201,7 @@ lock :: proc(m: ^Mutex) {
 		// Taken in between by somebody not queued: first in line again.
 		w.signalled = false
 		waiter_init(&w)
-		list_push_front(&m.waiters, &w)
+		list_push_front(&m.waiters, wp)
 	}
 }
 
@@ -277,7 +279,8 @@ cond_wait_until :: proc(c: ^Cond, sm: ^sync.Mutex, lm: ^Mutex, deadline: Tick) -
 	w: Waiter
 	waiter_init(&w)
 	sync.mutex_lock(&c.mu)
-	list_push(&c.waiters, &w)
+	// Unlinked before this returns; through `rawptr` so the escape analysis takes that.
+	list_push(&c.waiters, (^Waiter)(rawptr(&w)))
 	if sm != nil {
 		sync.mutex_unlock(sm)
 	} else {
@@ -359,7 +362,8 @@ sema_wait_until :: proc(s: ^Sema, deadline: Tick) -> bool {
 	}
 	w: Waiter
 	waiter_init(&w)
-	list_push(&s.waiters, &w)
+	// Unlinked before this returns; through `rawptr` so the escape analysis takes that.
+	list_push(&s.waiters, (^Waiter)(rawptr(&w)))
 	if waiter_block(&w, &s.mu, deadline, true) {
 		return true
 	}

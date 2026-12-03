@@ -190,7 +190,7 @@ test_a_name_outside_ascii_is_refused :: proc(t: ^testing.T) {
 		{REWRITE + "\"*.b\u00fccher.lan\"\n    answer: 10.0.0.1\n", "rewrites[0].domain: \"*.b\u00fccher.lan\" holds U+00FC, which is outside ASCII; " + dns.IDN_HINT},
 		{REWRITE + "\"nas.lan\u200b\"\n    answer: 10.0.0.1\n", "rewrites[0].domain: \"nas.lan\\u200b\" holds U+200B, which is outside ASCII; " + DELETE_HINT},
 		{REWRITE + "\"\ufeffnas.lan\"\n    answer: 10.0.0.1\n", "rewrites[0].domain: \"\\ufeffnas.lan\" holds U+FEFF, which is outside ASCII; " + DELETE_HINT},
-		{REWRITE + "\"a\u2603.lan\"\n    answer: 10.0.0.1\n", "rewrites[0].domain: \"a\\u2603.lan\" holds U+2603, which is outside ASCII; " + DELETE_HINT},
+		{REWRITE + "\"a\u2603.lan\"\n    answer: 10.0.0.1\n", "rewrites[0].domain: \"a\u2603.lan\" holds U+2603, which is outside ASCII; " + DELETE_HINT},
 		{REWRITE + "lan.example\n    answer: \"n\u00e4s.example.com\"\n", "rewrites[0].answer: an answer host \"n\u00e4s.example.com\" holds U+00E4, which is outside ASCII; " + dns.IDN_HINT},
 		{REWRITE + "lan.example\n    answer: \"MX 10 m\u00e4il.example\"\n", "rewrites[0].answer: MX host \"m\u00e4il.example\" holds U+00E4, which is outside ASCII; " + dns.IDN_HINT},
 		{MINIMAL + "  zones:\n    - domains: [\"c\u00f6rp.lan\"]\n      servers: [10.0.0.1]\n", "upstream.zones[0].domains[0]: \"c\u00f6rp.lan\" holds U+00F6, which is outside ASCII; " + dns.IDN_HINT},
@@ -201,7 +201,7 @@ test_a_name_outside_ascii_is_refused :: proc(t: ^testing.T) {
 		{REWRITE + "\"nas.lan\u200d\"\n    answer: 10.0.0.1\n", "rewrites[0].domain: \"nas.lan\\u200d\" holds U+200D, which is outside ASCII; " + DELETE_HINT},
 		{REWRITE + "\"\u200cnas.lan\"\n    answer: 10.0.0.1\n", "rewrites[0].domain: \"\\u200cnas.lan\" holds U+200C, which is outside ASCII; " + DELETE_HINT},
 		{REWRITE + "\"a\u200db.lan\"\n    answer: 10.0.0.1\n", "rewrites[0].domain: \"a\\u200db.lan\" holds U+200D, which is outside ASCII; " + DELETE_HINT},
-		{REWRITE + "\"a\u05f3b.lan\"\n    answer: 10.0.0.1\n", "rewrites[0].domain: \"a\\u05f3b.lan\" holds U+05F3, which is outside ASCII; " + DELETE_HINT},
+		{REWRITE + "\"a\u05f3b.lan\"\n    answer: 10.0.0.1\n", "rewrites[0].domain: \"a\u05f3b.lan\" holds U+05F3, which is outside ASCII; " + DELETE_HINT},
 		{MINIMAL + "ddr:\n  name: \"d\u00f6t.example\"\n", "ddr.name: \"d\u00f6t.example\" holds U+00F6, which is outside ASCII; " + dns.IDN_HINT},
 		{
 			MINIMAL + "dnssec:\n  trust_anchors: [\"" + ROOT_ANCHOR + "\", \"b\u00fccher.lan. IN DS 1 8 2 " + ROOT_DIGEST + "\"]\n",
@@ -226,7 +226,7 @@ test_a_name_outside_ascii_is_refused :: proc(t: ^testing.T) {
 	expect_refused(
 		t,
 		MINIMAL + "dnssec:\n  trust_anchors: [\"\uff12\uff10326 8 2 " + ROOT_DIGEST + "\"]\n",
-		"dnssec.trust_anchors[0]: \"\\uff12\\uff10326 8 2 " + ROOT_DIGEST + "\" is not a DS record",
+		"dnssec.trust_anchors[0]: \"\uff12\uff10326 8 2 " + ROOT_DIGEST + "\" is not a DS record",
 		exact = true,
 	)
 
@@ -251,13 +251,13 @@ folding takes both for it.
 @(test)
 test_rewrite_tokens_fold_ascii_only :: proc(t: ^testing.T) {
 	REWRITE :: MINIMAL + "rewrites:\n  - domain: lan.example\n    answer: "
-	expect_refused(t, REWRITE + "\"\u017frv 0 5 5060 sip.example\"\n", "rewrites[0].answer: \"\\u017frv 0 5 5060 sip.example\" is not an answer this understands", prefix = true)
+	expect_refused(t, REWRITE + "\"\u017frv 0 5 5060 sip.example\"\n", "rewrites[0].answer: \"\u017frv 0 5 5060 sip.example\" is not an answer this understands", prefix = true)
 
 	// Read as `block` it would load; it is a host name outside ASCII instead.
 	expect_refused(
 		t,
 		REWRITE + "\"bloc\u212a\"\n",
-		"rewrites[0].answer: an answer host \"bloc\\u212a\" holds U+212A, which is outside ASCII; " + dns.IDN_HINT,
+		"rewrites[0].answer: an answer host \"bloc\u212a\" holds U+212A, which is outside ASCII; " + dns.IDN_HINT,
 		exact = true,
 	)
 

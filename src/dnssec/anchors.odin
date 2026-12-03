@@ -196,16 +196,12 @@ destroy_trust_anchor :: proc(anchor: Trust_Anchor, allocator := context.allocato
 	delete(anchor.zone, allocator)
 }
 
-// `hex.decode`, which hands back the buffer it allocated on a bad digit as well
-// as on success, so the caller would have to know to free a failure.
+// `hex.decode`, which frees what it allocated on any error and returns nil.
 @(private)
 decode_hex :: proc(text: string, allocator := context.allocator) -> (out: []u8, ok: bool) {
-	out, ok = hex.decode(transmute([]u8)text, allocator)
-	if !ok {
-		delete(out, allocator)
-		return nil, false
-	}
-	return
+	err: hex.Error
+	out, err = hex.decode(transmute([]u8)text, allocator)
+	return out, err == nil
 }
 
 /*

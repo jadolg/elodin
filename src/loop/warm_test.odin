@@ -33,8 +33,10 @@ burst_job :: proc(data: rawptr) {
 @(private = "file")
 burst :: proc(t: ^testing.T, l: ^Loop, n: int) -> bool {
 	b: Burst
+	// Waited out below; through `rawptr` so the escape analysis takes that.
+	bp := rawptr(&b)
 	for _ in 0 ..< n {
-		if _, ok := spawn(l, burst_job, &b); !testing.expect(t, ok) {
+		if _, ok := spawn(l, burst_job, bp); !testing.expect(t, ok) {
 			return false
 		}
 	}

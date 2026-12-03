@@ -311,18 +311,18 @@ checksum = "sha256:d0f743b33e8d8945e6b1f432edd15785c70507121d6e2a723b21285eddf8b
 url = "https://dl.google.com/go/go1.26.8.linux-amd64.tar.gz"
 
 [[tools.odin]]
-version = "dev-2026-10"
+version = "dev-2026-12"
 backend = "github:odin-lang/Odin"
-specifiers = ["dev-2026-10"]
+specifiers = ["dev-2026-12"]
 
 [tools.odin."platforms.linux-arm64"]
-checksum = "sha256:99c43e9670a285901d6cfee5f56197b74c7d6f7c537b35ecba0c1b44ac2e4df8"
+checksum = "sha256:5355be842234b095c9ba3389f41f269aa8f207046b0027de263fec18f106d935"
 checksum_source = "mise-versions"
-url = "https://github.com/odin-lang/Odin/releases/download/dev-2026-10/odin-linux-arm64-dev-2026-10.tar.gz"
-url_api = "https://api.github.com/repos/odin-lang/Odin/releases/assets/615726758"
+url = "https://github.com/odin-lang/Odin/releases/download/dev-2026-12/odin-linux-arm64-dev-2026-12.tar.gz"
+url_api = "https://api.github.com/repos/odin-lang/Odin/releases/assets/817226618"
 
 [tools.odin."platforms.linux-x64"]
-checksum = "sha256:c3c8b095621fd0c75f7f73e3a0829f1b4d45324225f20ba11ed8dc4da310a8ab"
+checksum = "sha256:ba6a84b22abf05827792352b859a573ddca5c25c7fd1743ca9194609b11fec01"
 checksum_source = "mise-versions"
-url = "https://github.com/odin-lang/Odin/releases/download/dev-2026-10/odin-linux-amd64-dev-2026-10.tar.gz"
-url_api = "https://api.github.com/repos/odin-lang/Odin/releases/assets/615726879"
+url = "https://github.com/odin-lang/Odin/releases/download/dev-2026-12/odin-linux-amd64-dev-2026-12.tar.gz"
+url_api = "https://api.github.com/repos/odin-lang/Odin/releases/assets/817226327"
