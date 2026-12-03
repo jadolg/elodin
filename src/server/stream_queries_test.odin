@@ -1,11 +1,11 @@
 package server
 
-import "core:mem"
 import "core:net"
 import "core:sync"
 import "core:testing"
 import "core:thread"
 import "core:time"
+import "elodin:dns"
 import "elodin:loop"
 import "elodin:testkit"
 import "elodin:tlsx"
@@ -30,15 +30,12 @@ STALL_TIMEOUT :: 5 * time.Second
 Write_Job :: struct {
 	session:  ^Stream_Session,
 	response: []u8,
-	// Whether the scratch has no room to frame the answer.
-	dry:      bool,
 }
 
 @(private = "file")
 write_job :: proc(data: rawptr) {
 	job := cast(^Write_Job)data
-	context.temp_allocator = mem.nil_allocator() if job.dry else context.temp_allocator
-	stream_write_answer(job.session, job.response)
+	stream_send(job.session, stream_hold(job.session, job.response))
 }
 
 @(private = "file")
@@ -136,8 +133,13 @@ stall_pair_destroy :: proc(p: ^Stall_Pair) {
 	tlsx.context_destroy(p.client_ctx)
 }
 
-@(private = "file")
-answers_arrive_whole :: proc(t: ^testing.T, dry: bool) {
+/*
+Answers written to one stream from several fibers at once arrive whole, each
+behind its own length prefix: the first stalls part-way and the others queue
+behind it.
+*/
+@(test)
+test_stream_answers_written_at_once_arrive_whole :: proc(t: ^testing.T) {
 	pair: Stall_Pair
 	defer stall_pair_destroy(&pair)
 	if !stall_pair(t, &pair) {
@@ -157,7 +159,7 @@ answers_arrive_whole :: proc(t: ^testing.T, dry: bool) {
 		for &b in responses[i] {
 			b = u8('a' + i)
 		}
-		job = Write_Job{&session, responses[i][:], dry}
+		job = Write_Job{&session, responses[i][:]}
 		if _, ok := loop.spawn(tl.loops[0], write_job, &job); ok {
 			started += 1
 		}
@@ -195,18 +197,7 @@ answers_arrive_whole :: proc(t: ^testing.T, dry: bool) {
 	}
 	testing.expect(t, stream_answered(&session), "no answer was counted as written")
 	testing.expect(t, !sync.atomic_load(&session.broken), "a write failed")
-}
-
-@(test)
-test_stream_answers_written_at_once_arrive_whole :: proc(t: ^testing.T) {
-	answers_arrive_whole(t, dry = false)
-}
-
-// The prefix and the body written apart, where the scratch has no room to frame
-// the two together, are still one answer on the wire.
-@(test)
-test_stream_answers_with_no_room_to_frame_arrive_whole :: proc(t: ^testing.T) {
-	answers_arrive_whole(t, dry = true)
+	testing.expectf(t, !session.writing && session.queue == nil && session.queued == 0, "the writer's turn did not end with the queue empty: writing %v, %d bytes queued", session.writing, session.queued)
 }
 
 /*
@@ -226,7 +217,7 @@ test_a_broken_stream_is_not_written_to :: proc(t: ^testing.T) {
 	}
 	skipped := [?]u8{'s', 's', 's', 's'}
 	written := [?]u8{'w', 'w', 'w', 'w'}
-	jobs := [2]Write_Job{{&session, skipped[:], false}, {&session, written[:], false}}
+	jobs := [2]Write_Job{{&session, skipped[:]}, {&session, written[:]}}
 	for &job in jobs {
 		tl: Test_Loop
 		if !testing.expect(t, start_test_loop(&tl), "no loop") {
@@ -267,7 +258,7 @@ test_a_failed_write_ends_the_reads :: proc(t: ^testing.T) {
 	}
 	// Never read, so the write stalls past its timeout.
 	response: [STALL_ANSWER]u8
-	job := Write_Job{&session, response[:], false}
+	job := Write_Job{&session, response[:]}
 	tl: Test_Loop
 	if !testing.expect(t, start_test_loop(&tl), "no loop") {
 		return
@@ -285,4 +276,52 @@ test_a_failed_write_ends_the_reads :: proc(t: ^testing.T) {
 	start := time.tick_now()
 	_, err := tlsx.read(pair.writer, buf[:])
 	testing.expectf(t, err != .None && err != .Timeout, "the read ended %v after %v, not at once", err, time.tick_since(start))
+}
+
+/*
+While a writer has the connection, answers queue behind it up to
+`STREAM_MAX_WAITING` and no further: one byte past it ends the connection, and
+the answer that would have gone past is not queued.
+*/
+@(test)
+test_answers_past_the_waiting_bound_end_the_connection :: proc(t: ^testing.T) {
+	client, accepted, ok := loopback_tcp_pair(t)
+	if !ok {
+		return
+	}
+	defer net.close(client)
+	defer net.close(accepted)
+	// Another fiber's turn to write, so everything sent here waits.
+	session := Stream_Session {
+		conn    = Conn{socket = accepted},
+		writing = true,
+	}
+	defer for answer := stream_next_queued(&session); answer != nil; answer = stream_next_queued(&session) {
+		free(answer)
+	}
+
+	largest := make([]u8, dns.MAX_MESSAGE, context.temp_allocator)
+	defer free_all(context.temp_allocator)
+	for queued := 0; queued + 2 + len(largest) <= STREAM_MAX_WAITING; queued += 2 + len(largest) {
+		answer := stream_hold(&session, largest)
+		if !testing.expect(t, answer != nil, "an answer was not held") {
+			return
+		}
+		stream_send(&session, answer)
+	}
+	if !testing.expectf(t, session.queued == STREAM_MAX_WAITING, "%d bytes queued, not the bound's %d", session.queued, STREAM_MAX_WAITING) {
+		return
+	}
+	testing.expect(t, !sync.atomic_load(&session.broken), "the connection was ended with its queue at the bound and no further")
+
+	one := [1]u8{0}
+	past := stream_hold(&session, one[:])
+	if !testing.expect(t, past != nil, "the answer past the bound was not held") {
+		return
+	}
+	stream_send(&session, past)
+	testing.expect(t, sync.atomic_load(&session.broken), "an answer past the bound did not end the connection")
+	testing.expectf(t, session.queued == STREAM_MAX_WAITING, "%d bytes queued: the answer past the bound was queued", session.queued)
+	got, err := read_until_close(client, STALL_TIMEOUT)
+	testing.expectf(t, err == nil && got == "", "the peer did not see the connection end: read %d bytes, %v", len(got), err)
 }

@@ -709,13 +709,15 @@ test_the_map_count_line_is_silent_unless_the_limit_is_short :: proc(t: ^testing.
 		udp_readers     = 8,
 		loops           = 8,
 	}
-	fibers := 512 + 4096 + 4096 * 12 + 8 + 8
+	fibers := d.max_connections * FIBERS_PER_CONNECTION + d.in_flight + d.racers + d.udp_readers + d.loops
 	wanted := fibers * MAPPINGS_PER_FIBER + MAPPING_RESERVE
 	line, short := map_count_line(65530, d)
 	testing.expect(t, short, "the default limit has to be short of a dozen-wide race at the largest derived figures")
 	testing.expect(t, strings.contains(line, "vm.max_map_count"), "the line has to name the setting")
 	_, enough := map_count_line(wanted, d)
 	testing.expect(t, !enough, "a limit that exactly covers the fibers is enough")
+	_, one_short := map_count_line(wanted - 1, d)
+	testing.expect(t, one_short, "a limit one short of the fibers is not called short")
 	_, unread := map_count_line(0, d)
 	testing.expect(t, !unread, "an unreadable limit is not called short")
 }

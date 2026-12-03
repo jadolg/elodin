@@ -2174,17 +2174,6 @@ serve_dns_stream :: proc(s: ^Server, conn: Conn, proto: Protocol, client: string
 	}
 }
 
-// `response` behind its two-byte length (RFC 1035 section 4.2.2), or false
-// where the allocator ran dry.
-@(private)
-stream_frame :: proc(response: []u8, allocator: mem.Allocator) -> (framed: []u8, ok: bool) {
-	framed = dns.alloc_slice([]u8, 2 + len(response), allocator) or_return
-	framed[0] = u8(len(response) >> 8)
-	framed[1] = u8(len(response))
-	copy(framed[2:], response)
-	return framed, true
-}
-
 /*
 How much of a refused connection `stream_linger` reads and throws away, how long
 it waits for any one read, and how long the whole of it may take.

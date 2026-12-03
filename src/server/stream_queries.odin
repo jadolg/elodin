@@ -1,9 +1,12 @@
 package server
 
+import "core:mem"
 import "core:net"
 import "core:sync"
 import "core:time"
+import "elodin:dns"
 import "elodin:dnssec"
+import "elodin:logx"
 import "elodin:loop"
 
 /*
@@ -19,12 +22,27 @@ front of it.
 
 A connection has one place of its own, which `server.max_pending` does not
 count and `server.max_connections` bounds, as it bounds the connection; the
-queries beside it are counted in `max_pending`, as an HTTP/2 stream's are, so a
-flood of pipelined queries is shed with the datagrams rather than beside them.
-Past this many on one connection the reader stops reading until one is answered,
-so one connection cannot take every place in `max_pending` for itself.
+queries beside it are counted in `max_pending` until their answers are built,
+as an HTTP/2 stream's are, so a flood of pipelined queries is shed with the
+datagrams rather than beside them. Past this many on one connection the reader
+stops reading until one is answered, so one connection cannot take every place
+in `max_pending` for itself.
 */
 STREAM_MAX_IN_FLIGHT :: 16
+
+/*
+The most bytes of built answers one connection may hold waiting for the answer
+being written ahead of them: four at their largest, each behind its length.
+
+An answer waiting on its client is that connection's cost and not the server's,
+so it holds no `max_pending` place - one would let a client that stops reading
+park the places every other client's datagrams need - and this bounds it
+instead, beside the one answer being written. An answer that would go past it
+ends the connection: its client has stopped reading what it asked for (RFC 7766
+section 6.2.4 lets either end close a connection to defend against an attack),
+and the queries it has left unanswered are its to ask again.
+*/
+STREAM_MAX_WAITING :: 4 * (2 + dns.MAX_MESSAGE)
 
 /*
 One connection's queries in flight, shared between its reader fiber and the
@@ -37,20 +55,39 @@ Stream_Session :: struct {
 	conn:      Conn,
 	proto:     Protocol,
 	client:    string,
-	// Guards `in_flight` and `own_busy`, and is never held across a wait.
-	mu:        sync.Mutex,
+	// Guards `in_flight`, `own_busy` and the writer's turn and queue, and is
+	// never held across a wait.
+	mu:          sync.Mutex,
 	// Signalled whenever a query finishes.
-	done:      loop.Cond,
-	in_flight: int,
+	done:        loop.Cond,
+	in_flight:   int,
 	// Whether the connection's own place - see `STREAM_MAX_IN_FLIGHT` - is taken.
-	own_busy:  bool,
-	// Held across one whole answer, prefix and body, so two never interleave.
-	write_mu:  loop.Mutex,
-	// Set under `write_mu`, read by the reader: whether a write has failed,
-	// after which nothing more is written, and when the last answer went out -
-	// zero before the first (`stream_answered`). Atomic, the tick by `_nsec`.
+	own_busy:    bool,
+	// Whether a fiber is writing, which it goes on doing until `queue` is
+	// empty, so one answer is written at a time, whole. The writer is a query
+	// still in flight, so `stream_settle` waits for the queue too.
+	writing:     bool,
+	// Answers waiting for the writer, oldest first, and their bytes, which
+	// `STREAM_MAX_WAITING` bounds.
+	queue:       ^Stream_Answer,
+	queue_tail:  ^Stream_Answer,
+	queued:      int,
+	// Whether nothing more is to be written: a write failed, or the connection
+	// was ended (`stream_end`). And when the last answer went out - zero before
+	// the first (`stream_answered`). Atomic, the tick by `_nsec`.
 	broken:      bool,
 	last_answer: time.Tick,
+}
+
+/*
+An answer behind its two-byte length (RFC 1035 section 4.2.2), the bytes
+trailing the struct in one block, as `new_with_bytes` lays a query out: a plain
+`free` releases both.
+*/
+@(private)
+Stream_Answer :: struct {
+	next: ^Stream_Answer,
+	wire: []u8,
 }
 
 // A query and its message in one block (`new_with_bytes`).
@@ -87,7 +124,7 @@ stream_dispatch :: proc(session: ^Stream_Session, message: []u8) {
 		stream_release(session, false)
 		own = stream_take_place(session, own_only = true)
 	}
-	stream_answer(session, message, .Connection)
+	stream_send(session, stream_build(session, message, .Connection))
 	stream_release(session, own)
 }
 
@@ -146,19 +183,23 @@ stream_query_job :: proc(data: rawptr) {
 	q := cast(^Stream_Query)data
 	session := q.session
 	own := q.own
-	s := session.server
-	stream_answer(session, q.message, .Connection if own else .Shared)
+	answer := stream_build(session, q.message, .Connection if own else .Shared)
 	free(q)
 	free_all(context.temp_allocator)
 	if !own {
-		query_done(s)
+		// Everything after this waits on the client; see `STREAM_MAX_WAITING`.
+		query_done(session.server)
 	}
+	stream_send(session, answer)
 	stream_release(session, own)
 }
 
-// Answer one query on `session`; see `stream_write_answer`.
+/*
+The answer to `message` on `session`, held on the heap so that it outlives the
+request's scratch, which the caller may free; nil where there is none to send.
+*/
 @(private)
-stream_answer :: proc(session: ^Stream_Session, message: []u8, pool: dnssec.Walk_Pool) {
+stream_build :: proc(session: ^Stream_Session, message: []u8, pool: dnssec.Walk_Pool) -> ^Stream_Answer {
 	response, _, ok := handle_query(
 		session.server,
 		message,
@@ -167,37 +208,104 @@ stream_answer :: proc(session: ^Stream_Session, message: []u8, pool: dnssec.Walk
 		context.temp_allocator,
 		pool = pool,
 	)
-	if ok && len(response) > 0 {
-		stream_write_answer(session, response)
+	if !ok || len(response) == 0 {
+		return nil
 	}
+	return stream_hold(session, response)
 }
 
 /*
-Write `response` behind its length prefix, whole, under the connection's write
-lock, so answers written from several fibers never interleave.
-
-An answer the scratch has no room to frame goes out as its prefix and then its
-body, still under the lock and so still whole on the wire. A write that fails
-marks the connection broken, drops every answer after it, and shuts the read
-side, so the reader ends the connection at once.
+`response` framed in a `Stream_Answer` from `context.allocator`. Where there is
+no room for it the connection is ended and nil comes back: a client left without
+an answer it is owed would wait on it until its own timeout.
 */
 @(private)
-stream_write_answer :: proc(session: ^Stream_Session, response: []u8) {
-	framed, framed_built := stream_frame(response, context.temp_allocator)
+stream_hold :: proc(session: ^Stream_Session, response: []u8) -> ^Stream_Answer {
+	raw, err := mem.alloc(size_of(Stream_Answer) + 2 + len(response), align_of(Stream_Answer))
+	if err != .None || raw == nil {
+		stream_end(session)
+		return nil
+	}
+	answer := cast(^Stream_Answer)raw
+	answer.wire = ([^]u8)(raw)[size_of(Stream_Answer):][:2 + len(response)]
+	answer.wire[0] = u8(len(response) >> 8)
+	answer.wire[1] = u8(len(response))
+	copy(answer.wire[2:], response)
+	return answer
+}
 
-	loop.lock(&session.write_mu)
-	defer loop.unlock(&session.write_mu)
+/*
+Write `answer` and free it, or queue it for the fiber already writing to the
+connection, which writes it in turn and frees it; nil is nothing to send.
+
+One fiber writes at a time, so answers from several never interleave, and an
+answer that waits holds its bytes and no fiber. An answer that would put the
+queue past `STREAM_MAX_WAITING` ends the connection.
+*/
+@(private)
+stream_send :: proc(session: ^Stream_Session, answer: ^Stream_Answer) {
+	if answer == nil {
+		return
+	}
+	sync.mutex_lock(&session.mu)
+	if session.writing {
+		over := session.queued + len(answer.wire) > STREAM_MAX_WAITING
+		if !over {
+			if session.queue_tail == nil {
+				session.queue = answer
+			} else {
+				session.queue_tail.next = answer
+			}
+			session.queue_tail = answer
+			session.queued += len(answer.wire)
+		}
+		sync.mutex_unlock(&session.mu)
+		if over {
+			free(answer)
+			// At debug: a peer can make one of these per connection it opens.
+			logx.debugf("%s: ending the connection from %s: the answers it has not read are past %d bytes", proto_name(session.proto), session.client, STREAM_MAX_WAITING)
+			stream_end(session)
+		}
+		return
+	}
+	session.writing = true
+	sync.mutex_unlock(&session.mu)
+	for next := answer; next != nil; next = stream_next_queued(session) {
+		stream_write(session, next.wire)
+		free(next)
+	}
+}
+
+// The oldest answer waiting on `session`, off its queue; nil, with the writer's
+// turn over, when none is.
+@(private)
+stream_next_queued :: proc(session: ^Stream_Session) -> ^Stream_Answer {
+	sync.mutex_lock(&session.mu)
+	defer sync.mutex_unlock(&session.mu)
+	answer := session.queue
+	if answer == nil {
+		session.writing = false
+		return nil
+	}
+	session.queue = answer.next
+	if session.queue == nil {
+		session.queue_tail = nil
+	}
+	session.queued -= len(answer.wire)
+	return answer
+}
+
+/*
+Write `wire` unless nothing more is to be written. A write that fails marks the
+connection broken and shuts the read side, so the reader ends the connection at
+once.
+*/
+@(private)
+stream_write :: proc(session: ^Stream_Session, wire: []u8) {
 	if sync.atomic_load(&session.broken) {
 		return
 	}
-	written: bool
-	if framed_built {
-		written = conn_write_all(session.conn, framed)
-	} else {
-		prefix := [2]u8{u8(len(response) >> 8), u8(len(response))}
-		written = conn_write_all(session.conn, prefix[:]) && conn_write_all(session.conn, response)
-	}
-	if written {
+	if conn_write_all(session.conn, wire) {
 		sync.atomic_store(&session.last_answer._nsec, loop.tick_now()._nsec)
 		return
 	}
@@ -206,6 +314,17 @@ stream_write_answer :: proc(session: ^Stream_Session, response: []u8) {
 	// on the client's next message, sees the end of the stream at once rather than
 	// at the end of its idle wait.
 	net.shutdown(session.conn.socket, .Receive)
+}
+
+/*
+End the connection: nothing more is written to it or read from it. Shuts both
+sides, so a write parked on a client that does not read fails at once, as the
+reader's wait does, rather than at the end of its timeout.
+*/
+@(private)
+stream_end :: proc(session: ^Stream_Session) {
+	sync.atomic_store(&session.broken, true)
+	net.shutdown(session.conn.socket, .Both)
 }
 
 // Whether an answer has gone out on the connection.

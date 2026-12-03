@@ -1003,7 +1003,7 @@ render_loop_metrics :: proc(b: ^strings.Builder, s: ^Server) {
 		metrics.sample(b, "elodin_fibers", i64(loop.fibers_alive(l)), metrics.Label{"loop", index_label(i)})
 	}
 
-	metrics.family(b, "elodin_queries_inflight", .Gauge, "Queries admitted on fibers of their own and not yet answered.")
+	metrics.family(b, "elodin_queries_inflight", .Gauge, "Queries admitted on fibers of their own and not yet answered, or for TCP and DoT not yet built.")
 	metrics.sample(b, "elodin_queries_inflight", i64(queries_pending(s)))
 	metrics.family(
 		b,

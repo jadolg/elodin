@@ -102,7 +102,7 @@ elodin's.
 `server.max_pending` bounds the queries in flight on fibers of their own: every
 UDP query and DoH-over-HTTP/2 request from the moment it is admitted until it is
 answered, every TCP or DoT query beyond the first one in flight on its
-connection, and every cache refresh. Past it a datagram is dropped - the client
+connection until its answer is built, and every cache refresh. Past it a datagram is dropped - the client
 retries - and an HTTP/2 request is answered `503`, counted as `dropped=`; a TCP
 or DoT connection falls back to one query at a time until a place frees.
 
@@ -255,6 +255,15 @@ in whatever order that is (RFC 7766 section 7), so a cache hit is not held up
 behind a miss sent before it. At most 16 are in flight per connection; past
 that elodin stops reading the connection until one is answered.
 
+An answer that is built waits for the client to read the one ahead of it, and
+holds no `max_pending` place while it does, so a client that stops reading stalls
+its own connection and nobody else's queries. Each connection may hold about
+256 KiB of such answers (four at the 64 KiB maximum). An answer that would go
+past that closes the connection, since its client is not reading what it asked
+for, and is logged at debug (`tcp: ending the connection from <client>: the
+answers it has not read are past 262148 bytes`). The client asks again on a new
+connection (RFC 7766 section 6.2.4).
+
 ## Descriptors
 
 Every query in flight may hold an upstream socket, so the descriptors elodin can
@@ -266,14 +275,16 @@ that (`LimitNOFILE=` in the systemd unit, 65536 as shipped).
 
 ## Memory mappings
 
-Every query in flight, race query and connection runs on a fiber, and a fiber
+Every query in flight, race query and connection runs on a fiber (a TCP or DoT
+connection on up to three: its reader, the query in its own place, and the one
+writing its answers), and a fiber
 holds three memory mappings (its stack, the 64 KiB guard under it - 256 KiB under AddressSanitizer - and its scratch),
 and one more for each further 16 KiB a query's scratch grows to. Startup warns when `vm.max_map_count` (65530 by default) cannot hold
 all of them, which the derived figures reach on a large machine racing a wide
 group:
 
 ```
-memory mappings: vm.max_map_count is 65530, short of the 163376 this configuration can want (...)
+memory mappings: vm.max_map_count is 65530, short of the 166448 this configuration can want (...)
 ```
 
 Past it no stack can be mapped: a query is dropped or shed and a connection

@@ -597,6 +597,14 @@ MAPPINGS_PER_FIBER :: 3
 MAPPING_RESERVE :: 2048
 
 /*
+The fibers one connection may run outside `server.max_pending`: a TCP or DoT
+connection's reader, the query in its own place, and the one writing its
+answers, which may be a query that has left `max_pending` with its answer built
+(`STREAM_MAX_WAITING`).
+*/
+FIBERS_PER_CONNECTION :: 3
+
+/*
 Said at startup when `vm.max_map_count` cannot hold every fiber this
 configuration may run at once - each query in flight, each race leg, each
 connection, each reader - which the derived figures can pass on a large machine
@@ -605,7 +613,7 @@ a connection refused as `conn_failed=`. Quiet otherwise, and when the limit
 cannot be read.
 */
 map_count_line :: proc(limit: int, d: Descriptor_Demand) -> (line: string, short: bool) {
-	fibers := d.max_connections + d.in_flight + d.racers + d.udp_readers + d.loops
+	fibers := d.max_connections * FIBERS_PER_CONNECTION + d.in_flight + d.racers + d.udp_readers + d.loops
 	wanted := fibers * MAPPINGS_PER_FIBER + MAPPING_RESERVE
 	if limit <= 0 || limit >= wanted {
 		return "", false

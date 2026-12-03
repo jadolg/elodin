@@ -2,6 +2,7 @@ package server
 
 import "core:mem"
 import "core:net"
+import "core:sync"
 import "core:testing"
 import "core:time"
 import "elodin:config"
@@ -163,22 +164,53 @@ test_a_query_over_its_budget_is_still_a_format_error :: proc(t: ^testing.T) {
 	testing.expect_value(t, query_decode_rcode(.Short_Buffer), dns.Rcode.Form_Err)
 }
 
-// A TCP or DoT answer that cannot be framed is not sent, rather than trapping.
+/*
+A TCP or DoT answer there is no memory to hold ends its connection, rather than
+trapping or leaving the client waiting on it; one there is room for is held
+whole, behind its length.
+*/
 @(test)
-test_a_stream_answer_with_no_memory_to_frame_it :: proc(t: ^testing.T) {
-	answer := []u8{1, 2, 3}
-	_, built := stream_frame(answer, mem.nil_allocator())
-	testing.expect(t, !built, "an answer was framed with no memory to frame it")
-
-	framed, framed_built := stream_frame(answer, context.temp_allocator)
-	defer free_all(context.temp_allocator)
-	testing.expect(t, framed_built, "an answer was not framed with all the memory it wanted")
-	testing.expect_value(t, len(framed), 5)
-	if len(framed) == 5 {
-		testing.expect_value(t, framed[1], 3)
-		testing.expect_value(t, framed[4], 3)
+test_a_stream_answer_with_no_memory_to_hold_it :: proc(t: ^testing.T) {
+	client, accepted, ok := loopback_tcp_pair(t)
+	if !ok {
+		return
 	}
+	defer net.close(client)
+	defer net.close(accepted)
+	session := Stream_Session {
+		conn = Conn{socket = accepted},
+	}
+	answer := []u8{1, 2, 3}
+	dry: ^Stream_Answer
+	{
+		context.allocator = mem.nil_allocator()
+		dry = stream_hold(&session, answer)
+	}
+	testing.expect(t, dry == nil, "an answer was held with no memory to hold it")
+	testing.expect(t, sync.atomic_load(&session.broken), "the connection was not ended")
+	got, err := read_until_close(client, OOM_PEER_WAIT)
+	testing.expectf(t, err == nil && got == "", "the peer did not see the connection end: read %q, %v", got, err)
+
+	healthy := Stream_Session {
+		conn = Conn{socket = accepted},
+	}
+	held := stream_hold(&healthy, answer)
+	defer free(held)
+	if !testing.expect(t, held != nil, "an answer was not held with all the memory it wanted") {
+		return
+	}
+	testing.expect_value(t, len(held.wire), 5)
+	if len(held.wire) == 5 {
+		testing.expect_value(t, held.wire[1], 3)
+		testing.expect_value(t, held.wire[4], 3)
+	}
+	testing.expect(t, !sync.atomic_load(&healthy.broken), "a connection was ended by an answer that was held")
 }
+
+// Long enough that a peer reading until the end is told apart from one whose
+// read timed out.
+@(private = "file")
+OOM_PEER_WAIT :: 2 * time.Second
 
 /*
 With only the OPT record refused, and room for everything after it: an answer

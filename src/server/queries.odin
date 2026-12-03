@@ -14,7 +14,9 @@ A query that waits on an upstream parks its fiber and the loop runs others, so
 how many can be in flight at once is not a count of threads. What bounds it is
 `server.max_pending`, counted here: a query is counted from the moment it is
 admitted until its fiber returns, which is the whole of the time it holds memory
-- its stack, its scratch, the buffers it reads its answers into. Past the bound
+- its stack, its scratch, the buffers it reads its answers into. A TCP or DoT
+query is counted until its answer is built: what is left waits on its client,
+and is its connection's to hold (`STREAM_MAX_WAITING`). Past the bound
 a datagram is dropped, an HTTP/2 request answered 503, and a TCP or DoT query
 waits for its connection's own place (see `max_pending` in `docs/sizing.md`).
 
@@ -35,8 +37,9 @@ Submit_Result :: enum u8 {
 
 /*
 Start `fn(data)` on a fiber of the calling fiber's loop, counted against `limit`
-in flight. A limit of zero or less is none. `fn` calls `query_done` as the last
-thing it does, whatever happens.
+in flight. A limit of zero or less is none. `fn` calls `query_done` once,
+whatever happens: as the last thing it does, or once nothing it still has to do
+waits on anything but its client.
 
 Decided and counted in one step: the readers and connections asking are on
 several loops at once, so a check followed by a spawn is a gap every one of them
