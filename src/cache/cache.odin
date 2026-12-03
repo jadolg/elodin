@@ -745,7 +745,8 @@ lookup in that shard the wait.
 `fit` is the most bytes the answer can go out in, or zero for no bound. An
 entry larger than that is copied as `dns.cut_to_fit` cuts it, so a hit costs
 what can reach the client rather than what the entry holds (issue #797): the
-records left out could not be sent. Not for a `hit.recheck`, whose caller reads
+records left out could not be sent, or are additional data the answer may go
+without. Not for a `hit.recheck`, whose caller reads
 the whole answer against the rules.
 */
 get :: proc(

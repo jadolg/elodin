@@ -686,7 +686,8 @@ records that fit its datagram, or an additional address lost with no TC bit to
 say it was ever there. So the forwarded and the cached path hand
 their answers over unfitted, and `normalise_client_opt` strips without refitting.
 Issue #281. What they hand over may already be cut by `dns.cut_to_fit`, which
-leaves out only records no fit to `limit` could write and keeps the OPT record.
+leaves out records no fit to `limit` could write and additional data, and keeps
+the OPT record.
 
 Which direction overflows decides what is given up for it:
 

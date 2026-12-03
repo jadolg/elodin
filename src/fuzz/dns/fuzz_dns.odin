@@ -127,6 +127,73 @@ cut_then_fit :: proc(raw: []u8) {
 	if len(a.answer) != len(b.answer) || len(a.authority) != len(b.authority) || dns.rcode_of(a) != dns.rcode_of(b) {
 		panic("the cut fits to other records than the whole message")
 	}
+	if a.flags.tc && !b.flags.tc {
+		panic("the cut fits without the TC the whole message fits with")
+	}
+	check_whole_rrsets(m, b)
+}
+
+// Runs of one RRset a message's additional section is checked in.
+@(private = "file")
+MAX_RUNS :: 256
+
+/*
+Each additional RRset the cut's fit writes, it writes whole, where each lies in
+one run in the message as servers send them: the fit leaves out an RRset that
+does not fit whole (RFC 2181 section 9), and a cut through one would hand it a
+part to write as all of it.
+*/
+@(private = "file")
+check_whole_rrsets :: proc(m, fitted: dns.Message) {
+	heads, lens: [MAX_RUNS]int
+	n := 0
+	for rec, i in m.additional {
+		if n > 0 && one_rrset(m.additional[heads[n - 1]], rec) {
+			lens[n - 1] += 1
+			continue
+		}
+		if n == MAX_RUNS {
+			return
+		}
+		heads[n], lens[n] = i, 1
+		n += 1
+	}
+	for a in 0 ..< n {
+		for b in a + 1 ..< n {
+			if one_rrset(m.additional[heads[a]], m.additional[heads[b]]) {
+				return
+			}
+		}
+	}
+	for i := 0; i < len(fitted.additional); {
+		rec := fitted.additional[i]
+		j := i + 1
+		for j < len(fitted.additional) && one_rrset(rec, fitted.additional[j]) {
+			j += 1
+		}
+		for r in 0 ..< n {
+			if rec.type != .OPT && one_rrset(m.additional[heads[r]], rec) && lens[r] != j - i {
+				panic("an additional RRset went out in part")
+			}
+		}
+		i = j
+	}
+}
+
+// One RRset as the encoder groups records: owner, type, class, and for a
+// signature the type it covers (RFC 4034 section 3.1.1).
+@(private = "file")
+one_rrset :: proc(a, b: dns.Record) -> bool {
+	return a.type == b.type && a.class == b.class && dns.name_equal_fold(a.name, b.name) && covered(a) == covered(b)
+}
+
+@(private = "file")
+covered :: proc(r: dns.Record) -> u16 {
+	raw, is_raw := r.data.(dns.Rdata_Raw)
+	if r.type != .RRSIG || !is_raw || len(raw.data) < 2 {
+		return 0
+	}
+	return u16(raw.data[0]) << 8 | u16(raw.data[1])
 }
 
 /*
