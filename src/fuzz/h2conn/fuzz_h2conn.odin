@@ -10,7 +10,9 @@ client talks to, and the client an h2 DoH upstream answers. `fuzz_h2` covers
 HPACK alone; this is everything around it - frame headers, padding, SETTINGS,
 WINDOW_UPDATE, RST_STREAM, CONTINUATION, and the stream table they move.
 
-The first byte picks the side and the rest is what the peer sends. The server's
+The first byte picks the side, and for the server whether its answers' bodies
+are handed to the stream (`h2.Response.owned`), which leaves what the window has
+no room for to the reader; the rest is what the peer sends. The server's
 connection preface is supplied here rather than left for the fuzzer to find,
 since a single wrong byte in it ends the connection before any frame is read.
 
@@ -44,8 +46,12 @@ fuzz_one :: proc "c" (data: [^]u8, size: uint) -> i32 {
 			return 0
 		}
 		// A peer that grants no window is answered at once rather than waited on
-		// for a real connection's write timeout.
+		// for a real connection's write timeout; a left body is given up on at
+		// the next frame that grants it nothing.
 		c.write_timeout = 0
+		if data[0] & 2 != 0 {
+			c.release = release_owned
+		}
 		h2.serve(c)
 		h2.conn_wait_idle(c)
 		h2.conn_unref(c)
@@ -97,9 +103,21 @@ discard :: proc(user: rawptr, buf: []u8) -> bool {
 // the input granted before the request. Inline means no WINDOW_UPDATE can arrive
 // mid-response, so a response that runs out of window is given up on at once:
 // the wait-and-resume path in `write_body` needs a handler thread, and is not
-// reached here.
+// reached here. An owned body is left on the stream instead, and the frames
+// after the request drive the reader's writes of it.
 answer :: proc(c: ^h2.Conn, req: ^h2.Request) {
-	body: [100]u8
-	h2.respond(c, req.stream_id, h2.Response{status = 200, body = body[:]})
+	if c.release != nil {
+		owned := make([]u8, ANSWER_SIZE, c.allocator)
+		h2.respond(c, req.stream_id, h2.Response{status = 200, body = owned, owned = owned})
+	} else {
+		body: [ANSWER_SIZE]u8
+		h2.respond(c, req.stream_id, h2.Response{status = 200, body = body[:]})
+	}
 	h2.request_destroy(c, req)
+}
+
+ANSWER_SIZE :: 100
+
+release_owned :: proc(c: ^h2.Conn, owned: []u8) {
+	delete(owned, c.allocator)
 }

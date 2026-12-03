@@ -81,6 +81,15 @@ Response :: struct {
 	// which RFC 9110 8.6 allows only when it is what GET would have sent.
 	head:          bool,
 	body:          []u8,
+	/*
+	The heap block `body` lies in, which `respond` takes over and gives to
+	`Conn.release` once nothing needs it, sent or not; nil for a body the caller
+	keeps. Only on a connection with `release` set. With it, what of the body
+	the peer's flow-control window has no room for is left on the stream for the
+	reader to write as the window opens (`send_deferred`), and `respond` returns
+	without waiting for it.
+	*/
+	owned:         []u8,
 }
 
 Handler :: #type proc(conn: ^Conn, req: ^Request)
@@ -158,14 +167,20 @@ Stream :: struct {
 	// Request parked between its headers and the end of its body.
 	pending:      ^Request,
 	/*
-	Whether a handler has been given this stream, which decides who retires it.
+	Whether a handler holds this stream, which decides who retires it.
 
 	A dispatched stream is `respond`'s to close, and it has to still be in the
 	table when that runs so the cancellation above is seen and the answer
-	skipped. One that was never dispatched has nobody to do that, so a reset
-	has to close it there and then or nothing ever will.
+	skipped. One that was never dispatched, or whose body `respond` left in
+	`out`, has nobody to do that, so a reset has to close it there and then or
+	nothing ever will.
 	*/
 	dispatched:   bool,
+	// The rest of a response body waiting on the peer's window, in `owned`, for
+	// the reader to write by `deadline`; see `send_deferred`.
+	out:          []u8,
+	owned:        []u8,
+	deadline:     time.Tick,
 	// What this stream has added to Conn.request_bytes, given back when it goes.
 	charged:      int,
 	// DATA payload taken on this stream, padding included: what it has spent of
@@ -273,6 +288,13 @@ Conn :: struct {
 	// Streams in `streams` marked Closed, which the peer no longer counts; see
 	// MAX_HELD_STREAMS and set_state.
 	closed_held:         int,
+	// Takes back a `Response.owned`. Called with `mu` held, so it takes no lock
+	// of the connection's and does not block.
+	release:             proc(c: ^Conn, owned: []u8),
+	// Streams with a body in `Stream.out`, and the earliest of their deadlines
+	// as last seen, before which `send_deferred` has nothing to reset.
+	deferred:            int,
+	deferred_due:        time.Tick,
 }
 
 // A connection on `io` for `serve` to run, or nil where `allocator` has no room
@@ -332,6 +354,10 @@ stream_destroy :: proc(c: ^Conn, s: ^Stream) {
 	// by whoever answered it.
 	request_destroy(c, s.pending)
 	c.request_bytes -= s.charged
+	if s.owned != nil {
+		c.deferred -= 1
+		c.release(c, s.owned)
+	}
 	delete(s.body)
 	free(s, c.allocator)
 }
@@ -400,6 +426,10 @@ serve :: proc(c: ^Conn) {
 		fiber while this read was waiting, and after it, for one this frame drew.
 		*/
 		if sync.atomic_load(&c.goaway_sent) || !handle_frame(c, h, payload) || sync.atomic_load(&c.goaway_sent) {
+			return
+		}
+		// Only these two grant credit (RFC 9113 6.9); any frame may come after a deadline.
+		if !send_deferred(c, credit = h.type == .Window_Update || h.type == .Settings) {
 			return
 		}
 		free_all(context.temp_allocator)
@@ -712,7 +742,7 @@ handle_headers :: proc(c: ^Conn, h: Frame_Header, payload: []u8) -> bool {
 
 	loop.lock(&c.mu)
 	c.block_stream = nil
-	stream_closed, past_taking := false, false
+	stream_closed, past_taking, orphaned := false, false, false
 	if h.stream_id <= c.last_stream_id {
 		s, found := c.streams[h.stream_id]
 		switch {
@@ -739,6 +769,8 @@ handle_headers :: proc(c: ^Conn, h: Frame_Header, payload: []u8) -> bool {
 			*/
 			stream_closed = mark_stream_closed(c, s)
 			past_taking = true
+			// Nobody is coming for this one. See `Stream.dispatched`.
+			orphaned = !s.dispatched
 		case was_reset_here(c, h.stream_id, forget = true) && h.flags & FLAG_END_STREAM != 0:
 		/*
 		A stream this end reset and retired while the peer was still sending
@@ -790,6 +822,10 @@ handle_headers :: proc(c: ^Conn, h: Frame_Header, payload: []u8) -> bool {
 	}
 	loop.unlock(&c.mu)
 
+	// Not the stream its block is decoded for: that is nil past taking.
+	if orphaned {
+		close_stream(c, h.stream_id)
+	}
 	if stream_closed && !stream_error(c, h.stream_id, .Stream_Closed) {
 		return false
 	}
@@ -1358,6 +1394,8 @@ ignored.
 	*/
 	already_ended := found && (s.state == .Half_Closed_Remote || s.state == .Closed)
 	need_rst := already_ended && mark_stream_closed(c, s)
+	// Nobody is coming for this one. See `Stream.dispatched`.
+	orphaned := already_ended && !s.dispatched
 	if found && !already_ended {
 		if code, refused := store_data(c, s, data, len(payload)); refused {
 			loop.unlock(&c.mu)
@@ -1380,6 +1418,9 @@ ignored.
 	loop.unlock(&c.mu)
 
 	if already_ended {
+		if orphaned {
+			close_stream(c, h.stream_id)
+		}
 		// Budgeted: the stream was just marked closed above, so the peer may open
 		// a replacement at once and repeat this for a reset per HEADERS.
 		return (!need_rst || stream_error(c, h.stream_id, .Stream_Closed)) && give_connection_credit(c, len(payload))
@@ -1699,11 +1740,17 @@ shutdown :: proc(c: ^Conn) {
 /*
 Send a response and close the stream.
 
-Safe to call from any thread. Blocks while the peer's flow-control window has no
-room, waking when a WINDOW_UPDATE arrives or the connection closes.
+Safe to call from any thread. Where the peer's flow-control window has no room
+for the body, blocks until a WINDOW_UPDATE arrives or the connection closes;
+with `resp.owned`, leaves the rest of the body on the stream instead, which the
+reader then writes and closes (`send_deferred`).
 */
 respond :: proc(c: ^Conn, stream_id: u32, resp: Response) -> bool {
 	resp := resp
+	owned := resp.owned
+	defer if owned != nil {
+		c.release(c, owned)
+	}
 	if resp.head {
 		resp.body = nil
 	}
@@ -1763,7 +1810,12 @@ respond :: proc(c: ^Conn, stream_id: u32, resp: Response) -> bool {
 	}
 
 	if len(resp.body) > 0 {
-		if !write_body(c, stream_id, resp.body) {
+		switch write_body(c, stream_id, resp.body, owned) {
+		case .Written:
+		case .Left:
+			owned = nil
+			return true
+		case .Failed:
 			close_stream(c, stream_id)
 			return false
 		}
@@ -1772,11 +1824,23 @@ respond :: proc(c: ^Conn, stream_id: u32, resp: Response) -> bool {
 	return true
 }
 
+// What `write_body` did with a body.
+@(private)
+Body_Outcome :: enum u8 {
+	// Sent whole, or nothing more to do: the stream was reset or is gone.
+	Written,
+	// Left on the stream with its `owned` block, for the reader to write.
+	Left,
+	Failed,
+}
+
 /*
 Write a response body, honouring flow control and the peer's frame size limit.
+With `owned`, the heap block `body` lies in, the rest is left on the stream the
+first time the window has no room for it, rather than waited for.
 */
 @(private)
-write_body :: proc(c: ^Conn, stream_id: u32, body: []u8) -> bool {
+write_body :: proc(c: ^Conn, stream_id: u32, body: []u8, owned: []u8 = nil) -> Body_Outcome {
 	// On the tick clock: a step of the wall clock must not cut every pending
 	// write off at once, nor hold a fiber for the length of the step.
 	deadline := time.tick_add(loop.tick_now(), c.write_timeout)
@@ -1789,12 +1853,12 @@ write_body :: proc(c: ^Conn, stream_id: u32, body: []u8) -> bool {
 		for {
 			if c.closed {
 				loop.unlock(&c.mu)
-				return false
+				return .Failed
 			}
 			s, found := c.streams[stream_id]
 			if !found || s.cancelled {
 				loop.unlock(&c.mu)
-				return true
+				return .Written
 			}
 			chunk = take_send_credit(&c.send_window, &s.send_window, c.peer_max_frame, remaining)
 			if chunk > 0 {
@@ -1803,6 +1867,24 @@ write_body :: proc(c: ^Conn, stream_id: u32, body: []u8) -> bool {
 					set_state(c, s, .Closed)
 				}
 				break
+			}
+			/*
+			Left rather than waited for, so a peer that keeps its window shut holds
+			the bytes and not the caller's fiber. The reader is what reads the
+			credit, so it writes the rest; what it holds is the deadline, which
+			the reader enforces between frames.
+			*/
+			if owned != nil {
+				s.out = body[sent:]
+				s.owned = owned
+				s.deadline = deadline
+				s.dispatched = false
+				if c.deferred == 0 || time.tick_diff(deadline, c.deferred_due) > 0 {
+					c.deferred_due = deadline
+				}
+				c.deferred += 1
+				loop.unlock(&c.mu)
+				return .Left
 			}
 			/*
 			No credit. A WINDOW_UPDATE or a close will wake us; the deadline is
@@ -1823,7 +1905,7 @@ write_body :: proc(c: ^Conn, stream_id: u32, body: []u8) -> bool {
 				loop.cond_broadcast(&c.cond)
 				loop.unlock(&c.mu)
 				rst_stream(c, stream_id, .Cancel)
-				return false
+				return .Failed
 			}
 			loop.cond_wait_with_timeout(&c.cond, &c.mu, left)
 		}
@@ -1831,24 +1913,126 @@ write_body :: proc(c: ^Conn, stream_id: u32, body: []u8) -> bool {
 
 		frame := data_frame(stream_id, body[sent:sent + chunk], end_stream = sent + chunk >= len(body))
 		if frame == nil {
-			// Not sent, so not spent (RFC 9113 6.9.1): the window is the
-			// connection's, and every other stream on it would be short of it.
-			loop.lock(&c.mu)
-			c.send_window += chunk
-			if s, found := c.streams[stream_id]; found {
-				s.send_window += chunk
-			}
-			loop.cond_broadcast(&c.cond)
-			loop.unlock(&c.mu)
+			unspend_credit(c, stream_id, chunk)
 			abandon_response(c, stream_id)
-			return false
+			return .Failed
+		}
+		if !write_all(c, frame) {
+			return .Failed
+		}
+		sent += chunk
+	}
+	return .Written
+}
+
+/*
+Give back `n` of send credit taken for a DATA frame there was no room to build.
+Not sent, so not spent (RFC 9113 6.9.1): the window is the connection's, and
+every other stream on it would be short of it.
+*/
+@(private)
+unspend_credit :: proc(c: ^Conn, stream_id: u32, n: int) {
+	loop.lock(&c.mu)
+	c.send_window += n
+	if s, found := c.streams[stream_id]; found {
+		s.send_window += n
+	}
+	loop.cond_broadcast(&c.cond)
+	loop.unlock(&c.mu)
+}
+
+/*
+Write what the peer's flow-control window has room for of the bodies `respond`
+left on their streams (`Stream.out`), and retire each stream once its body is
+through. One past its deadline is reset CANCEL and retired, as `write_body`
+resets one it waited out. Without `credit`, the frame just read granted none,
+and nothing is scanned before `Conn.deferred_due`.
+
+Reader only: it retires streams no handler holds, and the slices it writes from
+outside the lock are freed by nothing else while the reader runs. False once the
+connection cannot be written.
+
+A deadline is seen once a frame is read after it, so a stream may outlast it by
+the reader's wait for the next frame, which ends the connection in any case.
+*/
+@(private)
+send_deferred :: proc(c: ^Conn, credit: bool) -> bool {
+	loop.lock(&c.mu)
+	idle := c.deferred == 0 || !credit && time.tick_diff(loop.tick_now(), c.deferred_due) > 0
+	loop.unlock(&c.mu)
+	if idle {
+		return true
+	}
+	for {
+		loop.lock(&c.mu)
+		s, chunk, expired := next_deferred(c, loop.tick_now())
+		if s == nil {
+			loop.unlock(&c.mu)
+			return true
+		}
+		id := s.id
+		if expired {
+			// Marked before the RST goes out, as `write_body` marks it: DATA
+			// landing behind it then draws no second one.
+			s.cancelled = true
+			set_state(c, s, .Closed)
+			loop.unlock(&c.mu)
+			if !rst_stream(c, id, .Cancel) {
+				return false
+			}
+			close_stream(c, id)
+			continue
+		}
+		body := s.out[:chunk]
+		s.out = s.out[chunk:]
+		last := len(s.out) == 0
+		if last {
+			// This chunk carries END_STREAM; see MAX_HELD_STREAMS.
+			set_state(c, s, .Closed)
+		}
+		loop.unlock(&c.mu)
+
+		frame := data_frame(id, body, end_stream = last)
+		if frame == nil {
+			unspend_credit(c, id, chunk)
+			abandon_response(c, id)
+			close_stream(c, id)
+			continue
 		}
 		if !write_all(c, frame) {
 			return false
 		}
-		sent += chunk
+		if last {
+			close_stream(c, id)
+		}
 	}
-	return true
+}
+
+/*
+A stream with a body in `Stream.out` that the windows now have room for, with
+the credit taken for its next frame; or one past its deadline, `expired`; or nil
+for neither, with `Conn.deferred_due` set to the earliest deadline left. Caller
+holds `c.mu`.
+*/
+@(private = "file")
+next_deferred :: proc(c: ^Conn, now: time.Tick) -> (s: ^Stream, chunk: int, expired: bool) {
+	due_set := false
+	for _, d in c.streams {
+		if len(d.out) == 0 {
+			continue
+		}
+		if chunk = take_send_credit(&c.send_window, &d.send_window, c.peer_max_frame, len(d.out)); chunk > 0 {
+			return d, chunk, false
+		}
+		if time.tick_diff(d.deadline, now) >= 0 {
+			return d, 0, true
+		}
+		if !due_set || time.tick_diff(d.deadline, c.deferred_due) > 0 {
+			c.deferred_due = d.deadline
+			due_set = true
+		}
+	}
+	return nil, 0, false
 }
 
 /*

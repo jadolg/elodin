@@ -7,7 +7,6 @@ import "core:sync"
 import "core:testing"
 import "core:time"
 import "elodin:config"
-import "elodin:dns"
 import "elodin:h2"
 import "elodin:loop"
 
@@ -346,20 +345,22 @@ serve_script :: proc(
 		spent      = script.spent,
 		spent_data = script.spent_data,
 	}
-	// The answer bytes already waiting are the caller's, set before the call.
+	// The answer bytes already waiting and the writers already busy are the
+	// caller's, set before the call.
 	ctx^ = H2_Context {
 		server       = s,
 		client       = "127.0.0.1",
 		peer         = peer,
 		path         = s.cfg.listeners.doh.path,
 		answer_bytes = ctx.answer_bytes,
+		writing      = ctx.writing,
 	}
 	io := h2.IO {
 		user  = script,
 		read  = script_read,
 		write = script_write,
 	}
-	hc := h2.make_conn(io, h2_handler, ctx)
+	hc := h2_make_conn(io, ctx)
 	h2.serve(hc)
 	return hc
 }
@@ -722,8 +723,10 @@ Stall_Probe :: struct {
 	queued:  int,
 	charged: int,
 	met:     bool,
-	// Answers to wait for in the queue once `STREAM_MAX_IN_FLIGHT` are written.
-	want_queued: int,
+	// Responses to wait for, then the answers being written and queued.
+	want_headers: int,
+	want_writing: int,
+	want_queued:  int,
 	// Whether they were all there.
 	settled: bool,
 }
@@ -751,9 +754,10 @@ statuses_of :: proc(out: []u8, status: string) -> (count: int) {
 	}
 }
 
-// Waits, on the reader with every request dispatched, for `STREAM_MAX_IN_FLIGHT`
-// responses to have started, and notes what the server holds while their
-// bodies wait on a window the peer never opens.
+// Waits, on the reader with every request dispatched, for `want_headers`
+// responses to have started and the connection's writers and queue to settle,
+// and notes what the server holds while their bodies wait on a window the peer
+// never opens.
 @(private = "file")
 stall_probe :: proc(script: ^Script, data: rawptr) -> []u8 {
 	p := cast(^Stall_Probe)data
@@ -762,7 +766,7 @@ stall_probe :: proc(script: ^Script, data: rawptr) -> []u8 {
 	defer sync.mutex_unlock(&script.mu)
 	for {
 		p.headers, _ = frames_of(script.output[:], .Headers) // lint:allow the first payload, not an error
-		if p.headers >= STREAM_MAX_IN_FLIGHT {
+		if p.headers >= p.want_headers {
 			p.met = true
 			break
 		}
@@ -782,7 +786,7 @@ stall_probe :: proc(script: ^Script, data: rawptr) -> []u8 {
 			p.queued += 1
 		}
 		sync.mutex_unlock(&p.ctx.jobs_mu)
-		if p.queued >= p.want_queued {
+		if p.writing == p.want_writing && p.queued == p.want_queued {
 			p.settled = true
 			break
 		}
@@ -795,16 +799,14 @@ stall_probe :: proc(script: ^Script, data: rawptr) -> []u8 {
 
 /*
 A response waiting on the client's flow-control window holds no place in
-`server.max_pending` (#792).
+`server.max_pending` (#792), nor a fiber (#806).
 
 The peer opens with SETTINGS_INITIAL_WINDOW_SIZE 0 and asks more than
-`max_pending` times, so every answer's HEADERS goes out and its body waits on
-credit that never comes. Each answer is already built by then, and a place held
-across that wait is one a UDP query - a cache hit included - is dropped for.
-
-What the connection holds instead is its own: `STREAM_MAX_IN_FLIGHT` answers
-being written, parked on its window, and the rest built and queued behind them
-rather than each parked on a fiber of its own.
+`max_pending` and `STREAM_MAX_IN_FLIGHT` times, so every answer's HEADERS goes
+out and its body waits on credit that never comes. Each answer is already built
+by then, and a place held across that wait is one a UDP query - a cache hit
+included - is dropped for. What the connection holds instead is its answers'
+bytes, left on their streams: no writer, and nothing queued behind one.
 */
 @(test)
 test_doh2_a_stalled_window_holds_no_place :: proc(t: ^testing.T) {
@@ -828,9 +830,9 @@ test_doh2_a_stalled_window_holds_no_place :: proc(t: ^testing.T) {
 	script: Script
 	ctx: H2_Context
 	probe := Stall_Probe {
-		server      = &s,
-		ctx         = &ctx,
-		want_queued = REQUESTS - STREAM_MAX_IN_FLIGHT,
+		server       = &s,
+		ctx          = &ctx,
+		want_headers = REQUESTS,
 	}
 	script.spent = stall_probe
 	script.spent_data = &probe
@@ -846,8 +848,7 @@ test_doh2_a_stalled_window_holds_no_place :: proc(t: ^testing.T) {
 	testing.expect(t, !wrote_a_body(script.output[:]), "a body went out through a window of 0")
 	testing.expectf(t, probe.pending == 0, "%d of max_pending held by responses waiting on the client's window", probe.pending)
 	testing.expectf(t, probe.shed == 0, "%d requests were shed while the server held nothing but parked responses", probe.shed)
-	testing.expectf(t, probe.writing == STREAM_MAX_IN_FLIGHT, "%d answers being written on one connection", probe.writing)
-	testing.expectf(t, probe.settled, "%d answers queued behind the writers", probe.queued)
+	testing.expectf(t, probe.settled, "%d answers being written and %d queued on one connection", probe.writing, probe.queued)
 	// Every answer was moved off its scratch and charged to the connection.
 	testing.expect_value(t, probe.charged, REQUESTS * len(NOT_FOUND_BODY))
 	// Every answer is written or let go once the connection ends.
@@ -919,10 +920,9 @@ all_answered_probe :: proc(script: ^Script, data: rawptr) -> []u8 {
 	return nil
 }
 
-// Resets every stream whose answer is queued once `STREAM_MAX_IN_FLIGHT`
-// responses are parked, then opens stream 1's window, so its fiber walks the
-// queue while the connection is still open, and counts the streams left once it
-// has.
+// Resets the second half of the streams once every answer is queued behind
+// writers the test holds the places of, then walks the queue as a writer
+// coming free does, and counts the streams left once it has.
 @(private = "file")
 Reset_Probe :: struct {
 	stall:   Stall_Probe,
@@ -950,22 +950,15 @@ reset_probe :: proc(script: ^Script, data: rawptr) -> []u8 {
 			h2.write_frame_header(&p.frames, 4, .Rst_Stream, 0, u32(2 * i + 1))
 			h2.append_u32(&p.frames, u32(h2.Error_Code.Cancel))
 		}
-		h2.write_frame_header(&p.frames, 4, .Window_Update, 0, 1)
-		h2.append_u32(&p.frames, u32(dns.MAX_MESSAGE))
 		return p.frames[:]
 	case 2:
-		// Stream 1's fiber gives its place among the running back once the
-		// queue is empty; nothing signals that.
-		deadline := time.tick_add(time.tick_now(), 2 * time.Second)
-		for time.tick_diff(time.tick_now(), deadline) > 0 {
-			sync.mutex_lock(&p.stall.ctx.jobs_mu)
-			p.walked = p.stall.ctx.writing == STREAM_MAX_IN_FLIGHT - 1 && p.stall.ctx.queue_head == nil
-			sync.mutex_unlock(&p.stall.ctx.jobs_mu)
-			if p.walked {
-				break
-			}
-			time.sleep(time.Millisecond) // lint:allow a poll with a deadline: nothing signals the queue walked
+		for job := h2_next_answer(p.stall.ctx); job != nil; job = h2_next_answer(p.stall.ctx) {
+			h2_write_answer(job)
+			h2_job_free(job)
 		}
+		sync.mutex_lock(&p.stall.ctx.jobs_mu)
+		p.walked = p.stall.ctx.writing == STREAM_MAX_IN_FLIGHT - 1 && p.stall.ctx.queue_head == nil
+		sync.mutex_unlock(&p.stall.ctx.jobs_mu)
 		if p.hc != nil {
 			loop.lock(&p.hc.mu)
 			p.held = len(p.hc.streams)
@@ -982,6 +975,9 @@ turn comes, stream and all: its slot in `h2.MAX_HELD_STREAMS`, its request bytes
 and its answer's go back then, not when the connection ends. Kept, a peer that
 resets what it queued would fill the table with streams nothing will ever
 retire.
+
+The answers queue behind `STREAM_MAX_IN_FLIGHT` writers whose places the test
+holds, as a client that stops reading the socket holds them.
 */
 @(test)
 test_doh2_a_reset_queued_answer_gives_its_stream_back :: proc(t: ^testing.T) {
@@ -1001,9 +997,11 @@ test_doh2_a_reset_queued_answer_gives_its_stream_back :: proc(t: ^testing.T) {
 	defer delete(input)
 
 	script: Script
-	ctx: H2_Context
+	ctx := H2_Context {
+		writing = STREAM_MAX_IN_FLIGHT,
+	}
 	probe := Reset_Probe {
-		stall = {server = &s, ctx = &ctx, want_queued = REQUESTS - STREAM_MAX_IN_FLIGHT},
+		stall = {server = &s, ctx = &ctx, want_writing = STREAM_MAX_IN_FLIGHT, want_queued = REQUESTS},
 	}
 	defer delete(probe.frames)
 	script.spent = reset_probe
@@ -1013,16 +1011,17 @@ test_doh2_a_reset_queued_answer_gives_its_stream_back :: proc(t: ^testing.T) {
 	h2.conn_unref(hc)
 	defer delete(script.output)
 
-	if !testing.expectf(t, probe.stall.met, "only %d responses started", probe.stall.headers) {
+	// The premise: every answer was queued, then the queue was walked with the
+	// connection open.
+	if !testing.expectf(t, probe.stall.settled, "%d answers queued", probe.stall.queued) {
 		return
 	}
-	// The premise: the queue was walked with the connection open, and stream 1's answer left.
-	testing.expect(t, probe.walked, "stream 1's fiber never walked the queue")
-	testing.expect(t, wrote_a_body(script.output[:]), "stream 1's window opened and no body went out")
-	testing.expect(t, probe.stall.settled, "the answers were never all queued")
-	// The parked answers, stream 1's gone, and nothing the peer reset.
-	testing.expect_value(t, probe.held, STREAM_MAX_IN_FLIGHT - 1)
-	testing.expect_value(t, probe.stall.charged, (STREAM_MAX_IN_FLIGHT - 1) * len(NOT_FOUND_BODY))
+	testing.expect(t, probe.walked, "the queue was never walked")
+	// The answers left on their streams for a window that never opens, and
+	// nothing the peer reset.
+	testing.expect_value(t, statuses_of(script.output[:], "404"), REQUESTS - STREAM_MAX_IN_FLIGHT)
+	testing.expect_value(t, probe.held, REQUESTS - STREAM_MAX_IN_FLIGHT)
+	testing.expect_value(t, probe.stall.charged, (REQUESTS - STREAM_MAX_IN_FLIGHT) * len(NOT_FOUND_BODY))
 }
 
 // What came of one request for another path, and what the server held after it.
