@@ -202,6 +202,9 @@ test_stream_answers_written_at_once_arrive_whole :: proc(t: ^testing.T) {
 			}
 		}
 	}
+	// Every answer is read, but the writer may not yet be back from its last
+	// write; the loop stops once it is.
+	stop_test_loop(&tl)
 	testing.expect(t, stream_answered(&session), "no answer was counted as written")
 	testing.expect(t, !sync.atomic_load(&session.broken), "a write failed")
 	testing.expectf(t, !session.writing && session.queue == nil, "the writer's turn did not end with the queue empty: writing %v", session.writing)
