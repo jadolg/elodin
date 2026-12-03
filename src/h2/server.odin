@@ -1773,14 +1773,20 @@ respond :: proc(c: ^Conn, stream_id: u32, resp: Response) -> bool {
 }
 
 /*
-Whether a response on `stream_id` can still reach the peer: the connection is
-open and the peer has not reset the stream. Safe to call from any thread.
+Retire `stream_id`, true, when no response on it can reach the peer - the
+connection has closed or the peer has reset the stream - for a handler that
+then answers nothing; false leaves it to be answered. Safe to call from any
+thread.
 */
-stream_wanted :: proc(c: ^Conn, stream_id: u32) -> bool {
+retire_if_unwanted :: proc(c: ^Conn, stream_id: u32) -> bool {
 	loop.lock(&c.mu)
-	defer loop.unlock(&c.mu)
 	s, found := c.streams[stream_id]
-	return !c.closed && found && !s.cancelled
+	unwanted := c.closed || !found || s.cancelled
+	loop.unlock(&c.mu)
+	if unwanted {
+		close_stream(c, stream_id)
+	}
+	return unwanted
 }
 
 /*

@@ -8,6 +8,7 @@ import "core:testing"
 import "core:thread"
 import "core:time"
 import "elodin:config"
+import "elodin:dns"
 import "elodin:loop"
 import "elodin:testkit"
 import "elodin:tlsx"
@@ -378,6 +379,10 @@ test_stream_a_stalled_reader_holds_no_place :: proc(t: ^testing.T) {
 	// answer is written, so all of them in it are all of them waiting.
 	testing.expectf(t, in_flight == STREAM_MAX_IN_FLIGHT, "%d of %d queries in flight, the reader waiting on a place", in_flight, STREAM_MAX_IN_FLIGHT)
 	testing.expectf(t, pending == 0, "%d of max_pending held by answers waiting on the client", pending)
+	// What waits is the answer framed for the wire, and all of it is charged:
+	// each counted query's FORMERR header behind its two-byte length.
+	framed := dns.HEADER_SIZE + size_of(u16)
+	testing.expect_value(t, sync.atomic_load(&session.answer_bytes), (STREAM_MAX_IN_FLIGHT - 1) * framed)
 
 	// The peer goes, which fails the stalled write and every one behind it.
 	tlsx.close(pair.reader)
@@ -453,6 +458,7 @@ test_stream_an_answer_past_the_connection_budget_ends_it :: proc(t: ^testing.T) 
 	testing.expect(t, sync.atomic_load(&session.broken), "a connection past its answer budget was kept")
 	testing.expect_value(t, queries_pending(&s), 0)
 	testing.expect_value(t, sync.atomic_load(&session.answer_bytes), STREAM_MAX_ANSWER_BYTES)
+	testing.expect(t, sync.atomic_load(&answer_budget_reported[.TCP]), "the close was not reported")
 	// Ending it fails the stalled write; the peer going does as well, should it not.
 	tlsx.close(pair.reader)
 	pair.reader = nil

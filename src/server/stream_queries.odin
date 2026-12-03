@@ -5,7 +5,6 @@ import "core:sync"
 import "core:time"
 import "elodin:dns"
 import "elodin:dnssec"
-import "elodin:logx"
 import "elodin:loop"
 
 /*
@@ -69,9 +68,10 @@ Stream_Session :: struct {
 	own_busy:  bool,
 	// Held across one whole answer, prefix and body, so two never interleave.
 	write_mu:  loop.Mutex,
-	// Set under `write_mu`, read by the reader: whether a write has failed,
-	// after which nothing more is written, and when the last answer went out -
-	// zero before the first (`stream_answered`). Atomic, the tick by `_nsec`.
+	// Read by the reader, both atomic. Whether nothing more is written - a write
+	// failed, or the client has too much unread - set by `stream_end` from any
+	// fiber; and when the last answer went out, set under `write_mu` and zero
+	// before the first (`stream_answered`), the tick by `_nsec`.
 	broken:      bool,
 	last_answer: time.Tick,
 	// Bytes of answers waiting on the client; see `STREAM_MAX_ANSWER_BYTES`. Atomic.
@@ -206,7 +206,13 @@ stream_answer :: proc(session: ^Stream_Session, message: []u8, pool: dnssec.Walk
 		stream_write_answer(session, response)
 		return
 	}
-	owned, moved := answer_off_scratch(&session.answer_bytes, &response)
+	// Framed before it is moved, so the copy that waits is the one charged.
+	framed, built := stream_frame(response, context.temp_allocator)
+	if !built {
+		stream_write_answer(session, response)
+		return
+	}
+	owned, moved := answer_off_scratch(&session.answer_bytes, &framed)
 	defer delete(owned)
 	switch moved {
 	case .Moved:
@@ -217,52 +223,53 @@ stream_answer :: proc(session: ^Stream_Session, message: []u8, pool: dnssec.Walk
 		free_all(context.temp_allocator)
 		query_done(session.server)
 		held = false
-		logx.debugf(
-			"%s: closing the connection from %s, which has %d bytes of answers unread (the most a connection may have waiting)",
-			proto_name(session.proto),
-			session.client,
-			STREAM_MAX_ANSWER_BYTES,
-		)
+		report_answer_budget(session.proto, session.client)
 		stream_end(session)
 		return
 	}
 	// A write the client does not read waits for it; see `h2_answer`.
 	loop.set_idle(true)
-	stream_write_answer(session, response)
+	stream_write(session, framed)
 	loop.set_idle(false)
 	sync.atomic_sub(&session.answer_bytes, len(owned))
 }
 
 /*
-Write `response` behind its length prefix, whole, under the connection's write
-lock, so answers written from several fibers never interleave.
+Write `response` behind its length prefix, whole; see `stream_write`.
 
 An answer the scratch has no room to frame goes out as its prefix and then its
-body, still under the lock and so still whole on the wire. A write that fails
-marks the connection broken, drops every answer after it, and shuts the read
-side, so the reader ends the connection at once.
+body, still under the lock and so still whole on the wire.
 */
 @(private)
 stream_write_answer :: proc(session: ^Stream_Session, response: []u8) {
-	framed, framed_built := stream_frame(response, context.temp_allocator)
+	if framed, built := stream_frame(response, context.temp_allocator); built {
+		stream_write(session, framed)
+	} else {
+		prefix := [2]u8{u8(len(response) >> 8), u8(len(response))}
+		stream_write(session, prefix[:], response)
+	}
+}
 
+/*
+Write `parts` one after another under the connection's write lock, so answers
+written from several fibers never interleave. A write that fails ends the
+connection (`stream_end`): every answer after it is dropped, and the reader ends
+the connection at once.
+*/
+@(private)
+stream_write :: proc(session: ^Stream_Session, parts: ..[]u8) {
 	loop.lock(&session.write_mu)
 	defer loop.unlock(&session.write_mu)
 	if sync.atomic_load(&session.broken) {
 		return
 	}
-	written: bool
-	if framed_built {
-		written = conn_write_all(session.conn, framed)
-	} else {
-		prefix := [2]u8{u8(len(response) >> 8), u8(len(response))}
-		written = conn_write_all(session.conn, prefix[:]) && conn_write_all(session.conn, response)
+	for part in parts {
+		if !conn_write_all(session.conn, part) {
+			stream_end(session)
+			return
+		}
 	}
-	if written {
-		sync.atomic_store(&session.last_answer._nsec, loop.tick_now()._nsec)
-		return
-	}
-	stream_end(session)
+	sync.atomic_store(&session.last_answer._nsec, loop.tick_now()._nsec)
 }
 
 /*

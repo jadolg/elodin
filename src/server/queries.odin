@@ -4,6 +4,7 @@ import "core:sync"
 import "core:time"
 import "elodin:config"
 import "elodin:dns"
+import "elodin:logx"
 import "elodin:loop"
 
 /*
@@ -160,6 +161,41 @@ answer_off_scratch :: proc(waiting: ^int, parts: ..^[]u8) -> (owned: []u8, resul
 	}
 	free_all(context.temp_allocator)
 	return owned, .Moved
+}
+
+// Whether an answer over `STREAM_MAX_ANSWER_BYTES` has been reported, by transport.
+@(private)
+answer_budget_reported: [Protocol]bool
+
+/*
+Say that an answer was refused for its connection's `STREAM_MAX_ANSWER_BYTES`:
+the first time per transport at `warn`, since nothing else shows it, and at
+`debug` after that, since the client decides how often.
+*/
+@(private)
+report_answer_budget :: proc(proto: Protocol, client: string) {
+	say, first := report_once(&answer_budget_reported[proto], logx.enabled(.Debug))
+	if !say {
+		return
+	}
+	refusal := "answering 503" if proto == .DoH else "closing the connection"
+	if first {
+		logx.warnf(
+			"%s: %s to %s, which has %d bytes of answers waiting unread - the most one connection may have; further ones are logged at debug level",
+			proto_name(proto),
+			refusal,
+			client,
+			STREAM_MAX_ANSWER_BYTES,
+		)
+	} else {
+		logx.debugf(
+			"%s: %s to %s, which has %d bytes of answers waiting unread",
+			proto_name(proto),
+			refusal,
+			client,
+			STREAM_MAX_ANSWER_BYTES,
+		)
+	}
 }
 
 // Queries in flight on fibers of their own, for the metrics endpoint and `max_pending`.

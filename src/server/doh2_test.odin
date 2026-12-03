@@ -1013,3 +1013,142 @@ test_doh2_a_queued_request_nobody_can_receive_is_let_go :: proc(t: ^testing.T) {
 	testing.expect_value(t, dropped, u64(0))
 	testing.expect_value(t, pending, 0)
 }
+
+// Resets every queued stream once `STREAM_MAX_IN_FLIGHT` responses are parked,
+// then opens stream 1's window, so its fiber walks the queue while the
+// connection is still open, and counts the streams left once it has.
+@(private = "file")
+Reset_Probe :: struct {
+	stall:   Stall_Probe,
+	hc:      ^h2.Conn,
+	phase:   int,
+	frames:  [dynamic]u8,
+	// The connection's streams once the queue was walked, and whether it was.
+	held:    int,
+	walked:  bool,
+}
+
+@(private = "file")
+reset_probe :: proc(script: ^Script, data: rawptr) -> []u8 {
+	p := cast(^Reset_Probe)data
+	p.phase += 1
+	switch p.phase {
+	case 1:
+		stall_probe(script, &p.stall)
+		sync.mutex_lock(&p.stall.ctx.jobs_mu)
+		if p.stall.ctx.queue_head != nil {
+			p.hc = p.stall.ctx.queue_head.h2conn
+		}
+		sync.mutex_unlock(&p.stall.ctx.jobs_mu)
+		for i in STREAM_MAX_IN_FLIGHT ..< 2 * STREAM_MAX_IN_FLIGHT {
+			h2.write_frame_header(&p.frames, 4, .Rst_Stream, 0, u32(2 * i + 1))
+			h2.append_u32(&p.frames, u32(h2.Error_Code.Cancel))
+		}
+		h2.write_frame_header(&p.frames, 4, .Window_Update, 0, 1)
+		h2.append_u32(&p.frames, u32(dns.MAX_MESSAGE))
+		return p.frames[:]
+	case 2:
+		// Stream 1's fiber gives its place among the running back once the
+		// queue is empty; nothing signals that.
+		deadline := time.tick_add(time.tick_now(), 2 * time.Second)
+		for time.tick_diff(time.tick_now(), deadline) > 0 {
+			sync.mutex_lock(&p.stall.ctx.jobs_mu)
+			p.walked = p.stall.ctx.running == STREAM_MAX_IN_FLIGHT - 1 && p.stall.ctx.queue_head == nil
+			sync.mutex_unlock(&p.stall.ctx.jobs_mu)
+			if p.walked {
+				break
+			}
+			time.sleep(time.Millisecond) // lint:allow a poll with a deadline: nothing signals the queue walked
+		}
+		if p.hc != nil {
+			loop.lock(&p.hc.mu)
+			p.held = len(p.hc.streams)
+			loop.unlock(&p.hc.mu)
+		}
+	}
+	return nil
+}
+
+/*
+A queued request the peer resets while it waits is let go when its turn comes,
+stream and all: its slot in `h2.MAX_HELD_STREAMS` and its request bytes go back
+then, not when the connection ends. Kept, a peer that resets what it queued
+would fill the table with streams nothing will ever retire.
+*/
+@(test)
+test_doh2_a_reset_queued_request_gives_its_stream_back :: proc(t: ^testing.T) {
+	REQUESTS :: 2 * STREAM_MAX_IN_FLIGHT
+	cfg := doh2_config(STREAM_MAX_IN_FLIGHT)
+	context.allocator = runtime.heap_allocator()
+	tl: Test_Loop
+	if !testing.expect(t, start_test_loop(&tl), "no loop") {
+		return
+	}
+	defer stop_test_loop(&tl)
+	s := Server {
+		cfg   = &cfg,
+		loops = tl.loops[:],
+	}
+	input := one_get_request("/not-the-endpoint", REQUESTS, initial_window = 0)
+	defer delete(input)
+
+	script: Script
+	ctx: H2_Context
+	probe := Reset_Probe {
+		stall = {server = &s, ctx = &ctx},
+	}
+	defer delete(probe.frames)
+	script.spent = reset_probe
+	script.spent_data = &probe
+	hc := serve_script(&script, &ctx, &s, input[:], "", H2_PEER)
+	h2.conn_wait_idle(hc)
+	h2.conn_unref(hc)
+	defer delete(script.output)
+
+	if !testing.expectf(t, probe.stall.met, "only %d responses started", probe.stall.headers) {
+		return
+	}
+	// The premise: the queue was walked with the connection open, and stream 1's answer left.
+	testing.expect(t, probe.walked, "stream 1's fiber never walked the queue")
+	testing.expect(t, wrote_a_body(script.output[:]), "stream 1's window opened and no body went out")
+	// The parked answers, stream 1's gone, and nothing the peer reset.
+	testing.expect_value(t, probe.held, STREAM_MAX_IN_FLIGHT - 1)
+}
+
+/*
+An answer that would take its connection past `STREAM_MAX_ANSWER_BYTES` waiting
+on the client is answered 503 instead, with no body to wait on the window, and
+its place given back: the connection has that much unread already.
+*/
+@(test)
+test_doh2_an_answer_past_the_connection_budget_is_503 :: proc(t: ^testing.T) {
+	cfg := doh2_config(STREAM_MAX_IN_FLIGHT)
+	context.allocator = runtime.heap_allocator()
+	tl: Test_Loop
+	if !testing.expect(t, start_test_loop(&tl), "no loop") {
+		return
+	}
+	defer stop_test_loop(&tl)
+	s := Server {
+		cfg   = &cfg,
+		loops = tl.loops[:],
+	}
+	input := one_get_request("/not-the-endpoint")
+	defer delete(input)
+
+	script: Script
+	ctx := H2_Context {
+		answer_bytes = STREAM_MAX_ANSWER_BYTES,
+	}
+	// The peer stays until the 503 is out: the status goes as its digits.
+	hc := serve_script(&script, &ctx, &s, input[:], "503", H2_PEER)
+	h2.conn_wait_idle(hc)
+	h2.conn_unref(hc)
+	defer delete(script.output)
+
+	testing.expect_value(t, first_status(script.output[:]), "503")
+	testing.expect(t, !wrote_a_body(script.output[:]), "the refusal carried a body, which waits on the window")
+	testing.expect_value(t, queries_pending(&s), 0)
+	testing.expect_value(t, ctx.answer_bytes, STREAM_MAX_ANSWER_BYTES)
+	testing.expect(t, sync.atomic_load(&answer_budget_reported[.DoH]), "the refusal was not reported")
+}

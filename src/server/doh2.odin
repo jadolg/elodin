@@ -514,7 +514,7 @@ lookups.
 */
 @(private)
 h2_answer_queued :: proc(job: ^H2_Job) {
-	if !h2.stream_wanted(job.h2conn, job.req.stream_id) {
+	if h2.retire_if_unwanted(job.h2conn, job.req.stream_id) {
 		if job.asked {
 			sync.atomic_sub(&job.ctx.pending, 1)
 		}
@@ -587,20 +587,16 @@ h2_answer :: proc(job: ^H2_Job, pool := dnssec.Walk_Pool.Shared, counted := fals
 			free_all(context.temp_allocator)
 			query_done(ctx.server)
 			held = false
-			logx.debugf(
-				"doh/h2: answering 503 to %s, which has %d bytes of answers unread (the most a connection may have waiting)",
-				ctx.client,
-				STREAM_MAX_ANSWER_BYTES,
-			)
+			report_answer_budget(.DoH, ctx.client)
 			resp = h2.Response{status = 503}
 		}
 	}
 	/*
 	A body waits on the client's flow-control credit, up to the write timeout,
 	parked: a client that stops reading holds its fiber, one of the
-	connection's `STREAM_MAX_IN_FLIGHT`, and nothing else - and of the fiber,
-	once the wait has lasted `loop.IDLE_TRIM_AFTER`, not the stack the answer
-	took to work out.
+	connection's `STREAM_MAX_IN_FLIGHT`, the answer and the frame its headers
+	went out in - and of the fiber, once the wait has lasted
+	`loop.IDLE_TRIM_AFTER`, not the stack the answer took to work out.
 	*/
 	loop.set_idle(true)
 	h2_respond(ctx, hc, req.stream_id, resp)

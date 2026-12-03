@@ -110,8 +110,14 @@ An answer waiting for its client to read it holds no place: a TCP, DoT or
 HTTP/2 client that stops reading holds its own connection's queries, never the
 places a UDP query needs. What one connection can hold is bounded on its own: 16
 queries answered at once (an HTTP/2 connection queues the rest of its requests in
-the order they came) and 128 KiB of answers waiting on the client. Past that an
-HTTP/2 answer is replaced by a `503` and a TCP or DoT connection is closed.
+the order they came) and 128 KiB of answers waiting on the client, behind its
+window or behind the answers ahead of them. Past that an HTTP/2 answer is
+replaced by a `503` and a TCP or DoT connection is closed; the first time on each
+transport says so at `warn`:
+
+```
+doh: answering 503 to 192.0.2.7, which has 131070 bytes of answers waiting unread - the most one connection may have; further ones are logged at debug level
+```
 
 Each TCP or DoT connection keeps one query in flight outside `max_pending`, and
 each DoH-over-HTTP/1.1 connection answers one query at a time, so
