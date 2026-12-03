@@ -113,8 +113,8 @@ class Key:
 
 
 def probable_prime(n):
-    """Miller-Rabin over the first twelve primes: certain below 2^64, and far past
-    any doubt a fixture needs above it."""
+    """Whether `n` passes Miller-Rabin to the first twelve prime bases."""
+    # Certain below 2^64, and far past any doubt a fixture needs above it.
     bases = (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37)
     if n < 2:
         return False
@@ -147,9 +147,10 @@ def seeded_prime(seed, bits):
 
 
 class RsaKey(Key):
-    """An RSA zone-signing key (RFC 3110, RFC 5702), its primes derived from
-    `seed`. `wide_exponent` makes the private exponent 65537 and the public one
-    as wide as the modulus."""
+    """An RSA zone-signing key (RFC 3110, RFC 5702), its primes derived from a seed."""
+
+    # `wide_exponent` makes the private exponent 65537 and the public one as
+    # wide as the modulus.
 
     DIGESTINFO = {
         8: bytes.fromhex("3031300d060960864801650304020105000420"),
