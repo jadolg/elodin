@@ -408,8 +408,10 @@ with `SIGSYS`; set `basic` and report it. `execve`, `ptrace`, `bind`, `ioctl`,
 new processes (a `clone` that is not a thread) and namespaces, sockets other
 than IPv4 and IPv6 streams and datagrams over TCP or UDP (no raw sockets, no
 SCTP), scheduling policies other than the default and the one the process was started
-under, and socket options other
-than the read and write timeouts and `TCP_NODELAY` are not on it.
+under, socket options other
+than the read and write timeouts and `TCP_NODELAY`, and `fcntl` commands other
+than reading and setting a descriptor's flags (no `F_SETOWN`, `F_SETSIG` or
+`O_ASYNC`, with which the kernel would signal another process) are not on it.
 `strict` refuses to start where the filter cannot be installed, which includes
 any architecture other than x86_64 and arm64.
 

@@ -30,6 +30,9 @@ call is fine with other arguments:
 - `kill` and `tgkill` aimed at any process but this one, and `prlimit64` and
   `sched_setaffinity` aimed at anything but the caller, return EPERM.
 - `setsockopt` returns EPERM for any option but those in `SOCKET_OPTIONS`.
+- `fcntl` returns EPERM for any command but F_GETFD, F_SETFD, F_GETFL and
+  F_SETFL, and for F_SETFL with O_ASYNC: an owner (F_SETOWN) and O_ASYNC have
+  the kernel signal any process of the same uid when the descriptor is ready.
 
 Returns the errno of the `seccomp` call, or ENOSYS on an architecture the
 list is not written for.
@@ -138,6 +141,9 @@ CLONE_NAMESPACES :: 0x00000080 | 0x00020000 | 0x02000000 | 0x04000000 | 0x080000
 // The type's bits in `socket`'s second argument; the flags are above them.
 @(private)
 SOCK_TYPE_MASK :: 0xf
+
+@(private)
+O_ASYNC :: 1 << uint(linux.Open_Flags_Bits.ASYNC)
 
 /*
 The socket options a serving process sets: the read and write timeouts in both
@@ -262,6 +268,20 @@ build_program :: proc(out: []Sock_Filter, pid: u32, policy: u32) -> int {
 	ret(out, &n, errno(.EPERM))
 	ret(out, &n, RET_ALLOW)
 
+	// The descriptor and status flags and nothing else: an owner (F_SETOWN)
+	// and O_ASYNC have the kernel signal the process the call names, which the
+	// `kill` rule above refuses (#791).
+	emit(out, &n, BPF_JEQ_K, u32(linux.SYS_fcntl), jf = 9)
+	emit(out, &n, BPF_LD_W_ABS, DATA_ARG1_LOW)
+	emit(out, &n, BPF_JEQ_K, u32(linux.FCntl_Command.GETFD), jt = 5)
+	emit(out, &n, BPF_JEQ_K, u32(linux.FCntl_Command.SETFD), jt = 4)
+	emit(out, &n, BPF_JEQ_K, u32(linux.FCntl_Command.GETFL), jt = 3)
+	emit(out, &n, BPF_JEQ_K, u32(linux.FCntl_Command.SETFL), jf = 3)
+	emit(out, &n, BPF_LD_W_ABS, DATA_ARG2_LOW)
+	emit(out, &n, BPF_JSET_K, O_ASYNC, jt = 1)
+	ret(out, &n, RET_ALLOW)
+	ret(out, &n, errno(.EPERM))
+
 	// Each pair: a level that is not this one skips the three after it, an
 	// option that is not this one the return.
 	emit(out, &n, BPF_JEQ_K, u32(linux.SYS_setsockopt), jf = u8(5 * len(SOCKET_OPTIONS) + 1))
@@ -306,7 +326,6 @@ ALLOWED :: [?]uintptr {
 	linux.SYS_pread64,
 	linux.SYS_close,
 	linux.SYS_lseek,
-	linux.SYS_fcntl,
 	linux.SYS_openat,
 	linux.SYS_faccessat,
 	linux.SYS_faccessat2,
