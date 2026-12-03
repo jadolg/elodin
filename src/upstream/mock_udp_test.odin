@@ -17,6 +17,10 @@ Bind a loopback UDP socket and report the endpoint it landed on.
 bind_loopback_udp :: proc(t: ^testing.T) -> (socket: net.UDP_Socket, endpoint: net.Endpoint, ok: bool) {
 	sock, serr := net.make_bound_udp_socket(net.IP4_Loopback, 0)
 	if serr != nil {
+		// Handed back open by a bind that failed.
+		if sock != 0 {
+			net.close(sock)
+		}
 		testing.expectf(t, false, "cannot bind a loopback responder: %v", serr)
 		return {}, {}, false
 	}
@@ -329,7 +333,8 @@ closed_port :: proc(t: ^testing.T) -> (c: Closed_Port, ok: bool) {
 A loopback TCP listener and a UDP socket bound to the same port number, for a
 mock that answers a datagram and the TCP retry after it. The TCP port is the
 kernel's pick, and its UDP twin can be another socket's, so a pick whose twin is
-taken is let go and another tried, as `closed_port` does. The caller closes both.
+taken is let go and another tried, as `closed_port` does; any other failure of
+the UDP bind fails the test. The caller closes both.
 */
 @(private)
 loopback_pair :: proc(t: ^testing.T) -> (listener: net.TCP_Socket, udp: net.UDP_Socket, port: int, ok: bool) {
@@ -343,10 +348,19 @@ loopback_pair :: proc(t: ^testing.T) -> (listener: net.TCP_Socket, udp: net.UDP_
 			net.close(l)
 			return
 		}
-		if u, uerr := net.make_bound_udp_socket(net.IP4_Loopback, bound.port); uerr == nil {
+		u, uerr := net.make_bound_udp_socket(net.IP4_Loopback, bound.port)
+		if uerr == nil {
 			return l, u, bound.port, true
 		}
+		// Handed back open by a bind that failed.
+		if u != 0 {
+			net.close(u)
+		}
 		net.close(l)
+		taken, is_bind := uerr.(net.Bind_Error)
+		if !testing.expectf(t, is_bind && taken == .Address_In_Use, "cannot bind udp/%d: %v", bound.port, uerr) {
+			return
+		}
 	}
 	testing.expect(t, false, "no loopback port is free on both TCP and UDP")
 	return
