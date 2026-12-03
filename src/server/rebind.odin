@@ -2,7 +2,6 @@ package server
 
 import "core:mem"
 import "core:net"
-import "core:sync"
 import "elodin:config"
 import "elodin:dns"
 import "elodin:logx"
@@ -291,7 +290,7 @@ rebind_refusal :: proc(
 		return out, REBIND_UNREAD, true
 	}
 	if !readable {
-		sync.atomic_add(&s.stats.rebind, 1)
+		count_answer(&s.stats.rebind)
 		report_unreadable(q.name, err)
 		return rebind_nodata(s, query, q, limit, allocator), REBIND_UNREADABLE, true
 	}
@@ -307,7 +306,7 @@ rebind_refusal :: proc(
 		return nil, "", false
 	}
 
-	sync.atomic_add(&s.stats.rebind, 1)
+	count_answer(&s.stats.rebind)
 	report_rebind(q.name, addr, v6, allocator)
 	return rebind_nodata(s, query, q, limit, allocator), "rebind", true
 }

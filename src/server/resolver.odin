@@ -3023,7 +3023,7 @@ finish_answer :: proc(st: ^Query_State) {
 		decoded = decode_answer(st.resp, walking || checking_rebind, st.spent, st.allocator)
 	}
 	// Above every reader, wherever the refusal is remembered; see `refuse_over_budget`.
-	if decoded.full_err == .Name_Budget && live(st.s).cfg.cache.enabled && !st.unproven_apex_ds {
+	if decoded.full_err == .Name_Budget && live(st.s).cfg.cache.enabled && !st.unproven_apex_ds && remember_over_budget(st) {
 		refuse_over_budget(st)
 		return
 	}
@@ -4072,7 +4072,8 @@ keep_refusal :: proc(s: ^Server, key: string, wire: []u8, spent: ^int, allocator
 
 // The extended error text a reply refused by `refuse_over_budget` carries.
 OVER_BUDGET_TEXT :: "upstream answer over the name budget"
-// The query log's detail for one; `:cache` follows it where the memory answered.
+// The query log's detail for one: the upstream that sent it follows, or `:cache`
+// where the memory answered.
 OVER_BUDGET_DETAIL :: "answer-over-budget"
 
 /*
@@ -4088,10 +4089,10 @@ failure to five minutes at most; `BOGUS_TTL` is one. The validator reaches the
 same verdict on the same bytes ("unparseable response"), Bogus and remembered as
 one.
 
-`finish_answer` calls this only where the refusal is remembered: with the cache
-off nothing is saved by refusing, and an apex `DS` the route answered in the
-parent's place (`unproven_apex_ds`) is never stored. There the readers decide,
-as for any reply.
+`finish_answer` calls this only once `remember_over_budget` has stored it: with
+the cache off nothing is saved by refusing, an apex `DS` the route answered in
+the parent's place (`unproven_apex_ds`) is never stored, and a refusal the cache
+declines saves nothing either. There the readers decide, as for any reply.
 
 The memory is the SERVFAIL, with RFC 8914 extended error 0, which is what the
 client gets - except for a question the rebinding check reads, which gets that
@@ -4099,11 +4100,6 @@ check's NODATA for an answer it cannot read (`over_budget_nodata`).
 */
 @(private)
 refuse_over_budget :: proc(st: ^Query_State) {
-	opt: [1]dns.Record
-	wire, kept := upstream_refusal(st.query, asked_with_opt(st.msg, &opt), OVER_BUDGET_TEXT, dns.MAX_MESSAGE, st.allocator)
-	if kept && keep_refusal(st.s, st.over_budget_key, wire, st.spent, st.allocator) && st.flight != nil {
-		st.flight.stored = .Over_Budget
-	}
 	if rebind_reads_answer(st.s, st.q) {
 		report_unreadable(st.q.name, .Name_Budget)
 		over_budget_nodata(st)
@@ -4111,8 +4107,23 @@ refuse_over_budget :: proc(st: ^Query_State) {
 	}
 	count_answer(&st.s.stats.failed)
 	out, built := upstream_refusal(st.query, st.msg, OVER_BUDGET_TEXT, st.limit, st.allocator)
-	log_query(st.s, st.client, st.proto, st.q, .Failed, OVER_BUDGET_DETAIL, st.started)
+	log_query(st.s, st.client, st.proto, st.q, .Failed, fmt.tprintf("%s:%s", OVER_BUDGET_DETAIL, answering_upstream(st.winner)), st.started)
 	answered(st, out, .Failed, built)
+}
+
+// Store the refusal `refuse_over_budget` answers with under `over_budget_key`, and
+// mark the flight `.Over_Budget` for its followers. False where the cache declines it.
+@(private)
+remember_over_budget :: proc(st: ^Query_State) -> bool {
+	opt: [1]dns.Record
+	wire, built := upstream_refusal(st.query, asked_with_opt(st.msg, &opt), OVER_BUDGET_TEXT, dns.MAX_MESSAGE, st.allocator)
+	if !built || !keep_refusal(st.s, st.over_budget_key, wire, st.spent, st.allocator) {
+		return false
+	}
+	if st.flight != nil {
+		st.flight.stored = .Over_Budget
+	}
+	return true
 }
 
 /*
@@ -4122,7 +4133,7 @@ holds: a stub that sees SERVFAIL asks its other server; see `rebind.odin`.
 */
 @(private)
 over_budget_nodata :: proc(st: ^Query_State) -> bool {
-	sync.atomic_add(&st.s.stats.rebind, 1)
+	count_answer(&st.s.stats.rebind)
 	out := rebind_nodata(st.s, st.msg, st.q, st.limit, st.allocator)
 	log_query(st.s, st.client, st.proto, st.q, .Blocked, REBIND_UNREADABLE, st.started)
 	return answered(st, out, .Blocked, true)

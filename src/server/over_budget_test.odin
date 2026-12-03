@@ -352,3 +352,90 @@ test_with_the_cache_off_a_cheap_answer_over_the_budget_is_served :: proc(t: ^tes
 		testing.expectf(t, int(st.response[6]) << 8 | int(st.response[7]) >= 1, "%s: the answer section was not served", road.name)
 	}
 }
+
+/*
+A refusal the cache declines to keep saves nothing, so the reply is not refused:
+its readers decide, and with the cache the only one it is forwarded unread.
+*/
+@(test)
+test_a_refusal_the_cache_declines_leaves_the_reply_to_its_readers :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	road := Road {
+		name = "declined",
+		type = .MX,
+	}
+	h: Harness
+	if _, started := road_start(t, &h, road); !started {
+		return
+	}
+	defer harness_stop(&h)
+	// No entry fits in a byte, the refusal included.
+	cache.reconfigure(h.answers, cache.Options{max_entries = 8, max_bytes = 1})
+
+	bomb := road_bomb(road)
+	defer delete(bomb)
+	_, msg, built := bomb_query(t, bomb, road.type)
+	if !built {
+		return
+	}
+	spent: int
+	st, staged := answer_with(t, &h.srv, msg, bomb, &spent)
+	if !staged {
+		return
+	}
+	testing.expectf(t, st.ok && st.outcome == .Forwarded, "ok=%v outcome=%v", st.ok, st.outcome)
+	_, _, over := cache.get(h.answers, st.over_budget_key, context.temp_allocator, probe = true)
+	testing.expect(t, !over, "the premise: the cache kept the refusal")
+}
+
+/*
+A prefetch is not a client, so a refusal the rebinding check reaches for one -
+over the budget, unreadable, or a private address - counts nothing in `rebind=`;
+the same refusals for a client count one each.
+*/
+@(test)
+test_a_prefetch_counts_no_rebind_refusal :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	road := Road {
+		name = "prefetch",
+		rebind = true,
+		type = .A,
+	}
+	h: Harness
+	if _, started := road_start(t, &h, road); !started {
+		return
+	}
+	defer harness_stop(&h)
+	bomb := road_bomb(road, records = 1)
+	defer delete(bomb)
+	_, msg, built := bomb_query(t, bomb, road.type)
+	if !built {
+		return
+	}
+	q := msg.question[0]
+	unreadable := Decoded_Answer {
+		full_err    = .Short_Buffer,
+		partial_err = .Short_Buffer,
+	}
+	private := Decoded_Answer {
+		msg  = dns.Message{question = msg.question, answer = []dns.Record{a_record(q.name, {192, 168, 1, 1})}},
+		full = true,
+	}
+	refuse_all :: proc(t: ^testing.T, s: ^Server, msg: dns.Message, decoded: []Decoded_Answer, spent: ^int) {
+		st := stage_state(s, msg, spent, context.temp_allocator)
+		over_budget_nodata(&st)
+		for d in decoded {
+			_, _, refused := rebind_refusal(s, msg, msg.question[0], d, dns.MAX_UDP_SIZE, context.temp_allocator)
+			testing.expect(t, refused, "the premise: the rebinding check passed the answer")
+		}
+	}
+	spent: int
+	{
+		prefetching = true
+		defer prefetching = false
+		refuse_all(t, &h.srv, msg, {unreadable, private}, &spent)
+	}
+	testing.expect_value(t, h.srv.stats.rebind, 0)
+	refuse_all(t, &h.srv, msg, {unreadable, private}, &spent)
+	testing.expect_value(t, h.srv.stats.rebind, 3)
+}

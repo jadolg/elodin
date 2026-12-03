@@ -65,8 +65,8 @@ rewritten in place on each hit.
   reach that) can't be stored. With the cache on it is refused rather than
   fetched again for every repeat: SERVFAIL with RFC 8914 extended error 0,
   `upstream answer over the name budget`, logged `outcome=failed
-  detail=answer-over-budget`, and the refusal is remembered for 60 seconds, so
-  repeats are refused without asking the upstream
+  detail=answer-over-budget:<upstream>`, and the refusal is remembered for 60
+  seconds, so repeats are refused without asking the upstream
   (`detail=answer-over-budget:cache`), as a [DNSSEC failure](dnssec.md#logging)
   is. A question [`rebind`](rebinding.md) checks gets that check's NODATA
   (`outcome=blocked detail=unreadable`) instead, and one DNSSEC validates is
