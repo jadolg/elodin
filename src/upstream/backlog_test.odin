@@ -112,7 +112,8 @@ floor, it is a queue. A gauge back longer ago than the timeout says nothing.
 */
 @(test)
 test_the_gauge_decides_whether_slow_replies_are_a_queue :: proc(t: ^testing.T) {
-	left := time.Second
+	// Long enough that no stall of the runner's makes a gauge just sent slow.
+	left := time.Minute
 	floor := 10 * time.Millisecond
 	b: Backlogged
 	make_backlogged(&b, left, floor)
@@ -161,7 +162,8 @@ test_a_slow_window_sends_one_gauge_at_a_time :: proc(t: ^testing.T) {
 	testing.expect(t, admitted, "a slow window with a quick gauge turned a query away")
 	testing.expect(t, gauge, "a slow window was not gauged")
 
-	g.gauge_sent = loop.tick_now()
+	// Dated ahead, so no stall of the runner's makes the next one due.
+	g.gauge_sent = time.tick_add(loop.tick_now(), time.Hour)
 	admitted, gauge = pipe_admit(c, &w, 7, left)
 	testing.expect(t, admitted && !gauge, "a gauge went out within PIPE_GAUGE_EVERY of the last")
 
@@ -445,23 +447,41 @@ test_a_gauge_out_a_whole_timeout_is_given_up :: proc(t: ^testing.T) {
 	testing.expect(t, admitted, "the next probe was refused")
 	testing.expect(t, gauge, "a gauge given up kept the next one from going")
 
-	c.next_id = 40
 	gauge_id, taken := pipe_gauge_take(c)
 	testing.expect(t, taken, "no ID could be had for the next gauge")
-	testing.expect_value(t, gauge_id, u16(41))
-	c.next_id = 40
-	id, ok := pipe_take_id(c)
-	testing.expect(t, ok, "no ID could be had")
-	testing.expect_value(t, id, u16(42))
+	testing.expect(t, gauge_id != 40, "the next gauge took the given-up one's ID")
 
+	// The given-up gauge's reply is no sample and no verdict, whatever gauge
+	// is out by then.
 	next := g.next
-	late := make([]u8, dns.HEADER_SIZE)
-	late[1], late[2] = 40, 0x80
+	late, built := gauge_reply(40)
+	if !testing.expect(t, built, "the late reply could not be built") {
+		return
+	}
 	pipe_deliver(c, late)
 	testing.expect_value(t, g.next, next)
 	testing.expect_value(t, g.gauge_waited, c.timeout)
-	testing.expect(t, !g.gauge_abandoned, "the late reply did not end the wait for it")
 	testing.expect(t, g.gauge_out, "the given-up gauge's reply was taken for the next one's")
+
+	// Anything else under an ID nobody is on is sampled as the timeout.
+	stray := make([]u8, dns.HEADER_SIZE)
+	stray[1], stray[2] = 40, 0x80
+	pipe_deliver(c, stray)
+	testing.expect_value(t, g.next, (next + 1) % PIPE_BACKLOG_SAMPLES)
+}
+
+// The reply to a `PIPE_GAUGE` sent under `id`, in the allocator `pipe_deliver` frees it from.
+@(private = "file")
+gauge_reply :: proc(id: u16) -> (reply: []u8, ok: bool) {
+	made, err := make([]u8, len(PIPE_GAUGE))
+	if err != nil {
+		return nil, false
+	}
+	gauge := PIPE_GAUGE
+	copy(made, gauge[:])
+	dns.set_id_in_place(made, id)
+	made[2] |= 0x80
+	return made, true
 }
 
 /*
@@ -473,7 +493,8 @@ verdict quicker.
 */
 @(test)
 test_a_gauge_nobody_is_left_to_read_waited_at_least_its_time :: proc(t: ^testing.T) {
-	left := time.Second
+	// Long enough that no stall of the runner's makes a gauge just sent slow.
+	left := time.Minute
 	b: Backlogged
 	make_backlogged(&b, left)
 	defer free_conn(b.c)
@@ -489,7 +510,6 @@ test_a_gauge_nobody_is_left_to_read_waited_at_least_its_time :: proc(t: ^testing
 	b.probe.done = true
 	testing.expect_value(t, pipe_wait(c, &b.probe, 1), Error.None)
 	testing.expect(t, !g.gauge_out, "a gauge nobody is left to read was still taken as out")
-	testing.expect(t, g.gauge_abandoned && g.abandoned_id == 40, "a gauge nobody is left to read lost its ID")
 	testing.expect(t, g.gauge_waited >= left, "a gauge nobody is left to read was taken as quick")
 
 	w: Pipe_Waiter
@@ -505,6 +525,70 @@ test_a_gauge_nobody_is_left_to_read_waited_at_least_its_time :: proc(t: ^testing
 	delete_key(&c.waiters, 7)
 	w.done = true
 	testing.expect_value(t, pipe_wait(c, &w, 7), Error.None)
-	testing.expect(t, g.gauge_abandoned && g.abandoned_id == 41, "the second gauge given up lost its ID")
 	testing.expect(t, g.gauge_waited >= left, "a gauge given up unread made a slow verdict quick")
+}
+
+/*
+A gauge goes out in its query's write, framed right behind it (RFC 7766 section
+8): it takes no write turn of its own, so it holds up neither its caller nor
+the writers queued behind it.
+*/
+@(test)
+test_a_gauge_goes_out_in_its_querys_write :: proc(t: ^testing.T) {
+	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
+	if !testing.expectf(t, lerr == nil, "cannot listen: %v", lerr) {
+		return
+	}
+	defer net.close(listener)
+	bound, berr := net.bound_endpoint(listener)
+	if !testing.expectf(t, berr == nil, "cannot read the listener's port: %v", berr) {
+		return
+	}
+	u, uerr := make_upstream(
+		config.Upstream_Spec{name = "gauged", kind = .TCP, address = "127.0.0.1", port = bound.port},
+		8,
+		5 * time.Second,
+	)
+	if !testing.expectf(t, uerr == .None, "cannot make the upstream: %v", uerr) {
+		return
+	}
+	defer destroy(u)
+	c, derr := dial_pipe(u, 5 * time.Second, 5 * time.Second)
+	if !testing.expectf(t, derr == .None, "cannot dial: %v", derr) {
+		return
+	}
+	defer _ = pipe_unref(c)
+	peer, _, aerr := net.accept_tcp(listener)
+	if !testing.expectf(t, aerr == nil, "cannot accept: %v", aerr) {
+		return
+	}
+	defer net.close(peer)
+	if serr := net.set_option(peer, .Receive_Timeout, 5 * time.Second); !testing.expectf(t, serr == nil, "cannot bound the peer's reads: %v", serr) {
+		return
+	}
+
+	query: [dns.HEADER_SIZE]u8
+	query[1] = 7
+	gauge := PIPE_GAUGE
+	dns.set_id_in_place(gauge[:], 8)
+	werr := pipe_write(c, query[:], time.tick_add(loop.tick_now(), 5 * time.Second), behind = gauge[:])
+	if !testing.expectf(t, werr == .None, "the write failed: %v", werr) {
+		return
+	}
+
+	want: [2 + dns.HEADER_SIZE + 2 + len(PIPE_GAUGE)]u8
+	want[1] = dns.HEADER_SIZE
+	copy(want[2:], query[:])
+	want[2 + dns.HEADER_SIZE + 1] = len(PIPE_GAUGE)
+	copy(want[2 + dns.HEADER_SIZE + 2:], gauge[:])
+	got: [len(want)]u8
+	n := 0
+	for n < len(got) {
+		read, rerr := net.recv_tcp(peer, got[n:])
+		if !testing.expectf(t, rerr == nil && read > 0, "the peer read %d bytes, then %v", n, rerr) {
+			return
+		}
+		n += read
+	}
+	testing.expect_value(t, got, want)
 }

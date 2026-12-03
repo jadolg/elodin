@@ -2,6 +2,7 @@ package itest
 
 import "core:fmt"
 import "core:net"
+import "core:sync"
 import "core:time"
 import "elodin:dns"
 
@@ -188,7 +189,10 @@ slow_name_gate_case :: proc(r: ^Runner, tls: bool) {
 		return
 	}
 	check(r, slow >= PIPE_WINDOW, "only %d slow names were answered: the gate's window never filled", slow)
-	check(r, mock_saw_type(mock, int(dns.Type.NS)), "no gauge query reached the upstream, so the gate was never in question")
+	sync.mutex_lock(&mock.mu)
+	gauged := mock_saw_type(mock, int(dns.Type.NS))
+	sync.mutex_unlock(&mock.mu)
+	check(r, gauged, "no gauge query reached the upstream, so the gate was never in question")
 	backlogged := metric_value(
 		metrics_page(&srv, metrics_port),
 		`elodin_upstream_failure_kind_total{upstream="piped",error="backlogged"}`,

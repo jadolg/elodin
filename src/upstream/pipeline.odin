@@ -220,13 +220,8 @@ Pipe_Backlog :: struct {
 	probe_id: u16,
 	// Whether a `PIPE_GAUGE` is on the connection, under `gauge_id`, which no
 	// query is given while it is.
-	gauge_out:       bool,
-	gauge_id:        u16,
-	// The latest gauge given up on (`pipe_gauge_give_up`) keeps its ID, which
-	// no query is given either, until its reply comes: that reply is dropped
-	// rather than taken for a query's or sampled.
-	gauge_abandoned: bool,
-	abandoned_id:    u16,
+	gauge_out:    bool,
+	gauge_id:     u16,
 	// When the latest gauge went out.
 	gauge_sent:   time.Tick,
 	// What the latest gauge to come back waited, and when it came.
@@ -956,7 +951,13 @@ pipe_query :: proc(
 	}
 	sync.mutex_unlock(&c.mu)
 
-	if werr := pipe_write(c, asked, deadline); werr != .None {
+	gauge_msg := PIPE_GAUGE
+	behind: []u8
+	if gauge {
+		dns.set_id_in_place(gauge_msg[:], gauge_id)
+		behind = gauge_msg[:]
+	}
+	if werr := pipe_write(c, asked, deadline, behind = behind); werr != .None {
 		sync.mutex_lock(&c.mu)
 		delete_key(&c.waiters, id)
 		pipe_gauge_lost(c, gauge, gauge_id)
@@ -968,10 +969,6 @@ pipe_query :: proc(
 		// leaves it standing.
 		return nil, werr
 	}
-	if gauge {
-		pipe_send_gauge(c, gauge_id, deadline)
-	}
-
 	if werr := pipe_wait(c, &w, id); werr != .None {
 		return nil, werr
 	}
@@ -1005,23 +1002,6 @@ pipe_reply_copy :: proc(reply, query: []u8, allocator: mem.Allocator) -> (respon
 	return response, .None
 }
 
-/*
-Write the `PIPE_GAUGE` taken out as `id`, behind the query that took it, so it
-holds that query up only by its own few bytes. One that cannot be written is
-not out.
-*/
-@(private)
-pipe_send_gauge :: proc(c: ^Pipe_Conn, id: u16, deadline: time.Tick) {
-	gauge := PIPE_GAUGE
-	dns.set_id_in_place(gauge[:], id)
-	if pipe_write(c, gauge[:], deadline) == .None {
-		return
-	}
-	sync.mutex_lock(&c.mu)
-	pipe_gauge_lost(c, true, id)
-	sync.mutex_unlock(&c.mu)
-}
-
 // An ID for a `PIPE_GAUGE`, counted as out from now. Called with `c.mu`.
 @(private)
 pipe_gauge_take :: proc(c: ^Pipe_Conn) -> (id: u16, ok: bool) {
@@ -1044,13 +1024,13 @@ pipe_gauge_lost :: proc(c: ^Pipe_Conn, taken: bool, id: u16) {
 
 /*
 Stop waiting for the gauge out, which has waited at least `waited`. A bound
-from below: it can make a fresh verdict slower, never quicker. Called with
-`c.mu`.
+from below: it can make a fresh verdict slower, never quicker. Its reply, if it
+comes, is no sample (`pipe_deliver`). Called with `c.mu`.
 */
 @(private)
 pipe_gauge_give_up :: proc(c: ^Pipe_Conn, waited: time.Duration) {
 	b := &c.backlog
-	b.gauge_out, b.gauge_abandoned, b.abandoned_id = false, true, b.gauge_id
+	b.gauge_out = false
 	if waited > b.gauge_waited || loop.tick_since(b.gauge_back) >= c.timeout {
 		b.gauge_waited, b.gauge_back = waited, loop.tick_now()
 	}
@@ -1067,8 +1047,7 @@ pipe_take_id :: proc(c: ^Pipe_Conn) -> (id: u16, ok: bool) {
 	for _ in 0 ..< 1 << 16 {
 		id = c.next_id
 		c.next_id += 1
-		b := &c.backlog
-		if id not_in c.waiters && !(b.gauge_out && id == b.gauge_id) && !(b.gauge_abandoned && id == b.abandoned_id) {
+		if id not_in c.waiters && !(c.backlog.gauge_out && id == c.backlog.gauge_id) {
 			return id, true
 		}
 	}
@@ -1328,11 +1307,6 @@ pipe_deliver :: proc(c: ^Pipe_Conn, msg: []u8) {
 	c.replies += 1
 	c.silent = 0
 
-	if b := &c.backlog; b.gauge_abandoned && id == b.abandoned_id {
-		b.gauge_abandoned = false
-		delete(msg, c.allocator)
-		return
-	}
 	if b := &c.backlog; b.gauge_out && id == b.gauge_id {
 		// Arriving is all a gauge has to do: what the server said to `.` is
 		// nobody's answer, and a stream has no off-path sender to forge it.
@@ -1348,21 +1322,26 @@ pipe_deliver :: proc(c: ^Pipe_Conn, msg: []u8) {
 	}
 
 	w, waiting := c.waiters[id]
-	matches := waiting && response_matches(w.query, msg)
-	// One nobody is waiting for any more waited longer than its caller had,
-	// and the connection's whole timeout stands for that. One that does not
-	// answer its query is sampled but sets no floor: a server answering the
-	// wrong question quickly says nothing about how fast it answers the right
-	// one.
-	pipe_note_wait(c, loop.tick_since(w.asked) if waiting else c.timeout, matches)
 	if !waiting {
 		// Nobody is on this ID: an answer to a query that has already given
 		// up, or one nobody asked. Dropped rather than treated as a failure -
 		// the connection is still in frame and everyone else's replies are
-		// still coming.
+		// still coming. It waited longer than its caller had, and the
+		// connection's whole timeout stands for that; a gauge's given up on
+		// (`pipe_gauge_give_up`) has had its say, and is no sample.
+		gauge := PIPE_GAUGE
+		dns.set_id_in_place(gauge[:], id)
+		if !response_matches(gauge[:], msg) {
+			pipe_note_wait(c, c.timeout, false)
+		}
 		delete(msg, c.allocator)
 		return
 	}
+	matches := response_matches(w.query, msg)
+	// One that does not answer its query is sampled but sets no floor: a
+	// server answering the wrong question quickly says nothing about how fast
+	// it answers the right one.
+	pipe_note_wait(c, loop.tick_since(w.asked), matches)
 	delete_key(&c.waiters, id)
 	if !matches {
 		// The refusal of a reply that did not answer the query it was sent: on a
@@ -1410,17 +1389,31 @@ pipe_read_full :: proc(c: ^Pipe_Conn, buf: []u8, deadline: time.Tick) -> (n: int
 	return n, .None
 }
 
+/*
+Put `query` on the connection, and `behind` right after it in the same write
+when there is one: a `PIPE_GAUGE` taking no turn of its own, so it can neither
+hold its caller up nor half go out on its own.
+*/
 @(private)
-pipe_write :: proc(c: ^Pipe_Conn, query: []u8, deadline: time.Tick) -> Error {
+pipe_write :: proc(c: ^Pipe_Conn, query: []u8, deadline: time.Tick, behind: []u8 = nil) -> Error {
 	// Before the connection is touched: a query that cannot be framed was never
 	// a turn on it, so the connection stays as it was.
-	framed, framed_built := dns.alloc_slice([]u8, 2 + len(query), context.temp_allocator)
+	size := 2 + len(query)
+	if behind != nil {
+		size += 2 + len(behind)
+	}
+	framed, framed_built := dns.alloc_slice([]u8, size, context.temp_allocator)
 	if !framed_built {
 		return .Out_Of_Memory
 	}
-	framed[0] = u8(len(query) >> 8)
-	framed[1] = u8(len(query))
-	copy(framed[2:], query)
+	at := 0
+	for msg in ([2][]u8{query, behind}) {
+		if msg == nil {
+			continue
+		}
+		framed[at], framed[at + 1] = u8(len(msg) >> 8), u8(len(msg))
+		at += 2 + copy(framed[at + 2:], msg)
+	}
 
 	loop.lock(&c.wmu)
 	defer loop.unlock(&c.wmu)
