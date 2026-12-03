@@ -614,11 +614,11 @@ the point: RFC 6840 section 5.2 puts it at the DS, and a delegation whose every
 DS names something this build cannot check is insecure before any of the zone's
 own records are read.
 
-The meter is what says which of the two happened. Two verifications reach this
-answer - the root's signature over its DNSKEY set, and the root's signature
-over the DS set - and a third would mean the DS was walked past and the zone
-below it asked, which is `algorithm_supported` no longer answering for what the
-library will run.
+The meter is what says which of the two happened. Three verifications reach
+this answer - the trust anchor's digest over the root's key, the root's
+signature over its DNSKEY set, and the root's signature over the DS set - and a
+fourth would mean the DS was walked past and the zone below it asked, which is
+`algorithm_supported` no longer answering for what the library will run.
 */
 @(test)
 test_a_refused_algorithm_is_settled_at_the_delegation :: proc(t: ^testing.T) {
@@ -635,8 +635,8 @@ test_a_refused_algorithm_is_settled_at_the_delegation :: proc(t: ^testing.T) {
 	testing.expect_value(t, established, "legacy.")
 	testing.expectf(
 		t,
-		budget.verifications == 2,
-		"reaching an insecure delegation cost %d verifications rather than 2: the DS was walked past and the zone below it asked",
+		budget.verifications == 3,
+		"reaching an insecure delegation cost %d verifications rather than 3: the DS was walked past and the zone below it asked",
 		budget.verifications,
 	)
 	free_all(context.temp_allocator)

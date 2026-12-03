@@ -362,10 +362,10 @@ MAX_KEYS_PER_ZONE :: 64
 /*
 Keys one signature may be tried against.
 
-`MAX_VERIFICATIONS_PER_QUERY` counts calls into `check_signature`, and that is a
-bound on the crypto only if a call means a verification. Without this it does
-not: a key tag is a 16-bit checksum over the RDATA rather than an identity, so a
-signature naming one may name several keys, and `check_signature` has to try
+`MAX_VERIFICATIONS_PER_QUERY` counts calls into `check_signature` (and DS
+digests), and that is a bound on the crypto only if a call means a
+verification. Without this it does not: a key tag is a 16-bit checksum over the
+RDATA rather than an identity, so a signature naming one may name several keys, and `check_signature` has to try
 each of them because any could be the one that made it. Every further key
 sharing the tag is another full verification charged to nobody, so the query
 budget would be bounding `MAX_KEYS_PER_ZONE` times what it counted.
@@ -894,8 +894,12 @@ denial's proof and for the DS set and CNAME `zone_step` reads, and the RRSIGs
 over a DNSKEY set in `fetch_keys`. The chain walk's sets come out of a response,
 so the length of their signature list is whoever answered the lookup's to
 choose, and `MAX_LOOKUPS_PER_QUERY` allows 32 such lookups per question (#193).
+A fourth spender is not a verification: `find_vouched_key` charges each DS
+digest it computes, as BIND charges a DS match to its validation quota, because
+the DS records naming a key's tag are the parent's to pad and each is a hash
+over the whole key (issue #794).
 
-One budget for all three, so no path keeps a private allowance that can be
+One budget for all four, so no path keeps a private allowance that can be
 emptied on its own - and so the chain walk shares what it spends with the
 answer. That is deliberate, and it costs something: a padded DS set early in a
 walk can exhaust what a later step needs and leave a resolvable name
@@ -904,7 +908,8 @@ an attacker who can pad a response can already deny the answer by corrupting it
 - and the alternative, an allowance per step, is a bound that multiplies by the
 step count and so is not much of a bound. The room is there for real traffic: a
 set carries one signature per algorithm and the first one tried is the one that
-verifies, so a genuine chain spends about one verification per lookup and a
+verifies, so a genuine chain spends about one verification per DS lookup and
+two per DNSKEY lookup (the digest that matches the DS, then the signature), and a
 whole question far less than this.
 
 It is also a bound on work and not a guarantee that the genuine signature is
