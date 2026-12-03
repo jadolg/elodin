@@ -604,6 +604,9 @@ client, each reader - which the derived figures can pass on a large machine
 racing a wide group. Past it no stack can be mapped: a query is dropped or shed,
 a connection refused as `conn_failed=`. Quiet otherwise, and when the limit
 cannot be read.
+
+A ceiling, as `descriptors_wanted` is: one table holds every stream transport,
+so each connection is counted as one that pipelines, whatever the listeners are.
 */
 map_count_line :: proc(limit: int, d: Descriptor_Demand) -> (line: string, short: bool) {
 	fibers := d.max_connections * (1 + STREAM_MAX_IN_FLIGHT) + d.in_flight + d.racers + d.udp_readers + d.loops

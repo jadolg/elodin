@@ -403,27 +403,41 @@ two_queries :: proc(data: rawptr) {
 	stream_dispatch(d.session, d.message)
 }
 
-/*
-A connection whose answers would go past `STREAM_MAX_ANSWER_BYTES` waiting on its
-client is closed, and the place of the answer that found it full given back: the
-client has that much unread already.
+// What became of a connection whose counted answer was refused, and what the
+// server held after it.
+@(private = "file")
+Ended :: struct {
+	broken:  bool,
+	pending: int,
+	charged: int,
+	// Whether the answer already being written arrived whole.
+	whole:   bool,
+}
 
-The answers already waiting are charged before the connection opens, and an
-answer far past the stalled buffers holds the write, so the first query waits
-in the connection's own place - which is not charged - and the second is counted.
+/*
+Two queries on a connection with `charged` bytes of answers already waiting,
+on a loop whose fibers cannot allocate `refuse` bytes; zero refuses nothing.
+
+An answer far past the stalled buffers holds the write, so the first query waits
+in the connection's own place - which is neither charged nor moved - and the
+second is counted, and is the one refused.
 */
-@(test)
-test_stream_an_answer_past_the_connection_budget_ends_it :: proc(t: ^testing.T) {
-	// No other test refuses a TCP answer for its budget.
-	sync.atomic_store(&answer_budget_reported[.TCP], false)
+@(private = "file")
+refused_stream_answer :: proc(t: ^testing.T, charged: int, refuse := 0) -> (e: Ended) {
 	pair: Stall_Pair
 	defer stall_pair_destroy(&pair)
 	if !stall_pair(t, &pair) {
 		return
 	}
-	context.allocator = runtime.heap_allocator()
+	refusing := Refusing_Allocator {
+		size = refuse,
+	}
+	// The loop's fibers take its context; this thread allocates on the heap.
+	context.allocator = refusing_allocator(&refusing)
 	tl: Test_Loop
-	if !testing.expect(t, start_test_loop(&tl), "no loop") {
+	started := start_test_loop(&tl)
+	context.allocator = runtime.heap_allocator()
+	if !testing.expect(t, started, "no loop") {
 		return
 	}
 	defer stop_test_loop(&tl)
@@ -439,7 +453,7 @@ test_stream_an_answer_past_the_connection_budget_ends_it :: proc(t: ^testing.T) 
 		conn         = Conn{socket = pair.writer.socket, tls = pair.writer},
 		proto        = .TCP,
 		client       = "127.0.0.1",
-		answer_bytes = STREAM_MAX_ANSWER_BYTES,
+		answer_bytes = charged,
 	}
 	blocker: [STALL_ANSWER]u8
 	blocking := Write_Job{&session, blocker[:], false}
@@ -457,11 +471,50 @@ test_stream_an_answer_past_the_connection_budget_ends_it :: proc(t: ^testing.T) 
 	for !sync.atomic_load(&session.broken) && time.tick_diff(time.tick_now(), deadline) > 0 {
 		time.sleep(time.Millisecond) // lint:allow a poll with a deadline: nothing signals a connection marked broken
 	}
-	testing.expect(t, sync.atomic_load(&session.broken), "a connection past its answer budget was kept")
-	testing.expect_value(t, queries_pending(&s), 0)
-	testing.expect_value(t, sync.atomic_load(&session.answer_bytes), STREAM_MAX_ANSWER_BYTES)
-	testing.expect(t, sync.atomic_load(&answer_budget_reported[.TCP]), "the close was not reported")
-	// Ending it fails the stalled write; the peer going does as well, should it not.
+	e.broken = sync.atomic_load(&session.broken)
+	e.pending = queries_pending(&s)
+	e.charged = sync.atomic_load(&session.answer_bytes)
+	// Read once the server has had its say, which frees the write under way.
+	got := make([]u8, 2 + STALL_ANSWER, context.temp_allocator)
+	e.whole = tlsx.read_full(pair.reader, got) == .None
 	tlsx.close(pair.reader)
 	pair.reader = nil
+	return
+}
+
+/*
+A connection whose answers would go past `STREAM_MAX_ANSWER_BYTES` waiting on its
+client is closed, and the place of the answer that found it full given back: the
+client has that much unread already. The answer already going out still
+arrives whole once the client reads: what is closed is the rest of the
+connection, not the answer under way.
+*/
+@(test)
+test_stream_an_answer_past_the_connection_budget_ends_it :: proc(t: ^testing.T) {
+	// No other test refuses a TCP answer for its budget.
+	sync.atomic_store(&answer_budget_reported[.TCP], false)
+	e := refused_stream_answer(t, charged = STREAM_MAX_ANSWER_BYTES)
+	testing.expect(t, e.broken, "a connection past its answer budget was kept")
+	testing.expect_value(t, e.pending, 0)
+	testing.expect_value(t, e.charged, STREAM_MAX_ANSWER_BYTES)
+	testing.expect(t, sync.atomic_load(&answer_budget_reported[.TCP]), "the close was not reported")
+	testing.expect(t, e.whole, "the answer under way was cut off")
+	free_all(context.temp_allocator)
+}
+
+/*
+A connection whose counted answer there is no room to move off its scratch is
+closed the same way, the answer's place given back first: kept on the scratch,
+the answer would hold that place for as long as the client did not read, which
+is #792 again under memory pressure.
+*/
+@(test)
+test_stream_an_answer_with_no_room_to_move_ends_it :: proc(t: ^testing.T) {
+	// The counted query's FORMERR header, framed.
+	e := refused_stream_answer(t, charged = 0, refuse = dns.HEADER_SIZE + size_of(u16))
+	testing.expect(t, e.broken, "a connection whose answer had no room to move was kept")
+	testing.expect_value(t, e.pending, 0)
+	testing.expect_value(t, e.charged, 0)
+	testing.expect(t, e.whole, "the answer under way was cut off")
+	free_all(context.temp_allocator)
 }

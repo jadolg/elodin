@@ -104,9 +104,6 @@ H2_Job :: struct {
 	// The heap block the response's parts were moved to, charged to
 	// `H2_Context.answer_bytes` until written; see `answer_off_scratch`.
 	owned:     []u8,
-	// Whether the request still holds its place in `max_pending`: its answer
-	// is still on the scratch.
-	held:      bool,
 	// The next in `H2_Context`'s queue.
 	next:      ^H2_Job,
 }
@@ -487,12 +484,6 @@ for one of them to write, and end.
 h2_job :: proc(data: rawptr) {
 	job := cast(^H2_Job)data
 	h2_build(job, counted = true)
-	// Still on the scratch, so written on this fiber, in the place it holds.
-	if job.held {
-		h2_write_answer(job)
-		h2_job_free(job)
-		return
-	}
 	if !h2_take_writer(job.ctx, job) {
 		return
 	}
@@ -514,10 +505,10 @@ false where there is none to send.
 With `counted`, the request holds a place in `max_pending`, given back once the
 answer is built and moved off the fiber's scratch into `job.owned`
 (`answer_off_scratch`): what is left to do is wait on the client, which is not
-work the bound is for. Where there is no room to move it, `job.held` keeps the
-place until it is written. An answer that would take the connection past
-`STREAM_MAX_ANSWER_BYTES` is replaced by a 503, as a shed is: a status and no
-body, so nothing waits on the window.
+work the bound is for. An answer there is no room to move, or that would take
+the connection past `STREAM_MAX_ANSWER_BYTES`, is replaced by a 503, as a shed
+is: a status and no body, so nothing waits on the window and nothing holds the
+place.
 
 Not `counted` on the no-loop path in `h2_handler` (a `Server` built as a
 literal, in tests), which runs it inline on the connection's reader fiber, whose
@@ -527,7 +518,9 @@ there would free the ground from under it.
 @(private)
 h2_build :: proc(job: ^H2_Job, pool := dnssec.Walk_Pool.Shared, counted := false) {
 	ctx := job.ctx
-	job.held = counted
+	defer if counted {
+		query_done(ctx.server)
+	}
 	resp, ok := build_h2_response(ctx, job.req, pool)
 	job.answered = ok
 	if !ok {
@@ -545,24 +538,20 @@ h2_build :: proc(job: ^H2_Job, pool := dnssec.Walk_Pool.Shared, counted := false
 	// The body and the `cache-control` are what of `resp` may be on the scratch.
 	moved: Off_Scratch
 	job.owned, moved = answer_off_scratch(&ctx.answer_bytes, &job.resp.body, cast(^[]u8)&job.resp.cache_control)
-	switch moved {
-	case .Moved:
-		query_done(ctx.server)
-		job.held = false
-	case .No_Room:
-	case .Over_Budget:
-		size := len(resp.body) + len(resp.cache_control)
-		free_all(context.temp_allocator)
-		query_done(ctx.server)
-		job.held = false
-		report_answer_budget(.DoH, ctx.client, waiting = sync.atomic_load(&ctx.answer_bytes), size = size)
-		job.resp = h2.Response{status = 503}
+	if moved == .Moved {
+		return
 	}
+	size := len(resp.body) + len(resp.cache_control)
+	free_all(context.temp_allocator)
+	if moved == .Over_Budget {
+		report_answer_budget(.DoH, ctx.client, waiting = sync.atomic_load(&ctx.answer_bytes), size = size)
+	}
+	job.resp = h2.Response{status = 503}
 }
 
 /*
-Write `job`'s response, and finish its request: the place it still holds, its
-question, its request and its answer's bytes go back. The caller frees the job.
+Write `job`'s response, and finish its request: its question, its request and
+its answer's bytes go back. The caller frees the job.
 
 A body waits on the client's flow-control credit, up to the write timeout,
 parked: a client that stops reading holds this fiber, one of its connection's
@@ -577,10 +566,6 @@ h2_write_answer :: proc(job: ^H2_Job) {
 		loop.set_idle(true)
 		h2_respond(ctx, job.h2conn, job.req.stream_id, job.resp)
 		loop.set_idle(false)
-	}
-	if job.held {
-		query_done(ctx.server)
-		job.held = false
 	}
 	if job.asked {
 		sync.atomic_store(&ctx.last_question._nsec, loop.tick_now()._nsec)

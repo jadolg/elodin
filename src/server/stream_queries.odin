@@ -191,15 +191,14 @@ Answer one query on `session`; see `stream_write_answer`.
 
 With `counted`, the query holds a place in `max_pending`, given back once the
 answer is built and moved off the fiber's scratch (`answer_off_scratch`): what is
-left is waiting on the client, which is not work the bound is for. Where there is
-no room to move it, the place is held until it is written instead.
+left is waiting on the client, which is not work the bound is for. An answer
+there is no room to frame or move, or that would take the connection past
+`STREAM_MAX_ANSWER_BYTES`, gives the place back and ends the connection
+(`stream_end`) instead: kept, it would hold the place for as long as the client
+did not read.
 */
 @(private)
 stream_answer :: proc(session: ^Stream_Session, message: []u8, pool: dnssec.Walk_Pool, counted := false) {
-	held := counted
-	defer if held {
-		query_done(session.server)
-	}
 	response, _, ok := handle_query(
 		session.server,
 		message,
@@ -208,31 +207,31 @@ stream_answer :: proc(session: ^Stream_Session, message: []u8, pool: dnssec.Walk
 		context.temp_allocator,
 		pool = pool,
 	)
-	if !ok || len(response) == 0 {
+	if !counted {
+		if ok && len(response) > 0 {
+			stream_write_answer(session, response)
+		}
 		return
 	}
-	if !counted {
-		stream_write_answer(session, response)
+	if !ok || len(response) == 0 {
+		query_done(session.server)
 		return
 	}
 	// Framed before it is moved, so the copy that waits is the one charged.
 	framed, built := stream_frame(response, context.temp_allocator)
-	if !built {
-		stream_write_answer(session, response)
-		return
+	owned: []u8
+	moved := Off_Scratch.No_Room
+	if built {
+		owned, moved = answer_off_scratch(&session.answer_bytes, &framed)
 	}
-	owned, moved := answer_off_scratch(&session.answer_bytes, &framed)
 	defer delete(owned)
-	switch moved {
-	case .Moved:
-		query_done(session.server)
-		held = false
-	case .No_Room:
-	case .Over_Budget:
+	query_done(session.server)
+	if moved != .Moved {
+		size := len(response) + size_of(u16)
 		free_all(context.temp_allocator)
-		query_done(session.server)
-		held = false
-		report_answer_budget(session.proto, session.client, waiting = sync.atomic_load(&session.answer_bytes), size = len(framed))
+		if moved == .Over_Budget {
+			report_answer_budget(session.proto, session.client, waiting = sync.atomic_load(&session.answer_bytes), size = size)
+		}
 		stream_end(session)
 		return
 	}
@@ -282,14 +281,16 @@ stream_write :: proc(session: ^Stream_Session, parts: ..[]u8) {
 }
 
 /*
-Write nothing more on `session`, and read nothing more: the reader, parked on the
-client's next message, sees the end of the stream at once rather than at the end
-of its idle wait. Answers already waiting on the write fail where they wait.
+Start no more writes on `session`, and read nothing more: the reader, parked on
+the client's next message, sees the end of the stream at once rather than at the
+end of its idle wait. Answers waiting for the write lock are dropped; one already
+being written finishes, or fails at the write timeout, so the client never gets
+an answer cut short.
 */
 @(private)
 stream_end :: proc(session: ^Stream_Session) {
 	sync.atomic_store(&session.broken, true)
-	net.shutdown(session.conn.socket, .Both)
+	net.shutdown(session.conn.socket, .Receive)
 }
 
 // Whether an answer has gone out on the connection.

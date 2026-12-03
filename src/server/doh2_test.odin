@@ -1006,19 +1006,32 @@ test_doh2_a_reset_queued_answer_gives_its_stream_back :: proc(t: ^testing.T) {
 	testing.expect_value(t, probe.stall.charged, (STREAM_MAX_IN_FLIGHT - 1) * len(NOT_FOUND_BODY))
 }
 
+// What came of one request for another path, and what the server held after it.
+@(private = "file")
+Refused :: struct {
+	status:  string,
+	body:    bool,
+	pending: int,
+	charged: int,
+}
+
 /*
-An answer that would take its connection past `STREAM_MAX_ANSWER_BYTES` waiting
-on the client is answered 503 instead, with no body to wait on the window, and
-its place given back: the connection has that much unread already.
+One request for another path on a connection with `charged` bytes of answers
+already waiting, on a loop whose fibers cannot allocate `refuse` bytes; zero
+refuses nothing.
 */
-@(test)
-test_doh2_an_answer_past_the_connection_budget_is_503 :: proc(t: ^testing.T) {
-	// No other test refuses a DoH answer for its budget.
-	sync.atomic_store(&answer_budget_reported[.DoH], false)
+@(private = "file")
+refused_answer :: proc(t: ^testing.T, charged: int, refuse := 0) -> (r: Refused) {
 	cfg := doh2_config(STREAM_MAX_IN_FLIGHT)
-	context.allocator = runtime.heap_allocator()
+	refusing := Refusing_Allocator {
+		size = refuse,
+	}
+	// The loop's fibers take its context; this thread allocates as before.
+	context.allocator = refusing_allocator(&refusing)
 	tl: Test_Loop
-	if !testing.expect(t, start_test_loop(&tl), "no loop") {
+	started := start_test_loop(&tl)
+	context.allocator = runtime.heap_allocator()
+	if !testing.expect(t, started, "no loop") {
 		return
 	}
 	defer stop_test_loop(&tl)
@@ -1031,19 +1044,54 @@ test_doh2_an_answer_past_the_connection_budget_is_503 :: proc(t: ^testing.T) {
 
 	script: Script
 	ctx := H2_Context {
-		answer_bytes = STREAM_MAX_ANSWER_BYTES,
+		answer_bytes = charged,
 	}
-	// The peer stays until the 503 is out: the status goes as its digits.
-	hc := serve_script(&script, &ctx, &s, input[:], "503", H2_PEER)
+	// The peer stays until a reply is out: a 404 is a table index on the wire,
+	// but every reply's `date` ends in GMT.
+	hc := serve_script(&script, &ctx, &s, input[:], "GMT", H2_PEER)
 	h2.conn_wait_idle(hc)
 	h2.conn_unref(hc)
 	defer delete(script.output)
+	return Refused {
+		status = strings.clone(first_status(script.output[:]), context.temp_allocator),
+		body = wrote_a_body(script.output[:]),
+		pending = queries_pending(&s),
+		charged = ctx.answer_bytes,
+	}
+}
 
-	testing.expect_value(t, first_status(script.output[:]), "503")
-	testing.expect(t, !wrote_a_body(script.output[:]), "the refusal carried a body, which waits on the window")
-	testing.expect_value(t, queries_pending(&s), 0)
-	testing.expect_value(t, ctx.answer_bytes, STREAM_MAX_ANSWER_BYTES)
+/*
+An answer that would take its connection past `STREAM_MAX_ANSWER_BYTES` waiting
+on the client is answered 503 instead, with no body to wait on the window, and
+its place given back: the connection has that much unread already.
+*/
+@(test)
+test_doh2_an_answer_past_the_connection_budget_is_503 :: proc(t: ^testing.T) {
+	// No other test refuses a DoH answer for its budget.
+	sync.atomic_store(&answer_budget_reported[.DoH], false)
+	got := refused_answer(t, charged = STREAM_MAX_ANSWER_BYTES)
+	testing.expect_value(t, got.status, "503")
+	testing.expect(t, !got.body, "the refusal carried a body, which waits on the window")
+	testing.expect_value(t, got.pending, 0)
+	testing.expect_value(t, got.charged, STREAM_MAX_ANSWER_BYTES)
 	testing.expect(t, sync.atomic_load(&answer_budget_reported[.DoH]), "the refusal was not reported")
+	free_all(context.temp_allocator)
+}
+
+/*
+An answer there is no room to move off its scratch is answered 503 too, its
+place given back first: kept on the scratch, it would hold that place for as
+long as the client kept its window shut, which is #792 again under memory
+pressure.
+*/
+@(test)
+test_doh2_an_answer_with_no_room_to_move_is_503 :: proc(t: ^testing.T) {
+	got := refused_answer(t, charged = 0, refuse = len(NOT_FOUND_BODY))
+	testing.expect_value(t, got.status, "503")
+	testing.expect(t, !got.body, "the refusal carried a body, which waits on the window")
+	testing.expect_value(t, got.pending, 0)
+	testing.expect_value(t, got.charged, 0)
+	free_all(context.temp_allocator)
 }
 
 /*
