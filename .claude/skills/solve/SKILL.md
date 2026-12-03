@@ -21,8 +21,19 @@ If `$ARGUMENTS` isn't a single issue number, or the current repo isn't jadolg/el
 - Record the state of the primary tree (`git -C $ROOT log --oneline -1; git -C $ROOT status --short`). It's shared with other sessions, so never switch its branch or edit it.
 - `git fetch origin`, then `gh issue view $ARGUMENTS --comments`.
 - Check whether it's already fixed: `git log -S '<guard or symbol>' origin/main` and the recent log over the files involved. Sibling PRs often close holes without linking the issue. If it's fixed, show that at `origin/main` with a test, comment, and close the issue.
+- Move the issue to **In progress** on the Elodin Kanban board (project 4). Nothing else moves it before the PR opens:
+
+  ```
+  ITEM=$(gh project item-list 4 --owner jadolg --format json -L 1000 --jq '.items[]|select(.content.number==$ARGUMENTS)|.id')
+  gh project item-edit --project-id PVT_kwHOAFLR2M4BnS7W --id $ITEM --field-id PVTSSF_lAHOAFLR2M4BnS7Wzhl4NR4 --single-select-option-id 47fc9ee4
+  gh issue view $ARGUMENTS --json projectItems --jq '.projectItems[].status.name'   # must print: In progress
+  ```
+
+  If the issue isn't on the board, add it first (`gh project item-add 4 --owner jadolg --url <issue url>`).
 - List every request in the issue. Each one must end up done, or declined with a reason posted on the issue.
 - **Security mode** is on when the issue has the `security` label, or when you judge it security-relevant (say so when you turn it on without the label). In security mode: fix it correctly and leave no hole behind. After fixing, review your own diff as an attacker would. Check that the fix opens no new hole: a new allocation, a new bound, a new parse, or a new branch an attacker can steer.
+  - Test it end to end on every real path it touches, not only mocks on 127.0.0.1, and where the mechanism is actually enforced. If this host lacks the kernel feature (Landlock is compiled in but not in `lsm=`), use a VM or a CI run, and show the tests fail there with the fix reverted. A skip proves nothing.
+  - A hardening change must not break a real deployment. Default-on behaviour changes get extra scrutiny for breakage.
 
 ## 1. Worktree
 
@@ -180,9 +191,12 @@ scripts/push-gate.sh [--leak] [--fuzz]   # check (vet on every package, lint), t
 - The lint can't see narration that needs judgement (`used to`, `no longer`, `now`). Read the comments in the diff for it.
 - `mise run itest-release` runs the suite against the optimised build. Run it for anything about inlining, stack depth or release-only memory; CI runs it on every PR.
 
-- **Another session's itest collides on ports.** Check with a `/proc` walk for cmdline starting with `./bin/itest`, not `pgrep -f`, which matches itself. Wait it out, and never kill it.
-- **Deadline tests failing in a batch:** check `chronyc tracking`, then run the package on a detached `origin/main` worktree before blaming the diff. If it isn't the diff, it's still a flake to fix, not to rerun past (see step 11.5).
+- **Other sessions' itests run side by side with yours.** Each run claims its own slot of ports (`claim_port_slot` in `src/itest/harness.odin`), so don't wait for them. Wait only when the run exits with `itest: all <n> port slots are taken by other runs`, and never kill another session's run. A test that fails only while other runs load the machine depends on timing: it's a flake to fix (step 11.5), never a reason to run alone.
+- **Deadline tests failing in a batch:** check `chronyc tracking`, then run the package on a detached `origin/main` worktree at `$WT-base` before blaming the diff. If it isn't the diff, it's still a flake to fix, not to rerun past (see step 11.5).
 - **Never `pkill` elodin.** Kill only by PID.
+- **shellcheck and actionlint** are mise tools, not on `PATH`: `mise exec shellcheck actionlint -- <cmd>`. actionlint's flag is `-no-color`. Check a linter's exit code before filtering its output, because a bad flag prints usage and looks like a pass.
+- **Packaging scripts touch real files.** Running postinst on this host with only commands stubbed still rewrites `/etc/resolv.conf` and writes `/var/backups/elodin-*`. Rewrite every absolute path into a temp root, or force `takeover=false`. If it happens, restore `/etc/resolv.conf` from `/var/backups/elodin-resolv.conf`.
+- **Never start a second `dockerd` with `--bridge none`.** It deletes the host's `docker0`, and every `docker run` on the default network fails. Ask the user before any daemon-level experiment.
 - Check for IPv6 egress once: `timeout 4 bash -c 'exec 3<>/dev/tcp/2001:4860:4860::8888/53'`. A v6 route alone doesn't prove it. Without egress, local v6 tests always fail, so probe v6 behaviour from outside with Globalping.
 
 ## 8. Other defects found along the way: fix them here
@@ -217,6 +231,7 @@ An optimisation that is a defect (unbounded growth, a leak, work an attacker can
 A follow-up issue is filed only for a defect you've proven, by the same bar as a review finding (step 10.5). If you can't reproduce it, don't file it; record it as rejected, with what you tried. The issue gets:
 
 - labels: a type (`bug` or `enhancement`), `severity:*`, `priority:*`, and `security` where it applies;
+- the board's **Priority** field (project 4, field `PVTSSF_lAHOAFLR2M4BnS7Wzhl4Naw`) matching the label: P0 for `priority:high`, P1 for `priority:medium`, P2 for `priority:low`. Check labels and Priority with `gh issue view <n> --json labels,projectItems` before reporting the issue;
 - the `origin/main` commit it was reproduced at;
 - steps to reproduce: the exact commands, plus the failing test or script pasted in full so anyone can run it without this machine (also keep the fixture under `$SCRATCH/<date>/`), and the output you observed;
 - expected vs actual, and what decides "expected": the RFC section with its rfc-editor.org link, the project doc, or the other implementations' source or docs, each linked;
@@ -239,6 +254,7 @@ A follow-up issue is filed only for a defect you've proven, by the same bar as a
   - `## Also fixed`: other defects fixed along the way;
   - `## Decisions`: see step 10;
   - a done/declined map of the issue's requests, with links to the comments that decline any.
+- **Editing the PR body** (Variants, Decisions, the map): fetch it to a file, transform it, `test -s` the result and diff it against the original, then `gh pr edit <PR> --body-file <file>` and read it back. Never chain a fallback with `||` onto a GitHub write: one PATCHed an empty file and wiped #717's body. A body that lands wrong can be restored from `userContentEdits`.
 
 ## 10. Review/fix loop
 
@@ -287,7 +303,7 @@ Each round:
 After the merge:
 
 - Check that the issue closed. If it didn't, comment on it and close it.
-- Remove the worktree (`git worktree remove $WT`) and delete the local branch.
+- Remove the worktree (`git worktree remove $WT`), any detached `origin/main` worktree made for a flake check (`$WT-base`), and the local branch.
 - Check whether an audit is due: find the newest issue labelled `audit` (`gh issue list --label audit --state all --limit 1 --json number,body`), take the commit its body names on its `Audited at <sha>` line, and count `git rev-list --count --merges --first-parent <sha>..origin/main`. At 50 or more, say in the report that an audit is due and suggest `/audit`. Don't start one unasked.
 - Report:
   - the PR link;
