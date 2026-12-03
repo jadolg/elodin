@@ -1015,9 +1015,9 @@ Key bytes one zone may occupy in the cache.
 
 `max_cached_zones` bounds the entries and says nothing about their size, and the
 size is the zone's to choose: `fetch_keys` admits `MAX_KEYS_PER_ZONE` records
-and the RSA parser reads up to `MAX_MODULUS_BYTES` plus `MAX_EXPONENT_BYTES` of
-each, so one apex could hand this cache about 96 KB - times the entry bound,
-more memory than the machine. Issue #336.
+and `parse_dnskey` bounds none of them short of the message that carried them,
+so one apex could hand this cache close to `dns.MAX_MESSAGE` - times the entry
+bound, more memory than the machine. Issue #336.
 
 Eight kilobytes is past every apex anyone serves. The largest key in use is
 RSA-4096 at some 520 bytes of RDATA, and a zone mid-rollover publishes a KSK and
