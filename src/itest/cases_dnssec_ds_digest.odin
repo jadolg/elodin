@@ -224,10 +224,14 @@ run_dnssec_ds_digest_cases :: proc(r: ^Runner) {
 	cases: [len(verdicts)]Signed_Verdict
 	for v, i in verdicts {
 		cases[i] = Signed_Verdict {
-			name  = fmt.tprintf("dnssec: %s, a SHA-1 DS beside a stronger one, is %s", v.qname, "secure" if v.rcode == .No_Error else "bogus"),
+			name  = fmt.aprintf("dnssec: %s, a SHA-1 DS beside a stronger one, is %s", v.qname, "secure" if v.rcode == .No_Error else "bogus"),
 			qname = v.qname,
 			rcode = v.rcode,
 		}
+	}
+	// On the heap: `end_case` frees the temporary allocator after every case.
+	defer for c in cases {
+		delete(c.name)
 	}
 	check_signed_verdicts(r, udp_port, cases[:])
 }

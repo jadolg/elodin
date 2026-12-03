@@ -8,9 +8,10 @@
 # do not implement, a key published with the revoke bit set, an opt-out span
 # standing in for a proof. Those are generated here.
 #
-# Ed25519 throughout (algorithm 15, RFC 8080): the signatures are short, the keys
-# are 32 bytes, and there is no per-signature randomness, so a regenerated fixture
-# is byte-identical. The root is replaced by a trust anchor of this file's own
+# Ed25519 (algorithm 15, RFC 8080) unless a scenario is about RSA: the signatures
+# are short, the keys are 32 bytes, and there is no per-signature randomness, so a
+# regenerated fixture is byte-identical. `RsaKey` keeps that property by deriving
+# its primes from a seed, and PKCS#1 v1.5 has no randomness. The root is replaced by a trust anchor of this file's own
 # making, printed alongside each scenario.
 #
 # Usage:
@@ -18,6 +19,7 @@
 #     python3 sign_fixtures.py <name>    # just one
 
 import hashlib
+import math
 import struct
 import sys
 
@@ -108,6 +110,83 @@ class Key:
             DIGEST_SHA256,
             self.ds()[4:].hex().upper(),
         )
+
+
+def probable_prime(n):
+    """Miller-Rabin over the first twelve primes: certain below 2^64, and far past
+    any doubt a fixture needs above it."""
+    bases = (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37)
+    if n < 2:
+        return False
+    for b in bases:
+        if n % b == 0:
+            return n == b
+    d, r = n - 1, 0
+    while d % 2 == 0:
+        d, r = d // 2, r + 1
+    for b in bases:
+        x = pow(b, d, n)
+        if x in (1, n - 1):
+            continue
+        for _ in range(r - 1):
+            x = pow(x, 2, n)
+            if x == n - 1:
+                break
+        else:
+            return False
+    return True
+
+
+def seeded_prime(seed, bits):
+    """A prime of exactly `bits` bits with its top two set, derived from `seed`."""
+    n = int.from_bytes(hashlib.shake_256(seed.encode()).digest(bits // 8 + 1), "big")
+    n = n & ((1 << bits) - 1) | (3 << (bits - 2)) | 1
+    while not probable_prime(n):
+        n += 2
+    return n
+
+
+class RsaKey(Key):
+    """An RSA zone-signing key (RFC 3110, RFC 5702), its primes derived from
+    `seed`. `wide_exponent` makes the private exponent 65537 and the public one
+    as wide as the modulus."""
+
+    DIGESTINFO = {
+        8: bytes.fromhex("3031300d060960864801650304020105000420"),
+        10: bytes.fromhex("3051300d060960864801650304020305000440"),
+    }
+
+    def __init__(self, zone, seed, modulus_bits, e=65537, wide_exponent=False, algorithm=8):
+        """Derive the key; the primes split `modulus_bits` evenly."""
+        self.zone = zone
+        self.flags = 256
+        self.protocol = 3
+        self.algorithm = algorithm
+        attempt = 0
+        while True:
+            p = seeded_prime("%s-p%d" % (seed, attempt), modulus_bits // 2)
+            q = seeded_prime("%s-q%d" % (seed, attempt), modulus_bits - modulus_bits // 2)
+            lam = (p - 1) * (q - 1) // math.gcd(p - 1, q - 1)
+            attempt += 1
+            if math.gcd(65537 if wide_exponent else e, lam) == 1:
+                break
+        self.n = p * q
+        assert self.n.bit_length() == modulus_bits
+        self.e, self.d = (pow(65537, -1, lam), 65537) if wide_exponent else (e, pow(e, -1, lam))
+        exponent = self.e.to_bytes((self.e.bit_length() + 7) // 8, "big")
+        length = bytes([len(exponent)]) if len(exponent) <= 255 else b"\x00" + struct.pack("!H", len(exponent))
+        self.pub = length + exponent + self.n.to_bytes((modulus_bits + 7) // 8, "big")
+        self.priv = self
+
+    def sign(self, data):
+        """RSASSA-PKCS1-v1_5 over `data` with the algorithm's digest."""
+        k = (self.n.bit_length() + 7) // 8
+        digest = (hashlib.sha512 if self.algorithm == 10 else hashlib.sha256)(data).digest()
+        t = self.DIGESTINFO[self.algorithm] + digest
+        em = b"\x00\x01" + b"\xff" * (k - len(t) - 3) + b"\x00" + t
+        s = pow(int.from_bytes(em, "big"), self.d, self.n)
+        assert pow(s, self.e, self.n) == int.from_bytes(em, "big")
+        return s.to_bytes(k, "big")
 
 
 class RR:
@@ -2032,6 +2111,42 @@ def anchored_internal_zones():
         emit("ai_%s_answer" % tag, owner, "PTR" if rtype == PTR else "A",
              message(owner, rtype, answer + [sign(answer, key)]))
 
+
+@scenario
+def rsa_key_bounds():
+    """Cover zones whose only answer signature is by an RSA key at each size bound."""
+    # RFC 3110 section 3 and RFC 5702 section 2 bound the modulus to 512..4096
+    # bits, 1024..4096 for RSA/SHA-512, and elodin takes a public exponent up to
+    # 2^32 + 1 (issue #793). Each zone's Ed25519 key matches its DS and signs
+    # everything but the answer, which only the zone's RSA key signs, so the
+    # RSA signature alone decides the verdict.
+    root = Key(".", "rsabounds-root")
+    root_keys = [RR(".", DNSKEY, root.rdata)]
+    print("// anchor: %s" % root.ds_text())
+    emit("rk_root_dnskey", ".", "DNSKEY", message(".", DNSKEY, root_keys + [sign(root_keys, root)]))
+    zones = (
+        ("rkfine.", dict(modulus_bits=2048)),
+        ("rkceiling.", dict(modulus_bits=4096, e=(1 << 32) + 1)),
+        ("rkfloor.", dict(modulus_bits=512)),
+        ("rkfloor512.", dict(modulus_bits=1024, algorithm=10)),
+        ("rkexponent.", dict(modulus_bits=3072, wide_exponent=True)),
+        ("rkwide.", dict(modulus_bits=4104)),
+        ("rknarrow.", dict(modulus_bits=504)),
+        ("rknarrow512.", dict(modulus_bits=1016, algorithm=10)),
+    )
+    for zone, shape in zones:
+        tag = zone[2:-1]
+        ksk = Key(zone, "rsabounds-" + tag)
+        zsk = RsaKey(zone, "rsabounds-zsk-" + tag, **shape)
+        ds_set = [RR(zone, DS, ksk.ds())]
+        emit("rk_%s_ds" % tag, zone, "DS", message(zone, DS, ds_set + [sign(ds_set, root)]))
+        keys = [RR(zone, DNSKEY, ksk.rdata), RR(zone, DNSKEY, zsk.rdata)]
+        emit("rk_%s_dnskey" % tag, zone, "DNSKEY", message(zone, DNSKEY, keys + [sign(keys, ksk)]))
+        www = "www." + zone
+        answer = [a_rr(www, "192.0.2.1")]
+        emit("rk_%s_answer" % tag, www, "A", message(www, A, answer + [sign(answer, zsk)]))
+        nsec = [RR(www, NSEC, nsec_rdata(zone, [A, RRSIG, NSEC]))]
+        emit("rk_%s_www_ds" % tag, www, "DS", message(www, DS, [], nsec + [sign(nsec, ksk)]))
 
 if __name__ == "__main__":
     wanted = sys.argv[1:] or list(SCENARIOS)
