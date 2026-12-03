@@ -165,8 +165,12 @@ Test_Conn :: struct {
 @(private)
 dial_tls :: proc(port: int, alpn: []string = nil) -> (conn: Test_Conn, ok: bool) {
 	plain := dial_tcp(port) or_return
-	socket := plain.socket
+	return tls_over(plain.socket, alpn)
+}
 
+// A TLS client session over `socket`, which is closed again if the handshake fails.
+@(private)
+tls_over :: proc(socket: net.TCP_Socket, alpn: []string = nil) -> (conn: Test_Conn, ok: bool) {
 	// The test certificate is self-signed, so verification is off here; the
 	// point of these cases is the protocol, not the PKI.
 	ctx, cerr := tlsx.client_context(false, "", alpn, context.temp_allocator)

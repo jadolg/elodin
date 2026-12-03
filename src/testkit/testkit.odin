@@ -158,6 +158,38 @@ stall_listener :: proc(wait: time.Duration, backlog := 4) -> (listener: net.TCP_
 	return listener, bound, true
 }
 
+// The segment size `stall_dial` asks for: an internet path's, so the far end
+// sizes its send buffer as it would off loopback, whose 64 KiB segments let it
+// buffer many times more before a write waits.
+STALL_MSS :: 1460
+
+/*
+A connection to `port` on IPv4 loopback that advertises a window of a few KB and
+segments of `STALL_MSS`, so the far end's writes stall once that is in flight
+and its send buffer is full. Closed again on every failure.
+*/
+stall_dial :: proc(port: int) -> (socket: net.TCP_Socket, ok: bool) {
+	fd, serr := linux.socket(.INET, .STREAM, {.CLOEXEC}, .TCP)
+	if serr != .NONE {
+		return
+	}
+	socket = net.TCP_Socket(fd)
+	mss := i32(STALL_MSS)
+	to := linux.Sock_Addr_In {
+		sin_family = .INET,
+		sin_port   = u16be(port),
+		sin_addr   = {127, 0, 0, 1},
+	}
+	// Both before `connect`, so the handshake carries them.
+	if !shrink_buffer(socket, .RCVBUF) ||
+	   linux.setsockopt(fd, linux.SOL_TCP, linux.Socket_TCP_Option.MAXSEG, &mss) != .NONE ||
+	   linux.connect(fd, &to) != .NONE {
+		net.close(socket)
+		return {}, false
+	}
+	return socket, true
+}
+
 // The bytes `text` spells in hex. A literal that does not decode is a broken
 // fixture, so it panics rather than hand back nothing for a case to run on.
 unhex :: proc(text: string, allocator := context.temp_allocator) -> []u8 {
