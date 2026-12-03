@@ -16,8 +16,14 @@ answer it is sent stops after its first byte, and waits there.
 */
 @(private = "file")
 STALL_PLACES :: 16
+/*
+How long the case waits for every request to be taken, and then for none to be
+in flight. Each is well short of the case's `client_timeout`, at which a parked
+answer's write gives up and its place goes back anyway, so a place held while
+parked (#792) still fails the case.
+*/
 @(private = "file")
-IN_FLIGHT_SETTLES :: 10 * time.Second
+IN_FLIGHT_SETTLES :: time.Minute
 
 run_h2_stall_case :: proc(r: ^Runner) {
 	fix := fixture("a")
@@ -38,7 +44,7 @@ run_h2_stall_case :: proc(r: ^Runner) {
 		cache = "{ enabled: true, max_entries: 100 }",
 		// A write timeout far past the case, so nothing parked is let go during it.
 		extra = fmt.tprintf(
-			"server:\n  max_pending: %d\n  client_timeout: 60s\n  rate_limit: {{ enabled: false }}\nmetrics: {{ enabled: true, address: \"127.0.0.1\", port: %d }}",
+			"server:\n  max_pending: %d\n  client_timeout: 120s\n  rate_limit: {{ enabled: false }}\nmetrics: {{ enabled: true, address: \"127.0.0.1\", port: %d }}",
 			STALL_PLACES,
 			metrics_port,
 		),
@@ -54,6 +60,10 @@ run_h2_stall_case :: proc(r: ^Runner) {
 	query := build_query(fix.qname, fix.qtype, id = 0x7920, allocator = context.allocator)
 	defer delete(query)
 	if !check(r, query_udp(udp_port, query).ok, "the cache was not filled") {
+		return
+	}
+	before := metric_value(metrics_page(&srv, metrics_port), "elodin_queries_total")
+	if !check(r, before >= 0, "elodin_queries_total could not be read") {
 		return
 	}
 	c, cok := h2_connect(doh_port, H2_Settings{initial_window = 1})
@@ -84,17 +94,18 @@ run_h2_stall_case :: proc(r: ^Runner) {
 		}
 	}
 
+	// Every request is taken, so none is still to come behind the parked ones.
+	took, total := wait_metric_at_least(&srv, metrics_port, "elodin_queries_total", before + 2 * STALL_PLACES, within = IN_FLIGHT_SETTLES)
+	if !check(r, took, "the server took %d of %d requests", total - before, 2 * STALL_PLACES) {
+		return
+	}
+
 	res := query_udp(udp_port, query, timeout = time.Second)
 	check(r, res.ok, "a cache hit over UDP went unanswered while one h2 connection kept its window shut")
-	// The requests behind the parked answers may still be on their way through
-	// when the last of those starts, so what is waited for is that none is left:
-	// within `IN_FLIGHT_SETTLES`, well short of the `client_timeout` that would
-	// let a parked answer's place go anyway.
-	check(
-		r,
-		wait_metric_at_most(&srv, metrics_port, "elodin_queries_inflight", 0, within = IN_FLIGHT_SETTLES),
-		"queries stayed in flight while their answers waited on a shut window",
-	)
+	// Taken is not yet answered: the requests behind the parked ones may still
+	// be worked out, so what is waited for is that none is left in flight.
+	settled, inflight := wait_metric_at_most(&srv, metrics_port, "elodin_queries_inflight", 0, within = IN_FLIGHT_SETTLES)
+	check(r, settled, "%d queries stayed in flight while their answers waited on a shut window", inflight)
 }
 
 // How many streams have had a 200 begin.

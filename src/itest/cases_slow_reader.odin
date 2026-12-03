@@ -206,10 +206,12 @@ holds_no_place :: proc(r: ^Runner, s: ^Slow_Server, mock: ^Mock, transport: Slow
 	if !check(r, wait_held(mock, held + 1, srv), "the held query did not reach the mock: %s", mock_hold_report(mock)) {
 		return
 	}
-	if !check(r, wait_metric_at_least(srv, metrics_port, "elodin_queries_total", before + len(queries)), "the server did not take all %d queries", len(queries)) {
+	took, total := wait_metric_at_least(srv, metrics_port, "elodin_queries_total", before + len(queries))
+	if !check(r, took, "the server took %d of %d queries", total - before, len(queries)) {
 		return
 	}
-	if !check(r, wait_metric_at_most(srv, metrics_port, "elodin_queries_inflight", 0), "queries stayed in flight while their answers waited on the client") {
+	settled, inflight := wait_metric_at_most(srv, metrics_port, "elodin_queries_inflight", 0)
+	if !check(r, settled, "%d queries stayed in flight while their answers waited on the client", inflight) {
 		return
 	}
 	if !check(r, query_udp(s.udp_port, build_query(HIT, u16(dns.Type.A)), context.temp_allocator).ok, "a cached name was not answered over udp") {

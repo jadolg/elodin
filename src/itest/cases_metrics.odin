@@ -244,29 +244,58 @@ metrics_page :: proc(srv: ^Server, metrics_port: int) -> string {
 	return string(http_request(metrics_port, "GET", "/metrics", context.temp_allocator).body)
 }
 
-// Wait until the metric `name` is `want` or more, or `stop_waiting` says to stop.
-wait_metric_at_least :: proc(srv: ^Server, metrics_port: int, name: string, want: int) -> bool {
+/*
+Wait until the metric `name` is `want` or more, for no longer than `within`, or
+until `stop_waiting` says to stop. `last` is the reading it stopped on, -1 for
+none.
+*/
+wait_metric_at_least :: proc(
+	srv: ^Server,
+	metrics_port: int,
+	name: string,
+	want: int,
+	within := WAIT_HANG,
+) -> (
+	reached: bool,
+	last: int,
+) {
+	last = -1
 	hang := wait_on(srv)
-	for !stop_waiting(hang) {
-		if metric_value(metrics_page(srv, metrics_port), name) >= want {
-			return true
+	for time.tick_since(hang.began) < within && !stop_waiting(hang) {
+		runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
+		if last = metric_value(metrics_page(srv, metrics_port), name); last >= want {
+			return true, last
 		}
+		time.sleep(10 * time.Millisecond) // lint:allow a poll of a gauge, which raises no event
 	}
-	return false
+	return false, last
 }
 
 /*
 Wait until the metric `name` is `want` or less, for no longer than `within`, or
-until `stop_waiting` says to stop.
+until `stop_waiting` says to stop. `last` is the reading it stopped on, -1 for
+none.
 */
-wait_metric_at_most :: proc(srv: ^Server, metrics_port: int, name: string, want: int, within := WAIT_HANG) -> bool {
+wait_metric_at_most :: proc(
+	srv: ^Server,
+	metrics_port: int,
+	name: string,
+	want: int,
+	within := WAIT_HANG,
+) -> (
+	reached: bool,
+	last: int,
+) {
+	last = -1
 	hang := wait_on(srv)
 	for time.tick_since(hang.began) < within && !stop_waiting(hang) {
-		if v := metric_value(metrics_page(srv, metrics_port), name); v >= 0 && v <= want {
-			return true
+		runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
+		if last = metric_value(metrics_page(srv, metrics_port), name); last >= 0 && last <= want {
+			return true, last
 		}
+		time.sleep(10 * time.Millisecond) // lint:allow a poll of a gauge, which raises no event
 	}
-	return false
+	return false, last
 }
 
 // The sample `name` on `page`, or -1 when it is not there or not a plain count,
