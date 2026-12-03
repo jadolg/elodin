@@ -115,7 +115,9 @@ scratch it uses (a few kilobytes for a cache hit, about 20 KB for a miss that
 walks a DNSSEC chain) and up to 256 KiB of decoded answers, which is the most a
 request may decode without a heavy slot (below). An ordinary query holds a small
 fraction of that; the figure is what an attacker steering answers can push every
-query to, at an eighth of memory.
+query to, at an eighth of memory. Answers waiting on TCP and DoT clients take up
+to one 64 KiB answer per place more, a fifth as much again
+([pipelined queries](#pipelined-queries-on-tcp-and-dot)).
 
 `elodin_queries_inflight` against `elodin_queries_inflight_max` shows how close
 the server is; a figure sitting at the maximum while `elodin_queries_dropped_total`
@@ -205,7 +207,7 @@ never more than it had in use at once, and every second gives back as many as
 it did not need in that second, down to eight. `--check` and startup warn when
 `max_connections` at 192 KiB each (128 KiB, and one 64 KiB answer waiting on
 the client, below) is more than a quarter of the memory elodin may use; the
-default 512 does below 384 MB:
+default 512 does with less than about 384 MiB:
 
 ```
 server.max_connections is 4096: with every connection open that is about 768.0 MiB, more than a quarter of the 1.0 GiB this process may use
@@ -266,8 +268,8 @@ connection, since its client is not reading what it asked for while the server
 is short, and is logged at debug (`tcp: ending the connection from <client>: no
 room for the answers it has not read`). The client asks again on a new
 connection (RFC 7766 section 6.2.4). A client that reads is closed only once
-other connections hold the whole pool, and one that asks a question at a time
-never is.
+other connections hold the whole pool, and an answer on a connection holding no
+other always has room.
 
 ## Descriptors
 

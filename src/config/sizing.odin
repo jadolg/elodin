@@ -86,9 +86,8 @@ DEFAULT_HEAVY_DECODES :: 16
 The bytes of built answers a TCP or DoT connection may hold waiting on its
 client, being written or queued, without drawing on what the server shares
 between connections (`server.Stream_Answer_Pool`): one answer at its largest,
-behind its length. A connection with no other answer held always has room for
-the next, so a client that asks one question at a time is never refused for
-want of the pool.
+behind its length, so a connection holding no other answer always has room for
+the next.
 */
 CONNECTION_ANSWER_BYTES :: 2 + dns.MAX_MESSAGE
 
@@ -113,7 +112,7 @@ The share of memory past which a full connection table is worth a warning.
 
 The table is configured rather than derived, so nothing here lowers it; a
 quarter of memory held by connections alone is worth an operator hearing about.
-The default 512 reaches it on a machine of less than 384 MB.
+The default 512 reaches it with a little over 384 MiB.
 */
 CONNECTION_MEMORY_SHARE :: 4
 
