@@ -180,7 +180,7 @@ scripts/push-gate.sh [--leak] [--fuzz]   # check (vet on every package, lint), t
 - The lint can't see narration that needs judgement (`used to`, `no longer`, `now`). Read the comments in the diff for it.
 - `mise run itest-release` runs the suite against the optimised build. Run it for anything about inlining, stack depth or release-only memory; CI runs it on every PR.
 
-- **Another session's itest collides on ports.** Check with a `/proc` walk for cmdline starting with `./bin/itest`, not `pgrep -f`, which matches itself. Wait it out, and never kill it.
+- **Other sessions' itests run side by side with yours.** Each run claims its own slot of ports (`claim_port_slot` in `src/itest/harness.odin`), so don't wait for them. Wait only when the run exits with `itest: all <n> port slots are taken by other runs`, and never kill another session's run. A test that fails only while other runs load the machine depends on timing: it's a flake to fix (step 11.5), never a reason to run alone.
 - **Deadline tests failing in a batch:** check `chronyc tracking`, then run the package on a detached `origin/main` worktree before blaming the diff. If it isn't the diff, it's still a flake to fix, not to rerun past (see step 11.5).
 - **Never `pkill` elodin.** Kill only by PID.
 - Check for IPv6 egress once: `timeout 4 bash -c 'exec 3<>/dev/tcp/2001:4860:4860::8888/53'`. A v6 route alone doesn't prove it. Without egress, local v6 tests always fail, so probe v6 behaviour from outside with Globalping.
