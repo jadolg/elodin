@@ -495,7 +495,7 @@ start_udp :: proc(s: ^Server, l: ^Listeners) -> bool {
 	until the first reader has one, and a probe would take a different one.
 	*/
 	if endpoint.port != 0 {
-		probe, perr := net.make_bound_udp_socket(endpoint.address, endpoint.port)
+		probe, perr := netx.bound_udp_socket(endpoint.address, endpoint.port)
 		if perr != nil {
 			report_bind_failure("listeners.udp", cfg.address, cfg.port, perr)
 			return false

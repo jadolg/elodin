@@ -9,6 +9,7 @@ import "core:sys/linux"
 import "core:testing"
 import "core:thread"
 import "core:time"
+import "elodin:netx"
 
 /*
 Every test runs its own loop on its own thread and touches nothing but what it
@@ -1451,7 +1452,7 @@ started beside the reader runs at the `TURN_BATCH`th read and not before.
 */
 @(test)
 test_a_reader_that_never_waits_yields_by_itself :: proc(t: ^testing.T) {
-	rx, rerr := net.make_bound_udp_socket(net.IP4_Loopback, 0)
+	rx, rerr := netx.bound_udp_socket(net.IP4_Loopback, 0)
 	if !testing.expectf(t, rerr == nil, "cannot bind: %v", rerr) {
 		return
 	}
@@ -1510,7 +1511,7 @@ beside it never runs.
 */
 @(test)
 test_a_read_that_cannot_wait_still_takes_its_turn :: proc(t: ^testing.T) {
-	rx, rerr := net.make_bound_udp_socket(net.IP4_Loopback, 0)
+	rx, rerr := netx.bound_udp_socket(net.IP4_Loopback, 0)
 	if !testing.expectf(t, rerr == nil, "cannot bind: %v", rerr) {
 		return
 	}

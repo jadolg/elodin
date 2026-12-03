@@ -4,6 +4,7 @@ import "core:mem"
 import "core:net"
 import "core:os"
 import "core:testing"
+import "elodin:netx"
 
 /*
 Two lines of a real `/proc/net/udp`, with the header the kernel writes above
@@ -84,7 +85,7 @@ zero either way.
 */
 @(test)
 test_a_bound_socket_is_found_by_its_inode :: proc(t: ^testing.T) {
-	socket, err := net.make_bound_udp_socket(net.IP4_Loopback, 0)
+	socket, err := netx.bound_udp_socket(net.IP4_Loopback, 0)
 	if err != nil {
 		testing.expectf(t, false, "cannot bind a loopback socket: %v", err)
 		return

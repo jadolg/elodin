@@ -56,6 +56,8 @@ TREE = [
      r"|posix\.O_Flags\{.*\.(DIRECTORY|NOFOLLOW|DIRECT|LARGEFILE)\b",
      lambda p: True,
      "core:sys/posix's O_DIRECTORY, O_NOFOLLOW, O_DIRECT and O_LARGEFILE are the x86 values on every architecture; open with core:sys/linux"),
+    ("bound-udp", r"\bnet\.make_bound_udp_socket\(", lambda p: not p.startswith("src/netx/"),
+     "net.make_bound_udp_socket hands back a socket it could not bind still open; call netx.bound_udp_socket"),
 ]
 
 ADDED = [

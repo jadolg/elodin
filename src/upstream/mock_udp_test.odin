@@ -9,13 +9,14 @@ import "core:thread"
 import "core:time"
 import "elodin:config"
 import "elodin:dns"
+import "elodin:netx"
 
 /*
 Bind a loopback UDP socket and report the endpoint it landed on.
 */
 @(private)
-bind_loopback_udp :: proc(t: ^testing.T, port := 0) -> (socket: net.UDP_Socket, endpoint: net.Endpoint, ok: bool) {
-	sock, serr := net.make_bound_udp_socket(net.IP4_Loopback, port)
+bind_loopback_udp :: proc(t: ^testing.T) -> (socket: net.UDP_Socket, endpoint: net.Endpoint, ok: bool) {
+	sock, serr := netx.bound_udp_socket(net.IP4_Loopback, 0)
 	if serr != nil {
 		testing.expectf(t, false, "cannot bind a loopback responder: %v", serr)
 		return {}, {}, false
@@ -30,16 +31,75 @@ bind_loopback_udp :: proc(t: ^testing.T, port := 0) -> (socket: net.UDP_Socket, 
 }
 
 /*
-Bind `m.socket` on loopback and start `serve` on a thread of its own. `M` is any
-mock with a `socket` and a `stop` flag: the socket's receive gives up every 50ms,
-which is how `serve` sees `stop`. The caller ends it with `stop_udp_mock`. On a
-failed start nothing is left to stop, and `m.socket` is not set: a zero socket
-is fd 0, another test's under `odin test`.
+A loopback TCP listener and a UDP socket on the same port number, for an
+upstream that answers on both. The port is the kernel's pick for TCP, which
+says nothing about UDP: another socket on the host may already hold that UDP
+port, so a pick whose UDP side is taken is dropped and another one tried.
 */
 @(private)
-serve_udp_mock :: proc(t: ^testing.T, m: ^$M, serve: proc(_: ^M), port := 0) -> (bound: net.Endpoint, worker: ^thread.Thread, ok: bool) {
-	socket: net.UDP_Socket
-	socket, bound = bind_loopback_udp(t, port = port) or_return
+bind_loopback_tcp_and_udp :: proc(t: ^testing.T) -> (listener: net.TCP_Socket, udp: net.UDP_Socket, port: int, ok: bool) {
+	err: net.Network_Error
+	for _ in 0 ..< PORT_PAIR_TRIES {
+		l, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
+		if lerr != nil {
+			err = lerr
+			continue
+		}
+		bound, berr := net.bound_endpoint(l)
+		if berr != nil {
+			net.close(l)
+			err = berr
+			continue
+		}
+		u, uerr := netx.bound_udp_socket(net.IP4_Loopback, bound.port)
+		if uerr != nil {
+			net.close(l)
+			err = uerr
+			continue
+		}
+		return l, u, bound.port, true
+	}
+	testing.expectf(t, false, "no loopback port free on both TCP and UDP in %d tries: %v", PORT_PAIR_TRIES, err)
+	return {}, {}, 0, false
+}
+
+// How many of the kernel's TCP picks a test tries for one whose UDP number is
+// free too (`bind_loopback_tcp_and_udp`, `closed_port`). A pick is lost only to
+// a UDP socket something else holds on that number, so a handful is far past
+// enough.
+@(private)
+PORT_PAIR_TRIES :: 16
+
+/*
+Bind `m.socket` on loopback, or take `held`, a socket already bound, and start
+`serve` on a thread of its own. `M` is any mock with a `socket` and a `stop`
+flag: the socket's receive gives up every 50ms, which is how `serve` sees
+`stop`. The caller ends it with `stop_udp_mock`. On a failed start nothing is
+left to stop, `held` included, and `m.socket` is not set: a zero socket is fd
+0, another test's under `odin test`.
+*/
+@(private)
+serve_udp_mock :: proc(
+	t: ^testing.T,
+	m: ^$M,
+	serve: proc(_: ^M),
+	held: Maybe(net.UDP_Socket) = nil,
+) -> (
+	bound: net.Endpoint,
+	worker: ^thread.Thread,
+	ok: bool,
+) {
+	socket, given := held.?
+	if given {
+		berr: net.Network_Error
+		if bound, berr = net.bound_endpoint(socket); berr != nil {
+			net.close(socket)
+			testing.expectf(t, false, "cannot read the responder's port: %v", berr)
+			return {}, nil, false
+		}
+	} else {
+		socket, bound = bind_loopback_udp(t) or_return
+	}
 	m.socket = socket
 	set_socket_timeouts(socket, 50 * time.Millisecond)
 	worker = thread.create_and_start_with_poly_data(m, serve)
@@ -67,14 +127,14 @@ start_udp_mock :: proc(
 	name := "mock",
 	timeout := time.Second,
 	cookies := false,
-	port := 0,
+	held: Maybe(net.UDP_Socket) = nil,
 ) -> (
 	u: ^Upstream,
 	worker: ^thread.Thread,
 	ok: bool,
 ) {
 	bound: net.Endpoint
-	bound, worker = serve_udp_mock(t, m, serve, port = port) or_return
+	bound, worker = serve_udp_mock(t, m, serve, held = held) or_return
 	err: Error
 	u, err = make_upstream(
 		config.Upstream_Spec{name = name, kind = .UDP, address = "127.0.0.1", port = bound.port},
@@ -280,7 +340,7 @@ Closed_Port :: struct {
 closed_port :: proc(t: ^testing.T) -> (c: Closed_Port, ok: bool) {
 	// The TCP port is the kernel's pick; its UDP twin is usually free too, and
 	// a few picks find one that is.
-	for _ in 0 ..< 16 {
+	for _ in 0 ..< PORT_PAIR_TRIES {
 		fd, err := linux.socket(.INET, .STREAM, {.CLOEXEC}, .TCP)
 		if !testing.expectf(t, err == .NONE, "cannot open a tcp socket: %v", err) {
 			return

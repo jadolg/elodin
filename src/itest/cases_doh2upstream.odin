@@ -6,6 +6,7 @@ import "core:time"
 import "elodin:dns"
 import "elodin:h2"
 import "elodin:testkit"
+import "elodin:netx"
 
 /*
 elodin as a DoH client: ALPN decides between HTTP/2 and HTTP/1.1 against the
@@ -511,9 +512,9 @@ run_upstream_doh2_cases :: proc(r: ^Runner) {
 		held, herr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = port})
 		// Both held from the start, so another run taking either is a skip
 		// here rather than a failure partway through the case.
-		held_udp, uerr := net.make_bound_udp_socket(net.IP4_Loopback, port)
+		held_udp, uerr := netx.bound_udp_socket(net.IP4_Loopback, port)
 		if herr != nil || uerr != nil {
-			if held_udp != 0 {
+			if uerr == nil {
 				net.close(held_udp)
 			}
 			if herr == nil {

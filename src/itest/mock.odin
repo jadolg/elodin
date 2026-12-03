@@ -534,12 +534,8 @@ mock_start :: proc(m: ^Mock, cert_file := "", key_file := "") -> bool {
 		return true
 	}
 
-	// `make_bound_udp_socket` hands back the socket it could not bind, still open.
-	udp, uerr := net.make_bound_udp_socket(net.IP4_Loopback, m.port)
+	udp, uerr := netx.bound_udp_socket(net.IP4_Loopback, m.port)
 	if uerr != nil {
-		if udp != 0 {
-			net.close(udp)
-		}
 		return false
 	}
 	tcp, terr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = m.port})
