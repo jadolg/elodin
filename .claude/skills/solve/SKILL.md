@@ -225,7 +225,7 @@ A follow-up issue is filed only for a defect you've proven, by the same bar as a
 
 ## 9. Commit and PR
 
-- **Commit subject:** `<pkg>: <the behaviour as it now is> (#$ARGUMENTS)`, e.g. `upstream: a referral is not an answer (#410)`. The body gives the problem and the fix in prose, and ends with the attribution line.
+- **Commit subject:** `<pkg>: <the behaviour as it now is> (#$ARGUMENTS)`, e.g. `upstream: a referral is not an answer (#410)`. The body gives the problem and the fix in prose.
 - **Before every push:** push through `scripts/push-gate.sh`, which prints `git diff --stat` against the merge base. More files than you touched means the base moved. Rebase, and never `reset --soft origin/main` (the project hook refuses it).
 - **PR title:** the same as the commit subject.
 - **PR body:**
