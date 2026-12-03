@@ -21,7 +21,7 @@ If `$ARGUMENTS` isn't a single issue number, or the current repo isn't jadolg/el
 - Record the state of the primary tree (`git -C $ROOT log --oneline -1; git -C $ROOT status --short`). It's shared with other sessions, so never switch its branch or edit it.
 - `git fetch origin`, then `gh issue view $ARGUMENTS --comments`.
 - Check whether it's already fixed: `git log -S '<guard or symbol>' origin/main` and the recent log over the files involved. Sibling PRs often close holes without linking the issue. If it's fixed, show that at `origin/main` with a test, comment, and close the issue.
-- Move the issue to **In progress** on the Elodin Kanban board (project 4). Nothing else moves it before the PR opens:
+- Move the issue to **In progress** on the Elodin Kanban board (project 4). Nothing else moves it before the PR opens; then step 10 moves it to **In review**:
 
   ```
   ITEM=$(gh project item-list 4 --owner jadolg --format json -L 1000 --jq '.items[]|select(.content.number==$ARGUMENTS)|.id')
@@ -261,6 +261,7 @@ A follow-up issue is filed only for a defect you've proven, by the same bar as a
 Each round:
 
 1. Refresh the local `main` ref and record the primary tree's state.
+   Make sure the issue is **In review** on the board: the same `item-edit` as step 0, with `--single-select-option-id df73e18b`, then read it back (`must print: In review`). The board's "Pull request linked to issue" automation sets it to In progress a moment after the PR opens, and can land after a move made right away, so every round sets it again.
 2. Run `/code-review high <PR>`, without `--fix`. Nothing the reviewer says reaches the branch until you've proven it.
 3. Afterwards, restore the primary tree exactly as you recorded it, and remove any worktree the agent made. It has used your worktree, a worktree of its own, and the primary tree.
 4. **Check whether the round was stale.** If the round's commit count ≠ `git rev-list --count origin/main..HEAD`, or it quotes code you don't have, it reviewed an old head. Reset its worktree to the pushed head and re-run. A stale round doesn't count toward the stopping rule.
