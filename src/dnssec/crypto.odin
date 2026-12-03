@@ -1,5 +1,6 @@
 package dnssec
 
+import "base:intrinsics"
 import "core:c"
 import "core:mem"
 import "elodin:dns"
@@ -80,14 +81,25 @@ Verify_Result :: enum u8 {
 	Refused,
 }
 
-// A modulus larger than this is not a key anyone is using, and refusing it early
-// keeps a hostile DNSKEY from turning into a large allocation and a slow verify.
-MAX_MODULUS_BYTES :: 1024
+// RFC 3110 section 3 and RFC 5702 section 2: a modulus of at most 4096 bits.
+MAX_MODULUS_BYTES :: 512
 
-// RFC 3110 allows three bytes of exponent length, so a DNSKEY may claim 64 KB of
-// exponent. Real ones are three bytes; this leaves room to spare and keeps the
-// rest of the field from being read as one.
-MAX_EXPONENT_BYTES :: 512
+// The same sections' floor, and RFC 5702 section 2.2's higher one for RSA/SHA-512.
+MIN_MODULUS_BITS :: 512
+MIN_RSASHA512_MODULUS_BITS :: 1024
+
+/*
+The largest RSA public exponent verified with: 2^32 + 1, BIND's ceiling from 9.20.
+
+RFC 3110 section 2 lets the exponent run to 4096 bits, and a verification costs
+in proportion to its length: one near the modulus' width costs a hundred times
+what e = 65537 does, and the per-query verification budget counts signatures,
+not their cost. Real keys use 65537. Issue #793.
+*/
+MAX_EXPONENT :: 1 << 32 + 1
+
+// The bytes `MAX_EXPONENT` takes, which bounds the field before it is read.
+MAX_EXPONENT_BYTES :: 5
 
 digest_size :: proc "contextless" (digest_type: u8) -> int {
 	switch digest_type {
@@ -178,7 +190,7 @@ verify_now :: proc(
 		spki, ok = rsa_spki(public_key, allocator)
 	case ALG_RSASHA512:
 		md = EVP_sha512()
-		spki, ok = rsa_spki(public_key, allocator)
+		spki, ok = rsa_spki(public_key, allocator, min_modulus_bits = MIN_RSASHA512_MODULUS_BITS)
 
 	case ALG_ECDSAP256SHA256:
 		md = EVP_sha256()
@@ -269,10 +281,12 @@ ec_spki :: proc(key: []u8, prefix: []u8, key_len: int, allocator: mem.Allocator)
 Wrap an RFC 3110 RSA public key as a DER SubjectPublicKeyInfo.
 
 The DNSKEY form is a one- or three-byte exponent length, the exponent, then the
-modulus running to the end of the field.
+modulus running to the end of the field. Refuses a key whose exponent exceeds
+`MAX_EXPONENT`, or whose modulus exceeds `MAX_MODULUS_BYTES` or is narrower than
+`min_modulus_bits`, before anything is allocated.
 */
 @(private)
-rsa_spki :: proc(key: []u8, allocator: mem.Allocator) -> ([]u8, bool) {
+rsa_spki :: proc(key: []u8, allocator: mem.Allocator, min_modulus_bits := MIN_MODULUS_BITS) -> ([]u8, bool) {
 	if len(key) < 1 {
 		return nil, false
 	}
@@ -289,8 +303,15 @@ rsa_spki :: proc(key: []u8, allocator: mem.Allocator) -> ([]u8, bool) {
 		return nil, false
 	}
 	exponent := key[off:off + explen]
+	e: u64
+	for b in exponent {
+		e = e << 8 | u64(b)
+	}
+	if e > MAX_EXPONENT {
+		return nil, false
+	}
 	modulus := key[off + explen:]
-	if len(modulus) == 0 || len(modulus) > MAX_MODULUS_BYTES {
+	if len(modulus) > MAX_MODULUS_BYTES || modulus_bits(modulus) < min_modulus_bits {
 		return nil, false
 	}
 
@@ -317,6 +338,18 @@ rsa_spki :: proc(key: []u8, allocator: mem.Allocator) -> ([]u8, bool) {
 	out := make([dynamic]u8, 0, len(inner) + 8, allocator)
 	der_tagged(&out, 0x30, inner[:])
 	return out[:], true
+}
+
+// The width of the big-endian integer `n` in bits, leading zero bytes and all
+// leading zero bits not counted.
+@(private)
+modulus_bits :: proc "contextless" (n: []u8) -> int {
+	for b, i in n {
+		if b != 0 {
+			return (len(n) - i) * 8 - int(intrinsics.count_leading_zeros(b))
+		}
+	}
+	return 0
 }
 
 /*
