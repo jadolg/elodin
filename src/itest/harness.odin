@@ -1096,7 +1096,11 @@ STOP_AND_RELOAD_MASK :: u64(1) << (u64(posix.Signal.SIGHUP) - 1) | u64(1) << (u6
 threads_taking_signals :: proc(srv: ^Server) -> (main_takes: bool, others, taking: int, ok: bool) {
 	hang := wait_on(srv)
 	for {
-		main_takes, others, taking, ok = read_signal_masks(srv.process.pid)
+		{
+			// A reading's scratch goes at once, or a long wait holds every one.
+			runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
+			main_takes, others, taking, ok = read_signal_masks(srv.process.pid)
+		}
 		if !ok || main_takes || stop_waiting(hang) {
 			return
 		}
