@@ -4,9 +4,11 @@ import "core:testing"
 import "elodin:testkit"
 
 /*
-RSA keys that cost more to verify with than any DNSSEC key needs to. Issue #793.
+RSA keys outside the sizes RFC 3110 section 3 and RFC 5702 section 2 allow, or
+dearer to verify with than any DNSSEC key needs to be. Issue #793.
 
-Each vector is a genuine RSA/SHA-256 signature over `SIGNED_DATA`, made with
+Each vector is a genuine signature over `SIGNED_DATA`, RSA/SHA-512 where its
+name says so and RSA/SHA-256 otherwise, made with
 plain integer arithmetic outside this implementation and checked there before
 being written down, so a refusal is the key's shape and not the signature.
 */
@@ -98,6 +100,50 @@ WIDEST_ALLOWED_SIG ::
 	"0d03efa326de05c2726c999e8887540b61f7f5de4f3bbde5b4aebb084cff176bac8e2eacd30e1828af088263759f7dff" +
 	"555e9acad1f727e0a633ac6d22b668908507a2bdf8fec1fba43056304aed4dc1"
 
+@(private = "file")
+NARROW_MODULUS_KEY ::
+	"03010001ec61195c27f581d725ba55b1fe645a29df3f0683da7861dd734807cfa8733f6126840aea20f8ab93f687c659" +
+	"3cfacebe070b799d1d73470417761731f3c2bb"
+
+@(private = "file")
+NARROW_MODULUS_SIG ::
+	"8e318b71d7b155cf0fe0d21072b1cae0f1c1a86fd1c82b27cd6ba5f5ba641a3bd4b18b5b952767a9ea6ae833eb86828c" +
+	"a510fff47cd72832e2390d3cefeef5"
+
+@(private = "file")
+NARROWEST_ALLOWED_KEY ::
+	"03010001e071604bc008a898ae90d139cb6f75b941ac71642dca6bc0b1b69e6aeae6720b48bb81d77e9465be6f7da92c" +
+	"9016ad806c16e2a4822eef91f097469430eff4bb"
+
+@(private = "file")
+NARROWEST_ALLOWED_SIG ::
+	"e00b7ee2859ea160ec5f8c2477afc72c44ec029bdb0f3512ab0eae05486ee3f124ba9d7d0f9d8058130ba7eaccad6ec9" +
+	"a75b1941586c2aeb24b34267aa5503fb"
+
+@(private = "file")
+NARROW_SHA512_MODULUS_KEY ::
+	"03010001a6046ee9f2dfa561c9242ea2a420cf9c79c2a43519fb5982035f3968d1312fdf64d41260e43f04fcd44ad3b7" +
+	"735767b730b2eee9821aee3c147ef9df40aff7f3c14d1c31eca3173ccdae2ab6b34c8775ebba5a570c333d7663d4f496" +
+	"893becfff8fd6fdacff6a3eda12f12336cc4ed1e52db7223eab10c5c0f19168a099385"
+
+@(private = "file")
+NARROW_SHA512_MODULUS_SIG ::
+	"8e1332606a6fe48249afa1bbedbf664565851b3a0b3cbdf7a8278ff326693892ba8a0b24c0cf356f572ef627bd7d549e" +
+	"749f42922a02c148fad3788a75b960538639918afcc95b26612160bdc38a2525f9e2e5fee84f0d062a02459e038d1756" +
+	"1cacec0f9933e80d12ea43a44d73b76ecc8412f299651a17b4f06b0ea6abd1"
+
+@(private = "file")
+NARROWEST_SHA512_ALLOWED_KEY ::
+	"03010001de461bba853db4b8527b19bfcb6c23acc0bb3e61e44cc0a88f26582c8d908c3ff3aaa7c0cebffc730961ca2c" +
+	"b16454b632dc09d772826a4dd49add55c12dda8c3ea544f3cb325cb4ee191ebcb273ea43c479a70ffa946a4c7c083d49" +
+	"dfa87645c151ce6f02257c1bfaeacdc315143c26c8a7bfebe4c86882e3ceb68dc622159d"
+
+@(private = "file")
+NARROWEST_SHA512_ALLOWED_SIG ::
+	"a114cd09891656ca3da49d5b4b32d0d06b4786e9cbb4258fa6eeeebe30d266035fd25321b3a5b75bf7fc8fc39652a273" +
+	"648d93751a47e1efafabd9dbd6f2f7331cbc5ec14facec0014b905ebd7d9710ac4781e155090ac9d827e0e373e45a7e1" +
+	"34d978fa0ac731e7534bc1e47b536e481b8f6be8156bced1c665ce1b4bea3ece"
+
 @(test)
 test_an_rsa_key_dearer_than_the_limits_is_refused :: proc(t: ^testing.T) {
 	// A 3072-bit modulus with a 384-byte exponent: a full-width exponentiation
@@ -110,15 +156,26 @@ test_an_rsa_key_dearer_than_the_limits_is_refused :: proc(t: ^testing.T) {
 	free_all(context.temp_allocator)
 }
 
+@(test)
+test_an_rsa_key_narrower_than_the_rfcs_allow_is_refused :: proc(t: ^testing.T) {
+	// RFC 3110 section 3 and RFC 5702 section 2.1: at least 512 bits.
+	testing.expect_value(t, check_vector(NARROW_MODULUS_KEY, NARROW_MODULUS_SIG), Verify_Result.Bad)
+	testing.expect_value(t, check_vector(NARROWEST_ALLOWED_KEY, NARROWEST_ALLOWED_SIG), Verify_Result.Ok)
+	// RFC 5702 section 2.2: at least 1024 bits for RSA/SHA-512.
+	testing.expect_value(t, check_vector(NARROW_SHA512_MODULUS_KEY, NARROW_SHA512_MODULUS_SIG, ALG_RSASHA512), Verify_Result.Bad)
+	testing.expect_value(t, check_vector(NARROWEST_SHA512_ALLOWED_KEY, NARROWEST_SHA512_ALLOWED_SIG, ALG_RSASHA512), Verify_Result.Ok)
+	free_all(context.temp_allocator)
+}
+
 @(private = "file")
-check_vector :: proc(key, sig: string) -> Verify_Result {
-	return verify_signature(ALG_RSASHA256, testkit.unhex(key), testkit.unhex(sig), testkit.unhex(SIGNED_DATA), context.temp_allocator)
+check_vector :: proc(key, sig: string, algorithm: u8 = ALG_RSASHA256) -> Verify_Result {
+	return verify_signature(algorithm, testkit.unhex(key), testkit.unhex(sig), testkit.unhex(SIGNED_DATA), context.temp_allocator)
 }
 
 // An RFC 3110 key with the exponent `exponent` and a modulus of `modulus_bytes`
-// bytes, each 0xff; the one- or three-byte length form as the exponent needs.
+// bytes, `top` then 0xff; the one- or three-byte length form as the exponent needs.
 @(private = "file")
-rsa_key_of :: proc(exponent: []u8, modulus_bytes: int) -> []u8 {
+rsa_key_of :: proc(exponent: []u8, modulus_bytes: int, top: u8) -> []u8 {
 	key := make([dynamic]u8, 0, 3 + len(exponent) + modulus_bytes, context.temp_allocator)
 	if len(exponent) > 255 {
 		append(&key, 0, u8(len(exponent) >> 8), u8(len(exponent)))
@@ -126,7 +183,8 @@ rsa_key_of :: proc(exponent: []u8, modulus_bytes: int) -> []u8 {
 		append(&key, u8(len(exponent)))
 	}
 	append(&key, ..exponent)
-	for _ in 0 ..< modulus_bytes {
+	append(&key, top)
+	for _ in 1 ..< modulus_bytes {
 		append(&key, 0xff)
 	}
 	return key[:]
@@ -140,18 +198,23 @@ test_rsa_spki_bounds_the_exponent_and_the_modulus :: proc(t: ^testing.T) {
 		name:     string,
 		exponent: []u8,
 		modulus:  int,
+		top:      u8,
 		wraps:    bool,
 	}
 	rows := []Row {
-		{name = "e = 65537, widest modulus", exponent = F4, modulus = MAX_MODULUS_BYTES, wraps = true},
-		{name = "e = 65537, a byte past the widest modulus", exponent = F4, modulus = MAX_MODULUS_BYTES + 1, wraps = false},
-		{name = "e = 2^32 + 1, the largest exponent", exponent = F5, modulus = 256, wraps = true},
-		{name = "e = 2^32 + 3", exponent = {0x01, 0x00, 0x00, 0x00, 0x03}, modulus = 256, wraps = false},
+		{name = "e = 65537, widest modulus", exponent = F4, modulus = MAX_MODULUS_BYTES, top = 0xff, wraps = true},
+		{name = "512-bit modulus", exponent = F4, modulus = MIN_MODULUS_BITS / 8, top = 0x80, wraps = true},
+		{name = "511-bit modulus", exponent = F4, modulus = MIN_MODULUS_BITS / 8, top = 0x7f, wraps = false},
+		// As many bytes as the floor, the first of them zero.
+		{name = "a zero byte in front of a 504-bit modulus", exponent = F4, modulus = MIN_MODULUS_BITS / 8, top = 0x00, wraps = false},
+		{name = "e = 65537, a byte past the widest modulus", exponent = F4, modulus = MAX_MODULUS_BYTES + 1, top = 0xff, wraps = false},
+		{name = "e = 2^32 + 1, the largest exponent", exponent = F5, modulus = 256, top = 0xff, wraps = true},
+		{name = "e = 2^32 + 3", exponent = {0x01, 0x00, 0x00, 0x00, 0x03}, modulus = 256, top = 0xff, wraps = false},
 		// Small in value, but longer than any exponent within the bound is.
-		{name = "e = 65537 in six bytes", exponent = {0, 0, 0, 0x01, 0x00, 0x01}, modulus = 256, wraps = false},
+		{name = "e = 65537 in six bytes", exponent = {0, 0, 0, 0x01, 0x00, 0x01}, modulus = 256, top = 0xff, wraps = false},
 	}
 	for row in rows {
-		_, wraps := rsa_spki(rsa_key_of(row.exponent, row.modulus), context.temp_allocator)
+		_, wraps := rsa_spki(rsa_key_of(row.exponent, row.modulus, row.top), context.temp_allocator)
 		testing.expectf(t, wraps == row.wraps, "%s: wrapped %v, want %v", row.name, wraps, row.wraps)
 	}
 	free_all(context.temp_allocator)
