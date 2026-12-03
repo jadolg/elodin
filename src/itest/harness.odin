@@ -1085,10 +1085,32 @@ download, or an upstream read and the query behind it. Only the main thread,
 whose reads are none of those, is to take them, so every other is started with
 them blocked (`loop.spawn_thread`). Read from each thread's SigBlk, the mask the kernel
 consults.
+
+The main thread blocks them too while it starts a thread, and that thread can
+act - ask an upstream, answer - before `loop.spawn_thread` returns and restores
+the mask. So the masks are read again until the main thread takes them or
+`stop_waiting` says to stop, and the last reading is returned.
 */
 STOP_AND_RELOAD_MASK :: u64(1) << (u64(posix.Signal.SIGHUP) - 1) | u64(1) << (u64(posix.Signal.SIGINT) - 1) | u64(1) << (u64(posix.Signal.SIGTERM) - 1)
 
-threads_taking_signals :: proc(pid: int) -> (main_takes: bool, others, taking: int, ok: bool) {
+threads_taking_signals :: proc(srv: ^Server) -> (main_takes: bool, others, taking: int, ok: bool) {
+	hang := wait_on(srv)
+	for {
+		{
+			// A reading's scratch goes at once, or a long wait holds every one.
+			runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
+			main_takes, others, taking, ok = read_signal_masks(srv.process.pid)
+		}
+		if !ok || main_takes || stop_waiting(hang) {
+			return
+		}
+		time.sleep(20 * time.Millisecond) // lint:allow a poll of another process's masks, which raise no event
+	}
+}
+
+// One reading of `threads_taking_signals`.
+@(private = "file")
+read_signal_masks :: proc(pid: int) -> (main_takes: bool, others, taking: int, ok: bool) {
 	ids, listed := task_ids(pid)
 	if !listed {
 		return

@@ -112,7 +112,7 @@ run_bootstrap_stop_case :: proc(r: ^Runner) {
 	if !check(r, mock_wait_for(boot, mock_saw_type, int(dns.Type.A), &srv), "the bootstrap server was never asked") {
 		return
 	}
-	main_takes, others, taking, read := threads_taking_signals(srv.process.pid)
+	main_takes, others, taking, read := threads_taking_signals(&srv)
 	if check(r, read, "cannot read the server's thread masks") {
 		check(r, main_takes, "the main thread blocks the signals, so no handler would run")
 		check(r, others > 0, "the server runs no other thread to check")
