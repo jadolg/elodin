@@ -14,8 +14,8 @@ import "elodin:dns"
 Bind a loopback UDP socket and report the endpoint it landed on.
 */
 @(private)
-bind_loopback_udp :: proc(t: ^testing.T, port := 0) -> (socket: net.UDP_Socket, endpoint: net.Endpoint, ok: bool) {
-	sock, serr := net.make_bound_udp_socket(net.IP4_Loopback, port)
+bind_loopback_udp :: proc(t: ^testing.T) -> (socket: net.UDP_Socket, endpoint: net.Endpoint, ok: bool) {
+	sock, serr := net.make_bound_udp_socket(net.IP4_Loopback, 0)
 	if serr != nil {
 		testing.expectf(t, false, "cannot bind a loopback responder: %v", serr)
 		return {}, {}, false
@@ -30,21 +30,40 @@ bind_loopback_udp :: proc(t: ^testing.T, port := 0) -> (socket: net.UDP_Socket, 
 }
 
 /*
-Bind `m.socket` on loopback and start `serve` on a thread of its own. `M` is any
-mock with a `socket` and a `stop` flag: the socket's receive gives up every 50ms,
-which is how `serve` sees `stop`. The caller ends it with `stop_udp_mock`. On a
-failed start nothing is left to stop, and `m.socket` is not set: a zero socket
-is fd 0, another test's under `odin test`.
+Bind `m.socket` on loopback, or take `socket` already bound (`loopback_pair`),
+and start `serve` on a thread of its own. `M` is any mock with a `socket` and a
+`stop` flag: the socket's receive gives up every 50ms, which is how `serve` sees
+`stop`. The caller ends it with `stop_udp_mock`, which closes the socket. On a
+failed start nothing is left to stop, `socket` included, and `m.socket` is not
+set: a zero socket is fd 0, another test's under `odin test`.
 */
 @(private)
-serve_udp_mock :: proc(t: ^testing.T, m: ^$M, serve: proc(_: ^M), port := 0) -> (bound: net.Endpoint, worker: ^thread.Thread, ok: bool) {
-	socket: net.UDP_Socket
-	socket, bound = bind_loopback_udp(t, port = port) or_return
-	m.socket = socket
-	set_socket_timeouts(socket, 50 * time.Millisecond)
+serve_udp_mock :: proc(
+	t: ^testing.T,
+	m: ^$M,
+	serve: proc(_: ^M),
+	socket: Maybe(net.UDP_Socket) = nil,
+) -> (
+	bound: net.Endpoint,
+	worker: ^thread.Thread,
+	ok: bool,
+) {
+	sock, given := socket.?
+	if given {
+		berr: net.Network_Error
+		bound, berr = net.bound_endpoint(sock)
+		if !testing.expectf(t, berr == nil, "cannot read the responder's port: %v", berr) {
+			net.close(sock)
+			return {}, nil, false
+		}
+	} else {
+		sock, bound = bind_loopback_udp(t) or_return
+	}
+	m.socket = sock
+	set_socket_timeouts(sock, 50 * time.Millisecond)
 	worker = thread.create_and_start_with_poly_data(m, serve)
 	if !testing.expect(t, worker != nil, "cannot start the responder") {
-		net.close(socket)
+		net.close(sock)
 		m.socket = {}
 		return {}, nil, false
 	}
@@ -67,14 +86,14 @@ start_udp_mock :: proc(
 	name := "mock",
 	timeout := time.Second,
 	cookies := false,
-	port := 0,
+	socket: Maybe(net.UDP_Socket) = nil,
 ) -> (
 	u: ^Upstream,
 	worker: ^thread.Thread,
 	ok: bool,
 ) {
 	bound: net.Endpoint
-	bound, worker = serve_udp_mock(t, m, serve, port = port) or_return
+	bound, worker = serve_udp_mock(t, m, serve, socket = socket) or_return
 	err: Error
 	u, err = make_upstream(
 		config.Upstream_Spec{name = name, kind = .UDP, address = "127.0.0.1", port = bound.port},
@@ -276,11 +295,16 @@ Closed_Port :: struct {
 	udp:  linux.Fd,
 }
 
+// How many of the kernel's TCP picks `closed_port` and `loopback_pair` try for
+// one whose UDP twin is free.
+@(private)
+PORT_PICKS :: 16
+
 @(private)
 closed_port :: proc(t: ^testing.T) -> (c: Closed_Port, ok: bool) {
 	// The TCP port is the kernel's pick; its UDP twin is usually free too, and
 	// a few picks find one that is.
-	for _ in 0 ..< 16 {
+	for _ in 0 ..< PORT_PICKS {
 		fd, err := linux.socket(.INET, .STREAM, {.CLOEXEC}, .TCP)
 		if !testing.expectf(t, err == .NONE, "cannot open a tcp socket: %v", err) {
 			return
@@ -301,8 +325,50 @@ closed_port :: proc(t: ^testing.T) -> (c: Closed_Port, ok: bool) {
 	return
 }
 
+/*
+A loopback TCP listener and a UDP socket bound to the same port number, for a
+mock that answers a datagram and the TCP retry after it. The TCP port is the
+kernel's pick, and its UDP twin can be another socket's, so a pick whose twin is
+taken is let go and another tried, as `closed_port` does. The caller closes both.
+*/
+@(private)
+loopback_pair :: proc(t: ^testing.T) -> (listener: net.TCP_Socket, udp: net.UDP_Socket, port: int, ok: bool) {
+	for _ in 0 ..< PORT_PICKS {
+		l, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
+		if !testing.expectf(t, lerr == nil, "cannot listen on loopback: %v", lerr) {
+			return
+		}
+		bound, berr := net.bound_endpoint(l)
+		if !testing.expectf(t, berr == nil, "cannot read the listener's port: %v", berr) {
+			net.close(l)
+			return
+		}
+		if u, uerr := net.make_bound_udp_socket(net.IP4_Loopback, bound.port); uerr == nil {
+			return l, u, bound.port, true
+		}
+		net.close(l)
+	}
+	testing.expect(t, false, "no loopback port is free on both TCP and UDP")
+	return
+}
+
 @(private)
 release_port :: proc(c: Closed_Port) {
 	linux.close(c.tcp)
 	linux.close(c.udp)
+}
+
+// `loopback_pair`'s two sockets hold one port number between them.
+@(test)
+test_a_loopback_pair_shares_its_port :: proc(t: ^testing.T) {
+	listener, udp, port, ok := loopback_pair(t)
+	if !ok {
+		return
+	}
+	defer net.close(listener)
+	defer net.close(udp)
+	tcp_end, terr := net.bound_endpoint(listener)
+	udp_end, uerr := net.bound_endpoint(udp)
+	testing.expectf(t, terr == nil && uerr == nil, "cannot read the bound ports: %v %v", terr, uerr)
+	testing.expectf(t, tcp_end.port == port && udp_end.port == port, "tcp %d, udp %d, want both %d", tcp_end.port, udp_end.port, port)
 }

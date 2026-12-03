@@ -103,24 +103,18 @@ truncating_tcp_once :: proc(m: ^Truncating_Mock) {
 
 @(test)
 test_a_truncated_replys_tcp_retry_shares_the_exchange_timeout :: proc(t: ^testing.T) {
-	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
-	if !testing.expectf(t, lerr == nil, "cannot listen on loopback: %v", lerr) {
+	listener, udp, port, paired := loopback_pair(t)
+	if !paired {
 		return
 	}
-	bound, _ := net.bound_endpoint(listener)
 	_ = net.set_option(listener, .Receive_Timeout, 10 * X_TIMEOUT)
-	udp, uerr := net.make_bound_udp_socket(net.IP4_Loopback, bound.port)
-	if !testing.expectf(t, uerr == nil, "cannot bind udp/%d: %v", bound.port, uerr) {
-		net.close(listener)
-		return
-	}
 	set_socket_timeouts(udp, 50 * time.Millisecond)
 	m := Truncating_Mock {
 		udp      = udp,
 		listener = listener,
 	}
 	u, berr := make_upstream(
-		config.Upstream_Spec{name = "truncating", kind = .UDP, address = "127.0.0.1", port = bound.port},
+		config.Upstream_Spec{name = "truncating", kind = .UDP, address = "127.0.0.1", port = port},
 		0,
 		X_TIMEOUT,
 		context.allocator,
