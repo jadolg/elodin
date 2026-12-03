@@ -176,30 +176,6 @@ big_queries :: proc(count: int) -> [][]u8 {
 	return queries
 }
 
-// Wait until the metric `name` is `want` or more, or `stop_waiting` says to stop.
-@(private = "file")
-wait_metric_at_least :: proc(srv: ^Server, metrics_port: int, name: string, want: int) -> bool {
-	hang := wait_on(srv)
-	for !stop_waiting(hang) {
-		if metric_value(metrics_page(srv, metrics_port), name) >= want {
-			return true
-		}
-	}
-	return false
-}
-
-// Wait until the metric `name` is `want` or less, or `stop_waiting` says to stop.
-@(private = "file")
-wait_metric_at_most :: proc(srv: ^Server, metrics_port: int, name: string, want: int) -> bool {
-	hang := wait_on(srv)
-	for !stop_waiting(hang) {
-		if v := metric_value(metrics_page(srv, metrics_port), name); v >= 0 && v <= want {
-			return true
-		}
-	}
-	return false
-}
-
 /*
 A query held at the mock keeps the connection's own place, so every answer
 behind it is a counted query's: the first stalls writing, the rest wait behind
@@ -230,10 +206,12 @@ holds_no_place :: proc(r: ^Runner, s: ^Slow_Server, mock: ^Mock, transport: Slow
 	if !check(r, wait_held(mock, held + 1, srv), "the held query did not reach the mock: %s", mock_hold_report(mock)) {
 		return
 	}
-	if !check(r, wait_metric_at_least(srv, metrics_port, "elodin_queries_total", before + len(queries)), "the server did not take all %d queries", len(queries)) {
+	took, total := wait_metric_at_least(srv, metrics_port, "elodin_queries_total", before + len(queries))
+	if !check(r, took, "elodin_queries_total read %d, short of the %d queries on top of %d", total, len(queries), before) {
 		return
 	}
-	if !check(r, wait_metric_at_most(srv, metrics_port, "elodin_queries_inflight", 0), "queries stayed in flight while their answers waited on the client") {
+	settled, inflight := wait_metric_at_most(srv, metrics_port, "elodin_queries_inflight", 0)
+	if !check(r, settled, "elodin_queries_inflight read %d while the answers waited on the client", inflight) {
 		return
 	}
 	if !check(r, query_udp(s.udp_port, build_query(HIT, u16(dns.Type.A)), context.temp_allocator).ok, "a cached name was not answered over udp") {

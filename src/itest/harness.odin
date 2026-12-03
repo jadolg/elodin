@@ -61,7 +61,10 @@ How long one wait may go without what it waits for before it gives up.
 
 The waits in this suite have no deadlines of their own: what a wait is for
 either happens or the server it waits on ends, and `stop_waiting` sees either at
-once. This is not a guess at how slow a runner can be - the longest wait in the
+once. The one exception is a metric wait given `within`, for a case whose
+server would make the awaited thing happen anyway after a timeout of its own:
+the wait has to fail before that, so it cannot wait on the event alone
+(`run_h2_stall_case`). This is not a guess at how slow a runner can be - the longest wait in the
 suite is ten times shorter - but what is left when something neither happens
 nor ends: a hang. Without it that would hold the run until the CI job's own
 timeout and end it with nothing to say where; with it the wait gives up, says

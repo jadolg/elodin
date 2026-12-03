@@ -16,6 +16,25 @@ answer it is sent stops after its first byte, and waits there.
 */
 @(private = "file")
 STALL_PLACES :: 16
+/*
+How long the case waits for every request to be taken, and then again for none
+to be in flight. Both together are well short of the case's `client_timeout`,
+at which a parked answer's write gives up and its place goes back anyway, so a
+place held while parked (#792) still fails the case. A clock rather than an
+event, because nothing the server says marks a place held for good, and it
+holds only while the metrics endpoint answers, as `within` is checked between
+reads.
+*/
+@(private = "file")
+IN_FLIGHT_SETTLES :: 30 * time.Second
+/*
+The case's `client_timeout`: past the start of the answers, which can run one
+pump of `CLIENT_TIMEOUT` over its deadline, and both waits, each of which can
+run one metrics read of two requests over its bound.
+*/
+@(private = "file")
+STALL_CLIENT_TIMEOUT :: 180 * time.Second
+#assert(2 * CLIENT_TIMEOUT + 2 * time.Second + 2 * (IN_FLIGHT_SETTLES + 2 * CLIENT_TIMEOUT) < STALL_CLIENT_TIMEOUT)
 
 run_h2_stall_case :: proc(r: ^Runner) {
 	fix := fixture("a")
@@ -36,8 +55,9 @@ run_h2_stall_case :: proc(r: ^Runner) {
 		cache = "{ enabled: true, max_entries: 100 }",
 		// A write timeout far past the case, so nothing parked is let go during it.
 		extra = fmt.tprintf(
-			"server:\n  max_pending: %d\n  client_timeout: 60s\n  rate_limit: {{ enabled: false }}\nmetrics: {{ enabled: true, address: \"127.0.0.1\", port: %d }}",
+			"server:\n  max_pending: %d\n  client_timeout: %ds\n  rate_limit: {{ enabled: false }}\nmetrics: {{ enabled: true, address: \"127.0.0.1\", port: %d }}",
 			STALL_PLACES,
+			int(STALL_CLIENT_TIMEOUT / time.Second),
 			metrics_port,
 		),
 	)
@@ -54,6 +74,13 @@ run_h2_stall_case :: proc(r: ^Runner) {
 	if !check(r, query_udp(udp_port, query).ok, "the cache was not filled") {
 		return
 	}
+	page := metrics_page(&srv, metrics_port)
+	before := metric_value(page, "elodin_queries_total")
+	before_dropped := metric_value(page, "elodin_queries_dropped_total")
+	if !check(r, before >= 0 && before_dropped >= 0, "elodin_queries_total or elodin_queries_dropped_total could not be read") {
+		return
+	}
+	before += before_dropped
 	c, cok := h2_connect(doh_port, H2_Settings{initial_window = 1})
 	if !check(r, cok, "cannot open an h2 connection") {
 		return
@@ -82,9 +109,27 @@ run_h2_stall_case :: proc(r: ^Runner) {
 		}
 	}
 
+	// Every request is taken or turned away, so none is still to come behind
+	// the parked ones. Turned away is the bound doing its job: one read can
+	// bring in more requests than there are places.
+	took, total := wait_metric_at_least(
+		&srv,
+		metrics_port,
+		"elodin_queries_total",
+		before + 2 * STALL_PLACES,
+		plus = "elodin_queries_dropped_total",
+		within = IN_FLIGHT_SETTLES,
+	)
+	if !check(r, took, "queries taken and dropped read %d, short of the %d requests on top of %d", total, 2 * STALL_PLACES, before) {
+		return
+	}
+	// Taken is not yet answered: the requests behind the parked ones may still
+	// be worked out, so what is waited for is that none is left in flight.
+	settled, inflight := wait_metric_at_most(&srv, metrics_port, "elodin_queries_inflight", 0, within = IN_FLIGHT_SETTLES)
+	check(r, settled, "elodin_queries_inflight read %d while the answers waited on a shut window", inflight)
+
 	res := query_udp(udp_port, query, timeout = time.Second)
 	check(r, res.ok, "a cache hit over UDP went unanswered while one h2 connection kept its window shut")
-	check_eq_int(r, metric_value(metrics_page(&srv, metrics_port), "elodin_queries_inflight"), 0, "queries in flight")
 }
 
 // How many streams have had a 200 begin.
