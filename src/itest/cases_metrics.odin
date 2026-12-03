@@ -247,7 +247,7 @@ metrics_page :: proc(srv: ^Server, metrics_port: int) -> string {
 /*
 Wait until the metric `name` is `want` or more, for no longer than `within`, or
 until `stop_waiting` says to stop. `last` is the reading it stopped on, -1 for
-none.
+none. `within` is checked between reads, each of which `metrics_page` bounds.
 */
 wait_metric_at_least :: proc(
 	srv: ^Server,
@@ -259,22 +259,13 @@ wait_metric_at_least :: proc(
 	reached: bool,
 	last: int,
 ) {
-	last = -1
-	hang := wait_on(srv)
-	for time.tick_since(hang.began) < within && !stop_waiting(hang) {
-		runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
-		if last = metric_value(metrics_page(srv, metrics_port), name); last >= want {
-			return true, last
-		}
-		time.sleep(10 * time.Millisecond) // lint:allow a poll of a gauge, which raises no event
-	}
-	return false, last
+	return wait_metric(srv, metrics_port, name, want, at_most = false, within = within)
 }
 
 /*
 Wait until the metric `name` is `want` or less, for no longer than `within`, or
 until `stop_waiting` says to stop. `last` is the reading it stopped on, -1 for
-none.
+none. `within` is checked between reads, each of which `metrics_page` bounds.
 */
 wait_metric_at_most :: proc(
 	srv: ^Server,
@@ -286,11 +277,18 @@ wait_metric_at_most :: proc(
 	reached: bool,
 	last: int,
 ) {
+	return wait_metric(srv, metrics_port, name, want, at_most = true, within = within)
+}
+
+// `wait_metric_at_least` and `wait_metric_at_most`, `at_most` choosing which.
+@(private = "file")
+wait_metric :: proc(srv: ^Server, metrics_port: int, name: string, want: int, at_most: bool, within: time.Duration) -> (reached: bool, last: int) {
 	last = -1
 	hang := wait_on(srv)
 	for time.tick_since(hang.began) < within && !stop_waiting(hang) {
 		runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
-		if last = metric_value(metrics_page(srv, metrics_port), name); last >= 0 && last <= want {
+		last = metric_value(metrics_page(srv, metrics_port), name)
+		if last >= 0 && (last <= want if at_most else last >= want) {
 			return true, last
 		}
 		time.sleep(10 * time.Millisecond) // lint:allow a poll of a gauge, which raises no event

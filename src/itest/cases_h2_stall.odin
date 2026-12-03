@@ -17,13 +17,13 @@ answer it is sent stops after its first byte, and waits there.
 @(private = "file")
 STALL_PLACES :: 16
 /*
-How long the case waits for every request to be taken, and then for none to be
-in flight. Each is well short of the case's `client_timeout`, at which a parked
-answer's write gives up and its place goes back anyway, so a place held while
-parked (#792) still fails the case.
+How long the case waits for every request to be taken, and then again for none
+to be in flight. Both together are well short of the case's `client_timeout`,
+at which a parked answer's write gives up and its place goes back anyway, so a
+place held while parked (#792) still fails the case.
 */
 @(private = "file")
-IN_FLIGHT_SETTLES :: time.Minute
+IN_FLIGHT_SETTLES :: 30 * time.Second
 
 run_h2_stall_case :: proc(r: ^Runner) {
 	fix := fixture("a")
@@ -96,16 +96,18 @@ run_h2_stall_case :: proc(r: ^Runner) {
 
 	// Every request is taken, so none is still to come behind the parked ones.
 	took, total := wait_metric_at_least(&srv, metrics_port, "elodin_queries_total", before + 2 * STALL_PLACES, within = IN_FLIGHT_SETTLES)
-	if !check(r, took, "the server took %d of %d requests", total - before, 2 * STALL_PLACES) {
+	if !check(r, took, "elodin_queries_total read %d, short of the %d requests on top of %d", total, 2 * STALL_PLACES, before) {
+		return
+	}
+	// Taken is not yet answered: the requests behind the parked ones may still
+	// be worked out, so what is waited for is that none is left in flight.
+	settled, inflight := wait_metric_at_most(&srv, metrics_port, "elodin_queries_inflight", 0, within = IN_FLIGHT_SETTLES)
+	if !check(r, settled, "elodin_queries_inflight read %d while the answers waited on a shut window", inflight) {
 		return
 	}
 
 	res := query_udp(udp_port, query, timeout = time.Second)
 	check(r, res.ok, "a cache hit over UDP went unanswered while one h2 connection kept its window shut")
-	// Taken is not yet answered: the requests behind the parked ones may still
-	// be worked out, so what is waited for is that none is left in flight.
-	settled, inflight := wait_metric_at_most(&srv, metrics_port, "elodin_queries_inflight", 0, within = IN_FLIGHT_SETTLES)
-	check(r, settled, "%d queries stayed in flight while their answers waited on a shut window", inflight)
 }
 
 // How many streams have had a 200 begin.
