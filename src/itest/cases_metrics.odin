@@ -245,21 +245,23 @@ metrics_page :: proc(srv: ^Server, metrics_port: int) -> string {
 }
 
 /*
-Wait until the metric `name` is `want` or more, for no longer than `within`, or
-until `stop_waiting` says to stop. `last` is the reading it stopped on, -1 for
-none. `within` is checked between reads, each of which `metrics_page` bounds.
+Wait until the metric `name`, plus the metric `plus` when one is named, is
+`want` or more, for no longer than `within`, or until `stop_waiting` says to
+stop. `last` is the reading it stopped on, -1 for none. `within` is checked
+between reads, each of which `metrics_page` bounds.
 */
 wait_metric_at_least :: proc(
 	srv: ^Server,
 	metrics_port: int,
 	name: string,
 	want: int,
+	plus := "",
 	within := WAIT_HANG,
 ) -> (
 	reached: bool,
 	last: int,
 ) {
-	return wait_metric(srv, metrics_port, name, want, at_most = false, within = within)
+	return wait_metric(srv, metrics_port, name, plus, want, at_most = false, within = within)
 }
 
 /*
@@ -277,19 +279,36 @@ wait_metric_at_most :: proc(
 	reached: bool,
 	last: int,
 ) {
-	return wait_metric(srv, metrics_port, name, want, at_most = true, within = within)
+	return wait_metric(srv, metrics_port, name, "", want, at_most = true, within = within)
 }
 
 // `wait_metric_at_least` and `wait_metric_at_most`, `at_most` choosing which.
 @(private = "file")
-wait_metric :: proc(srv: ^Server, metrics_port: int, name: string, want: int, at_most: bool, within: time.Duration) -> (reached: bool, last: int) {
+wait_metric :: proc(
+	srv: ^Server,
+	metrics_port: int,
+	name, plus: string,
+	want: int,
+	at_most: bool,
+	within: time.Duration,
+) -> (
+	reached: bool,
+	last: int,
+) {
 	last = -1
 	hang := wait_on(srv)
-	// `stop_waiting` first, so a wait that reaches `WAIT_HANG` gives up as every
-	// other wait does.
-	for !stop_waiting(hang) && time.tick_since(hang.began) < within {
+	// Only a bound shorter than `WAIT_HANG` is checked here, so a wait that
+	// reaches that gives up through `stop_waiting`, as every other wait does.
+	bounded := within < WAIT_HANG
+	for !stop_waiting(hang) && !(bounded && time.tick_since(hang.began) >= within) {
 		runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
-		last = metric_value(metrics_page(srv, metrics_port), name)
+		page := metrics_page(srv, metrics_port)
+		last = metric_value(page, name)
+		if extra := metric_value(page, plus) if plus != "" else 0; last >= 0 && extra >= 0 {
+			last += extra
+		} else {
+			last = -1
+		}
 		if last >= 0 && (last <= want if at_most else last >= want) {
 			return true, last
 		}

@@ -27,6 +27,10 @@ reads.
 */
 @(private = "file")
 IN_FLIGHT_SETTLES :: 30 * time.Second
+// The case's `client_timeout`: past the start of the answers and both waits.
+@(private = "file")
+STALL_CLIENT_TIMEOUT :: 120 * time.Second
+#assert(CLIENT_TIMEOUT + 2 * time.Second + 2 * IN_FLIGHT_SETTLES < STALL_CLIENT_TIMEOUT)
 
 run_h2_stall_case :: proc(r: ^Runner) {
 	fix := fixture("a")
@@ -47,8 +51,9 @@ run_h2_stall_case :: proc(r: ^Runner) {
 		cache = "{ enabled: true, max_entries: 100 }",
 		// A write timeout far past the case, so nothing parked is let go during it.
 		extra = fmt.tprintf(
-			"server:\n  max_pending: %d\n  client_timeout: 120s\n  rate_limit: {{ enabled: false }}\nmetrics: {{ enabled: true, address: \"127.0.0.1\", port: %d }}",
+			"server:\n  max_pending: %d\n  client_timeout: %ds\n  rate_limit: {{ enabled: false }}\nmetrics: {{ enabled: true, address: \"127.0.0.1\", port: %d }}",
 			STALL_PLACES,
+			int(STALL_CLIENT_TIMEOUT / time.Second),
 			metrics_port,
 		),
 	)
@@ -65,10 +70,13 @@ run_h2_stall_case :: proc(r: ^Runner) {
 	if !check(r, query_udp(udp_port, query).ok, "the cache was not filled") {
 		return
 	}
-	before := metric_value(metrics_page(&srv, metrics_port), "elodin_queries_total")
-	if !check(r, before >= 0, "elodin_queries_total could not be read") {
+	page := metrics_page(&srv, metrics_port)
+	before := metric_value(page, "elodin_queries_total")
+	before_dropped := metric_value(page, "elodin_queries_dropped_total")
+	if !check(r, before >= 0 && before_dropped >= 0, "elodin_queries_total or elodin_queries_dropped_total could not be read") {
 		return
 	}
+	before += before_dropped
 	c, cok := h2_connect(doh_port, H2_Settings{initial_window = 1})
 	if !check(r, cok, "cannot open an h2 connection") {
 		return
@@ -97,9 +105,18 @@ run_h2_stall_case :: proc(r: ^Runner) {
 		}
 	}
 
-	// Every request is taken, so none is still to come behind the parked ones.
-	took, total := wait_metric_at_least(&srv, metrics_port, "elodin_queries_total", before + 2 * STALL_PLACES, within = IN_FLIGHT_SETTLES)
-	if !check(r, took, "elodin_queries_total read %d, short of the %d requests on top of %d", total, 2 * STALL_PLACES, before) {
+	// Every request is taken or turned away, so none is still to come behind
+	// the parked ones. Turned away is the bound doing its job: one read can
+	// bring in more requests than there are places.
+	took, total := wait_metric_at_least(
+		&srv,
+		metrics_port,
+		"elodin_queries_total",
+		before + 2 * STALL_PLACES,
+		plus = "elodin_queries_dropped_total",
+		within = IN_FLIGHT_SETTLES,
+	)
+	if !check(r, took, "queries taken and dropped read %d, short of the %d requests on top of %d", total, 2 * STALL_PLACES, before) {
 		return
 	}
 	// Taken is not yet answered: the requests behind the parked ones may still
