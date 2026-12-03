@@ -481,7 +481,7 @@ run_shutdown_cases :: proc(r: ^Runner) {
 	{
 		res := query_udp(udp_port, testkit.unhex(f.query))
 		check(r, res.ok, "the server did not answer")
-		main_takes, others, taking, read := threads_taking_signals(srv.process.pid)
+		main_takes, others, taking, read := threads_taking_signals(&srv)
 		if check(r, read, "cannot read the server's thread masks") {
 			check(r, main_takes, "the main thread blocks them, so no handler would run")
 			check(r, others > 0, "the server runs no other thread to check")
