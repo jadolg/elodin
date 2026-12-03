@@ -92,7 +92,8 @@ run_slow_reader_cases :: proc(r: ^Runner) {
 	}
 
 	roomy: Slow_Server
-	if slow_server_start(r, &roomy, upstream_port, ROOMY) {
+	// At debug, for the line that says a connection was ended past the bound.
+	if slow_server_start(r, &roomy, upstream_port, ROOMY, log = "{ level: debug }") {
 		for transport in Slow_Reader_Transport {
 			start_case(r, fmt.tprintf("%v: a client that falls past the waiting bound has its connection ended", transport))
 			ended_past_the_bound(r, &roomy, transport)
@@ -105,7 +106,7 @@ run_slow_reader_cases :: proc(r: ^Runner) {
 // Start a server with `max_pending` and cache the large answer and the hit on it;
 // false, with nothing left running, where either fails.
 @(private = "file")
-slow_server_start :: proc(r: ^Runner, s: ^Slow_Server, upstream_port: int, max_pending: int) -> bool {
+slow_server_start :: proc(r: ^Runner, s: ^Slow_Server, upstream_port: int, max_pending: int, log := "{ level: warn }") -> bool {
 	s.udp_port = next_port(r)
 	s.tcp_port = next_port(r)
 	s.dot_port = next_port(r)
@@ -117,6 +118,7 @@ slow_server_start :: proc(r: ^Runner, s: ^Slow_Server, upstream_port: int, max_p
 			config = base_config(
 				s.udp_port,
 				upstream_at(upstream_port),
+				log = log,
 				timeout = "5s",
 				tcp = tcp_at(s.tcp_port),
 				cache = "{ enabled: true }",
@@ -274,9 +276,10 @@ hold waiting, end the connection: fewer than were asked for arrive.
 */
 @(private = "file")
 ended_past_the_bound :: proc(r: ^Runner, s: ^Slow_Server, transport: Slow_Reader_Transport) {
-	srv, metrics_port := &s.srv, s.metrics_port
-	before := metric_value(metrics_page(srv, metrics_port), "elodin_queries_total")
-	if !check(r, before >= 0, "elodin_queries_total is not in the scrape") {
+	ended := fmt.tprintf("%s: ending the connection from", "tcp" if transport == .TCP else "dot")
+	before := log_count(&s.srv, ended)
+	// Enough answers that the waiting ones, all but the one being written, pass the bound.
+	if !check(r, (OVER - 1) * s.answer_size > server.STREAM_MAX_WAITING, "%d answers of %d bytes do not pass the bound", OVER, s.answer_size) {
 		return
 	}
 	c, ok := stall_queries(r, transport, s.tcp_port if transport == .TCP else s.dot_port, big_queries(OVER))
@@ -284,13 +287,9 @@ ended_past_the_bound :: proc(r: ^Runner, s: ^Slow_Server, transport: Slow_Reader
 		return
 	}
 	defer close_slow(&c)
-	// The answers to put the waiting ones past the bound - one being written and
-	// the rest waiting - are built before anything is read.
-	past := 2 + server.STREAM_MAX_WAITING / s.answer_size
-	if !check(r, past < OVER, "%d answers to pass the bound, more than the %d asked", past, OVER) {
-		return
-	}
-	if !check(r, wait_metric_at_least(srv, metrics_port, "elodin_queries_total", before + past), "the server did not answer %d of the queries", past) {
+	// Before anything is read, so the client's reads cannot be what drains the
+	// waiting answers.
+	if !check(r, wait_for_log_count(&s.srv, ended, before + 1), "the server did not end the connection past the bound") {
 		return
 	}
 	arrived := 0

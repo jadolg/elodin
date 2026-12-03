@@ -64,8 +64,9 @@ Stream_Session :: struct {
 	// Whether the connection's own place - see `STREAM_MAX_IN_FLIGHT` - is taken.
 	own_busy:    bool,
 	// Whether a fiber is writing, which it goes on doing until `queue` is
-	// empty, so one answer is written at a time, whole. The writer is a query
-	// still in flight, so `stream_settle` waits for the queue too.
+	// empty, so one answer is written at a time, whole. An answer keeps its
+	// query in flight until it is written, so `stream_settle` waits for the
+	// queue too.
 	writing:     bool,
 	// Answers waiting for the writer, oldest first, and their bytes, which
 	// `STREAM_MAX_WAITING` bounds.
@@ -124,8 +125,7 @@ stream_dispatch :: proc(session: ^Stream_Session, message: []u8) {
 		stream_release(session, false)
 		own = stream_take_place(session, own_only = true)
 	}
-	stream_send(session, stream_build(session, message, .Connection))
-	stream_release(session, own)
+	stream_send(session, stream_build(session, message, .Connection), own)
 }
 
 // A place for one more query: the connection's own when free, unless `own_only`
@@ -145,8 +145,8 @@ stream_take_place :: proc(session: ^Stream_Session, own_only := false) -> (own: 
 	return own
 }
 
-// Give back a place `stream_take_place` took. The last use of `session`: the
-// reader may return once it is signalled.
+// Give back a place `stream_take_place` took for a query that is not going to be
+// sent. The last use of `session`: the reader may return once it is signalled.
 @(private)
 stream_release :: proc(session: ^Stream_Session, own: bool) {
 	sync.mutex_lock(&session.mu)
@@ -190,8 +190,7 @@ stream_query_job :: proc(data: rawptr) {
 		// Everything after this waits on the client; see `STREAM_MAX_WAITING`.
 		query_done(session.server)
 	}
-	stream_send(session, answer)
-	stream_release(session, own)
+	stream_send(session, answer, own)
 }
 
 /*
@@ -235,53 +234,69 @@ stream_hold :: proc(session: ^Stream_Session, response: []u8) -> ^Stream_Answer 
 }
 
 /*
-Write `answer` and free it, or queue it for the fiber already writing to the
-connection, which writes it in turn and frees it; nil is nothing to send.
+Send the answer to a query `stream_take_place` gave a place, and give the place
+back: `own` at once, and its place among `STREAM_MAX_IN_FLIGHT` once the answer
+is written or dropped, so a client that does not read has no more than that many
+answered and unread. Nil is nothing to send.
 
-One fiber writes at a time, so answers from several never interleave, and an
-answer that waits holds its bytes and no fiber. An answer that would put the
-queue past `STREAM_MAX_WAITING` ends the connection.
+Writes `answer` and frees it, or queues it for the fiber already writing to the
+connection, which writes it in turn and frees it. One fiber writes at a time, so
+answers from several never interleave, and an answer that waits holds its bytes
+and no fiber. An answer that would put the queue past `STREAM_MAX_WAITING` ends
+the connection, and one sent once it has ended is dropped.
 */
 @(private)
-stream_send :: proc(session: ^Stream_Session, answer: ^Stream_Answer) {
-	if answer == nil {
-		return
-	}
+stream_send :: proc(session: ^Stream_Session, answer: ^Stream_Answer, own: bool) {
 	sync.mutex_lock(&session.mu)
-	if session.writing {
-		over := session.queued + len(answer.wire) > STREAM_MAX_WAITING
-		if !over {
-			if session.queue_tail == nil {
-				session.queue = answer
-			} else {
-				session.queue_tail.next = answer
-			}
-			session.queue_tail = answer
-			session.queued += len(answer.wire)
-		}
+	if own {
+		session.own_busy = false
+		loop.cond_broadcast(&session.done)
+	}
+	switch {
+	case answer == nil:
+	case sync.atomic_load(&session.broken):
+		free(answer)
+	case !session.writing:
+		session.writing = true
 		sync.mutex_unlock(&session.mu)
-		if over {
-			free(answer)
-			// At debug: a peer can make one of these per connection it opens.
-			logx.debugf("%s: ending the connection from %s: the answers it has not read are past %d bytes", proto_name(session.proto), session.client, STREAM_MAX_WAITING)
-			stream_end(session)
+		for next := answer; next != nil; next = stream_next_queued(session) {
+			stream_write(session, next.wire)
+			free(next)
 		}
 		return
+	case session.queued + len(answer.wire) <= STREAM_MAX_WAITING:
+		if session.queue_tail == nil {
+			session.queue = answer
+		} else {
+			session.queue_tail.next = answer
+		}
+		session.queue_tail = answer
+		session.queued += len(answer.wire)
+		sync.mutex_unlock(&session.mu)
+		return
+	case:
+		free(answer)
+		// At debug: a peer can make one of these per connection it opens.
+		logx.debugf("%s: ending the connection from %s: the answers it has not read are past %d bytes", proto_name(session.proto), session.client, STREAM_MAX_WAITING)
+		stream_end(session)
 	}
-	session.writing = true
+	session.in_flight -= 1
+	loop.cond_broadcast(&session.done)
 	sync.mutex_unlock(&session.mu)
-	for next := answer; next != nil; next = stream_next_queued(session) {
-		stream_write(session, next.wire)
-		free(next)
-	}
 }
 
-// The oldest answer waiting on `session`, off its queue; nil, with the writer's
-// turn over, when none is.
+/*
+Give back the place of the answer the writer has just written or dropped, and
+take the oldest one waiting off the queue; nil, with the writer's turn over,
+when none is. The last use of `session` when that is nil: the reader may return
+once it is signalled.
+*/
 @(private)
 stream_next_queued :: proc(session: ^Stream_Session) -> ^Stream_Answer {
 	sync.mutex_lock(&session.mu)
 	defer sync.mutex_unlock(&session.mu)
+	session.in_flight -= 1
+	loop.cond_broadcast(&session.done)
 	answer := session.queue
 	if answer == nil {
 		session.writing = false
