@@ -37,9 +37,13 @@ echo "==> building the load generator and the mock upstream"
 (cd bench && go build -o "$work/loadgen" ./cmd/loadgen && go build -o "$work/mockdns" ./cmd/mockdns && go build -o "$work/unitenv" ./cmd/unitenv)
 
 # Newer generators check the certificate the server presents and take it with
-# -ca; older ones skip the check and have no such flag.
+# -ca; older ones skip the check and have no such flag. The help is read whole
+# before it is searched: piped into `grep -q`, which stops at the first match,
+# the generator could die of SIGPIPE writing the rest, and under pipefail that
+# left -ca off now and then.
 ca=()
-"$work/loadgen" -h 2>&1 | grep -q -- '-ca ' && ca=(-ca "$work/cert.pem")
+help=$("$work/loadgen" -h 2>&1 || true)
+[[ $help == *"-ca "* ]] && ca=(-ca "$work/cert.pem")
 
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
 	-keyout "$work/key.pem" -out "$work/cert.pem" -days 2 -subj "/CN=localhost" \

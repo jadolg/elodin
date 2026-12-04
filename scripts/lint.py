@@ -236,6 +236,40 @@ def workflow_files():
     return [p for p in out.split() if os.path.exists(os.path.join(ROOT, p))]
 
 
+# Shell scripts under pipefail. (name, pattern, applies-to-path, message)
+SHELL = [
+    ("pipe-grep-q", r"^(?!\s*#).*?(?<!\|)\|&?\s*e?grep\b[^|;&]*?\s(-[a-zA-Z]*[qm][a-zA-Z0-9]*|--quiet|--max-count)\b",
+     lambda p: True,
+     "grep -q or -m stops at its match, so the writer can die of SIGPIPE on the rest and pipefail fails the pipeline; "
+     "read the output whole (`grep -q x <<<\"$(cmd)\"`)"),
+]
+
+# A `set` line that turns pipefail on: `set -o pipefail`, `set -euo pipefail`.
+PIPEFAIL = re.compile(r"^\s*set\b[^\n#]*\s-\w*o\s+pipefail", re.M)
+
+
+def shell_sources():
+    """Each tracked shell script, by `.sh` or by a `#!` naming sh or bash, with its text."""
+    out = subprocess.run(["git", "ls-files"], cwd=ROOT,  # nosec B603 B607
+                         capture_output=True, text=True, check=True).stdout
+    for path in out.split():
+        full = os.path.join(ROOT, path)
+        if not os.path.isfile(full):
+            continue
+        with open(full, encoding="utf-8", errors="replace") as f:
+            source = f.read()
+        if path.endswith(".sh") or re.match(r"#!\S*/(env\s+)?(ba)?sh\b", source):
+            yield path, source
+
+
+def shell_scripts(hits):
+    """Check every shell script that sets pipefail against `SHELL`."""
+    for path, source in shell_sources():
+        if PIPEFAIL.search(source):
+            for n, text in enumerate(source.splitlines(), 1):
+                check(SHELL, path, n, text, hits)
+
+
 def odin_files():
     out = subprocess.run(["git", "ls-files", "src/*.odin", "scripts/*.odin"], cwd=ROOT,  # nosec B603 B607
                          capture_output=True, text=True, check=True).stdout
@@ -556,6 +590,7 @@ def main():
     for path in workflow_files():
         with open(os.path.join(ROOT, path), encoding="utf-8") as f:
             workflow_steps(path, f.read(), hits)
+    shell_scripts(hits)
     code = {}
     for path, n, text in added_lines(resolve_base()):
         check(ADDED, path, n, text, hits)

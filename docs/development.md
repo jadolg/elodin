@@ -122,7 +122,9 @@ does not), a `.odin:<line>` reference, an exported procedure nothing outside tes
 calls, which belongs in a test file - the itest counts as a caller, a fuzz
 target does not - and, in `.github/`, a third-party action not pinned by full
 commit SHA on its `uses:` line (`actions/*` and `./` are exempt) and an `actions/checkout` whose
-`with:` does not set `persist-credentials: false`); others only for
+`with:` does not set `persist-credentials: false`, and, in a shell script that sets
+`pipefail` (by `.sh` or a `#!` naming sh or bash), a pipe into `grep -q` or
+`grep -m`, whose writer can die of SIGPIPE once grep has its match); others only for
 lines a branch adds, diffed against `LINT_BASE` (default: the merge base with
 `origin/main`): a discarded error or `ok` in a test, `time.sleep` and `time.now`
 in tests, `strconv`'s integer parsers in tests and the itest, comments
