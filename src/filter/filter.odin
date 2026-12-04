@@ -220,7 +220,7 @@ set_add :: proc(s: ^Set, domain: string, flags: Rule_Flags, types := ANY_TYPE) -
 	}
 	if stored {
 		s.taken += 1
-		s.broad += int(.Subdomains in flags && strings.index_byte(key, '.') < 0)
+		s.broad += int(.Subdomains in add && strings.index_byte(key, '.') < 0)
 	}
 	return
 }

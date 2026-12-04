@@ -157,13 +157,15 @@ digits, `-`, `_` and `.` become `_` in the file name, so `a/b` and `a_b` share o
   or allowlist, then a block rule from any list. A list's allow rule lifts any
   list's block, its own or another's, but never `blocking.rules`: only
   `blocking.allow` lifts those.
-- A list's load line counts its allow rules (`list NAME: N rules, M allow`).
-  One that lifts a whole top-level domain or every name (`@@||com^`,
-  `@@/./`, a regex matching names that share nothing but a dot) is warned of:
-  `list NAME: N allow rules lift a whole top-level domain or every name from
-  the lists' blocks`. One such line turns every list's blocking off, so
-  subscribe only to lists whose allow rules you trust, and put what must stay
-  blocked in `blocking.rules`.
+- A list's load line counts its allow rules (`list NAME: N rules, M allow`),
+  as `N rules` counts, so a rule the list's own `$badfilter` takes back is
+  still counted. An allow rule covering a whole top-level domain (`@@||com^`,
+  `@@*.com`) or a regex matching names that share nothing but a dot (`@@/./`)
+  is warned of: `list NAME: N allow rules lift a whole top-level domain or
+  every name from the lists' blocks`. The check catches the plain cases only:
+  `@@/^[a-z]/` or `@@||co.uk^` lift nearly as much unwarned. One line can turn
+  every list's blocking off, so subscribe only to lists whose allow rules you
+  trust, and put what must stay blocked in `blocking.rules`.
 - In `blocking.rules` and `blocking.allow`, quote each rule: a leading `*`,
   `@`, `|` or `!` is YAML syntax, and the file is refused with it unquoted.
 - `format: auto`, the default, reads the list's first 50 lines that are

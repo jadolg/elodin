@@ -294,15 +294,19 @@ test_a_rule_covering_a_whole_top_level_domain_or_every_name_is_counted_broad :: 
 		{"/ads/", false},
 		{"/\\.test$/", false},
 		{"/^x/", false},
+		// What a `$badfilter` took back first is not counted.
+		{"@@*.com$badfilter\n@@||com^", false},
 	}
 	for c in cases {
 		block, allow := set_make(), set_make()
-		added := parse_rule(block, allow, c.rule)
-		testing.expectf(t, added == 1 && block.taken == 1, "%q: taken %d, parsed %d", c.rule, block.taken, added)
-		testing.expectf(t, (block.broad == 1) == c.broad, "%q: broad %d, want %v", c.rule, block.broad, c.broad)
+		added := parse_list(block, allow, c.rule, .Adblock)
+		// Allow rules land in `allow`; the rest in `block`.
+		set := allow if allow.taken > 0 else block
+		testing.expectf(t, added == 1 && set.taken == 1, "%q: taken %d, parsed %d", c.rule, set.taken, added)
+		testing.expectf(t, (set.broad == 1) == c.broad, "%q: broad %d, want %v", c.rule, set.broad, c.broad)
 		// A pattern held already is counted again, as `parse_list` counts it.
-		if parse_rule(block, allow, c.rule) == 1 {
-			testing.expectf(t, block.taken == 2 && block.broad == 2 * int(c.broad), "%q again: taken %d, broad %d", c.rule, block.taken, block.broad)
+		if parse_list(block, allow, c.rule, .Adblock) == 1 {
+			testing.expectf(t, set.taken == 2 && set.broad == 2 * int(c.broad), "%q again: taken %d, broad %d", c.rule, set.taken, set.broad)
 		}
 		set_destroy(block)
 		set_destroy(allow)
