@@ -7,7 +7,7 @@ import "elodin:dns"
 import "elodin:h2"
 
 /*
-At shutdown every client connection answers the queries it has read and closes,
+At shutdown every client connection answers the queries it took up and closes,
 instead of being served until its client goes idle for `client_timeout` (#840).
 
 The mock holds every upstream reply until one query from each connection is

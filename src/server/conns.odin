@@ -276,7 +276,7 @@ Wait for every connection fiber to finish, and refuse any spawn after it.
 Callers set `stop` and stop the listener loops first. A client connection
 reads no request after `stop` (`conn_stopping`), and its read is interrupted
 here - the one it is waiting in, or else its next - a message half read with
-it, so a connection ends once what it has read is answered.
+it, so a connection ends once the requests it took up are answered.
 
 The table shrinks as connections end, whichever order they finish in, so
 `active_connections` counts down the connections still open - which is what

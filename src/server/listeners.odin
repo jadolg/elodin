@@ -301,7 +301,7 @@ Separate from `stop_listeners` and called right after it rather than as part of
 the same sweep, so a scrape lands throughout `conn_manager_shutdown` instead of
 finding the port already closed. That join is where shutdown actually spends
 its time: it waits, with no overall deadline, for every client connection to
-answer what it has read: a query waits on its upstreams, and a client slow to
+answer the queries it took up: a query waits on its upstreams, and a client slow to
 read its answers can hold out for `server.client_timeout`. An operator
 watching `elodin_connections_active` fall to zero during that stretch is
 watching the shutdown succeed; one watching a gap where the endpoint used to be
@@ -2069,9 +2069,10 @@ Serve DNS messages on a stream, framed with the two-byte length prefix.
 This fiber reads; each query is answered on a fiber of its own, so a client that
 pipelines has its answers back as each is ready, in whatever order that is (RFC
 7766 sections 6.2.1.1 and 7) - see `Stream_Session`. Returns once every query it read
-has been answered. At shutdown it reads no further message and closes once those
-are answered, which RFC 7766 section 6.2.3 leaves a server free to do; a client
-retries what it had not had answered (section 6.2.4 of the same).
+has been answered. At shutdown it takes up no further message, even one already
+buffered, and closes once those it took up are answered, which RFC 7766 section
+6.2.3 leaves a server free to do; a client retries what it had not had answered
+(section 6.2.4 of the same).
 */
 @(private)
 serve_dns_stream :: proc(s: ^Server, conn: Conn, proto: Protocol, client: string) {

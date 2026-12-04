@@ -1091,11 +1091,11 @@ handshake_loop :: proc(conn: ^Conn, side: Handshake_Side) -> Error {
 		code := SSL_get_error(conn.ssl, ret)
 		switch code {
 		case SSL_ERROR_WANT_READ:
-			if !wait_ready(conn, {.In}, timeout, deadline) {
+			if !wait_ready(conn, {.In}, .Read, timeout, deadline) {
 				return .Timeout
 			}
 		case SSL_ERROR_WANT_WRITE:
-			if !wait_ready(conn, {.Out}, timeout, deadline) {
+			if !wait_ready(conn, {.Out}, .Write, timeout, deadline) {
 				return .Timeout
 			}
 		case:
@@ -1210,11 +1210,11 @@ transfer :: proc(conn: ^Conn, op: Op, buf: []u8, timeout: time.Duration) -> (n: 
 		}
 		switch code {
 		case SSL_ERROR_WANT_READ:
-			if !wait_ready(conn, {.In}, timeout, deadline) {
+			if !wait_ready(conn, {.In}, op, timeout, deadline) {
 				return 0, .Timeout
 			}
 		case SSL_ERROR_WANT_WRITE:
-			if !wait_ready(conn, {.Out}, timeout, deadline) {
+			if !wait_ready(conn, {.Out}, op, timeout, deadline) {
 				return 0, .Timeout
 			}
 		case SSL_ERROR_ZERO_RETURN:
@@ -1237,7 +1237,10 @@ On a loop this parks the fiber on the loop's epoll, and the loop runs other
 connections meanwhile; off one - the blocklist downloads, a test - it is `poll`.
 Either way the deadline is the one the caller took at the start of the transfer,
 so a wait woken early and found not ready resumes against what is left of it
-rather than starting over. A cancelled fiber's wait ends as a timeout does.
+rather than starting over. A cancelled fiber's wait ends as a timeout does, and
+so does an interrupted one (`loop.interrupt`) when `op` is a read, a handshake's
+included. A write that waits for a record to come in first is not a read: an
+interrupt ends that wait as a spurious wake, and the write goes on.
 
 The deadline is a `Tick` rather than a `Time` because it is a bound on waiting
 rather than a moment anyone reads off a clock: `Time` is the wall clock, and a
@@ -1247,11 +1250,12 @@ is the unbounded hold `handshake_loop` exists to end, arriving by another route.
 forward step cuts healthy waits short. The monotonic clock has neither.
 */
 @(private)
-wait_ready :: proc(conn: ^Conn, events: loop.Events, timeout: time.Duration, deadline: time.Tick) -> bool {
+wait_ready :: proc(conn: ^Conn, events: loop.Events, op: Op, timeout: time.Duration, deadline: time.Tick) -> bool {
 	if timeout > 0 && time.tick_diff(loop.tick_now(), deadline) <= 0 {
 		return false
 	}
-	return loop.wait_fd(linux.Fd(socket_fd(conn.socket)), events, deadline if timeout > 0 else {}) == .Ready
+	result := loop.wait_fd(linux.Fd(socket_fd(conn.socket)), events, deadline if timeout > 0 else {})
+	return result == .Ready || result == .Interrupted && op == .Write
 }
 
 read :: proc(conn: ^Conn, buf: []u8) -> (n: int, err: Error) {

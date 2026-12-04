@@ -430,13 +430,15 @@ any architecture other than x86_64 and arm64.
 ## Signals
 
 `SIGTERM` and `SIGINT` stop the listeners and let the queries in flight finish.
-No client connection reads another query after the signal. A TCP or DoT
-connection closes once the queries it has read are answered. A DoH connection
+No client connection takes up another query after the signal, even one it has
+already received. A TCP or DoT connection closes once the queries it took up are
+answered. A DoH connection
 over HTTP/2 sends `GOAWAY` (`NO_ERROR`) naming the last stream it answers, and
 resets a stream whose request had not arrived whole as `REFUSED_STREAM`. One
-over HTTP/1.1 answers the request in progress with `Connection: close`. Clients
-send again what was left unanswered, including a query they had only partly
-sent.
+over HTTP/1.1 answers the request in progress with `Connection: close`. TCP,
+DoT and HTTP/2 clients send again what was left unanswered, including a query
+they had only partly sent; an HTTP/1.1 client does not send a `POST` again on its
+own, so its application sees the error.
 Stopping usually takes well under a second. What holds it longer is a query
 still waiting on its upstreams (`upstream.timeout`), or a client slow to read
 its answers, for up to `server.client_timeout` (ten seconds by default). A
