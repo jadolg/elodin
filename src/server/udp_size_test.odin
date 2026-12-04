@@ -51,7 +51,7 @@ client_query :: proc(
 	if !edns {
 		return test_query(name, type, class = class)
 	}
-	opt := opt_with(.Cookie, test_client_cookie(), advertised) if cookie else opt_record(advertised)
+	opt := opt_with(.Cookie, test_client_cookie(), udp_size = advertised) if cookie else opt_record(advertised)
 	return test_query(name, type, opt = opt, class = class)
 }
 

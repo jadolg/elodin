@@ -514,7 +514,7 @@ test_an_h2_connection_without_room_is_not_built :: proc(t: ^testing.T) {
 		testing.expectf(t, hc == nil, "built with allocation %d refused", at)
 		testing.expectf(t, f.seen == at, "allocation %d refused after %d", at, f.seen)
 	}
-	testing.expectf(t, len(track.allocation_map) == 0, "%d allocations kept", len(track.allocation_map))
+	testkit.expect_no_leaks(t, &track, "a connection refused an allocation")
 }
 
 /*

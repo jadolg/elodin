@@ -90,39 +90,6 @@ arming_config :: proc(readers: int) -> config.Config {
 	return cfg
 }
 
-// A UDP client, reading for up to five seconds, that has sent `query` to `l`'s
-// UDP listener. On false there is nothing to close.
-@(private = "file")
-send_to_listener :: proc(t: ^testing.T, l: ^Listeners, query: []u8) -> (client: net.UDP_Socket, ok: bool) {
-	c, cerr := net.make_unbound_udp_socket(.IP4)
-	if !testing.expectf(t, cerr == nil, "no client socket: %v", cerr) {
-		return {}, false
-	}
-	if err := net.set_option(c, .Receive_Timeout, 5 * time.Second); !testing.expectf(t, err == nil, "cannot set a receive timeout: %v", err) {
-		net.close(c)
-		return {}, false
-	}
-	if _, err := net.send_udp(c, query, l.udp_bound); !testing.expectf(t, err == nil, "cannot send: %v", err) {
-		net.close(c)
-		return {}, false
-	}
-	return c, true
-}
-
-// A connection to `l`'s TCP listener. On false there is nothing to close.
-@(private = "file")
-dial_listener :: proc(t: ^testing.T, l: ^Listeners) -> (stream: net.TCP_Socket, ok: bool) {
-	tcp_at, berr := net.bound_endpoint(l.tcp_socket)
-	if !testing.expectf(t, berr == nil, "cannot read the TCP port: %v", berr) {
-		return {}, false
-	}
-	dialled, derr := net.dial_tcp(tcp_at)
-	if !testing.expectf(t, derr == nil, "cannot connect before arming: %v", derr) {
-		return {}, false
-	}
-	return dialled, true
-}
-
 // That `client` reads an answer to `query`, by its ID.
 @(private = "file")
 expect_answered :: proc(t: ^testing.T, client: net.UDP_Socket, query: []u8) {

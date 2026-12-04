@@ -360,9 +360,11 @@ test_a_cached_copy_is_replaced_whole :: proc(t: ^testing.T) {
 	*/
 	// Registered first so it runs last: the removals below read paths it zeroes.
 	defer free_all(context.temp_allocator)
-	path := fmt.tprintf("/tmp/elodin-server-lists-test-cache-%d.list", os.get_pid())
-	testing.expect(t, os.write_entire_file(path, "||old.example^\n") == nil)
-	defer os.remove(path)
+	cfg, dir := list_test_dir(t, "replaced-whole")
+	defer os.remove_all(dir)
+	list := config.Block_List{name = "l", url = "http://192.0.2.1/l.txt", format = .Hosts, enabled = true}
+	path := list_cache_path(&cfg, list)
+	save_cached_copy(&cfg, list, "||old.example^\n")
 
 	old, oerr := os.open(path)
 	if !testing.expect_value(t, oerr, nil) {
@@ -370,7 +372,7 @@ test_a_cached_copy_is_replaced_whole :: proc(t: ^testing.T) {
 	}
 	defer os.close(old)
 
-	testing.expect_value(t, write_cache_file(path, transmute([]byte)string("||new.example^\n")), nil)
+	save_cached_copy(&cfg, list, "||new.example^\n")
 
 	buf: [64]u8
 	n, read_err := os.read(old, buf[:])
@@ -701,7 +703,7 @@ One_List :: struct {
 	listener: net.TCP_Socket,
 	body:     string,
 	count:    int,
-	// Requests answered, read once the thread is joined.
+	// Requests answered whole, read once the thread is joined.
 	served:   int,
 }
 
@@ -730,10 +732,12 @@ serve_one_list :: proc(one: ^One_List) {
 			continue
 		}
 		head := fmt.tprintf("HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n", len(one.body))
-		_, _ = net.send_tcp(client, transmute([]u8)head)
-		_, _ = net.send_tcp(client, transmute([]u8)one.body)
+		_, herr := net.send_tcp(client, transmute([]u8)head)
+		_, berr := net.send_tcp(client, transmute([]u8)one.body)
 		net.close(client)
-		one.served += 1
+		if herr == nil && berr == nil {
+			one.served += 1
+		}
 		free_all(context.temp_allocator)
 	}
 }
@@ -959,7 +963,7 @@ test_the_list_cache_follows_no_symlink :: proc(t: ^testing.T) {
 	}
 	list := config.Block_List{name = "l", url = "http://192.0.2.1/l.txt", format = .Hosts, enabled = true}
 	path := list_cache_path(&cfg, list)
-	if !expect_written_through_no_link(t, path, victim) {
+	if !expect_written_through_no_link(t, &cfg, list, victim) {
 		return
 	}
 
@@ -998,16 +1002,17 @@ cpath :: proc(p: string) -> cstring {
 }
 
 /*
-That `write_cache_file` replaces a `.tmp` planted beside `path` as a link to
-`victim` rather than writing through it. False, and said, when the link could
+That `save_cached_copy` replaces a `.tmp` planted beside `list`'s copy as a link
+to `victim` rather than writing through it. False, and said, when the link could
 not be planted.
 */
 @(private = "file")
-expect_written_through_no_link :: proc(t: ^testing.T, path, victim: string) -> bool {
+expect_written_through_no_link :: proc(t: ^testing.T, cfg: ^config.Config, list: config.Block_List, victim: string) -> bool {
+	path := list_cache_path(cfg, list)
 	if !testing.expect(t, posix.symlink(cpath(victim), cpath(fmt.tprintf("%s.tmp", path))) == .OK, "cannot plant the .tmp link") {
 		return false
 	}
-	testing.expect_value(t, write_cache_file(path, transmute([]byte)string("0.0.0.0 new.example\n")), nil)
+	save_cached_copy(cfg, list, "0.0.0.0 new.example\n")
 	after, verr := os.read_entire_file(victim, context.temp_allocator)
 	testing.expect_value(t, verr, nil)
 	testing.expectf(t, string(after) == "0.0.0.0 secret.example\n", "the file the .tmp linked to was written: %q", string(after))
@@ -1106,12 +1111,8 @@ still matches after it, and the refresh is not current, so it is tried again.
 @(test)
 test_a_rebuild_without_memory_keeps_the_rules_in_effect :: proc(t: ^testing.T) {
 	N :: 300
-	path := fmt.tprintf("/tmp/elodin-server-lists-test-oom-%d.txt", os.get_pid())
-	b := strings.builder_make(context.temp_allocator)
-	for i in 0 ..< N {
-		fmt.sbprintf(&b, "0.0.0.0 oom-%d.example\n", i)
-	}
-	if !testing.expect(t, os.write_entire_file(path, strings.to_string(b)) == nil, "cannot write the list") {
+	path, written := write_hosts_list(t, "oom", "oom", N)
+	if !written {
 		return
 	}
 	defer os.remove(path)
@@ -1420,12 +1421,9 @@ test_a_list_without_memory_that_never_loaded_is_left_out :: proc(t: ^testing.T) 
 	N :: 200
 	paths: [2]string
 	for &path, l in paths {
-		path = fmt.tprintf("/tmp/elodin-server-lists-test-first-%d-%d.txt", l, os.get_pid())
-		b := strings.builder_make(context.temp_allocator)
-		for i in 0 ..< N {
-			fmt.sbprintf(&b, "0.0.0.0 first-%d-%d.example\n", l, i)
-		}
-		if !testing.expect(t, os.write_entire_file(path, strings.to_string(b)) == nil, "cannot write a list") {
+		name := fmt.tprintf("first-%d", l)
+		written: bool
+		if path, written = write_hosts_list(t, name, name, N); !written {
 			return
 		}
 	}
@@ -1439,12 +1437,6 @@ test_a_list_without_memory_that_never_loaded_is_left_out :: proc(t: ^testing.T) 
 	cfg.blocking.rules = []string{"||operator.example^"}
 	// The first list's first name, which the operator allows.
 	cfg.blocking.allow_rules = []string{"||first-0-0.example^"}
-	held :: proc(s: ^Server, l: int) -> (n: int) {
-		for i in 0 ..< N {
-			n += int(filter.engine_match(s.filters, fmt.tprintf("first-%d-%d.example.", l, i), .A) == .Blocked)
-		}
-		return
-	}
 
 	// One for every run, so the allocator a swapped-in set keeps stays good
 	// until the server holding it is closed.
@@ -1460,7 +1452,7 @@ test_a_list_without_memory_that_never_loaded_is_left_out :: proc(t: ^testing.T) 
 			context.allocator = testkit.fail_nth(&f)
 			current = reload_filters(&s, false)
 		}
-		a, b := held(&s, 0), held(&s, 1)
+		a, b := blocked_count(&s, "first-0", N), blocked_count(&s, "first-1", N)
 		swapped := filter.engine_generation(s.filters) != 0
 		if f.seen < fail_at {
 			testing.expect(t, current && !s.rules_no_memory && a == N - 1 && b == N, "a build with every allocation granted is not whole")
@@ -1505,12 +1497,9 @@ test_a_new_list_without_memory_does_not_hold_the_others_back :: proc(t: ^testing
 	N :: 200
 	paths: [2]string
 	for &path, l in paths {
-		path = fmt.tprintf("/tmp/elodin-server-lists-test-new-%d-%d.txt", l, os.get_pid())
-		b := strings.builder_make(context.temp_allocator)
-		for i in 0 ..< N {
-			fmt.sbprintf(&b, "0.0.0.0 new-%d-%d.example\n", l, i)
-		}
-		if !testing.expect(t, os.write_entire_file(path, strings.to_string(b)) == nil, "cannot write a list") {
+		name := fmt.tprintf("new-%d", l)
+		written: bool
+		if path, written = write_hosts_list(t, name, name, N); !written {
 			return
 		}
 	}
@@ -1518,12 +1507,6 @@ test_a_new_list_without_memory_does_not_hold_the_others_back :: proc(t: ^testing
 	defer os.remove(paths[1])
 	old := config.Block_List{name = "old", file = paths[0], format = .Hosts, enabled = true}
 	added := config.Block_List{name = "added", file = paths[1], format = .Hosts, enabled = true}
-	held :: proc(s: ^Server, l: int) -> (n: int) {
-		for i in 0 ..< N {
-			n += int(filter.engine_match(s.filters, fmt.tprintf("new-%d-%d.example.", l, i), .A) == .Blocked)
-		}
-		return
-	}
 
 	f: testkit.Fail_Nth
 	f.backing = context.allocator
@@ -1544,11 +1527,11 @@ test_a_new_list_without_memory_does_not_hold_the_others_back :: proc(t: ^testing
 			context.allocator = testkit.fail_nth(&f)
 			reload_filters(&s, false)
 		}
-		testing.expectf(t, held(&s, 0) == N, "run %d: the old list is out of effect", fail_at)
+		testing.expectf(t, blocked_count(&s, "new-0", N) == N, "run %d: the old list is out of effect", fail_at)
 		if f.seen < fail_at {
 			break
 		}
-		if filter.engine_generation(s.filters) != generation && held(&s, 1) == 0 {
+		if filter.engine_generation(s.filters) != generation && blocked_count(&s, "new-1", N) == 0 {
 			went_ahead += 1
 			testing.expectf(t, s.rules_no_memory, "run %d: the added list left out is not retried", fail_at)
 		}
@@ -1576,12 +1559,6 @@ test_a_rebuild_downloads_each_list_once :: proc(t: ^testing.T) {
 	}
 	defer delete(bodies[0])
 	defer delete(bodies[1])
-	held :: proc(s: ^Server, l: int) -> (n: int) {
-		for i in 0 ..< N {
-			n += int(filter.engine_match(s.filters, fmt.tprintf("once-%d-%d.example.", l, i), .A) == .Blocked)
-		}
-		return
-	}
 
 	f: testkit.Fail_Nth
 	f.backing = context.allocator
@@ -1626,15 +1603,15 @@ test_a_rebuild_downloads_each_list_once :: proc(t: ^testing.T) {
 			testing.expectf(t, ones[l].served <= 1, "run %d: list %d was downloaded %d times", fail_at, l, ones[l].served)
 		}
 		if f.seen < fail_at {
-			testing.expect(t, held(&s, 0) == N && held(&s, 1) == N, "a rebuild with every allocation granted is not whole")
+			testing.expect(t, blocked_count(&s, "once-0", N) == N && blocked_count(&s, "once-1", N) == N, "a rebuild with every allocation granted is not whole")
 			break
 		}
-		left_out += int(held(&s, 0) == N && held(&s, 1) == 0)
-		if filter.engine_generation(s.filters) != 0 && held(&s, 0) == 0 {
+		left_out += int(blocked_count(&s, "once-0", N) == N && blocked_count(&s, "once-1", N) == 0)
+		if filter.engine_generation(s.filters) != 0 && blocked_count(&s, "once-0", N) == 0 {
 			// The second list, which the first build never reached, was
 			// downloaded by the next.
 			first_left_out += 1
-			testing.expectf(t, held(&s, 1) == N && ones[1].served == 1, "run %d: with the first list left out, the second is in effect for %d of %d names, downloaded %d times", fail_at, held(&s, 1), N, ones[1].served)
+			testing.expectf(t, blocked_count(&s, "once-1", N) == N && ones[1].served == 1, "run %d: with the first list left out, the second is in effect for %d of %d names, downloaded %d times", fail_at, blocked_count(&s, "once-1", N), N, ones[1].served)
 		}
 	}
 	// The premise: some rebuilds left the second list out and built the first
@@ -1650,19 +1627,16 @@ one that took the memory does not hold every refresh back. Refreshes that go
 ahead without the added list, each with one allocation refused, are counted
 with the old list behind it and with the added one alone: the same refusals of
 the added one's own load go ahead in both, and only the old one's, which
-`leave_out_new` makes room for, add to the first.
+`leave_out_newest` makes room for, add to the first.
 */
 @(test)
 test_a_list_in_effect_that_runs_out_leaves_out_the_new_ones_first :: proc(t: ^testing.T) {
 	N :: 200
 	paths: [2]string
 	for &path, l in paths {
-		path = fmt.tprintf("/tmp/elodin-server-lists-test-room-%d-%d.txt", l, os.get_pid())
-		b := strings.builder_make(context.temp_allocator)
-		for i in 0 ..< N {
-			fmt.sbprintf(&b, "0.0.0.0 room-%d-%d.example\n", l, i)
-		}
-		if !testing.expect(t, os.write_entire_file(path, strings.to_string(b)) == nil, "cannot write a list") {
+		name := fmt.tprintf("room-%d", l)
+		written: bool
+		if path, written = write_hosts_list(t, name, name, N); !written {
 			return
 		}
 	}
@@ -1734,12 +1708,8 @@ test_a_list_read_again_keeps_its_load :: proc(t: ^testing.T) {
 	save_cached_copy(&cfg, stale, "0.0.0.0 stale.example\n")
 	defer os.remove(list_cache_path(&cfg, stale))
 	defer os.remove(source_path(list_cache_path(&cfg, stale)))
-	path := fmt.tprintf("/tmp/elodin-server-lists-test-read-again-%d.txt", os.get_pid())
-	b := strings.builder_make(context.temp_allocator)
-	for i in 0 ..< 200 {
-		fmt.sbprintf(&b, "0.0.0.0 new-%d.example\n", i)
-	}
-	if !testing.expect(t, os.write_entire_file(path, strings.to_string(b)) == nil, "cannot write the list") {
+	path, written := write_hosts_list(t, "read-again", "new", 200)
+	if !written {
 		return
 	}
 	defer os.remove(path)
@@ -1785,12 +1755,8 @@ the first.
 @(test)
 test_operator_rules_without_memory_leave_a_new_list_out :: proc(t: ^testing.T) {
 	N :: 200
-	path := fmt.tprintf("/tmp/elodin-server-lists-test-operator-room-%d.txt", os.get_pid())
-	b := strings.builder_make(context.temp_allocator)
-	for i in 0 ..< N {
-		fmt.sbprintf(&b, "0.0.0.0 big-%d.example\n", i)
-	}
-	if !testing.expect(t, os.write_entire_file(path, strings.to_string(b)) == nil, "cannot write the list") {
+	path, written := write_hosts_list(t, "operator-room", "big", N)
+	if !written {
 		return
 	}
 	defer os.remove(path)
@@ -1847,12 +1813,9 @@ refused in turn.
 test_a_build_says_only_what_it_loaded :: proc(t: ^testing.T) {
 	paths: [2]string
 	for &path, l in paths {
-		path = fmt.tprintf("/tmp/elodin-server-lists-test-said-%d-%d.txt", l, os.get_pid())
-		b := strings.builder_make(context.temp_allocator)
-		for i in 0 ..< 200 {
-			fmt.sbprintf(&b, "0.0.0.0 said-%d-%d.example\n", l, i)
-		}
-		if !testing.expect(t, os.write_entire_file(path, strings.to_string(b)) == nil, "cannot write a list") {
+		name := fmt.tprintf("said-%d", l)
+		written: bool
+		if path, written = write_hosts_list(t, name, name, 200); !written {
 			return
 		}
 	}
@@ -1903,12 +1866,8 @@ test_a_list_left_out_is_retried_whatever_holds_the_refresh_back :: proc(t: ^test
 		return
 	}
 	defer os.remove(page_path)
-	path := fmt.tprintf("/tmp/elodin-server-lists-test-left-out-held-%d.txt", os.get_pid())
-	b := strings.builder_make(context.temp_allocator)
-	for i in 0 ..< 200 {
-		fmt.sbprintf(&b, "0.0.0.0 held-%d.example\n", i)
-	}
-	if !testing.expect(t, os.write_entire_file(path, strings.to_string(b)) == nil, "cannot write the list") {
+	path, written := write_hosts_list(t, "left-out-held", "held", 200)
+	if !written {
 		return
 	}
 	defer os.remove(path)
@@ -1953,15 +1912,13 @@ test_a_list_with_no_copy_to_read_again_is_downloaded_again :: proc(t: ^testing.T
 	}
 	body := strings.to_string(body_b)
 	defer delete(body)
-	path := fmt.aprintf("/tmp/elodin-server-lists-test-unsaved-%d.txt", os.get_pid())
-	defer delete(path)
-	file_b := strings.builder_make(context.temp_allocator)
-	for i in 0 ..< N {
-		fmt.sbprintf(&file_b, "0.0.0.0 unsaved-file-%d.example\n", i)
-	}
-	if !testing.expect(t, os.write_entire_file(path, strings.to_string(file_b)) == nil, "cannot write the list") {
+	// On the heap: every run below frees the temp allocator.
+	written_at, written := write_hosts_list(t, "unsaved", "unsaved-file", N)
+	if !written {
 		return
 	}
+	path := strings.clone(written_at)
+	defer delete(path)
 	defer os.remove(path)
 
 	f: testkit.Fail_Nth
@@ -2467,13 +2424,25 @@ test_a_move_whose_fingerprint_cannot_be_written_drops_the_key :: proc(t: ^testin
 	}
 }
 
-// Replace the file at `path` with `body` as a save does: staged whole on disk,
-// then renamed over it.
+// `n` hosts lines, `0.0.0.0 <prefix>-<i>.example`, written to a file of this
+// process's named for `tag`; the path is on the temp allocator. False, with the
+// failure reported, when it could not be written, and nothing to remove.
 @(private = "file")
-write_cache_file :: proc(path: string, body: []byte) -> (err: os.Error) {
-	tmp := stage_cache_file(path, body) or_return
-	if err = os.rename(tmp, path); err != nil {
-		os.remove(tmp)
+write_hosts_list :: proc(t: ^testing.T, tag, prefix: string, n: int, loc := #caller_location) -> (path: string, ok: bool) {
+	path = fmt.tprintf("/tmp/elodin-server-lists-test-%s-%d.txt", tag, os.get_pid())
+	b := strings.builder_make(context.temp_allocator)
+	for i in 0 ..< n {
+		fmt.sbprintf(&b, "0.0.0.0 %s-%d.example\n", prefix, i)
+	}
+	ok = testing.expectf(t, os.write_entire_file(path, strings.to_string(b)) == nil, "cannot write %s", path, loc = loc)
+	return
+}
+
+// How many of `<prefix>-0.example.` to `<prefix>-<n - 1>.example.` `s` blocks.
+@(private = "file")
+blocked_count :: proc(s: ^Server, prefix: string, n: int) -> (blocked: int) {
+	for i in 0 ..< n {
+		blocked += int(filter.engine_match(s.filters, fmt.tprintf("%s-%d.example.", prefix, i), .A) == .Blocked)
 	}
 	return
 }

@@ -100,7 +100,7 @@ end to end with no upstream behind it and the answer's size chosen here.
 */
 @(private = "file")
 answer_once :: proc(t: ^testing.T, stored_wire: []u8, advertised: u16) -> (out: []u8, ok: bool) {
-	query := test_query(QNAME, id = 0x1234, opt = opt_with(.Cookie, test_client_cookie(), advertised))
+	query := test_query(QNAME, id = 0x1234, opt = opt_with(.Cookie, test_client_cookie(), udp_size = advertised))
 	return cookie_roundtrip(t, QNAME, stored_wire, query, .UDP, RFC9018_CLIENT)
 }
 

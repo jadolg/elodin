@@ -43,8 +43,8 @@ name_bomb :: proc() -> []u8 {
 	msg := make([dynamic]u8, 0, 8192)
 	put_header(&msg, 0)
 	append(&msg, ..name)
-	put_u16(&msg, u16(Type.MX))
-	put_u16(&msg, u16(Class.IN))
+	append_u16(&msg, u16(Type.MX))
+	append_u16(&msg, u16(Class.IN))
 
 	// One record past the budget: two names apiece, and the reading has to be
 	// refused rather than land just inside it.
@@ -69,15 +69,15 @@ record_count_bomb :: proc() -> []u8 {
 	msg := make([dynamic]u8, 0, MAX_MESSAGE)
 	put_header(&msg, 0)
 	append(&msg, 1, 'x', 0)
-	put_u16(&msg, u16(Type.A))
-	put_u16(&msg, u16(Class.IN))
+	append_u16(&msg, u16(Type.A))
+	append_u16(&msg, u16(Class.IN))
 	count := 0
 	for len(msg) + 11 <= MAX_MESSAGE {
 		append(&msg, 0)
-		put_u16(&msg, 999)
-		put_u16(&msg, u16(Class.IN))
+		append_u16(&msg, 999)
+		append_u16(&msg, u16(Class.IN))
 		append(&msg, 0, 0, 0x0e, 0x10)
-		put_u16(&msg, 0)
+		append_u16(&msg, 0)
 		count += 1
 	}
 	msg[6], msg[7] = u8(count >> 8), u8(count)
@@ -241,8 +241,8 @@ chain_reply :: proc() -> []u8 {
 	msg := make([dynamic]u8, 0, 4096)
 	put_header(&msg, 4)
 	append(&msg, ..name)
-	put_u16(&msg, u16(Type.DNSKEY))
-	put_u16(&msg, u16(Class.IN))
+	append_u16(&msg, u16(Type.DNSKEY))
+	append_u16(&msg, u16(Class.IN))
 	key: [512]u8
 	mem.set(&key, 0x2a, len(key))
 	for _ in 0 ..< 4 {

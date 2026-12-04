@@ -1,7 +1,6 @@
 package server
 
 import "core:fmt"
-import "core:mem/virtual"
 import "core:strings"
 import "core:sync"
 import "core:testing"
@@ -170,13 +169,8 @@ test_a_reload_holds_restart_only_keys_at_their_starting_values :: proc(t: ^testi
 // and so is said: only one derived both times goes unnamed.
 @(test)
 test_a_restart_only_key_dropped_from_the_file_is_named :: proc(t: ^testing.T) {
-	arena: virtual.Arena
-	if !testing.expect(t, virtual.arena_init_growing(&arena) == nil, "cannot reserve an arena") {
-		return
-	}
-	defer virtual.arena_destroy(&arena)
-	boot, boot_ok := load(t, swap(BASE, "server:\n", "server:\n  max_connections: 512\n  max_connections_per_prefix: 97\n"), &arena)
-	cfg, cfg_ok := load(t, swap(BASE, "server:\n", "server:\n  max_connections: 512\n"), &arena)
+	boot, boot_ok := load(t, swap(BASE, "server:\n", "server:\n  max_connections: 512\n  max_connections_per_prefix: 97\n"))
+	cfg, cfg_ok := load(t, swap(BASE, "server:\n", "server:\n  max_connections: 512\n"))
 	if !boot_ok || !cfg_ok {
 		return
 	}
@@ -190,13 +184,8 @@ test_a_restart_only_key_dropped_from_the_file_is_named :: proc(t: ^testing.T) {
 // Derived both times, and from the same `max_connections`: nothing to say.
 @(test)
 test_a_restart_only_key_derived_both_times_is_not_named :: proc(t: ^testing.T) {
-	arena: virtual.Arena
-	if !testing.expect(t, virtual.arena_init_growing(&arena) == nil, "cannot reserve an arena") {
-		return
-	}
-	defer virtual.arena_destroy(&arena)
-	first, first_ok := load(t, swap(BASE, "server:\n", "server:\n  max_connections: 512\n"), &arena)
-	again, again_ok := load(t, swap(BASE, "server:\n", "server:\n  max_connections: 512\n"), &arena)
+	first, first_ok := load(t, swap(BASE, "server:\n", "server:\n  max_connections: 512\n"))
+	again, again_ok := load(t, swap(BASE, "server:\n", "server:\n  max_connections: 512\n"))
 	if !first_ok || !again_ok {
 		return
 	}
@@ -207,13 +196,8 @@ test_a_restart_only_key_derived_both_times_is_not_named :: proc(t: ^testing.T) {
 // reload that changes it is named and held.
 @(test)
 test_a_changed_sandbox_is_held_and_named :: proc(t: ^testing.T) {
-	arena: virtual.Arena
-	if !testing.expect(t, virtual.arena_init_growing(&arena) == nil, "cannot reserve an arena") {
-		return
-	}
-	defer virtual.arena_destroy(&arena)
-	boot, boot_ok := load(t, swap(BASE, "server:\n", "server:\n  sandbox: strict\n"), &arena)
-	cfg, cfg_ok := load(t, swap(BASE, "server:\n", "server:\n  sandbox: off\n"), &arena)
+	boot, boot_ok := load(t, swap(BASE, "server:\n", "server:\n  sandbox: strict\n"))
+	cfg, cfg_ok := load(t, swap(BASE, "server:\n", "server:\n  sandbox: off\n"))
 	if !boot_ok || !cfg_ok {
 		return
 	}
@@ -228,14 +212,9 @@ test_a_changed_sandbox_is_held_and_named :: proc(t: ^testing.T) {
 // refuses fails as any other does, and logging stays where it was.
 @(test)
 test_a_moved_log_is_not_held_under_a_sandbox :: proc(t: ^testing.T) {
-	arena: virtual.Arena
-	if !testing.expect(t, virtual.arena_init_growing(&arena) == nil, "cannot reserve an arena") {
-		return
-	}
-	defer virtual.arena_destroy(&arena)
 	sandboxed := swap(BASE, "server:\n", "server:\n  sandbox: strict\n")
-	boot, boot_ok := load(t, swap(sandboxed, "log: { level: info }", "log: { level: info, file: /var/log/a.log }"), &arena)
-	cfg, cfg_ok := load(t, swap(sandboxed, "log: { level: info }", "log: { level: info, file: /srv/b.log }"), &arena)
+	boot, boot_ok := load(t, swap(sandboxed, "log: { level: info }", "log: { level: info, file: /var/log/a.log }"))
+	cfg, cfg_ok := load(t, swap(sandboxed, "log: { level: info }", "log: { level: info, file: /srv/b.log }"))
 	if !boot_ok || !cfg_ok {
 		return
 	}
@@ -251,15 +230,10 @@ startup: held, and nothing to name either.
 */
 @(test)
 test_a_restart_only_key_the_machine_moved_is_held_unnamed :: proc(t: ^testing.T) {
-	arena: virtual.Arena
-	if !testing.expect(t, virtual.arena_init_growing(&arena) == nil, "cannot reserve an arena") {
-		return
-	}
-	defer virtual.arena_destroy(&arena)
-	derived, derived_ok := load(t, BASE, &arena)
-	moved, moved_ok := load(t, BASE, &arena)
-	readers, readers_ok := load(t, BASE, &arena)
-	more, more_ok := load(t, BASE, &arena)
+	derived, derived_ok := load(t, BASE)
+	moved, moved_ok := load(t, BASE)
+	readers, readers_ok := load(t, BASE)
+	more, more_ok := load(t, BASE)
 	if !derived_ok || !moved_ok || !readers_ok || !more_ok {
 		return
 	}
@@ -282,16 +256,11 @@ test_a_restart_only_key_the_machine_moved_is_held_unnamed :: proc(t: ^testing.T)
 // the one key the operator changed and the one to name.
 @(test)
 test_a_restart_only_share_moved_by_max_connections_names_it :: proc(t: ^testing.T) {
-	arena: virtual.Arena
-	if !testing.expect(t, virtual.arena_init_growing(&arena) == nil, "cannot reserve an arena") {
-		return
-	}
-	defer virtual.arena_destroy(&arena)
-	table, table_ok := load(t, BASE, &arena)
+	table, table_ok := load(t, BASE)
 	if !table_ok {
 		return
 	}
-	halved, halved_ok := load(t, swap(BASE, "server:\n", fmt.tprintf("server:\n  max_connections: %d\n", table.server.max_connections / 2)), &arena)
+	halved, halved_ok := load(t, swap(BASE, "server:\n", fmt.tprintf("server:\n  max_connections: %d\n", table.server.max_connections / 2)))
 	if !halved_ok {
 		return
 	}

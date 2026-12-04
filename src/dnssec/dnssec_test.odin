@@ -1382,7 +1382,7 @@ test_reason_belongs_to_the_returned_verdict :: proc(t: ^testing.T) {
 
 	result := validate(v, "a.example.com.", .A, wire, fixture_now())
 	testing.expect_value(t, result.status, Status.Indeterminate)
-	testing.expect_value(t, result.reason, "chain of trust unavailable")
+	testing.expect_value(t, result.reason, CHAIN_UNAVAILABLE)
 	free_all(context.temp_allocator)
 }
 

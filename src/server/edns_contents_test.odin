@@ -64,7 +64,7 @@ CLIENT_ADVERTISED :: u16(4096)
 // implements, and asks for nothing else.
 @(private = "file")
 client_query :: proc(do_bit := false, advertised := CLIENT_ADVERTISED) -> []u8 {
-	return test_query(QNAME, id = CLIENT_ID, opt = opt_record(advertised, 0, do_bit, nil))
+	return test_query(QNAME, id = CLIENT_ID, opt = opt_record(advertised, do_bit = do_bit))
 }
 
 /*
@@ -73,33 +73,9 @@ its own version, its own flag bits, and whatever options it chose to write.
 */
 @(private = "file")
 mock_reply :: proc(version: u8, do_bit: bool, options: []dns.EDNS_Option) -> []u8 {
-	questions := make([]dns.Question, 1, context.temp_allocator)
-	questions[0] = dns.Question {
-		name  = QNAME,
-		type  = .A,
-		class = .IN,
-	}
-	answer := make([]dns.Record, 1, context.temp_allocator)
-	answer[0] = a_record(QNAME, ANSWER_ADDR, 300)
 	additional := make([]dns.Record, 1, context.temp_allocator)
-	additional[0] = opt_record(4096, version, do_bit, options)
-
-	msg := dns.Message {
-		id         = CLIENT_ID,
-		question   = questions,
-		answer     = answer,
-		additional = additional,
-	}
-	msg.flags.qr = true
-	msg.flags.rd = true
-	msg.flags.ra = true
-
-	wire, _, err := dns.encode_message(msg, context.temp_allocator)
-	if err != .None {
-		// A nil reply would surface much later as an upstream never asked.
-		panic("the mock's reply does not encode")
-	}
-	return wire
+	additional[0] = opt_record(4096, version = version, do_bit = do_bit, options = options)
+	return test_reply(QNAME, .A, a_record(QNAME, ANSWER_ADDR, 300), additional = additional)
 }
 
 // An upstream reply carrying nothing but an NSID, which is the measured case.
@@ -293,11 +269,6 @@ test_a_forwarded_answer_copies_a_do_bit_the_client_set :: proc(t: ^testing.T) {
 	free_all(context.temp_allocator)
 }
 
-@(private = "file")
-put_u16 :: proc(b: ^[dynamic]u8, v: u16) {
-	append(b, u8(v >> 8), u8(v))
-}
-
 // The question's name, which every record below points at rather than repeats.
 @(private = "file")
 put_qname :: proc(b: ^[dynamic]u8) {
@@ -314,11 +285,11 @@ put_owner_and_head :: proc(b: ^[dynamic]u8, type: u16, rdlength: u16) {
 	// Owner name as a pointer at the question, which is where a real upstream
 	// puts it and what keeps the fixture small enough to reason about.
 	append(b, 0xc0, 0x0c)
-	put_u16(b, type)
-	put_u16(b, u16(dns.Class.IN))
-	put_u16(b, 0)
-	put_u16(b, 300)
-	put_u16(b, rdlength)
+	dns.append_u16(b, type)
+	dns.append_u16(b, u16(dns.Class.IN))
+	dns.append_u16(b, 0)
+	dns.append_u16(b, 300)
+	dns.append_u16(b, rdlength)
 }
 
 /*
@@ -334,45 +305,47 @@ so every one of them comes back 20 bytes longer than it went in - a two-byte
 pointer replaced by the 22-byte name. Microsoft DNS is the well-known sender of
 these.
 
-`filler` pads the reply to just under a client's advertised buffer, so that the
+`FILLER` pads the reply to just under a client's advertised buffer, so that the
 answer is inside the limit as it arrives and outside it only after the rebuild.
 That is the case with no other guard on it: `attach_cookie` leaves an answer
 alone for a client that sent no cookie, `advertise_udp_size` writes two bytes,
 and `pad_answer` is a no-op on UDP.
 */
 @(private = "file")
-grows_on_rebuild_reply :: proc(srv_count: int, filler: int) -> []u8 {
+grows_on_rebuild_reply :: proc() -> []u8 {
+	SRV_COUNT :: 4
+	FILLER :: 309
 	b := make([dynamic]u8, 0, 1024, context.temp_allocator)
 	addr := ANSWER_ADDR
 
-	put_u16(&b, CLIENT_ID)
+	dns.append_u16(&b, CLIENT_ID)
 	// QR, RD, RA.
 	append(&b, 0x81, 0x80)
-	put_u16(&b, 1)
-	put_u16(&b, 1)
-	put_u16(&b, 0)
+	dns.append_u16(&b, 1)
+	dns.append_u16(&b, 1)
+	dns.append_u16(&b, 0)
 	// The filler, the SRV records, the OPT record and one record behind it.
-	put_u16(&b, u16(srv_count + 3))
+	dns.append_u16(&b, u16(SRV_COUNT + 3))
 
 	put_qname(&b)
-	put_u16(&b, u16(dns.Type.A))
-	put_u16(&b, u16(dns.Class.IN))
+	dns.append_u16(&b, u16(dns.Type.A))
+	dns.append_u16(&b, u16(dns.Class.IN))
 
 	put_owner_and_head(&b, u16(dns.Type.A), 4)
 	append(&b, ..addr[:])
 
 	// An unknown type, so `decode_raw_rdata` finds no layout to walk and copies
 	// the bytes through untouched however many of them there are.
-	put_owner_and_head(&b, 65280, u16(filler))
-	for _ in 0 ..< filler {
+	put_owner_and_head(&b, 65280, u16(FILLER))
+	for _ in 0 ..< FILLER {
 		append(&b, 0x2a)
 	}
 
-	for _ in 0 ..< srv_count {
+	for _ in 0 ..< SRV_COUNT {
 		put_owner_and_head(&b, u16(dns.Type.SRV), 8)
-		put_u16(&b, 10)
-		put_u16(&b, 20)
-		put_u16(&b, 443)
+		dns.append_u16(&b, 10)
+		dns.append_u16(&b, 20)
+		dns.append_u16(&b, 443)
 		append(&b, 0xc0, 0x0c)
 	}
 
@@ -384,13 +357,13 @@ grows_on_rebuild_reply :: proc(srv_count: int, filler: int) -> []u8 {
 	the bytes as they stand.
 	*/
 	append(&b, 0)
-	put_u16(&b, u16(dns.Type.OPT))
-	put_u16(&b, 4096)
-	put_u16(&b, 0)
-	put_u16(&b, 0)
-	put_u16(&b, u16(4 + len(UPSTREAM_NSID)))
-	put_u16(&b, u16(dns.EDNS_Option_Code.NSID))
-	put_u16(&b, u16(len(UPSTREAM_NSID)))
+	dns.append_u16(&b, u16(dns.Type.OPT))
+	dns.append_u16(&b, 4096)
+	dns.append_u16(&b, 0)
+	dns.append_u16(&b, 0)
+	dns.append_u16(&b, u16(4 + len(UPSTREAM_NSID)))
+	dns.append_u16(&b, u16(dns.EDNS_Option_Code.NSID))
+	dns.append_u16(&b, u16(len(UPSTREAM_NSID)))
 	append(&b, ..transmute([]u8)string(UPSTREAM_NSID))
 
 	put_owner_and_head(&b, u16(dns.Type.A), 4)
@@ -423,7 +396,7 @@ test_a_strip_that_rebuilds_still_holds_the_udp_ceiling :: proc(t: ^testing.T) {
 	}
 	defer harness_stop(&h)
 
-	reply := grows_on_rebuild_reply(4, 309)
+	reply := grows_on_rebuild_reply()
 
 	/*
 	The premise, measured off the fixture rather than assumed, because every

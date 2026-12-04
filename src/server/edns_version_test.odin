@@ -25,12 +25,8 @@ the gate's placement loud instead of a timeout.
 @(private = "file")
 REWRITTEN :: "rewritten.example."
 
-/*
-The OPT record's TTL is an extended rcode, then VERSION, then sixteen flag bits.
-`make_opt` writes the two ends of it, so the version is put there by hand - the
-same way a client asking for one would, and the only way to build this query
-without going through the reader under test.
-*/
+// A query for REWRITTEN in EDNS `version`, carrying `cookie` when given; without
+// EDNS when `edns` is false.
 @(private = "file")
 version_query :: proc(version: u8, edns := true, cookie: []u8 = nil) -> []u8 {
 	if !edns {
@@ -61,7 +57,9 @@ test_edns_version_above_zero_is_refused_with_badvers :: proc(t: ^testing.T) {
 	testing.expect_value(t, dns.peek_rcode(out), dns.Rcode.Bad_Vers)
 
 	decoded, derr := dns.decode_message(out, context.temp_allocator)
-	testing.expect_value(t, derr, dns.Decode_Error.None)
+	if !testing.expect_value(t, derr, dns.Decode_Error.None) {
+		return
+	}
 	testing.expect_value(t, dns.rcode_of(decoded), dns.Rcode.Bad_Vers)
 
 	// The name has a rewrite waiting for it, so an empty answer section is the

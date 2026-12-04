@@ -32,14 +32,14 @@ txt_of_empty_character_strings :: proc() -> []u8 {
 	msg := make([dynamic]u8, 0, MAX_MESSAGE)
 	put_header(&msg, 1)
 	append(&msg, 1, 'x', 0)
-	put_u16(&msg, u16(Type.TXT))
-	put_u16(&msg, u16(Class.IN))
+	append_u16(&msg, u16(Type.TXT))
+	append_u16(&msg, u16(Class.IN))
 	append(&msg, 0xc0, 0x0c)
-	put_u16(&msg, u16(Type.TXT))
-	put_u16(&msg, u16(Class.IN))
+	append_u16(&msg, u16(Type.TXT))
+	append_u16(&msg, u16(Class.IN))
 	append(&msg, 0, 0, 0x0e, 0x10)
 	rdlength := MAX_MESSAGE - (len(msg) + 2)
-	put_u16(&msg, u16(rdlength))
+	append_u16(&msg, u16(rdlength))
 	for _ in 0 ..< rdlength {
 		append(&msg, 0)
 	}
@@ -69,17 +69,17 @@ opt_of_empty_options :: proc() -> []u8 {
 	msg := make([dynamic]u8, 0, MAX_MESSAGE)
 	put_header(&msg, 0, arcount = 1)
 	append(&msg, 1, 'x', 0)
-	put_u16(&msg, u16(Type.A))
-	put_u16(&msg, u16(Class.IN))
+	append_u16(&msg, u16(Type.A))
+	append_u16(&msg, u16(Class.IN))
 	append(&msg, 0) // OPT's owner is the root
-	put_u16(&msg, u16(Type.OPT))
-	put_u16(&msg, 4096) // class: the requestor's payload size
+	append_u16(&msg, u16(Type.OPT))
+	append_u16(&msg, 4096) // class: the requestor's payload size
 	append(&msg, 0, 0, 0, 0)
 	options := (MAX_MESSAGE - (len(msg) + 2)) / 4
-	put_u16(&msg, u16(options * 4))
+	append_u16(&msg, u16(options * 4))
 	for _ in 0 ..< options {
-		put_u16(&msg, 0) // an unassigned option code
-		put_u16(&msg, 0) // of zero length
+		append_u16(&msg, 0) // an unassigned option code
+		append_u16(&msg, 0) // of zero length
 	}
 	return msg[:]
 }
@@ -213,13 +213,13 @@ one_opt_message :: proc(rdata: []u8) -> []u8 {
 	msg := make([dynamic]u8, 0, 512)
 	put_header(&msg, 0, arcount = 1)
 	append(&msg, 1, 'x', 0)
-	put_u16(&msg, u16(Type.A))
-	put_u16(&msg, u16(Class.IN))
+	append_u16(&msg, u16(Type.A))
+	append_u16(&msg, u16(Class.IN))
 	append(&msg, 0)
-	put_u16(&msg, u16(Type.OPT))
-	put_u16(&msg, 4096)
+	append_u16(&msg, u16(Type.OPT))
+	append_u16(&msg, 4096)
 	append(&msg, 0, 0, 0, 0)
-	put_u16(&msg, u16(len(rdata)))
+	append_u16(&msg, u16(len(rdata)))
 	append(&msg, ..rdata)
 	return msg[:]
 }

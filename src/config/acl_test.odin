@@ -4,6 +4,8 @@ import "core:mem"
 import "core:net"
 import "core:testing"
 
+import "elodin:testkit"
+
 /*
 Who may ask, stated as tests.
 
@@ -289,13 +291,7 @@ test_format_prefix_keeps_nothing :: proc(t: ^testing.T) {
 		out := format_prefix(p, allocator)
 		testing.expect_value(t, out, text)
 		delete(out, allocator)
-		testing.expectf(
-			t,
-			len(track.allocation_map) == 0,
-			"%q left %d allocation(s) behind",
-			text,
-			len(track.allocation_map),
-		)
+		testkit.expect_no_leaks(t, &track, text)
 	}
 }
 

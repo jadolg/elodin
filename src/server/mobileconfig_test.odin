@@ -179,8 +179,8 @@ mc_roundtrip :: proc(t: ^testing.T, request: string, signer: ^Profile_Signer = n
 	// Nothing follows the one request, so the end of the stream is what ends
 	// the handler, rather than `client_timeout`.
 	_, serr := net.send_tcp(client, transmute([]u8)request)
-	net.shutdown(client, .Send)
-	if !testing.expectf(t, serr == nil, "cannot send: %v", serr) {
+	sherr := net.shutdown(client, .Send)
+	if !testing.expectf(t, serr == nil, "cannot send: %v", serr) || !testing.expectf(t, sherr == nil, "cannot end the request: %v", sherr) {
 		return "", false
 	}
 	rerr: net.Network_Error

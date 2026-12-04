@@ -797,7 +797,7 @@ cname_record :: proc(name, target: string, ttl: u32 = 60) -> dns.Record {
 opt_with :: proc(code: dns.EDNS_Option_Code, data: []u8, udp_size: u16 = config.DEFAULT_MAX_UDP_RESPONSE, do_bit := false, version: u8 = 0) -> dns.Record {
 	options := make([]dns.EDNS_Option, 1, context.temp_allocator)
 	options[0] = dns.EDNS_Option{code = u16(code), data = data}
-	return opt_record(udp_size, version, do_bit, options)
+	return opt_record(udp_size, version = version, do_bit = do_bit, options = options)
 }
 
 // An OPT record in EDNS `version` carrying `options`, with the DO bit as given.
@@ -1506,12 +1506,14 @@ name_budget_bomb :: proc(records := 0, trailing_authority := false, type := dns.
 		}
 	}
 	append(&msg, 0)
-	append(&msg, u8(u16(type) >> 8), u8(type), 0, u8(dns.Class.IN))
+	dns.append_u16(&msg, u16(type))
+	dns.append_u16(&msg, u16(dns.Class.IN))
 
 	count := 0
 	for len(msg) + 16 <= dns.MAX_MESSAGE && (records == 0 || count < records) {
 		append(&msg, 0xc0, 0x0c)
-		append(&msg, u8(u16(type) >> 8), u8(type), 0, u8(dns.Class.IN))
+		dns.append_u16(&msg, u16(type))
+		dns.append_u16(&msg, u16(dns.Class.IN))
 		append(&msg, 0, 0, 0x0e, 0x10)
 		if type == .MX {
 			append(&msg, 0, 4, 0, 10, 0xc0, 0x0c)
@@ -1584,4 +1586,39 @@ poisoning_proc :: proc(
 @(private)
 poisoning_allocator :: proc(p: ^Poisoning_Allocator) -> mem.Allocator {
 	return mem.Allocator{procedure = poisoning_proc, data = p}
+}
+
+// A UDP client, reading for up to five seconds, that has sent `query` to `l`'s
+// UDP listener. On false there is nothing to close.
+@(private)
+send_to_listener :: proc(t: ^testing.T, l: ^Listeners, query: []u8, loc := #caller_location) -> (client: net.UDP_Socket, ok: bool) {
+	c, cerr := net.make_unbound_udp_socket(net.family_from_endpoint(l.udp_bound))
+	if !testing.expectf(t, cerr == nil, "no client socket: %v", cerr, loc = loc) {
+		// No close: the handle is zero, which under `odin test` can be another
+		// test's socket, since fd 0 is closed.
+		return {}, false
+	}
+	if !set_wait(t, c, .Receive_Timeout, 5 * time.Second, loc = loc) {
+		net.close(c)
+		return {}, false
+	}
+	if _, err := net.send_udp(c, query, l.udp_bound); !testing.expectf(t, err == nil, "cannot send: %v", err, loc = loc) {
+		net.close(c)
+		return {}, false
+	}
+	return c, true
+}
+
+// A connection to `l`'s TCP listener. On false there is nothing to close.
+@(private)
+dial_listener :: proc(t: ^testing.T, l: ^Listeners, loc := #caller_location) -> (stream: net.TCP_Socket, ok: bool) {
+	tcp_at, berr := net.bound_endpoint(l.tcp_socket)
+	if !testing.expectf(t, berr == nil, "cannot read the TCP port: %v", berr, loc = loc) {
+		return {}, false
+	}
+	dialled, derr := net.dial_tcp(tcp_at)
+	if !testing.expectf(t, derr == nil, "cannot connect: %v", derr, loc = loc) {
+		return {}, false
+	}
+	return dialled, true
 }

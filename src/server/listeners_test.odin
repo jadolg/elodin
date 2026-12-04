@@ -10,6 +10,7 @@ import "elodin:dns"
 import "elodin:h2"
 import "elodin:loop"
 import "elodin:netx"
+import "elodin:testkit"
 import "elodin:tlsx"
 
 /*
@@ -60,29 +61,18 @@ reader took it.
 */
 @(private = "file")
 send_bare_header :: proc(t: ^testing.T, l: ^Listeners) -> (queued, sent: bool) {
-	bound, berr := net.bound_endpoint(l.udp[0].socket)
-	if !testing.expectf(t, berr == nil, "cannot read the listener's port: %v", berr) {
-		return false, false
-	}
-
 	/*
 	A bare header with no question. It reaches the read loop, is admitted, and is
 	answered with FORMERR — which is all this needs, and it keeps the query off
 	the cache, the filters and the upstream group, none of which are wired up
 	here.
 	*/
-	client, cerr := net.make_unbound_udp_socket(net.family_from_endpoint(bound))
-	if cerr != nil {
-		// No send and no close: the handle is zero, which under `odin test` can
-		// be another test's socket, since fd 0 is closed.
-		testing.expectf(t, false, "cannot open a client socket: %v", cerr)
-		return false, false
-	}
-	defer net.close(client)
 	query: [dns.HEADER_SIZE]u8
-	if _, serr := net.send_udp(client, query[:], bound); !testing.expectf(t, serr == nil, "cannot send: %v", serr) {
+	client, ok := send_to_listener(t, l, query[:])
+	if !ok {
 		return false, false
 	}
+	net.close(client)
 	return wait_until(datagram_read, l, 2 * time.Second), true
 }
 
@@ -199,15 +189,10 @@ test_a_connection_past_the_limit_is_counted :: proc(t: ^testing.T) {
 	}
 	defer stop_test_listeners(&l, &tl)
 
-	bound, berr := net.bound_endpoint(l.tcp_socket)
-	if !testing.expectf(t, berr == nil, "cannot read the listener's port: %v", berr) {
-		return
-	}
-
 	// Opened and left open with nothing written on it, so the connection's fiber
 	// sits in its read and the slot stays taken.
-	first, ferr := net.dial_tcp(bound)
-	if !testing.expectf(t, ferr == nil, "cannot open the first connection: %v", ferr) {
+	first, first_ok := dial_listener(t, &l)
+	if !first_ok {
 		return
 	}
 	defer net.close(first)
@@ -219,8 +204,8 @@ test_a_connection_past_the_limit_is_counted :: proc(t: ^testing.T) {
 		return
 	}
 
-	second, serr := net.dial_tcp(bound)
-	if !testing.expectf(t, serr == nil, "cannot open the second connection: %v", serr) {
+	second, second_ok := dial_listener(t, &l)
+	if !second_ok {
 		return
 	}
 	defer net.close(second)
@@ -274,16 +259,11 @@ test_a_connection_over_its_prefix_share_is_refused :: proc(t: ^testing.T) {
 	}
 	defer stop_test_listeners(&l, &tl)
 
-	bound, berr := net.bound_endpoint(l.tcp_socket)
-	if !testing.expectf(t, berr == nil, "cannot read the listener's port: %v", berr) {
-		return
-	}
-
 	// Held open with nothing written on it, which is the shape of the problem:
 	// the connection asks no questions, so nothing charges it to a budget, and
 	// it occupies its slot until `client_timeout` gives up on it.
-	first, ferr := net.dial_tcp(bound)
-	if !testing.expectf(t, ferr == nil, "cannot open the first connection: %v", ferr) {
+	first, first_ok := dial_listener(t, &l)
+	if !first_ok {
 		return
 	}
 	defer net.close(first)
@@ -292,8 +272,8 @@ test_a_connection_over_its_prefix_share_is_refused :: proc(t: ^testing.T) {
 		return
 	}
 
-	second, serr := net.dial_tcp(bound)
-	if !testing.expectf(t, serr == nil, "cannot open the second connection: %v", serr) {
+	second, second_ok := dial_listener(t, &l)
+	if !second_ok {
 		return
 	}
 	defer net.close(second)
@@ -340,17 +320,12 @@ test_a_connection_accepted_during_shutdown_is_dropped :: proc(t: ^testing.T) {
 	}
 	defer stop_test_listeners(&l, &tl)
 
-	bound, berr := net.bound_endpoint(l.tcp_socket)
-	if !testing.expectf(t, berr == nil, "cannot read the listener's port: %v", berr) {
-		return
-	}
-
 	sync.mutex_lock(&l.conns.mu)
 	l.conns.stopped = true
 	sync.mutex_unlock(&l.conns.mu)
 
-	conn, cerr := net.dial_tcp(bound)
-	if !testing.expectf(t, cerr == nil, "cannot open the connection: %v", cerr) {
+	conn, conn_ok := dial_listener(t, &l)
+	if !conn_ok {
 		return
 	}
 	defer net.close(conn)
@@ -496,7 +471,10 @@ test_a_refused_pipeline_keeps_the_answers_already_written :: proc(t: ^testing.T)
 	if !send_pipeline(t, client) {
 		return
 	}
-	_ = net.shutdown(client, .Send)
+	// The end of the stream is what ends the drain.
+	if err := net.shutdown(client, .Send); !testing.expectf(t, err == nil, "cannot end the pipeline: %v", err) {
+		return
+	}
 
 	if !set_wait(t, accepted, .Receive_Timeout, 3 * time.Second) {
 		return
@@ -807,13 +785,8 @@ test_a_drip_fed_message_is_reclaimed_at_the_deadline :: proc(t: ^testing.T) {
 	}
 	defer stop_test_listeners(&l, &tl)
 
-	bound, berr := net.bound_endpoint(l.tcp_socket)
-	if !testing.expectf(t, berr == nil, "cannot read the listener's port: %v", berr) {
-		return
-	}
-
-	client, derr := net.dial_tcp(bound)
-	if !testing.expectf(t, derr == nil, "cannot open the connection: %v", derr) {
+	client, client_ok := dial_listener(t, &l)
+	if !client_ok {
 		return
 	}
 	defer net.close(client)
@@ -847,34 +820,54 @@ test_a_drip_fed_message_is_reclaimed_at_the_deadline :: proc(t: ^testing.T) {
 }
 
 @(private = "file")
-Late_Sender :: struct {
+Split_Sender :: struct {
 	endpoint: net.Endpoint,
 	message:  []u8,
 	split:    int,
-	wait:     time.Duration,
 	// What the dial or a send failed with, read once the thread is joined.
 	err:      net.Network_Error,
 }
 
-// Connect, wait, send the front of the message, wait again, send the rest. Both
-// waits are shorter than the budget and longer than what is left of it once the
-// first one has been spent out of the same figure.
+// Connect, send the front of the message, then the rest.
 @(private = "file")
-send_late_and_split :: proc(s: ^Late_Sender) {
+send_split :: proc(s: ^Split_Sender) {
 	socket, err := net.dial_tcp_from_endpoint(s.endpoint)
 	if err != nil {
 		s.err = err
 		return
 	}
 	defer net.close(socket)
-	time.sleep(s.wait)
 	if _, s.err = net.send_tcp(socket, s.message[:s.split]); s.err != nil {
 		return
 	}
-	time.sleep(s.wait)
 	// The close behind the send is a FIN after the bytes, which the reader takes
 	// in order.
 	_, s.err = net.send_tcp(socket, s.message[s.split:])
+}
+
+// How many times `stepped_clock` has been read. Per thread, so each case counts
+// its own.
+@(private = "file", thread_local)
+stepped_reads: int
+
+@(private = "file")
+STEPPED_WAIT :: 700 * time.Millisecond
+
+// Where `stepped_clock` starts. Not zero, which `Read_Budget` reads as no deadline
+// started.
+@(private = "file")
+STEPPED_START :: i64(time.Hour)
+
+/*
+A clock `STEPPED_WAIT` further on at each of its first two readings - the wait
+for the first byte, then the wait for the next segment - and still from then on,
+so that a read the kernel hands back in pieces spends nothing more.
+*/
+@(private = "file")
+stepped_clock :: proc "contextless" () -> time.Tick {
+	now := time.tick_add(time.Tick{_nsec = STEPPED_START}, time.Duration(min(stepped_reads, 2)) * STEPPED_WAIT)
+	stepped_reads += 1
+	return now
 }
 
 /*
@@ -888,12 +881,10 @@ this server has no complaint about: the rule is one budget per message, not one
 per connection, and RFC 7828 tells a client the connection is held for the whole
 of `client_timeout` whenever it next has something to ask.
 
-Both waits here are 700ms against a one-second budget, which leaves either
-reading of it 300ms of margin: measured from the connection the two of them are
-1.4s and the message could never arrive, and measured from its first byte the
-second half has 700ms of a second to make. The margin matters more than the
-speed here - this is the one case in this file that a slow box could fail with
-correct code, so it is the one that gets the room.
+The reads are judged by `stepped_clock`: the wait for the length prefix, then the
+wait for the body, each `STEPPED_WAIT`, and the deadline is read off the budget
+once the prefix is in. Against a one-second budget, measured from the connection the two are
+1.4s and the body is late; measured from the first byte it has 700ms of a second.
 */
 @(test)
 test_the_wait_for_a_message_is_not_spent_on_reading_it :: proc(t: ^testing.T) {
@@ -905,16 +896,15 @@ test_the_wait_for_a_message_is_not_spent_on_reading_it :: proc(t: ^testing.T) {
 
 	message: [2 + dns.HEADER_SIZE]u8
 	message[1] = u8(dns.HEADER_SIZE)
-	sender := Late_Sender {
+	sender := Split_Sender {
 		endpoint = bound,
 		message  = message[:],
 		// The length prefix in one segment and the body in the next, which is the
 		// split the budget has to survive because it is the one a client is free
 		// to make.
 		split    = 2,
-		wait     = 700 * time.Millisecond,
 	}
-	client := thread.create_and_start_with_poly_data(&sender, send_late_and_split)
+	client := thread.create_and_start_with_poly_data(&sender, send_split)
 	defer {
 		thread.join(client)
 		thread.destroy(client)
@@ -934,17 +924,31 @@ test_the_wait_for_a_message_is_not_spent_on_reading_it :: proc(t: ^testing.T) {
 		socket = accepted,
 	}
 
-	budget := Read_Budget {
-		idle = 1 * time.Second,
-	}
-	length_buf: [2]u8
-	if !testing.expect(t, conn_read_full(conn, length_buf[:], &budget), "the length prefix never arrived") {
+	BUDGET :: 1 * time.Second
+	if !testing.expect(t, STEPPED_WAIT < BUDGET && 2 * STEPPED_WAIT > BUDGET, "one wait does not fit the budget, or two do") {
 		return
 	}
+	budget := Read_Budget {
+		idle = BUDGET,
+	}
+	stepped_reads = 0
+	length_buf: [2]u8
+	if !testing.expect(t, conn_read_full(conn, length_buf[:], &budget, stepped_clock), "the length prefix never arrived") {
+		return
+	}
+	// The second reading is the first one after bytes came back.
+	first_byte := time.tick_add(time.Tick{_nsec = STEPPED_START}, STEPPED_WAIT)
+	testing.expectf(
+		t,
+		budget.deadline == time.tick_add(first_byte, BUDGET),
+		"the deadline is %v past the first byte, not the budget's %v",
+		time.tick_diff(first_byte, budget.deadline),
+		BUDGET,
+	)
 	body: [dns.HEADER_SIZE]u8
 	testing.expect(
 		t,
-		conn_read_full(conn, body[:], &budget),
+		conn_read_full(conn, body[:], &budget, stepped_clock),
 		"a message split after its length prefix was given up on, though neither half was late",
 	)
 }
@@ -1074,7 +1078,7 @@ test_udp_job_is_one_allocation :: proc(t: ^testing.T) {
 
 	free(job)
 	testing.expect_value(t, track.total_free_count, 1)
-	testing.expect_value(t, len(track.allocation_map), 0)
+	testkit.expect_no_leaks(t, &track, "the job")
 }
 
 // Each of `frames`, a length and the byte that fills it, behind its two-byte
@@ -1083,7 +1087,7 @@ test_udp_job_is_one_allocation :: proc(t: ^testing.T) {
 stream_frames :: proc(frames: [][2]int) -> (wire: [dynamic]u8) {
 	for f in frames {
 		length := f[0]
-		append(&wire, u8(length >> 8), u8(length))
+		dns.append_u16(&wire, u16(length))
 		for _ in 0 ..< length {
 			append(&wire, u8(f[1]))
 		}

@@ -1,5 +1,6 @@
 package server
 
+import "base:runtime"
 import "core:fmt"
 import "core:mem/virtual"
 import "core:net"
@@ -13,6 +14,7 @@ import "elodin:cache"
 import "elodin:config"
 import "elodin:dns"
 import "elodin:filter"
+import "elodin:testkit"
 import "elodin:upstream"
 import "elodin:loop"
 
@@ -81,11 +83,11 @@ close_fixture :: proc(f: ^Gen_Fixture) {
 	free(f)
 }
 
-// `text` as the loader reads it, into `arena`; `ok` false, and said, when it
-// does not load.
+// `text` as the loader reads it, on the temp allocator; `ok` false, and said,
+// when it does not load.
 @(private)
-load :: proc(t: ^testing.T, text: string, arena: ^virtual.Arena, loc := #caller_location) -> (cfg: config.Config, ok: bool) {
-	loaded, err := config.load_string(text, virtual.arena_allocator(arena))
+load :: proc(t: ^testing.T, text: string, loc := #caller_location) -> (cfg: config.Config, ok: bool) {
+	loaded, err := config.load_string(text, context.temp_allocator)
 	if e, has := err.?; has {
 		testing.expectf(t, false, "does not load: %v", e.messages, loc = loc)
 		return {}, false
@@ -391,8 +393,8 @@ test_a_retired_generation_waits_for_its_requests_and_goes_oldest_first :: proc(t
 	which may own something the first is still reading. Once it lets go both go,
 	oldest first.
 
-	Two requests, on two threads, which count on two stripes of `refs`: the first
-	to let go leaves the other's count, and the generation stays.
+	Two requests, on two threads: the first to let go leaves the other's count,
+	and the generation stays.
 	*/
 	f, ok := boot_fixture(t, "reap", BASE)
 	if !ok {
@@ -457,13 +459,8 @@ blocking:
 dnssec:
   trust_anchors: [". 172800 IN DS 20326 8 2 E06D44B80B8F1D39A95C0B0D7C65D08458E880409BBC683457104237C7F8EC8D"]
 `
-	arena: virtual.Arena
-	if !testing.expect(t, virtual.arena_init_growing(&arena) == nil, "cannot reserve an arena") {
-		return
-	}
-	defer virtual.arena_destroy(&arena)
-	a, a_ok := load(t, TEXT, &arena)
-	b, b_ok := load(t, TEXT, &arena)
+	a, a_ok := load(t, TEXT)
+	b, b_ok := load(t, TEXT)
 	if !a_ok || !b_ok {
 		return
 	}
@@ -718,8 +715,11 @@ test_a_reload_that_adds_a_list_keeps_each_lists_history :: proc(t: ^testing.T) {
 	that loaded before is then unavailable. Its rules stay in effect, which is
 	what `reload_filters` does for a list it has a record of loading.
 	*/
-	dir := fmt.tprintf("/tmp/elodin-server-generation-test-lists-%d", os.get_pid())
-	_ = os.make_directory(dir)
+	dir, made := testkit.private_dir("/tmp/elodin-server-generation-test-lists-")
+	if !testing.expect(t, made, "cannot make the lists' cache directory") {
+		return
+	}
+	defer delete(dir, runtime.heap_allocator())
 	defer os.remove(dir)
 	LISTS :: `blocking: {{ enabled: true, cache_dir: %q, lists: [%s] }}`
 	a_list := `{ name: a, url: "http://127.0.0.1:1/a.txt" }`
@@ -976,13 +976,8 @@ test_a_rebuild_holds_no_generation_a_reload_replaces :: proc(t: ^testing.T) {
 // named and held off.
 @(test)
 test_a_reload_holds_pin_loops :: proc(t: ^testing.T) {
-	arena: virtual.Arena
-	if !testing.expect(t, virtual.arena_init_growing(&arena) == nil, "cannot reserve an arena") {
-		return
-	}
-	defer virtual.arena_destroy(&arena)
-	boot, boot_ok := load(t, BASE, &arena)
-	cfg, cfg_ok := load(t, swap(BASE, "server:\n", "server:\n  pin_loops: true\n"), &arena)
+	boot, boot_ok := load(t, BASE)
+	cfg, cfg_ok := load(t, swap(BASE, "server:\n", "server:\n  pin_loops: true\n"))
 	if !boot_ok || !cfg_ok {
 		return
 	}
