@@ -6,6 +6,10 @@ import "core:net"
 import "core:time"
 import "elodin:dns"
 
+// How many of `max_pending`'s eight may wait on an upstream: all but the quarter.
+@(private = "file")
+UPSTREAM_WAITS :: 6
+
 /*
 Issue #623: misses held by a dead upstream fill `server.max_pending`, and then
 the readers shed cache hits with them.
@@ -72,8 +76,8 @@ run_upstream_wait_cases :: proc(r: ^Runner) {
 		for i in 0 ..< 16 {
 			_, _ = net.send_udp(flood, build_query(fmt.tprintf("miss%d.waits.example.", i), u16(dns.Type.A), id = u16(100 + i)), to)
 		}
-		check(r, mock_wait_for(mock, asked_more_than, 5, &srv), "fewer than six misses reached the silent upstream")
-		check_eq_int(r, mock_total(mock), 6, "misses that reached the silent upstream")
+		check(r, mock_wait_for(mock, asked_more_than, UPSTREAM_WAITS - 1, &srv), "fewer than six misses reached the silent upstream")
+		check_eq_int(r, mock_total(mock), UPSTREAM_WAITS, "misses that reached the silent upstream")
 		/*
 		The ten past the bound are each settled before the hit goes out: refused at
 		once, or dropped while `max_pending` is full of the others' refusals. Until
@@ -82,12 +86,16 @@ run_upstream_wait_cases :: proc(r: ^Runner) {
 		*/
 		check(r, misses_settled(&srv, flood, metrics_port, 10), "the misses past the bound were not all refused or dropped")
 
+		back, inflight := places_back(&srv, metrics_port)
+		check(r, back, "the refused misses kept their places: %d in flight", inflight)
 		res := query_udp(udp_port, build_query(hit, u16(dns.Type.A), id = 3), timeout = time.Second)
 		if check(r, res.ok, "the cache hit was shed with the misses") {
 			check_eq_str(r, first_address(r, res.wire), "203.0.113.1", "the cached answer")
 		}
 
 		// A miss past the bound is told SERVFAIL now, not held for the timeout.
+		back, inflight = places_back(&srv, metrics_port)
+		check(r, back, "the cache hit kept its place: %d in flight", inflight)
 		begun := time.tick_now()
 		miss := query_udp(udp_port, build_query("late.waits.example.", u16(dns.Type.A), id = 4), timeout = time.Second)
 		if check(r, miss.ok, "a miss past the bound went unanswered") {
@@ -96,15 +104,27 @@ run_upstream_wait_cases :: proc(r: ^Runner) {
 		}
 
 		// And an expired entry goes out at once rather than after `stale_timeout`.
+		back, inflight = places_back(&srv, metrics_port)
+		check(r, back, "the late miss kept its place: %d in flight", inflight)
 		begun = time.tick_now()
 		stale := query_udp(udp_port, build_query(old, u16(dns.Type.A), id = 5), timeout = 2 * time.Second)
 		if check(r, stale.ok, "the expired entry was shed with the misses") {
 			check_eq_str(r, first_address(r, stale.wire), "203.0.113.2", "the expired answer")
 			check(r, time.tick_since(begun) < 500 * time.Millisecond, "the expired entry waited %v", time.tick_since(begun))
 		}
-		check_eq_int(r, mock_total(mock), 6, "queries that reached the silent upstream in all")
+		check_eq_int(r, mock_total(mock), UPSTREAM_WAITS, "queries that reached the silent upstream in all")
 	}
 	end_case(r)
+}
+
+/*
+Wait until only the `UPSTREAM_WAITS` misses on the silent upstream are in flight. A client
+has its answer before the query's fiber gives its place back, so a query sent
+the moment the last one is answered can still find `max_pending` full (#828).
+*/
+@(private = "file")
+places_back :: proc(srv: ^Server, metrics_port: int) -> (back: bool, inflight: int) {
+	return wait_metric_at_most(srv, metrics_port, "elodin_queries_inflight", UPSTREAM_WAITS)
 }
 
 /*
