@@ -194,11 +194,12 @@ that; `cookies.upstream: false` is the test, and the fix if it is.
   only time out, and the answers to them would still take up the connection.
   Names the upstream is slow to answer look the same, so elodin gauges the
   connection: once a reply waits that long, it sends `. IN NS` on it, at most
-  once a second, which a recursive server answers from its own root data. A
-  gauge back quicker than that keeps the connection open for a second plus the
-  `timeout`, however slow the names on it are, since a server answers them out
-  of order. A later one gone longer than that without coming back, or none
-  back at all, leaves it to the replies:
+  once a second (or every quarter of a shorter `timeout`), which a recursive
+  server answers from its own root data. A gauge back quicker than that keeps
+  the connection open to replies to queries asked before it went, however slow
+  the names are, since a server answers them out of order. A reply to a query
+  asked after it, a gauge out longer than that, or none back at all leaves it
+  to the replies:
   against an upstream that never answers `. IN NS`, slow names shut the gate
   as a queue does, and when slow names start, they shut it until the first
   gauge is back. Behind a forwarder that passes `. IN NS` on, such as dnsmasq,

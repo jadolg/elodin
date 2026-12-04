@@ -138,6 +138,13 @@ VICTIM_PACE :: 100 * time.Millisecond
 VICTIMS :: int(ATTACKS * ATTACK_PACE / VICTIM_PACE)
 @(private = "file")
 VICTIM_START :: SLOW_NAME + 250 * time.Millisecond
+/*
+`server.max_pending`: twice the slow names the attack has in flight at once, so
+the quarter kept back from upstream waits (`upstream_wait_ceiling`) leaves room
+for them all, whatever the runner's memory would derive.
+*/
+@(private = "file")
+SLOW_IN_FLIGHT_ROOM :: 2 * int(SLOW_NAME / ATTACK_PACE)
 @(private = "file")
 VICTIM_ID :: 0x8000
 // The quick names that say the first gauge's verdict is in, from this ID up.
@@ -184,7 +191,11 @@ slow_name_gate_case :: proc(r: ^Runner, tls: bool) {
 		udp_port,
 		fmt.tprintf("[{{ name: piped, type: %s, address: 127.0.0.1, port: %d%s }}]", transport, upstream_port, tls_extra),
 		timeout = "3s",
-		extra = fmt.tprintf("metrics: {{ enabled: true, address: 127.0.0.1, port: %d }}", metrics_port),
+		extra = fmt.tprintf(
+			"server:\n  max_pending: %d\nmetrics: {{ enabled: true, address: 127.0.0.1, port: %d }}",
+			SLOW_IN_FLIGHT_ROOM,
+			metrics_port,
+		),
 	)
 	srv, ok := start_server(r, Server_Options{config = config, udp_port = udp_port})
 	if !ok {

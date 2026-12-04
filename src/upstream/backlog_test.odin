@@ -40,8 +40,15 @@ make_backlogged :: proc(b: ^Backlogged, waited: time.Duration, floor := 10 * tim
 	c.waiters[1] = &b.probe
 	c.backlog.probe, c.backlog.probe_id = &b.probe, 1
 	c.backlog.gauge_sent = time.tick_add(loop.tick_now(), -waited)
-	c.backlog.gauge_waited, c.backlog.gauge_back = waited, loop.tick_now()
+	c.backlog.gauge_waited, c.backlog.gauge_went = waited, c.backlog.gauge_sent
 	b.c = c
+}
+
+// When the query of the newest reply in `c`'s window was asked.
+@(private = "file")
+newest_asked :: proc(c: ^Pipe_Conn) -> time.Tick {
+	b := &c.backlog
+	return time.tick_add(b.at, -b.waited[(b.next + PIPE_BACKLOG_SAMPLES - 1) % PIPE_BACKLOG_SAMPLES])
 }
 
 // Whether `pipe_admit` would find the gate shut.
@@ -106,10 +113,11 @@ test_a_backlog_is_judged_on_every_recent_reply :: proc(t: ^testing.T) {
 
 /*
 Replies to slow names fill the window as a queue would, and the gauge tells the
-two apart (issue #799): back quickly within the timeout, the connection queues
-nothing and the gate stays open, unless one is out past half of what is left
-beyond the floor since. Back slowly, back longer ago than the timeout, or never
-back, it says nothing, and the window decides as it does for #551.
+two apart (issue #799): back quickly, it clears the replies to queries asked
+before it went, unless a gauge is out past half of what is left beyond the
+floor. A reply to a query asked after it went, which a queue formed since may
+have held up, a gauge back slowly, or none back, leaves it to the window, as
+for #551.
 */
 @(test)
 test_the_gauge_decides_whether_slow_replies_are_a_queue :: proc(t: ^testing.T) {
@@ -130,31 +138,34 @@ test_the_gauge_decides_whether_slow_replies_are_a_queue :: proc(t: ^testing.T) {
 	// last one back.
 	g.gauge_out, g.gauge_id = true, 9
 	g.gauge_sent = time.tick_add(loop.tick_now(), -(floor + left / 2))
-	g.gauge_unanswered = g.gauge_sent
 	testing.expect(t, backlogged(b.c, left), "a gauge out past half of what was left did not shut the gate")
 	g.gauge_sent = loop.tick_now()
-	g.gauge_unanswered = g.gauge_sent
 	testing.expect(t, !backlogged(b.c, left), "a gauge just sent shut the gate on top of a quick one")
-	g.gauge_out, g.gauge_unanswered = false, {}
+	g.gauge_out = false
 
-	g.gauge_back = time.tick_add(loop.tick_now(), -pipe_gauge_lasts(b.c))
-	testing.expect(t, backlogged(b.c, left), "a gauge back quickly too long ago kept the gate open")
+	// It speaks for the queries asked up to when it went, and no later.
+	asked := newest_asked(b.c)
+	g.gauge_went = asked
+	testing.expect(t, !backlogged(b.c, left), "a quick gauge did not clear a reply to a query asked as it went")
+	g.gauge_went = time.tick_add(asked, -time.Millisecond)
+	testing.expect(t, backlogged(b.c, left), "a quick gauge cleared a reply to a query asked after it went")
+	g.gauge_went = asked
+
 	g.gauge_waited = left
-	g.gauge_back = loop.tick_now()
-	testing.expect(t, backlogged(b.c, left), "a slow gauge back just now did not shut the gate")
+	testing.expect(t, backlogged(b.c, left), "a slow gauge did not shut the gate")
 
-	// None ever back is no verdict, however recent a zero tick reads: with a
-	// timeout longer than the host has been up, `pipe_gauge_lasts` covers it.
-	b.c.timeout = 100 * 365 * 24 * time.Hour
-	g.gauge_waited, g.gauge_back, g.gauge_sent, g.gauge_unanswered = 0, {}, {}, {}
-	testing.expect(t, loop.tick_since({}) < pipe_gauge_lasts(b.c), "the host has been up longer than the timeout this case sets")
-	testing.expect(t, backlogged(b.c, left), "a gauge never back kept the gate open")
+	// None ever back is no verdict, even beside a reply whose query, by the
+	// clock's count, was asked before the clock began.
+	g.gauge_waited, g.gauge_went = 0, {}
+	g.at = time.tick_add(time.Tick{}, left / 2)
+	testing.expect(t, time.tick_diff(newest_asked(b.c), time.Tick{}) > 0, "the newest reply's query was not dated before the clock began")
+	testing.expect(t, !pipe_gauge_quick(b.c, left), "a gauge never back counted as a quick one")
 }
 
 /*
 What `pipe_admit` asks of the query it lets on: a gauge when the newest reply
 waited as a queue would make it and none is out or went within
-`PIPE_GAUGE_EVERY`; none otherwise, nor on a reply from before a quiet spell.
+`pipe_gauge_every`; none otherwise, nor on a reply from before a quiet spell.
 A gauge that could not be written holds the next one back no longer.
 */
 @(test)
@@ -167,7 +178,7 @@ test_a_slow_window_sends_one_gauge_at_a_time :: proc(t: ^testing.T) {
 	g := &c.backlog
 	// Quick and long ago: open, and due for another.
 	g.gauge_waited = 0
-	g.gauge_sent = time.tick_add(loop.tick_now(), -PIPE_GAUGE_EVERY)
+	g.gauge_sent = time.tick_add(loop.tick_now(), -pipe_gauge_every(c))
 	w: Pipe_Waiter
 	admitted, gauge := pipe_admit(c, &w, 7, left)
 	testing.expect(t, admitted, "a slow window with a quick gauge turned a query away")
@@ -176,11 +187,11 @@ test_a_slow_window_sends_one_gauge_at_a_time :: proc(t: ^testing.T) {
 	// Dated ahead, so no stall of the runner's makes the next one due.
 	g.gauge_sent = time.tick_add(loop.tick_now(), time.Hour)
 	admitted, gauge = pipe_admit(c, &w, 7, left)
-	testing.expect(t, admitted && !gauge, "a gauge went out within PIPE_GAUGE_EVERY of the last")
+	testing.expect(t, admitted && !gauge, "a gauge went out within pipe_gauge_every of the last")
 
 	// A gauge out that long shuts the gate, and the probe let through takes no
 	// second one with it. Another query is on the connection, reading for it.
-	g.gauge_sent = time.tick_add(loop.tick_now(), -PIPE_GAUGE_EVERY)
+	g.gauge_sent = time.tick_add(loop.tick_now(), -pipe_gauge_every(c))
 	g.gauge_out = true
 	other: Pipe_Waiter
 	c.waiters[2] = &other
@@ -205,11 +216,9 @@ test_a_slow_window_sends_one_gauge_at_a_time :: proc(t: ^testing.T) {
 
 	gauge_id, taken := pipe_gauge_take(c)
 	testing.expect(t, taken, "no ID could be had for a gauge")
-	testing.expect(t, g.gauge_unanswered == g.gauge_sent, "the first gauge since the last back was not counted as unanswered")
 	pipe_gauge_lost(c, taken, gauge_id)
 	admitted, gauge = pipe_admit(c, &w, 7, left)
 	testing.expect(t, !g.gauge_out, "a gauge that could not be written was taken as out")
-	testing.expect(t, g.gauge_unanswered == {}, "a gauge that could not be written was counted as unanswered")
 	testing.expect(t, admitted && gauge, "a gauge that could not be written held the next one back")
 
 	g.at = time.tick_add(loop.tick_now(), -c.timeout)
@@ -232,7 +241,6 @@ test_a_gauge_reply_is_the_gauges :: proc(t: ^testing.T) {
 	c.waiters = make(map[u16]^Pipe_Waiter)
 	c.backlog.gauge_out, c.backlog.gauge_id = true, 5
 	c.backlog.gauge_sent = time.tick_add(loop.tick_now(), -200 * time.Millisecond)
-	c.backlog.gauge_unanswered = c.backlog.gauge_sent
 	c.next_id = 5
 	id, ok := pipe_take_id(c)
 	testing.expect(t, ok, "no ID could be had")
@@ -259,18 +267,16 @@ test_a_gauge_reply_is_the_gauges :: proc(t: ^testing.T) {
 	newest := c.backlog.waited[(c.backlog.next + PIPE_BACKLOG_SAMPLES - 1) % PIPE_BACKLOG_SAMPLES]
 	testing.expect_value(t, newest, got)
 	testing.expect_value(t, c.backlog.floor, time.Duration(0))
-	testing.expect(t, loop.tick_since(c.backlog.gauge_back) < time.Hour, "the gauge was not noted as back")
-	testing.expect(t, c.backlog.gauge_unanswered == {}, "a gauge back was still counted as unanswered")
+	testing.expect(t, c.backlog.gauge_went == c.backlog.gauge_sent, "the gauge's verdict was not dated when it went")
 
 	/*
 	Anything else under its ID is not the gauge's: the late answer to a query
 	that had the ID before, or no response at all. The gauge stays out for its
 	own, and the message is nobody's, sampled as the whole timeout.
 	*/
-	back := c.backlog.gauge_back
+	went := c.backlog.gauge_went
 	c.backlog.gauge_out, c.backlog.gauge_id = true, 6
 	c.backlog.gauge_sent = time.tick_add(loop.tick_now(), -time.Minute)
-	c.backlog.gauge_unanswered = c.backlog.gauge_sent
 	stale, stale_made := gauge_reply(6)
 	if !testing.expect(t, stale_made, "no reply could be made") {
 		return
@@ -282,11 +288,20 @@ test_a_gauge_reply_is_the_gauges :: proc(t: ^testing.T) {
 	for msg, i in ([][]u8{stale, query}) {
 		pipe_deliver(c, msg)
 		testing.expectf(t, c.backlog.gauge_out, "message %d under the gauge's ID took it off the connection", i)
-		testing.expectf(t, c.backlog.gauge_back == back && c.backlog.gauge_waited == got, "message %d under the gauge's ID was a verdict on it", i)
-		testing.expectf(t, c.backlog.gauge_unanswered == c.backlog.gauge_sent, "message %d under the gauge's ID answered it", i)
+		testing.expectf(t, c.backlog.gauge_went == went && c.backlog.gauge_waited == got, "message %d under the gauge's ID was a verdict on it", i)
 		newest = c.backlog.waited[(c.backlog.next + PIPE_BACKLOG_SAMPLES - 1) % PIPE_BACKLOG_SAMPLES]
 		testing.expectf(t, newest == c.timeout, "message %d under the gauge's ID was sampled as %v", i, newest)
 	}
+
+	// A response with no question is the gauge's own error from a server that
+	// echoes none: it takes the gauge off, no verdict and no sample.
+	next := c.backlog.next
+	refused := make([]u8, dns.HEADER_SIZE)
+	refused[1], refused[2], refused[3] = 6, 0x80, u8(dns.Rcode.Refused)
+	pipe_deliver(c, refused)
+	testing.expect(t, !c.backlog.gauge_out, "the gauge's question-less error left it out")
+	testing.expect(t, c.backlog.gauge_went == went && c.backlog.gauge_waited == got, "the gauge's question-less error was a verdict on it")
+	testing.expect_value(t, c.backlog.next, next)
 }
 
 /*
@@ -464,9 +479,10 @@ test_a_gauge_out_a_whole_timeout_is_given_up :: proc(t: ^testing.T) {
 	// Someone besides the probe is on it, so the gauge is not given up as unread.
 	other: Pipe_Waiter
 	c.waiters[2] = &other
-	// The one back before it was quick, and back before it went.
+	// The one back before it was quick, but went before the newest reply's
+	// query was asked.
 	g.gauge_waited = 0
-	g.gauge_back = time.tick_add(loop.tick_now(), -pipe_gauge_lasts(c))
+	g.gauge_went = time.tick_add(newest_asked(c), -time.Millisecond)
 	g.gauge_out, g.gauge_id = true, 40
 	g.gauge_sent = time.tick_add(loop.tick_now(), -c.timeout)
 
@@ -524,7 +540,8 @@ gauge_reply :: proc(id: u16) -> (reply: []u8, ok: bool) {
 The last caller off a connection leaves nobody to read the gauge out: it is
 given up, so the next one may go, and says nothing either way. A shut gate
 whose probe carried the gauge stays shut when the probe leaves on its own
-reply, and a gauge back quickly within the timeout still keeps it open.
+reply, and a quick gauge back before it still speaks for the queries asked
+before that one went, and only for them.
 */
 @(test)
 test_a_gauge_nobody_is_left_to_read_says_nothing :: proc(t: ^testing.T) {
@@ -536,10 +553,9 @@ test_a_gauge_nobody_is_left_to_read_says_nothing :: proc(t: ^testing.T) {
 	c := b.c
 	g := &c.backlog
 	g.gauge_waited = 0
-	g.gauge_back = time.tick_add(loop.tick_now(), -pipe_gauge_lasts(c))
+	g.gauge_went = time.tick_add(newest_asked(c), -time.Millisecond)
 	g.gauge_out, g.gauge_id = true, 40
 	g.gauge_sent = time.tick_add(loop.tick_now(), -left)
-	g.gauge_unanswered = g.gauge_sent
 
 	// The probe's own reply read: it leaves, and nobody is on the connection.
 	delete_key(&c.waiters, 1)
@@ -553,34 +569,23 @@ test_a_gauge_nobody_is_left_to_read_says_nothing :: proc(t: ^testing.T) {
 	testing.expect(t, gauge, "the next probe took no gauge")
 	testing.expect(t, backlogged(c, left), "the gate opened when the probe that carried the gauge left")
 
-	// A quick gauge back within the timeout outlasts one given up unread.
+	// A quick gauge that went once the newest reply's query was asked
+	// outlasts one given up unread since.
 	c.waiters[7] = &w
-	g.gauge_back = loop.tick_now()
+	g.gauge_went = newest_asked(c)
 	g.gauge_out, g.gauge_id = true, 41
 	g.gauge_sent = loop.tick_now()
-	g.gauge_unanswered = g.gauge_sent
 	delete_key(&c.waiters, 7)
 	w.done = true
 	testing.expect_value(t, pipe_wait(c, &w, 7), Error.None)
 	testing.expect(t, !g.gauge_out, "the second gauge nobody is left to read was still taken as out")
 	testing.expect(t, !backlogged(c, left), "a gauge given up unread overturned a quick one")
 
-	// Once it has been gone as long as a queue would keep it, though, the quick
-	// one before it is stale: the probe carrying it read its own reply first.
-	g.gauge_sent = time.tick_add(loop.tick_now(), -(g.floor + left / 2))
-	g.gauge_unanswered = g.gauge_sent
-	g.gauge_back = time.tick_add(g.gauge_sent, -time.Millisecond)
-	testing.expect(t, loop.tick_since(g.gauge_back) < pipe_gauge_lasts(c), "the quick gauge before it was already too old to count")
-	testing.expect(t, backlogged(c, left), "a quick gauge kept the gate open past one given up after a queue's wait")
-
-	// Nor does the next one put it back by going out, or by failing to: what
-	// counts is how long since the first gauge after it went.
-	id, taken := pipe_gauge_take(c)
-	testing.expect(t, taken, "no gauge could be taken")
-	testing.expect(t, backlogged(c, left), "a gauge just sent brought back the quick one before a stale one")
-	pipe_gauge_lost(c, taken, id)
-	testing.expect(t, !g.gauge_out, "a gauge that could not be written was still taken as out")
-	testing.expect(t, backlogged(c, left), "a gauge that could not be written brought back the quick one before a stale one")
+	// But not a reply to a query asked after it went: the gauge given up might
+	// have been held up by the same queue.
+	asked := time.tick_add(newest_asked(c), time.Millisecond)
+	g.at = time.tick_add(asked, left)
+	testing.expect(t, backlogged(c, left), "a quick gauge cleared a reply to a query asked after it went")
 }
 
 /*
@@ -649,14 +654,30 @@ test_a_gauge_goes_out_in_its_querys_write :: proc(t: ^testing.T) {
 }
 
 /*
-A quick gauge keeps the gate open until the next can have gone and waited out
-a query, so with a timeout shorter than `PIPE_GAUGE_EVERY` the gate does not
-shut in between.
+A gauge speaks only for the queries asked before it went, so under a timeout
+short enough that a slow name is back within `PIPE_GAUGE_EVERY`, gauges go
+every quarter of the timeout instead: the next is back before a slow name
+asked after the last one is.
 */
 @(test)
-test_a_quick_gauge_lasts_until_the_next_can_tell :: proc(t: ^testing.T) {
-	c := Pipe_Conn {
-		timeout = time.Millisecond,
-	}
-	testing.expectf(t, pipe_gauge_lasts(&c) >= PIPE_GAUGE_EVERY + c.timeout, "a quick gauge lasts %v", pipe_gauge_lasts(&c))
+test_a_short_timeout_is_gauged_more_often :: proc(t: ^testing.T) {
+	left := time.Second
+	b: Backlogged
+	make_backlogged(&b, left)
+	defer free_conn(b.c)
+	c := b.c
+	c.timeout = time.Second
+	g := &c.backlog
+	// Dated ahead, so no stall of the runner's ages the window out.
+	g.at = time.tick_add(loop.tick_now(), time.Hour)
+	g.gauge_sent = time.tick_add(loop.tick_now(), -c.timeout / 4)
+	// The probe from `make_backlogged` answered, so this query probes.
+	delete_key(&c.waiters, 1)
+	w: Pipe_Waiter
+	admitted, gauge := pipe_admit(c, &w, 7, left)
+	testing.expect(t, admitted, "the probe was refused")
+	testing.expect(t, gauge, "no gauge went a quarter of a one-second timeout after the last")
+
+	c.timeout = time.Hour
+	testing.expect_value(t, pipe_gauge_every(c), PIPE_GAUGE_EVERY)
 }
