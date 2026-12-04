@@ -62,9 +62,11 @@ server:
 
   # A cluster's clients are pods, which is a lot of addresses but few
   # connections each - and per-prefix means per /24, which on most CNIs is one
-  # node's worth of pods. Half of 256 for a node is far more than its pods
-  # will hold.
-  max_connections: 256
+  # node's worth of pods. Half of 160 for a node is far more than its pods
+  # will hold. At 384 KB each, what a connection a client stops reading may
+  # hold (docs/sizing.md, "Transports"), 160 stay inside a quarter of a pod
+  # limited to 256 MiB; past that quarter `--check` warns.
+  max_connections: 160
   max_connections_per_prefix: 0
 
   rate_limit:

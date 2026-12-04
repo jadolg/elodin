@@ -83,26 +83,26 @@ MAX_DERIVED_HEAVY_DECODES :: 128
 DEFAULT_HEAVY_DECODES :: 16
 
 /*
-Memory charged to each connection `server.max_connections` lets the server hold.
+Memory charged to each connection `server.max_connections` lets the server hold:
+the most one was measured holding, with room for another libc or OpenSSL.
 
 Every TCP, DoT and DoH connection has a fiber of its own. Held open after one
-query each, a TCP connection measured ~5 KB resident in a release build - the
-page of stack its parked fiber keeps (#596) and the fiber itself, its scratch
-unmapped while it idles (#613) - and a DoT or DoH/2 one ~39 KB, most of it
-OpenSSL's objects for the connection, with its record buffers released while
-idle (#595; bench/results/2026-11-06-held-memory.md,
-bench/results/2026-11-06-idle-tcp.md); this rounds up for the stack and the
-scratch a query touches (#526, #547), which a connection holds while it is
-answering and gives back once it has idled for `loop.IDLE_TRIM_AFTER`.
+query each, a TCP connection measured ~5 KB resident in a release build and a
+DoT or DoH/2 one ~39 KB (bench/results/2026-11-06-held-memory.md). A connection
+whose client stops reading holds the answers waiting on it, up to the server
+package's `STREAM_MAX_ANSWER_BYTES`, and a parked fiber for each answer being
+written, up to its `STREAM_MAX_IN_FLIGHT`, besides what it holds idle (#801):
+measured at ~200 KB over DoT and ~290 KB over HTTP/2 with that many queries
+asked for answers that fill the bound.
 */
-CONNECTION_MEMORY_BYTES :: 128 * 1024
+CONNECTION_MEMORY_BYTES :: 384 * 1024
 
 /*
 The share of memory past which a full connection table is worth a warning.
 
 The table is configured rather than derived, so nothing here lowers it; a
 quarter of memory held by connections alone is worth an operator hearing about.
-The default 512 reaches it on a machine of less than 256 MB.
+The default 512 reaches it on a machine of less than 768 MB.
 */
 CONNECTION_MEMORY_SHARE :: 4
 

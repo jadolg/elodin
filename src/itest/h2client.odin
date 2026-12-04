@@ -62,7 +62,12 @@ h2_connect :: proc(port: int, settings: H2_Settings = {}, allocator := context.t
 	if !dialed {
 		return nil, false
 	}
+	return h2_over(conn, settings, allocator)
+}
 
+// An HTTP/2 client over `conn`, a TLS session that negotiated h2, which is
+// closed again where the preface or the SETTINGS cannot be written.
+h2_over :: proc(conn: Test_Conn, settings: H2_Settings = {}, allocator := context.temp_allocator) -> (c: ^H2_Client, ok: bool) {
 	c = new(H2_Client, allocator)
 	c.conn = conn
 	c.allocator = allocator

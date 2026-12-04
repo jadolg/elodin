@@ -9,6 +9,7 @@ import "core:time"
 import "elodin:config"
 import "elodin:h2"
 import "elodin:loop"
+import "elodin:testkit"
 
 /*
 A scripted peer: hands `input` to the connection a read at a time and keeps
@@ -378,6 +379,51 @@ doh2_config :: proc(max_pending: Maybe(int) = nil) -> config.Config {
 		cfg.server.max_pending = bound
 	}
 	return cfg
+}
+
+/*
+An answer goes out with nothing taken from the scratch, its `date` field
+included: a writer that moved its answer off its scratch then waits on a client
+that stops reading with no scratch to keep, and the pages its answer was built
+in go back (#801).
+*/
+@(test)
+test_doh2_an_answer_is_written_with_no_scratch :: proc(t: ^testing.T) {
+	cfg := doh2_config()
+	s := Server {
+		cfg = &cfg,
+	}
+	script := Script {
+		output = make([dynamic]u8, 0, 256, context.allocator),
+	}
+	defer delete(script.output)
+	ctx := H2_Context {
+		server = &s,
+		client = "127.0.0.1",
+		path   = cfg.listeners.doh.path,
+	}
+	hc := h2_make_conn(h2.IO{user = &script, read = script_read, write = script_write}, &ctx)
+	if !testing.expect(t, hc != nil, "cannot make the connection") {
+		return
+	}
+	defer h2.conn_unref(hc)
+	body := [?]u8{1, 2, 3}
+	// Every allocation the scratch is asked for refused, and counted.
+	f := testkit.Fail_Nth {
+		backing  = context.temp_allocator,
+		fail_at  = 1,
+		fail_for = max(int),
+	}
+	{
+		context.temp_allocator = testkit.fail_nth(&f)
+		h2_respond(&ctx, hc, 1, h2.Response{status = 200, content_type = DOH_CONTENT_TYPE, body = body[:]})
+	}
+	testing.expectf(t, f.seen == 0, "the answer asked the scratch for %d allocations", f.seen)
+	_, headers := frames_of(script.output[:], .Headers)
+	// No stream is open for a body to go out on: the HEADERS, date and all, is
+	// what the scratch would have been asked for.
+	testing.expect_value(t, response_status(headers), "200")
+	free_all(context.temp_allocator)
 }
 
 /*

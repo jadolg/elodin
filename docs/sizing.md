@@ -214,19 +214,21 @@ stack its fiber is parked on and the fiber itself, since a connection that has
 waited a quarter of a second for its next query hands the rest of its stack and
 its scratch back - and a DoT or DoH/2 one about 39 KB, most of it OpenSSL's
 session. A client that stops reading holds more: its 16 answers waiting, each on
-a fiber that hands the rest of its stack back after a quarter of a second, and
-their bytes, up to 128 KiB - about 200 KB for an HTTP/2 connection with 32 small
-answers asked for and none read. An idle TLS
+a fiber that hands the rest of its stack and its scratch back after a quarter of
+a second, and their bytes, up to 128 KiB. Measured on a release build, a
+connection stuck that way holds about 145 KB over TCP, 200 KB over DoT, 120 KB
+over DoH/1.1 and 290 KB over DoH/2, asked for answers that fill the 128 KiB. An
+idle TLS
 connection hands its record buffers back (`SSL_MODE_RELEASE_BUFFERS`) and takes
 them again for its next record. A loop
 keeps the stacks of finished connections and queries warm for the next ones,
 never more than it had in use at once, and every second gives back as many as
 it did not need in that second, down to eight. `--check` and startup warn when
-`max_connections` at 128 KB each is more
-than a quarter of the memory elodin may use:
+`max_connections` at 384 KB each - the stuck connection's figure, with room
+over it - is more than a quarter of the memory elodin may use:
 
 ```
-server.max_connections is 4096: with every connection open that is about 512.0 MiB, more than a quarter of the 1.0 GiB this process may use
+server.max_connections is 2048: with every connection open that is about 768.0 MiB, more than a quarter of the 1.0 GiB this process may use
 ```
 
 Lower `max_connections`, or give elodin more memory (`MemoryMax=`). elodin turns
@@ -309,7 +311,7 @@ machine's memory, fails on its own and the server keeps running. It is
 answered SERVFAIL where there is room left to build one and gets no answer
 where there is not. A TCP, DoT or HTTP/1.1 DoH connection whose next request
 there is no room to read is closed, and so is a TCP or DoT connection whose
-pipelined answer there is no room to set aside while it waits for the client;
+answer there is no room to set aside while it waits for the client;
 over HTTP/2 that answer is replaced by a `503`. Over HTTP/2 a DoH request whose fields or
 body there is no room for is reset with REFUSED_STREAM, which the client may
 retry; a response there is no room to write is reset with INTERNAL_ERROR; and a

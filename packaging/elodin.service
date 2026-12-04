@@ -36,7 +36,9 @@ ConfigurationDirectory=elodin
 # rather than from what the machine has: MemoryMax= lowers server.max_pending,
 # the queries it holds in flight, and CPUQuota= lowers the number of event
 # loops (listeners.udp.readers). Neither is set by default; both are worth
-# having on a machine elodin shares.
+# having on a machine elodin shares. Under 768M lower server.max_connections
+# with it: its default 512, at 384 KB each, is more than a quarter of that, and
+# --check warns (docs/sizing.md, "Transports").
 # CPUQuota=50%
 # MemoryMax=256M
 

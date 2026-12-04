@@ -120,10 +120,10 @@ test_a_frame_with_no_room_is_not_built :: proc(t: ^testing.T) {
 		data, headers, refused_data, refused_headers: []u8
 		{
 			context.temp_allocator = testkit.fail_nth(&f)
-			data = data_frame(1, chunk, end_stream = end_stream)
+			data = data_frame(1, chunk, end_stream = end_stream, allocator = context.temp_allocator)
 			headers = headers_frame(3, chunk, end_stream = end_stream)
 			arm(&f, 1, 1)
-			refused_data = data_frame(1, chunk, end_stream = end_stream)
+			refused_data = data_frame(1, chunk, end_stream = end_stream, allocator = context.temp_allocator)
 			arm(&f, 1, 1)
 			refused_headers = headers_frame(3, chunk, end_stream = end_stream)
 		}
@@ -482,7 +482,7 @@ written_frames :: proc(h: ^Serve_Harness) -> (frames: [dynamic]Frame_Header, ok:
 A response this end has no room to build is reset with INTERNAL_ERROR rather
 than cut short (RFC 9113 7): whatever it wrote is whole frames, the ones it
 would have written with room, and a response that stops early ends with that
-reset. Swept over the temp arena the frames are built in.
+reset. Swept over the heap the frames are built on.
 */
 @(test)
 test_a_response_without_room_is_reset_not_cut_short :: proc(t: ^testing.T) {
@@ -517,13 +517,14 @@ test_a_response_without_room_is_reset_not_cut_short :: proc(t: ^testing.T) {
 				return
 			}
 			clear(&h.written)
+			// `respond` builds what it writes on the heap.
 			f := testkit.Fail_Nth {
-				backing = context.temp_allocator,
+				backing = context.allocator,
 			}
 			arm(&f, at, run if at > 0 else 0)
 			sent: bool
 			{
-				context.temp_allocator = testkit.fail_nth(&f)
+				context.allocator = testkit.fail_nth(&f)
 				sent = respond(c, 1, resp)
 			}
 			frames, parsed := written_frames(&h)
@@ -569,6 +570,50 @@ test_a_response_without_room_is_reset_not_cut_short :: proc(t: ^testing.T) {
 	testing.expectf(t, len(reference) == 3, "%v", reference)
 	testing.expectf(t, resets >= 3, "%d resets", resets)
 	testkit.expect_no_leaks(t, &track, "response without room")
+}
+
+/*
+A response is written whole with nothing to be had from the temp allocator:
+what it writes is built on the heap, so a handler that emptied its scratch
+before responding waits on the peer with nothing on it (#801).
+*/
+@(test)
+test_a_response_needs_nothing_from_the_scratch :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	allocator := track_allocations(&track)
+	defer free_all(context.temp_allocator)
+	block := request_block()
+	body := [2 * DEFAULT_MAX_FRAME]u8{}
+	h := Serve_Harness {
+		written = make([dynamic]u8, 0, 64, allocator),
+	}
+	defer delete(h.written)
+	c := make_conn(IO{user = &h, read = no_read, write = serve_harness_write}, destroying_handler, nil, allocator)
+	if !testing.expect(t, c != nil, "cannot make the connection") {
+		return
+	}
+	defer conn_unref(c)
+	opened := handle_headers(c, Frame_Header{length = len(block), type = .Headers, flags = FLAG_END_HEADERS | FLAG_END_STREAM, stream_id = 1}, block)
+	if !testing.expect(t, opened, "cannot open the stream") {
+		return
+	}
+	clear(&h.written)
+	f := testkit.Fail_Nth {
+		backing = context.temp_allocator,
+	}
+	arm(&f, 1, MAX_SWEEP)
+	sent: bool
+	{
+		context.temp_allocator = testkit.fail_nth(&f)
+		sent = respond(c, 1, Response{status = 200, content_type = "application/dns-message", date = "Fri, 04 Dec 2026 00:00:00 GMT", body = body[:]})
+	}
+	testing.expect(t, sent, "a response with no scratch was not sent")
+	testing.expectf(t, f.seen == 0, "the response asked the scratch for %d allocations", f.seen)
+	frames, parsed := written_frames(&h)
+	defer delete(frames)
+	testing.expect(t, parsed, "a frame was cut short")
+	// HEADERS and the body's two DATA frames.
+	testing.expectf(t, len(frames) == 3 && frames[0].type == .Headers && frames[2].type == .Data && frames[2].flags & FLAG_END_STREAM != 0, "wrote %v", frames[:])
 }
 
 // A client with no room for itself is not made. Its preface needs no memory;
@@ -1086,9 +1131,9 @@ Gated_Response :: struct {
 run_gated_response :: proc(r: ^Gated_Response) {
 	// Assigned outside any block, which would undo it at its end.
 	if r.gate != nil {
-		r.gate.backing = context.temp_allocator
+		r.gate.backing = context.allocator
 	}
-	context.temp_allocator = mem.Allocator{procedure = gate_proc, data = r.gate} if r.gate != nil else context.temp_allocator
+	context.allocator = mem.Allocator{procedure = gate_proc, data = r.gate} if r.gate != nil else context.allocator
 	body := [3]u8{1, 2, 3}
 	r.sent = respond(r.c, r.stream_id, Response{status = 200, body = body[:]})
 	free_all(context.temp_allocator)
@@ -1118,8 +1163,8 @@ test_credit_a_response_had_no_room_to_send_wakes_the_next :: proc(t: ^testing.T)
 	// Room on the connection for one three-byte body.
 	c.send_window = 3
 
-	// The first response's third temp allocation is its DATA frame: the header
-	// block and the HEADERS frame come before it.
+	// The first response's third allocation is its DATA frame: the header block
+	// and the HEADERS frame come before it.
 	gate := Gate {
 		block_at = 3,
 	}

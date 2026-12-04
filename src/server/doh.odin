@@ -1010,6 +1010,7 @@ serve_doh_request :: proc(
 			req.keep_alive,
 			"Content-Disposition",
 			PROFILE_DISPOSITION,
+			off_scratch = true,
 		)
 	}
 	if req.path != path {
@@ -1093,6 +1094,7 @@ serve_doh_request :: proc(
 		req.keep_alive,
 		"Cache-Control",
 		doh_cache_control(max_age),
+		off_scratch = true,
 	)
 }
 
@@ -1415,6 +1417,12 @@ has its own reason for: Cache-Control on a DoH answer and on the metrics page,
 Content-Disposition on the profile. `Server` is sent as
 `server_field` says. A reply to `head` is its fields alone (RFC
 9112 6.3), carrying the Content-Length GET would have (RFC 9110 8.6).
+
+With `off_scratch`, the response is moved off the fiber's scratch before it is
+written (`answer_off_scratch`), and the fiber waits on the client as idle, so a
+client that stops reading holds the response and not the scratch and stack that
+built it (#801); with no room to move it, it is written from the scratch. That
+frees the scratch, so only where nothing on it is needed after.
 */
 @(private)
 send_http_ok :: proc(
@@ -1426,6 +1434,7 @@ send_http_ok :: proc(
 	field: string,
 	value: string,
 	head := false,
+	off_scratch := false,
 ) -> bool {
 	b := strings.builder_make(context.temp_allocator)
 	strings.write_string(&b, "HTTP/1.1 200 OK\r\nContent-Type: ")
@@ -1445,10 +1454,19 @@ send_http_ok :: proc(
 	strings.write_string(&b, "\r\nConnection: ")
 	strings.write_string(&b, "keep-alive" if keep_alive else "close")
 	strings.write_string(&b, "\r\n\r\n")
-	if !conn_write_all(conn, transmute([]u8)strings.to_string(b)) {
-		return false
+	fields := transmute([]u8)strings.to_string(b)
+	if off_scratch {
+		moving := body
+		// One response on the connection at a time, so nothing waits beside it.
+		waiting := 0
+		if owned, moved := answer_off_scratch(&waiting, &fields, &moving); moved == .Moved {
+			defer delete(owned)
+			loop.set_idle(true)
+			defer loop.set_idle(false)
+			return conn_write_all(conn, fields) && (head || conn_write_all(conn, moving))
+		}
 	}
-	return head || conn_write_all(conn, body)
+	return conn_write_all(conn, fields) && (head || conn_write_all(conn, body))
 }
 
 // `who` names the endpoint in the debug line. Both HTTP endpoints this server

@@ -1745,6 +1745,10 @@ Safe to call from any thread. Where the peer's flow-control window has no room
 for the body, blocks until a WINDOW_UPDATE arrives or the connection closes;
 with `resp.owned`, leaves the rest of the body on the stream instead, which the
 reader then writes and closes (`send_deferred`).
+
+Allocates nothing on `context.temp_allocator`: the header block and the frames
+are the heap's, freed once written, so a caller whose scratch is empty waits on
+a peer that stops reading with no scratch to hold (#801).
 */
 respond :: proc(c: ^Conn, stream_id: u32, resp: Response) -> bool {
 	assert(resp.owned == nil || c.release != nil, "h2.respond: Response.owned on a connection with no release")
@@ -1771,10 +1775,11 @@ respond :: proc(c: ^Conn, stream_id: u32, resp: Response) -> bool {
 
 	dry := false
 	watch := dns.Dry_Watch {
-		backing = context.temp_allocator,
+		backing = context.allocator,
 		dry     = &dry,
 	}
 	block := make([dynamic]u8, 0, 128, dns.dry_watch_allocator(&watch))
+	defer delete(block)
 	status: [3]u8
 	encode_header(&block, ":status", status_text(&status, resp.status))
 	if resp.content_type != "" {
@@ -1800,7 +1805,8 @@ respond :: proc(c: ^Conn, stream_id: u32, resp: Response) -> bool {
 		encode_header(&block, "date", resp.date)
 	}
 
-	frame := headers_frame(stream_id, block[:], end_stream = len(resp.body) == 0)
+	frame := headers_frame(stream_id, block[:], end_stream = len(resp.body) == 0, allocator = context.allocator)
+	defer delete(frame)
 	if dry || frame == nil {
 		abandon_response(c, stream_id)
 		close_stream(c, stream_id)
@@ -1913,13 +1919,13 @@ write_body :: proc(c: ^Conn, stream_id: u32, body: []u8, owned: []u8 = nil) -> B
 		}
 		loop.unlock(&c.mu)
 
-		frame := data_frame(stream_id, body[sent:sent + chunk], end_stream = sent + chunk >= len(body))
-		if frame == nil {
+		switch io_write_data_locked(c.io, &c.mu, &c.closed, stream_id, body[sent:sent + chunk], end_stream = sent + chunk >= len(body)) {
+		case .Written:
+		case .No_Room:
 			unspend_credit(c, stream_id, chunk)
 			abandon_response(c, stream_id)
 			return .Failed
-		}
-		if !write_all(c, frame) {
+		case .Failed:
 			return .Failed
 		}
 		sent += chunk
@@ -1994,14 +2000,14 @@ send_deferred :: proc(c: ^Conn, credit: bool) -> bool {
 		}
 		loop.unlock(&c.mu)
 
-		frame := data_frame(id, body, end_stream = last)
-		if frame == nil {
+		switch io_write_data_locked(c.io, &c.mu, &c.closed, id, body, end_stream = last) {
+		case .Written:
+		case .No_Room:
 			unspend_credit(c, id, chunk)
 			abandon_response(c, id)
 			close_stream(c, id)
 			continue
-		}
-		if !write_all(c, frame) {
+		case .Failed:
 			return false
 		}
 		if last {
