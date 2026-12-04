@@ -78,7 +78,8 @@ X25519MLKEM768 (where OpenSSL has it), X25519 and secp256r1, those RFC 8446
 section 9.1 asks of every TLS 1.3 peer, and no other: a client offering none of
 them gets a handshake_failure alert, so it cannot make a listener answer with
 finite-field DH, secp384r1, secp521r1 or X448, which cost it up to three times
-the CPU of X25519. Towards upstreams and list hosts OpenSSL's own groups stay,
+the CPU of X25519 (ffdhe3072, OpenSSL 3.5) and more again for the ffdhe4096 to
+ffdhe8192 that OpenSSL before 3.5 also offers. Towards upstreams and list hosts OpenSSL's own groups stay,
 since over TLS 1.2 they also bound the curve of the server's certificate (RFC
 8422 section 4). TLS 1.2 renegotiation is off at both ends (RFC 9113
 section 9.2.1): a server's request for one is answered with a no_renegotiation
