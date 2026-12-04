@@ -467,8 +467,9 @@ pipe_state :: proc(c: ^Pipe_Conn, idle_timeout: time.Duration, limit: int) -> Pi
 Whether the connection's own `PIPE_GAUGE` says it queues nothing, which keeps
 the gate (`pipe_admit`) open to a query with `left` to wait however slow the
 replies are: one came back within `pipe_gauge_lasts` having waited less than
-half of `left` beyond the floor, and none has been out longer than that since.
-Called with `c.mu`.
+half of `left` beyond the floor, and none sent since has been gone longer than
+that without coming back, whether it is still out or was given up. Called with
+`c.mu`.
 
 One connection carries a server's queries (RFC 7766 section 6.2.2), and on a
 lossy path its window shrinks to a few segments, so the answers it can carry
@@ -502,10 +503,13 @@ than once a gauge has waited as long, and a server that never answers
 @(private)
 pipe_gauge_quick :: proc(c: ^Pipe_Conn, left: time.Duration) -> bool {
 	b := &c.backlog
-	if b.gauge_out && loop.tick_since(b.gauge_sent) - b.floor >= left / 2 {
+	// Out, or given up: either way the latest gauge is not back.
+	not_back := b.gauge_out || time.tick_diff(b.gauge_back, b.gauge_sent) > 0
+	if not_back && loop.tick_since(b.gauge_sent) - b.floor >= left / 2 {
 		return false
 	}
-	return loop.tick_since(b.gauge_back) < pipe_gauge_lasts(c) && b.gauge_waited - b.floor < left / 2
+	// A zero `gauge_back` is none back, not one back at boot.
+	return b.gauge_back != {} && loop.tick_since(b.gauge_back) < pipe_gauge_lasts(c) && b.gauge_waited - b.floor < left / 2
 }
 
 /*
@@ -1034,7 +1038,9 @@ pipe_gauge_lost :: proc(c: ^Pipe_Conn, taken: bool, id: u16) {
 
 /*
 Stop waiting for the gauge out, so the next one may go. It is no verdict: its
-reply, if it comes, is dropped unsampled (`pipe_deliver`). Called with `c.mu`.
+reply, if it comes, is dropped unsampled (`pipe_deliver`). Its time gone still
+counts against the quick gauge before it (`pipe_gauge_quick`). Called with
+`c.mu`.
 */
 @(private)
 pipe_gauge_give_up :: proc(c: ^Pipe_Conn) {
@@ -1316,9 +1322,10 @@ pipe_deliver :: proc(c: ^Pipe_Conn, msg: []u8) {
 		// nobody's answer, and a stream has no off-path sender to forge it.
 		b.gauge_out = false
 		waited := loop.tick_since(b.gauge_sent)
-		answered := dns.peek_is_response(msg)
-		pipe_note_wait(c, waited, answered)
-		if answered {
+		// Sampled, but no floor: `.` is answered from the server's cache,
+		// quicker than the clients' names the floor is the quickest of.
+		pipe_note_wait(c, waited, false)
+		if dns.peek_is_response(msg) {
 			b.gauge_waited, b.gauge_back = waited, loop.tick_now()
 		}
 		delete(msg, c.allocator)

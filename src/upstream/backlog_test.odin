@@ -140,6 +140,13 @@ test_the_gauge_decides_whether_slow_replies_are_a_queue :: proc(t: ^testing.T) {
 	g.gauge_waited = left
 	g.gauge_back = loop.tick_now()
 	testing.expect(t, backlogged(b.c, left), "a slow gauge back just now did not shut the gate")
+
+	// None ever back is no verdict, however recent a zero tick reads: with a
+	// timeout longer than the host has been up, `pipe_gauge_lasts` covers it.
+	b.c.timeout = 100 * 365 * 24 * time.Hour
+	g.gauge_waited, g.gauge_back, g.gauge_sent = 0, {}, {}
+	testing.expect(t, loop.tick_since({}) < pipe_gauge_lasts(b.c), "the host has been up longer than the timeout this case sets")
+	testing.expect(t, backlogged(b.c, left), "a gauge never back kept the gate open")
 }
 
 /*
@@ -209,7 +216,8 @@ test_a_slow_window_sends_one_gauge_at_a_time :: proc(t: ^testing.T) {
 
 /*
 A gauge's ID is no query's while it is out, and its reply is the gauge's: it
-reaches no waiter, and is noted as what the gauge waited.
+reaches no waiter, and is noted as what the gauge waited and in the window, but
+not as the floor, which is the clients' quickest.
 */
 @(test)
 test_a_gauge_reply_is_the_gauges :: proc(t: ^testing.T) {
@@ -241,7 +249,9 @@ test_a_gauge_reply_is_the_gauges :: proc(t: ^testing.T) {
 	testing.expect(t, !c.backlog.gauge_out, "the gauge's reply did not bring it back")
 	got := c.backlog.gauge_waited
 	testing.expectf(t, got >= 200 * time.Millisecond && got < time.Hour, "the gauge was noted as waiting %v", got)
-	testing.expect_value(t, c.backlog.floor, got)
+	newest := c.backlog.waited[(c.backlog.next + PIPE_BACKLOG_SAMPLES - 1) % PIPE_BACKLOG_SAMPLES]
+	testing.expect_value(t, newest, got)
+	testing.expect_value(t, c.backlog.floor, time.Duration(0))
 	testing.expect(t, loop.tick_since(c.backlog.gauge_back) < time.Hour, "the gauge was not noted as back")
 
 	// A message under its ID that is no response takes the gauge off the
@@ -529,6 +539,13 @@ test_a_gauge_nobody_is_left_to_read_says_nothing :: proc(t: ^testing.T) {
 	testing.expect_value(t, pipe_wait(c, &w, 7), Error.None)
 	testing.expect(t, !g.gauge_out, "the second gauge nobody is left to read was still taken as out")
 	testing.expect(t, !backlogged(c, left), "a gauge given up unread overturned a quick one")
+
+	// Once it has been gone as long as a queue would keep it, though, the quick
+	// one before it is stale: the probe carrying it read its own reply first.
+	g.gauge_sent = time.tick_add(loop.tick_now(), -(g.floor + left / 2))
+	g.gauge_back = time.tick_add(g.gauge_sent, -time.Millisecond)
+	testing.expect(t, loop.tick_since(g.gauge_back) < pipe_gauge_lasts(c), "the quick gauge before it was already too old to count")
+	testing.expect(t, backlogged(c, left), "a quick gauge kept the gate open past one given up after a queue's wait")
 }
 
 /*

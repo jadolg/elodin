@@ -119,9 +119,11 @@ asks `ATTACKS` slow names, a victim `VICTIMS` quick ones in among them, and
 every one of the victim's must be answered. The gauge query the gate measures
 the connection with is the premise: it goes out only once a slow reply is back.
 Slow names take past half the timeout, as a queue would make them, and come
-back a whole second inside it. The victim starts once the first of them can be
-back with a gauge behind it: until a gauge is back, the gate is judged on the
-replies alone, as a queue is.
+back a whole second inside it. A quick name asked first sets the connection's
+floor, so the first slow reply is already past it and sends a gauge with the
+next query; the window is slow eight replies later. The victim starts a
+quarter of a second after the first slow reply, so that gauge is back first:
+until one is, the gate is judged on the replies alone, as a queue is.
 */
 
 @(private = "file")
@@ -188,6 +190,13 @@ slow_name_gate_case :: proc(r: ^Runner, tls: bool) {
 	defer stop_server(&srv)
 
 	start_case(r, name)
+	// Without it the floor is the first slow reply, and nothing is gauged until
+	// the victim's first quick answer lowers it, with the window filling behind.
+	floor := query_udp(udp_port, build_query("floor.quick.test.", u16(dns.Type.A)))
+	if !check(r, floor.ok, "the quick name that sets the connection's floor was not answered") {
+		end_case(r)
+		return
+	}
 	answered, slow, failed := attack_and_victim(udp_port)
 	if !check(r, answered >= 0, "the client socket could not be opened, bounded or sent from") {
 		end_case(r)

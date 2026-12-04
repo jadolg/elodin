@@ -197,7 +197,8 @@ that; `cookies.upstream: false` is the test, and the fix if it is.
   once a second, which a recursive server answers from its own root data. A
   gauge back quicker than that keeps the connection open for a second plus the
   `timeout`, however slow the names on it are, since a server answers them out
-  of order. One out longer than that, or none back, leaves it to the replies:
+  of order. A later one gone longer than that without coming back, or none
+  back at all, leaves it to the replies:
   against an upstream that never answers `. IN NS`, slow names shut the gate
   as a queue does, and when slow names start, they shut it until the first
   gauge is back. Behind a forwarder that passes `. IN NS` on, such as dnsmasq,

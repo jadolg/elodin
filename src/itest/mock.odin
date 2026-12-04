@@ -501,6 +501,11 @@ timeout gives every loop a regular chance to notice the stop flag.
 */
 POLL_INTERVAL :: 200 * time.Millisecond
 
+// How late a `tcp_out_of_order` connection may send a held reply to a peer that
+// asks nothing more.
+@(private = "file")
+OUT_OF_ORDER_POLL :: 5 * time.Millisecond
+
 /*
 What a TLS handshake on one of these mocks may take in total.
 
@@ -1061,10 +1066,6 @@ mock_tcp_conn :: proc(conn: ^Mock_Conn) {
 		}
 	}
 
-	// The socket carries a short receive timeout so shutdown can interrupt it.
-	// An idle connection must survive that: elodin pools upstream connections
-	// and expects to reuse one minutes later, so a timeout only means "nothing
-	// yet", and the loop keeps waiting until the peer actually goes away.
 	// Replies a `tcp_out_of_order` connection holds back until they are due,
 	// framed, on the heap: the per-query temp allocator is freed under them.
 	held: [dynamic]Held_Tcp_Reply
@@ -1074,7 +1075,20 @@ mock_tcp_conn :: proc(conn: ^Mock_Conn) {
 		}
 		delete(held)
 	}
+	// Each timeout sends what has come due, so a quiet peer still gets its
+	// held replies on time.
+	if m.tcp_out_of_order {
+		if tls_conn != nil {
+			tlsx.set_read_timeout(tls_conn, OUT_OF_ORDER_POLL)
+		} else if err := net.set_option(conn.socket, .Receive_Timeout, OUT_OF_ORDER_POLL); err != nil {
+			return
+		}
+	}
 
+	// The socket carries a short receive timeout so shutdown can interrupt it.
+	// An idle connection must survive that: elodin pools upstream connections
+	// and expects to reuse one minutes later, so a timeout only means "nothing
+	// yet", and the loop keeps waiting until the peer actually goes away.
 	read_full :: proc(conn: ^Mock_Conn, tls: ^tlsx.Conn, held: ^[dynamic]Held_Tcp_Reply, buf: []u8, deadline: time.Tick) -> bool {
 		got := 0
 		for got < len(buf) {
