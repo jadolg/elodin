@@ -273,7 +273,8 @@ serve_one :: proc(
 	gate := Gate{}
 	if occupy {
 		gate.server = &s
-		if !testing.expect(t, submit_query(&s, gate_job, &gate, 0) == .Accepted, "the gate was not started", loc = loc) {
+		// Opened and its loop stopped before this returns; through `rawptr` so the escape analysis takes that.
+		if !testing.expect(t, submit_query(&s, gate_job, rawptr(&gate), 0) == .Accepted, "the gate was not started", loc = loc) {
 			stop_test_loop(&tl)
 			return {}
 		}

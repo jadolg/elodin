@@ -88,6 +88,93 @@ for source, want in SOURCES:
     if bool(hits) != want:
         failures.append(f"expect-format on {source!r}: got {bool(hits)}, want {want}")
 
+# (path, source, quoted-format expected)
+QUOTED = [
+    (PROD, 'logx.warnf("rule %q adds nothing", rule)\n', True),
+    (PROD, 'logx.warnf("rule %q adds nothing", quote.Quoted(rule))\n', False),
+    (PROD, 'errorf(l, "%s: %q is not %d", path, quote.Quoted(s), n)\n', False),
+    (PROD, 'errorf(l, "%s: %q is not %d", path, s, n)\n', True),
+    # The second of two.
+    (PROD, 'f("%q and %q", quote.Quoted(a), b)\n', True),
+    # A literal percent is no verb, and a named argument no value.
+    (PROD, 'fmt.aprintf("100%% of %q", quote.Quoted(p), allocator = a)\n', False),
+    (PROD, 'fmt.aprintf("100%% of %q", p, allocator = a)\n', True),
+    # Across lines, and a format joined from literals.
+    (PROD, 'logx.warnf(\n\t"a %s " +\n\t"b %q",\n\tx,\n\ty,\n)\n', True),
+    # Nested: the inner call is the one formatting.
+    (PROD, 'g(l, s, fmt.tprintf("%s: %q", p, quote.Quoted(s)))\n', False),
+    (PROD, 'g(l, s, fmt.tprintf("%s: %q", p, s))\n', True),
+    (PROD, '// logx.warnf("%q", s)\n', False),
+    (PROD, 'logx.warnf("%q", s) // lint:allow an enum name\n', False),
+    (TEST, 'logx.warnf("%q", s)\n', False),
+    ("src/itest/x.odin", 'fmt.eprintfln("%q", s)\n', False),
+    ("scripts/re2diff/elodin/main.odin", 'fmt.eprintfln("%q", s)\n', False),
+    # A `//` inside a literal before the call starts no comment.
+    (PROD, 'logx.warnf("see https://x %s", fmt.tprintf("%q", s))\n', True),
+    # An apostrophe in a comment inside the call starts no rune literal.
+    (PROD, "logx.warnf( // the server's name\n\t\"x %q\", name)\n", True),
+    (PROD, "logx.warnf( // the server's name\n\t\"x %q\", quote.Quoted(name))\n", False),
+    # A call written in a comment is no call; one in a literal is a %q no call formats.
+    (PROD, 's := "f(%q, x)"\n', True),
+    (PROD, 's := "f(%s, x)"\n', False),
+    (PROD, '/* logx.warnf("%q", s) */\n', False),
+    # A raw format.
+    (PROD, 'logx.warnf(`list %q`, s)\n', True),
+    (PROD, 'logx.warnf(`list %q`, quote.Quoted(s))\n', False),
+    # Flags, width and precision: unwrapped, and wrapped, which the formatter refuses.
+    (PROD, 'logx.warnf("list %10q", s)\n', True),
+    (PROD, 'logx.warnf("list %-20q", quote.Quoted(s))\n', True),
+    (PROD, 'logx.warnf("list %#q", quote.Quoted(s))\n', True),
+    (PROD, 'logx.warnf("list %.3q", quote.Quoted(s))\n', True),
+    # A `*` takes a value of its own before its verb's.
+    (PROD, 'f("%*d %q", w, n, quote.Quoted(s))\n', False),
+    (PROD, 'f("%*d %q", w, n, s)\n', True),
+    (PROD, 'f("%.*f %q", p, x, quote.Quoted(s))\n', False),
+    # An argument index cannot be paired, wherever fmt reads one: before the verb,
+    # after a width or precision, or on a `*`.
+    (PROD, 'f("%[1]q", quote.Quoted(s))\n', True),
+    (PROD, 'logx.warnf("rule %-20[1]q adds nothing", rule)\n', True),
+    (PROD, 'f("%.0[1]q", s)\n', True),
+    (PROD, 'f("%*[2]d %q", n, w, quote.Quoted(s))\n', True),
+    (PROD, 'f("%.*[2]f %q", x, p, quote.Quoted(s))\n', True),
+    # Wrapped, under another verb.
+    (PROD, 'f("[%s]", quote.Quoted(s))\n', True),
+    (PROD, 'f("[%v] %q", quote.Quoted(s), quote.Quoted(t))\n', True),
+    # The format is the first literal holding a verb: `eventf`'s comes after its name.
+    (PROD, 'logx.eventf(.Warn, "list", "name=%q", rule)\n', True),
+    (PROD, 'logx.eventf(.Warn, "list", "name=%q", quote.Quoted(rule))\n', False),
+    # A %q in a format the lint cannot read: a constant, or a literal joined to one.
+    (PROD, 'MSG :: "rule %q adds nothing"\nlogx.warnf(MSG, quote.Quoted(rule))\n', True),
+    (PROD, 'logx.warnf("rule %q " + HINT, quote.Quoted(rule))\n', True),
+    (PROD, 'MSG :: "rule %q adds nothing" // lint:allow an enum name\n', False),
+    # lint:allow on a line from the call's name to its format's end.
+    (PROD, 'logx.warnf(\n\t"x %q", // lint:allow an enum name\n\tname,\n)\n', False),
+    # Not past it: an allow for another rule on a value's line hides nothing.
+    (PROD, 'logx.warnf(\n\t"x %q",\n\tname,\n) // lint:allow an enum name\n', True),
+    (PROD, 'errorf(\n\tl,\n\t"%q is %d",\n\tname, // lint:allow strconv: a kernel figure\n\tn,\n)\n', True),
+    # A precision of no digits is a precision.
+    (PROD, 'logx.warnf("list %.q", name)\n', True),
+    (PROD, 'logx.warnf("list %5.q", quote.Quoted(name))\n', True),
+    # %w and {:q} write a rune past ASCII as themselves; {} cannot be paired with %q's values.
+    (PROD, 'logx.warnf("list %w", name)\n', True),
+    (PROD, 'logx.warnf("list %w", quote.Quoted(name))\n', True),
+    (PROD, 'logx.warnf("rule {:q} adds nothing", rule)\n', True),
+    (PROD, 'logx.warnf("rule {0:w}", rule)\n', True),
+    (PROD, 'logx.warnf("{} %q", quote.Quoted(a), b)\n', True),
+    (PROD, 'MSG :: "rule {:q}"\n', True),
+    # {{ is a brace, and {} with no %q quotes nothing.
+    (PROD, 'logx.warnf("{{%q}}", quote.Quoted(a))\n', False),
+    (PROD, 'ok := strings.contains_any(s, "[]{}")\n', False),
+    # Offsets hold past CRLF line ends and a form feed.
+    (PROD, 'x := 1\r\ny := 2\f\r\nlogx.warnf("a %s b %q", x, y)\r\n', True),
+    (PROD, 'x := 1\r\ny := 2\f\r\nlogx.warnf("a %s b %q", x, quote.Quoted(y))\r\n', False),
+]
+for path, source, want in QUOTED:
+    hits = []
+    lint.quoted_formats(path, source, hits)
+    if bool(hits) != want:
+        failures.append(f"quoted-format on {source!r}: got {hits}, want {want}")
+
 # (source, line checked, size-literal expected)
 CODE = [
     ("buf: [512]u8\n", 1, True),

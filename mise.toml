@@ -2,7 +2,7 @@
 # linux-arm64, and CI installs with `--locked`, which refuses a version the lock
 # does not list. After changing a version here, run `mise lock` and commit both.
 [tools]
-odin = "dev-2026-10"
+odin = "dev-2026-12"
 # Odin shells out to `clang` as its linker driver. Pinning it here keeps the
 # toolchain reproducible and avoids depending on whether the distribution
 # happens to ship an unversioned `clang` on PATH (Fedora, for one, does not).
@@ -324,6 +324,7 @@ run = [
   "odin test src/filter   -collection:elodin=src -out:bin/test_filter -extra-linker-flags:\"$ELODIN_LDFLAGS\" $ELODIN_DEFINES $ELODIN_TEST_DEFINES",
   "odin test src/brlock   -collection:elodin=src -out:bin/test_brlock -extra-linker-flags:\"$ELODIN_LDFLAGS\" $ELODIN_DEFINES $ELODIN_TEST_DEFINES",
   "odin test src/netx     -collection:elodin=src -out:bin/test_netx -extra-linker-flags:\"$ELODIN_LDFLAGS\" $ELODIN_DEFINES $ELODIN_TEST_DEFINES",
+  "odin test src/quote    -collection:elodin=src -out:bin/test_quote -extra-linker-flags:\"$ELODIN_LDFLAGS\" $ELODIN_DEFINES $ELODIN_TEST_DEFINES",
   "odin test src/logx     -collection:elodin=src -out:bin/test_logx -extra-linker-flags:\"$ELODIN_LDFLAGS\" $ELODIN_DEFINES $ELODIN_TEST_DEFINES",
   "odin test src/metrics  -collection:elodin=src -out:bin/test_metrics -extra-linker-flags:\"$ELODIN_LDFLAGS\" $ELODIN_DEFINES $ELODIN_TEST_DEFINES",
   "odin test src/privdrop -collection:elodin=src -out:bin/test_privdrop -extra-linker-flags:\"$ELODIN_LDFLAGS\" $ELODIN_DEFINES $ELODIN_TEST_DEFINES",

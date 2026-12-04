@@ -6,6 +6,7 @@ import "core:time"
 import "elodin:dns"
 import "elodin:dnssec"
 import "elodin:logx"
+import "elodin:quote"
 import "elodin:upstream"
 
 /*
@@ -69,7 +70,7 @@ start_validator :: proc(s: ^Server, l: ^Live) -> bool {
 		for line in l.cfg.dnssec.trust_anchors {
 			anchor, ok := dnssec.parse_trust_anchor(line)
 			if !ok {
-				logx.errorf("dnssec: cannot read trust anchor %q", line)
+				logx.errorf("dnssec: cannot read trust anchor %q", quote.Quoted(line))
 				// The ones before it parsed, and this is where they stop being
 				// anybody's: the server is refusing to start, so `stop_validator`
 				// never runs to release them.

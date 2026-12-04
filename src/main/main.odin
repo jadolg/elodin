@@ -15,6 +15,7 @@ import "elodin:filter"
 import "elodin:logx"
 import "elodin:loop"
 import "elodin:privdrop"
+import "elodin:quote"
 import "elodin:sandbox"
 import "elodin:server"
 import "elodin:tlsx"
@@ -398,7 +399,7 @@ is about.
 route_rule_warning :: proc(rule: string, allocator := context.allocator) -> string {
 	return fmt.aprintf(
 		"blocking rule %q is a list rule, not a route: it does not send the zone anywhere - under blocking.rules it is discarded if it names a server and blackholes the zone if not, and under blocking.allow it is discarded; to send a zone to its own server use upstream.zones",
-		strings.trim_space(rule),
+		quote.Quoted(strings.trim_space(rule)),
 		allocator = allocator,
 	)
 }
@@ -504,8 +505,8 @@ resolve_service :: proc(cfg: ^config.Config) -> (service: privdrop.Identity) {
 	if err != .None {
 		fmt.eprintfln(
 			"elodin: server.user %q / server.group %q is not usable: %s",
-			cfg.server.user,
-			cfg.server.group,
+			quote.Quoted(cfg.server.user),
+			quote.Quoted(cfg.server.group),
 			privdrop.explain(err),
 		)
 		os.exit(1)
@@ -529,14 +530,14 @@ open_log :: proc(cfg: ^config.Config, opts: Options, service: privdrop.Identity)
 	if err := logx.init(cfg.log.level, log_file, log_owner); err != nil {
 		fmt.eprintfln(
 			"elodin: cannot open the log file %q (%s)%s, logging to stderr instead",
-			cfg.log.file,
+			quote.Quoted(cfg.log.file),
 			os.error_string(err),
 			logx.guard_hint(err),
 		)
 	}
 	if opts.check_only && cfg.log.file != "" {
 		if openable, hint := log_file_openable(cfg.log.file, log_owner != nil); !openable {
-			fmt.eprintfln("elodin: cannot open the log file %q%s; a start would log to stderr instead", cfg.log.file, hint)
+			fmt.eprintfln("elodin: cannot open the log file %q%s; a start would log to stderr instead", quote.Quoted(cfg.log.file), hint)
 		}
 	}
 }
@@ -1099,13 +1100,13 @@ drop_privileges :: proc(cfg: ^config.Config, service: privdrop.Identity, config_
 		if !handed && is_symlink(cfg.blocking.cache_dir) {
 			logx.warnf(
 				"blocking.cache_dir %q is a symlink, which is not followed when it is given to %s; name the directory it points at, or the account may not be able to cache the lists",
-				cfg.blocking.cache_dir,
+				quote.Quoted(cfg.blocking.cache_dir),
 				cfg.server.user,
 			)
 		} else if !handed {
 			logx.warnf(
 				"could not give %q to %s, so the account may not be able to cache the lists there",
-				cfg.blocking.cache_dir,
+				quote.Quoted(cfg.blocking.cache_dir),
 				cfg.server.user,
 			)
 		}
@@ -1139,7 +1140,7 @@ reach from the start, and every rebuild builds the rules without it (see
 warn_out_of_reach :: proc(cfg: ^config.Config, config_path: string) {
 	warn :: proc(cfg: ^config.Config, setting, path, what: string, err: posix.Errno, write: bool) {
 		hint := sandbox.refusal_hint(os.Platform_Error(err), write = write)
-		logx.warnf("%s: %s cannot open %q (%s)%s, so %s", setting, cfg.server.user, path, posix.strerror(err), hint, what)
+		logx.warnf("%s: %s cannot open %q (%s)%s, so %s", setting, cfg.server.user, quote.Quoted(path), posix.strerror(err), hint, what)
 	}
 	// Only a file in use: one that failed at startup is already said, on stderr.
 	// A device, FIFO or socket is written through the descriptor `logx` keeps,
@@ -1302,7 +1303,7 @@ reload :: proc(s: ^server.Server, listeners: ^server.Listeners, opts: Options, m
 	reopen_err := logx.reopen(file)
 	logx.infof("SIGHUP received, reloading the configuration and the TLS certificates")
 	if reopen_err != nil {
-		logx.warnf("cannot open the log file %q again (%s)%s; logging where it was", file, os.error_string(reopen_err), logx.reopen_hints(reopen_err))
+		logx.warnf("cannot open the log file %q again (%s)%s; logging where it was", quote.Quoted(file), os.error_string(reopen_err), logx.reopen_hints(reopen_err))
 	}
 
 	out := server.reload_config(s, opts.config_path)
@@ -1517,7 +1518,7 @@ parse_args :: proc() -> (opts: Options, ok: bool) {
 		case strings.has_prefix(arg, "--config="):
 			opts.config_path = arg[len("--config="):]
 		case:
-			fmt.eprintfln("elodin: unknown option %q", arg)
+			fmt.eprintfln("elodin: unknown option %q", quote.Quoted(arg))
 			fmt.eprint(USAGE)
 			return opts, false
 		}

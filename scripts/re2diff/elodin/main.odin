@@ -28,7 +28,7 @@ main :: proc() {
 	names: [dynamic]string
 	lines := string(name_text)
 	for line in strings.split_lines_iterator(&lines) {
-		if wire, ok := hex.decode(transmute([]u8)line); ok {
+		if wire, herr := hex.decode(transmute([]u8)line); herr == nil {
 			if name, _, err := dns.decode_name(wire, 0); err == nil {
 				append(&names, name)
 				continue

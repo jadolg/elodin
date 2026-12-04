@@ -9,10 +9,9 @@ import "elodin:loop"
 import "elodin:testkit"
 
 /*
-`hex.decode` hands back the buffer it allocated when it meets a bad digit, so
-`decode_hex` frees it: a trust anchor's digest comes from the configuration, on
-the heap, and a bad one is refused rather than kept. The test's tracking
-allocator fails the run on what a failed decode leaves behind.
+A trust anchor's digest comes from the configuration, on the heap, and a bad one
+is refused rather than kept. The test's tracking allocator fails the run on what
+a failed decode leaves behind.
 */
 @(test)
 test_decode_hex_refuses_and_frees :: proc(t: ^testing.T) {

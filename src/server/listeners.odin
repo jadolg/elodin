@@ -13,6 +13,7 @@ import "elodin:dns"
 import "elodin:h2"
 import "elodin:logx"
 import "elodin:privdrop"
+import "elodin:quote"
 import "elodin:sandbox"
 import "elodin:loop"
 import "elodin:metrics"
@@ -462,7 +463,7 @@ start_udp :: proc(s: ^Server, l: ^Listeners) -> bool {
 	cfg := startup_config(s).listeners.udp
 	endpoint, ok := parse_bind(cfg.address, cfg.port)
 	if !ok {
-		logx.errorf("listeners.udp: %q is not a valid bind address", cfg.address)
+		logx.errorf("listeners.udp: %q is not a valid bind address", quote.Quoted(cfg.address))
 		return false
 	}
 	// Both guards are for a `Listeners` built by hand rather than loaded from a
@@ -1560,7 +1561,7 @@ start_stream_listener :: proc(
 	name := proto_name(proto)
 	endpoint, ok := parse_bind(cfg.address, cfg.port)
 	if !ok {
-		logx.errorf("listeners.%s: %q is not a valid bind address", name, cfg.address)
+		logx.errorf("listeners.%s: %q is not a valid bind address", name, quote.Quoted(cfg.address))
 		return false
 	}
 	sock, err := net.listen_tcp(endpoint)

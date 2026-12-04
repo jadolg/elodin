@@ -13,6 +13,7 @@ import "elodin:logx"
 import "elodin:loop"
 import "elodin:metrics"
 import "elodin:netx"
+import "elodin:quote"
 import "elodin:upstream"
 
 /*
@@ -154,7 +155,7 @@ start_metrics :: proc(s: ^Server, l: ^Listeners) -> bool {
 	cfg := startup_config(s).metrics
 	endpoint, ok := parse_bind(cfg.address, cfg.port)
 	if !ok {
-		logx.errorf("metrics.address: %q is not a valid bind address", cfg.address)
+		logx.errorf("metrics.address: %q is not a valid bind address", quote.Quoted(cfg.address))
 		return false
 	}
 	sock, err := net.listen_tcp(endpoint)

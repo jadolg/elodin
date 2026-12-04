@@ -193,8 +193,8 @@ stall_dial :: proc(port: int) -> (socket: net.TCP_Socket, ok: bool) {
 // The bytes `text` spells in hex. A literal that does not decode is a broken
 // fixture, so it panics rather than hand back nothing for a case to run on.
 unhex :: proc(text: string, allocator := context.temp_allocator) -> []u8 {
-	out, ok := hex.decode(transmute([]u8)text, allocator)
-	if !ok {
+	out, err := hex.decode(transmute([]u8)text, allocator)
+	if err != nil {
 		panic("a test's hex literal does not decode")
 	}
 	return out

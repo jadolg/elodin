@@ -350,6 +350,11 @@ burst_stop :: proc(f: ^Burst_Fixture) {
 	net.close(f.socket)
 }
 
+// What a hand-made leader forwarded when `b.other_message`: a global, since the
+// followers read it after `lead_by_hand` has returned.
+@(private = "file")
+OTHER_MESSAGE := [3]u8{0, 0, 0xff}
+
 // Put the hand-made leader of `b` in the table, ready to land, under a key made
 // in `key_buf`, which outlives the flight; false when `b` leads nothing by hand
 // or the leader did not get the flight.
@@ -362,7 +367,7 @@ lead_by_hand :: proc(t: ^testing.T, srv: ^Server, b: Burst, ttl: u32, leader: ^F
 	joined, _ := flight_join(srv, key, leader) // lint:allow an uncounted join counts nothing
 	leading := testing.expect(t, joined == leader, "the hand-made leader did not get the flight")
 	if b.other_message {
-		leader.forwarded = []u8{0, 0, 0xff}
+		leader.forwarded = OTHER_MESSAGE[:]
 		if b.silent {
 			leader.failed = true
 		} else {
@@ -432,7 +437,10 @@ is -1 when the fixture could not be set up.
 @(private = "file")
 run_burst :: proc(t: ^testing.T, clients: ^[CLIENTS]Client, b: Burst = {}) -> (r: Burst_Result) {
 	f: Burst_Fixture
-	if !burst_start(t, &f, b) {
+	// Everything the fixture starts ends before this returns; through `rawptr` so
+	// the escape analysis takes that.
+	fp := (^Burst_Fixture)(rawptr(&f))
+	if !burst_start(t, fp, b) {
 		return {queries = -1}
 	}
 	defer burst_stop(&f)
@@ -455,7 +463,7 @@ run_burst :: proc(t: ^testing.T, clients: ^[CLIENTS]Client, b: Burst = {}) -> (r
 	leaders: [2]Flight
 	leading := lead_by_hand(t, &f.srv, b, ttl, &leaders[0], key_buf[:])
 	threads: [CLIENTS]^thread.Thread
-	start_clients(t, &f.srv, b, clients, &threads, asking)
+	start_clients(t, &fp.srv, b, clients, &threads, asking)
 	if leading {
 		land_by_hand(t, &f.srv, b, &leaders, asking)
 	}

@@ -9,6 +9,7 @@ import "core:sys/posix"
 import "elodin:config"
 import "elodin:logx"
 import "elodin:netx"
+import "elodin:quote"
 import "elodin:sandbox"
 import "elodin:server"
 import "elodin:tlsx"
@@ -55,9 +56,9 @@ confine_process :: proc(cfg: ^config.Config, config_path: string) -> (landlock_a
 		warn_unreachable_later(cfg)
 		for file in pinned {
 			logx.warnf(
-				"server.sandbox: %q is directly in %s, so the sandbox reaches only that file and not the directory; one that replaces it - an editor, a renewal, a log rotation - is not seen until a restart: give it a directory of its own",
-				file,
-				filepath.dir(file),
+				"server.sandbox: %q is directly in %q, so the sandbox reaches only that file and not the directory; one that replaces it - an editor, a renewal, a log rotation - is not seen until a restart: give it a directory of its own",
+				quote.Quoted(file),
+				quote.Quoted(filepath.dir(file)),
 			)
 		}
 		if plan.mode == .Strict {
@@ -73,7 +74,7 @@ confine_process :: proc(cfg: ^config.Config, config_path: string) -> (landlock_a
 		logx.warnf("server.sandbox: Landlock failed (%s), so %s not confined", posix.strerror(posix.Errno(report.errno)), unconfined)
 	}
 	for u in report.unreachable {
-		logx.warnf("server.sandbox: cannot open %q (%s), so it stays out of reach until a restart", u.path, posix.strerror(posix.Errno(u.errno)))
+		logx.warnf("server.sandbox: cannot open %q (%s), so it stays out of reach until a restart", quote.Quoted(u.path), posix.strerror(posix.Errno(u.errno)))
 	}
 	return
 }
@@ -101,7 +102,7 @@ unreachable_later_warnings :: proc(cfg: ^config.Config, allocator := context.all
 	if cache := cfg.blocking.cache_dir; !cfg.blocking.enabled && cache != "" && !os.exists(cache) {
 		said[0] = fmt.aprintf(
 			"server.sandbox: blocking.cache_dir %q does not exist, so a reload that turns blocking on cannot keep copies of the lists until a restart",
-			cache,
+			quote.Quoted(cache),
 			allocator = allocator,
 		)
 	}
@@ -109,7 +110,7 @@ unreachable_later_warnings :: proc(cfg: ^config.Config, allocator := context.all
 		if host, found := system_resolved_list_host(cfg); found {
 			said[1] = fmt.aprintf(
 				"server.sandbox: list host %q is resolved through /etc/resolv.conf, which strict reads only as it is now; set upstream.bootstrap so a resolver that rewrites it later does not stop the downloads",
-				host,
+				quote.Quoted(host),
 				allocator = allocator,
 			)
 		}

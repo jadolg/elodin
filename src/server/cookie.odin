@@ -11,6 +11,7 @@ import "elodin:dns"
 import "elodin:logx"
 import "elodin:loop"
 import "elodin:netx"
+import "elodin:quote"
 
 /*
 DNS cookies, on the side facing the clients (RFC 7873, RFC 9018).
@@ -278,7 +279,7 @@ inspect_cookie :: proc(k: ^Cookie_Keeper, m: dns.Message, client: string) -> (re
 		// Nothing to bind a cookie to, so there is no cookie to give - but the
 		// client did send one, and `require` has to turn that away rather than
 		// wave it through for want of an address to check it against.
-		logx.debugf("cookies: %q is not an address a cookie can be bound to", client)
+		logx.debugf("cookies: %q is not an address a cookie can be bound to", quote.Quoted(client))
 		return Cookie_Request{verdict = .Unbindable}
 	}
 	req.ip_len = n

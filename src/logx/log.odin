@@ -8,6 +8,7 @@ import "core:sys/linux"
 import "core:sys/posix"
 import "core:time"
 import "elodin:loop"
+import "elodin:quote"
 import "elodin:sandbox"
 
 /*
@@ -396,7 +397,7 @@ operator's. `init` and `reopen` call it once the lock is released.
 @(private)
 warn_if_readable :: proc(path: string) {
 	if readable_by_others() {
-		warnf("log.file: %q can be read by any account that can reach its directory; 'chmod o-r' it, or set logrotate's create mode", path)
+		warnf("log.file: %q can be read by any account that can reach its directory; 'chmod o-r' it, or set logrotate's create mode", quote.Quoted(path))
 	}
 }
 

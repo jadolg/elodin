@@ -28,7 +28,7 @@ oom_query :: proc(t: ^testing.T) -> (wire: []u8, msg: dns.Message, ok: bool) {
 	err: dns.Encode_Error
 	wire, _, err = dns.encode_message(msg, context.temp_allocator)
 	if !testing.expect_value(t, err, dns.Encode_Error.None) {
-		return
+		return nil, {}, false
 	}
 	// Read back, so the message outlives the literals above.
 	derr: dns.Decode_Error

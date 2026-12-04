@@ -14,6 +14,7 @@ import "elodin:config"
 import "elodin:dns"
 import "elodin:filter"
 import "elodin:logx"
+import "elodin:quote"
 import "elodin:sandbox"
 import "elodin:loop"
 import "elodin:upstream"
@@ -328,7 +329,7 @@ operator_rule_takes :: proc(block, allow: ^filter.Set, text: string) -> bool {
 warn_rule_adds_nothing :: proc(rule: string) {
 	// A dnsmasq route has its own warning at startup.
 	if !strings.has_prefix(strings.trim_space(rule), "server=/") {
-		logx.warnf("blocking rule %q adds nothing: it carries a modifier DNS cannot honour or a $dnstype this engine cannot read, that takes its name past %d types, or that needs one set of types past the %d the lists loaded first left room for, is cosmetic, is a wildcard or path rule, is a regex this engine cannot run as AdGuard Home does (see docs/blocking.md), over %d compiled bytes or over %d written to compile it, or no longer fits the regex budget, names no domain, a $badfilter cancels it, or its name is not ASCII (write an international name in punycode, xn--...)", rule, filter.MAX_RULE_TYPES, filter.MAX_TYPE_FILTERS, filter.MAX_REGEX_PROGRAM, filter.MAX_REGEX_WORK)
+		logx.warnf("blocking rule %q adds nothing: it carries a modifier DNS cannot honour or a $dnstype this engine cannot read, that takes its name past %d types, or that needs one set of types past the %d the lists loaded first left room for, is cosmetic, is a wildcard or path rule, is a regex this engine cannot run as AdGuard Home does (see docs/blocking.md), over %d compiled bytes or over %d written to compile it, or no longer fits the regex budget, names no domain, a $badfilter cancels it, or its name is not ASCII (write an international name in punycode, xn--...)", quote.Quoted(rule), filter.MAX_RULE_TYPES, filter.MAX_TYPE_FILTERS, filter.MAX_REGEX_PROGRAM, filter.MAX_REGEX_WORK)
 	}
 }
 
@@ -473,11 +474,11 @@ list_contents :: proc(
 			delete(data)
 		}
 		if err == .Out_Of_Memory {
-			logx.warnf("list %s: there is no memory to read %q", list.name, list.file)
+			logx.warnf("list %s: there is no memory to read %q", list.name, quote.Quoted(list.file))
 			return "", .No_Memory, false
 		}
 		if err != nil {
-			logx.warnf("list %s: cannot read %q (%v)%s", list.name, list.file, err, sandbox.refusal_hint(err, write = false))
+			logx.warnf("list %s: cannot read %q (%v)%s", list.name, quote.Quoted(list.file), err, sandbox.refusal_hint(err, write = false))
 			return "", .Unavailable, false
 		}
 		return string(data), .Current, false
@@ -1013,7 +1014,7 @@ warn_cache_unwritable :: proc(cfg: ^config.Config, cache_path: string, err: os.E
 	}
 	logx.warnf(
 		"blocking.cache_dir %q is not writable (%v)%s; lists are loaded but will be re-downloaded on each start",
-		cfg.blocking.cache_dir,
+		quote.Quoted(cfg.blocking.cache_dir),
 		err,
 		sandbox.refusal_hint(err, write = true),
 	)

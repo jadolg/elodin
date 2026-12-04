@@ -11,6 +11,7 @@ import "core:unicode"
 import "core:unicode/utf8"
 import "elodin:cache"
 import "elodin:dns"
+import "elodin:quote"
 import "elodin:sandbox"
 import "elodin:dnssec"
 import "elodin:h2"
@@ -57,7 +58,7 @@ load_file :: proc(
 	data, read_err := os.read_entire_file(path, allocator)
 	if read_err != nil {
 		msgs := make([]string, 1, allocator)
-		msgs[0] = fmt.aprintf("cannot read config file %q: %v", path, read_err, allocator = allocator)
+		msgs[0] = fmt.aprintf("cannot read config file %q: %v", quote.Quoted(path), read_err, allocator = allocator)
 		return {}, Load_Error{msgs}
 	}
 	return load_string(string(data), allocator, tls_files)
@@ -208,7 +209,7 @@ opt_bool :: proc(l: ^Loader, n: ^yaml.Node, key: string, dst: ^bool, path: strin
 		// Named, and with why where it is a form that read as a boolean to
 		// YAML 1.1 and to earlier versions of this reader.
 		_, bool_text := yaml.core_bool(text)
-		errorf(l, "%s.%s: expected true or false, not %q%s", path, key, text, yaml_1_1_hint(child, text, bool_text, yaml.yaml_1_1_bool(text)))
+		errorf(l, "%s.%s: expected true or false, not %q%s", path, key, quote.Quoted(text), yaml_1_1_hint(child, text, bool_text, yaml.yaml_1_1_bool(text)))
 	} else {
 		errorf(l, "%s.%s: expected true or false", path, key)
 	}
@@ -263,7 +264,7 @@ opt_int :: proc(l: ^Loader, n: ^yaml.Node, key: string, dst: ^int, path: string)
 	} else if text, scalar := yaml.as_string(child); scalar {
 		// Named for the same reason as `opt_bool`.
 		_, int_text := yaml.core_int(text)
-		errorf(l, "%s.%s: expected an integer, not %q%s", path, key, text, yaml_1_1_hint(child, text, int_text, yaml.yaml_1_1_int(text)))
+		errorf(l, "%s.%s: expected an integer, not %q%s", path, key, quote.Quoted(text), yaml_1_1_hint(child, text, int_text, yaml.yaml_1_1_int(text)))
 	} else {
 		errorf(l, "%s.%s: expected an integer", path, key)
 	}
@@ -300,7 +301,7 @@ opt_ttl :: proc(l: ^Loader, n: ^yaml.Node, key: string, dst: ^u32, path: string)
 	if !ok || secs < 0 || secs > MAX_TTL {
 		// A TTL may be a duration, quoted or not, so quoting is never why.
 		if text, scalar := yaml.as_string(child); scalar {
-			errorf(l, "%s.%s: expected a TTL of whole seconds from 0 to %d, or a duration such as 5m (RFC 2181 section 8), not %q%s", path, key, MAX_TTL, text, yaml_1_1_hint(child, text, false, yaml.yaml_1_1_int(text)))
+			errorf(l, "%s.%s: expected a TTL of whole seconds from 0 to %d, or a duration such as 5m (RFC 2181 section 8), not %q%s", path, key, MAX_TTL, quote.Quoted(text), yaml_1_1_hint(child, text, false, yaml.yaml_1_1_int(text)))
 		} else {
 			errorf(l, "%s.%s: expected a TTL of whole seconds from 0 to %d, or a duration such as 5m (RFC 2181 section 8)", path, key, MAX_TTL)
 		}
@@ -402,7 +403,7 @@ load_log :: proc(l: ^Loader, cfg: ^Config) {
 		case "error":
 			cfg.log.level = .Error
 		case:
-			errorf(l, "log.level: unknown level %q (want debug, info, warn or error)", s)
+			errorf(l, "log.level: unknown level %q (want debug, info, warn or error)", quote.Quoted(s))
 		}
 	}
 	opt_bool(l, n, "queries", &cfg.log.queries, "log")
@@ -468,7 +469,7 @@ load_server :: proc(l: ^Loader, cfg: ^Config) {
 		}
 		if !known {
 			names := sandbox.MODE_NAMES
-			errorf(l, "server.sandbox: unknown mode %q (want %s, %s or %s)", s, names[.Off], names[.Basic], names[.Strict])
+			errorf(l, "server.sandbox: unknown mode %q (want %s, %s or %s)", quote.Quoted(s), names[.Off], names[.Basic], names[.Strict])
 		}
 	}
 	load_allow_from(l, n, cfg)
@@ -750,7 +751,7 @@ override_prefix :: proc(l: ^Loader, e: ^yaml.Node, path: string, earlier: []Rate
 	}
 	p, pok := parse_prefix(text)
 	if !pok {
-		errorf(l, "%s: %q is not a network in CIDR form such as 198.51.100.0/24 or 2001:db8::/32", path, text)
+		errorf(l, "%s: %q is not a network in CIDR form such as 198.51.100.0/24 or 2001:db8::/32", path, quote.Quoted(text))
 		return {}, false
 	}
 	/*
@@ -768,7 +769,7 @@ override_prefix :: proc(l: ^Loader, e: ^yaml.Node, path: string, earlier: []Rate
 			l,
 			"%s: %q is finer than the /%d these budgets are accounted per, so it could only ever be applied to the whole /%d around it; name that network instead",
 			path,
-			text,
+			quote.Quoted(text),
 			limit,
 			limit,
 		)
@@ -783,7 +784,7 @@ override_prefix :: proc(l: ^Loader, e: ^yaml.Node, path: string, earlier: []Rate
 	duplicate := false
 	for existing in earlier {
 		if existing.prefix == p {
-			errorf(l, "%s: %q already has figures of its own from an earlier entry", path, text)
+			errorf(l, "%s: %q already has figures of its own from an earlier entry", path, quote.Quoted(text))
 			duplicate = true
 			break
 		}
@@ -828,7 +829,7 @@ load_identity :: proc(l: ^Loader, n: ^yaml.Node, cfg: ^Config) {
 		errorf(
 			l,
 			"server.identity: %q is neither %s nor %s; quote it to answer with it as text",
-			child.scalar,
+			quote.Quoted(child.scalar),
 			IDENTITY_VERSION,
 			IDENTITY_OFF,
 		)
@@ -896,7 +897,7 @@ load_allow_from :: proc(l: ^Loader, n: ^yaml.Node, cfg: ^Config) {
 				l,
 				"server.allow_from[%d]: %q is not a network in CIDR form such as 192.168.0.0/16 or ::1/128",
 				i,
-				entry,
+				quote.Quoted(entry),
 			)
 			continue
 		}
@@ -920,7 +921,7 @@ load_bootstrap :: proc(l: ^Loader, b: ^yaml.Node, path: string) -> []string {
 	}
 	for entry in list {
 		if _, entry_ok := netx.parse_endpoint(entry); !entry_ok {
-			errorf(l, "%s: %q is not an IP address", path, entry)
+			errorf(l, "%s: %q is not an IP address", path, quote.Quoted(entry))
 		}
 	}
 	return list
@@ -961,7 +962,7 @@ load_listener :: proc(l: ^Loader, parent: ^yaml.Node, key: string, dst: ^Listene
 	opt_int(l, n, "port", &dst.port, path)
 	// Only one that binds, as its certificate is only checked then.
 	if dst.enabled && netx.parse_address(dst.address) == nil {
-		errorf(l, "%s.address: %q is not an IP address%s", path, dst.address, address_hint(dst.address))
+		errorf(l, "%s.address: %q is not an IP address%s", path, quote.Quoted(dst.address), address_hint(dst.address))
 	}
 	// Port 0 binds whichever port the kernel picks, which no client can be told:
 	// refused on a listener that binds, as it is on the metrics endpoint.
@@ -1014,7 +1015,7 @@ load_strategy :: proc(l: ^Loader, n: ^yaml.Node, dst: ^Strategy, path: string) {
 	case "race", "fastest", "prefer_first_answer":
 		dst^ = .Race
 	case:
-		errorf(l, "%s.strategy: unknown strategy %q (want failover, round_robin or race)", path, s)
+		errorf(l, "%s.strategy: unknown strategy %q (want failover, round_robin or race)", path, quote.Quoted(s))
 	}
 }
 
@@ -1217,7 +1218,7 @@ canonical_zone_entry :: proc(
 	domain: string,
 	ok: bool,
 ) {
-	domain = canonical_domain(l, written, fmt.tprintf("%s[%d]: %q", path, index, written)) or_return
+	domain = canonical_domain(l, written, fmt.tprintf("%s[%d]: %q", path, index, quote.Quoted(written))) or_return
 
 	/*
 	`rewrites` further down does take a `*.` prefix, so an operator who has
@@ -1242,7 +1243,7 @@ canonical_zone_entry :: proc(
 	// file admits to, and there is always a plainer way to say that; what it is
 	// differs per list, so the caller says.
 	if zone == "." {
-		errorf(l, "%s[%d]: %q %s", path, index, written, root_reason)
+		errorf(l, "%s[%d]: %q %s", path, index, quote.Quoted(written), root_reason)
 		return "", false
 	}
 	/*
@@ -1256,8 +1257,8 @@ canonical_zone_entry :: proc(
 			"%s[%d]: %q takes no wildcard; write %q, which already covers everything below it",
 			path,
 			index,
-			written,
-			strings.trim_suffix(zone, "."),
+			quote.Quoted(written),
+			quote.Quoted(strings.trim_suffix(zone, ".")),
 		)
 		return "", false
 	}
@@ -1273,7 +1274,7 @@ canonical_zone_entry :: proc(
 			"%s[%d]: %q has an empty label; write the zone as a plain name, such as corp.example",
 			path,
 			index,
-			written,
+			quote.Quoted(written),
 		)
 		return "", false
 	}
@@ -1336,7 +1337,7 @@ load_route_domains :: proc(
 					"%s[%d]: %q is already listed in this route; one zone goes in one place",
 					domains_path,
 					j,
-					written,
+					quote.Quoted(written),
 				)
 			} else {
 				errorf(
@@ -1344,7 +1345,7 @@ load_route_domains :: proc(
 					"%s[%d]: %q is already routed by upstream.zones[%d]; one zone goes to one place",
 					domains_path,
 					j,
-					written,
+					quote.Quoted(written),
 					first,
 				)
 			}
@@ -1510,7 +1511,7 @@ load_upstream_spec :: proc(
 	// On every kind: a port written into the address would be dropped for the
 	// default one, or, on https, the address taken for a name to look up.
 	if spec.address != "" && !netx.is_host(spec.address) {
-		errorf(l, "%s.address: %q is not an address or a name alone%s", path, spec.address, address_hint(spec.address))
+		errorf(l, "%s.address: %q is not an address or a name alone%s", path, quote.Quoted(spec.address), address_hint(spec.address))
 		return {}, false
 	}
 	if !(fill_https_spec(l, &spec, path) if spec.kind == .HTTPS else fill_plain_spec(l, &spec, path)) {
@@ -1555,7 +1556,7 @@ check_spec_hostname :: proc(l: ^Loader, spec: Upstream_Spec, path: string) -> bo
 		if spec.kind == .HTTPS && netx.has_port(spec.hostname) {
 			hint = "; a port goes in the url"
 		}
-		errorf(l, "%s.hostname: %q is not a name alone%s", path, spec.hostname, hint)
+		errorf(l, "%s.hostname: %q is not a name alone%s", path, quote.Quoted(spec.hostname), hint)
 		return false
 	}
 	return true
@@ -1576,7 +1577,7 @@ load_upstream_kind :: proc(l: ^Loader, n: ^yaml.Node, path: string, spec: ^Upstr
 		case "https", "doh", "dns-over-https":
 			spec.kind = .HTTPS
 		case:
-			errorf(l, "%s.type: unknown type %q (want udp, tcp, tls or https)", path, kind_str)
+			errorf(l, "%s.type: unknown type %q (want udp, tcp, tls or https)", path, quote.Quoted(kind_str))
 			return false
 		}
 	} else if spec.url != "" {
@@ -1727,7 +1728,7 @@ parse_upstream_shorthand :: proc(
 	// after `#name`, say, is a certificate name no server has, and is refused
 	// rather than trimmed away; so is a port after it.
 	if !split_ok || !h2.authority_is_valid(s) || !netx.is_host(host) || !h2.authority_is_valid(spec.hostname) || (spec.hostname != "" && !netx.is_host(spec.hostname)) {
-		errorf(l, "%s: cannot parse %q", path, raw)
+		errorf(l, "%s: cannot parse %q", path, quote.Quoted(raw))
 		return {}, false
 	}
 	spec.address = host
@@ -1817,7 +1818,7 @@ parse_v4 :: proc(l: ^Loader, s: string, path: string, dst: ^[4]u8) {
 		dst^ = cast([4]u8)v4
 		return
 	}
-	errorf(l, "%s: %q is not an IPv4 address", path, s)
+	errorf(l, "%s: %q is not an IPv4 address", path, quote.Quoted(s))
 }
 
 @(private)
@@ -1826,7 +1827,7 @@ parse_v6 :: proc(l: ^Loader, s: string, path: string, dst: ^[16]u8) {
 		dst^ = bytes
 		return
 	}
-	errorf(l, "%s: %q is not an IPv6 address", path, s)
+	errorf(l, "%s: %q is not an IPv6 address", path, quote.Quoted(s))
 }
 
 @(private)
@@ -1888,7 +1889,7 @@ load_block_lists :: proc(l: ^Loader, n: ^yaml.Node, path: string) -> []Block_Lis
 			case "adblock", "abp":
 				bl.format = .Adblock
 			case:
-				errorf(l, "%s.format: unknown format %q (want auto, hosts, domains or adblock)", item_path, f)
+				errorf(l, "%s.format: unknown format %q (want auto, hosts, domains or adblock)", item_path, quote.Quoted(f))
 			}
 		}
 		if bl.url == "" && bl.file == "" {
@@ -1955,7 +1956,7 @@ load_blocking :: proc(l: ^Loader, cfg: ^Config) {
 		case "refused":
 			cfg.blocking.response = .Refused
 		case:
-			errorf(l, "blocking.response: unknown mode %q (want nxdomain, nodata, zeroip, custom or refused)", response)
+			errorf(l, "blocking.response: unknown mode %q (want nxdomain, nodata, zeroip, custom or refused)", quote.Quoted(response))
 		}
 	}
 	if s: string; opt_string(l, n, "custom_ipv4", &s, "blocking") {
@@ -2028,12 +2029,12 @@ load_ddr :: proc(l: ^Loader, cfg: ^Config) {
 	// ASCII.
 	for c in transmute([]u8)written {
 		if c <= ' ' || c == 0x7f {
-			errorf(l, "ddr.name: %q must be a hostname, the one the certificate of the DoT or DoH listener covers", written)
+			errorf(l, "ddr.name: %q must be a hostname, the one the certificate of the DoT or DoH listener covers", quote.Quoted(written))
 			return
 		}
 	}
 	if written != "" {
-		if name, ok := canonical_domain(l, written, fmt.tprintf("ddr.name: %q", written)); ok {
+		if name, ok := canonical_domain(l, written, fmt.tprintf("ddr.name: %q", quote.Quoted(written))); ok {
 			cfg.ddr.name = name
 		}
 	}
@@ -2060,11 +2061,11 @@ check_ddr :: proc(l: ^Loader, cfg: ^Config) {
 	}
 	bare := strings.trim_suffix(name, ".")
 	if bare == "" || dns.name_at_or_below(name, "resolver.arpa.") {
-		errorf(l, "ddr.name: %q cannot be designated: RFC 9462 section 4 forbids the root and resolver.arpa as the target", name)
+		errorf(l, "ddr.name: %q cannot be designated: RFC 9462 section 4 forbids the root and resolver.arpa as the target", quote.Quoted(name))
 		return
 	}
 	if !is_ldh_hostname(bare) {
-		errorf(l, "ddr.name: %q must be a hostname, the one the certificate of the DoT or DoH listener covers", name)
+		errorf(l, "ddr.name: %q must be a hostname, the one the certificate of the DoT or DoH listener covers", quote.Quoted(name))
 		return
 	}
 	if !name_fits_the_wire(l, name, "ddr.name") {
@@ -2082,7 +2083,7 @@ check_ddr :: proc(l: ^Loader, cfg: ^Config) {
 		errorf(
 			l,
 			"ddr.name: listeners.doh.path %q cannot be written as a dohpath (RFC 9461 section 5): it holds a character a URI template does not take as written",
-			cfg.listeners.doh.path,
+			quote.Quoted(cfg.listeners.doh.path),
 		)
 	}
 }
@@ -2259,7 +2260,7 @@ load_rewrites :: proc(l: ^Loader, cfg: ^Config) {
 		to prevent it.
 		*/
 		domain_ok: bool
-		rw.domain, domain_ok = canonical_domain(l, domain, fmt.tprintf("%s.domain: %q", path, written))
+		rw.domain, domain_ok = canonical_domain(l, domain, fmt.tprintf("%s.domain: %q", path, quote.Quoted(written)))
 		if !domain_ok || !name_fits_the_wire(l, rw.domain, fmt.tprintf("%s.domain", path)) {
 			continue
 		}
@@ -2493,7 +2494,7 @@ parse_rewrite_answer :: proc(
 		case dns.name_equal_fold(head, "a"):
 			addr, is4 := netx.parse_address(rest).(net.IP4_Address)
 			if !is4 {
-				errorf(l, "%s: A needs an IPv4 address, got %q", path, rest)
+				errorf(l, "%s: A needs an IPv4 address, got %q", path, quote.Quoted(rest))
 				return {}, false
 			}
 			return Rewrite_Answer{kind = .A, v4 = cast([4]u8)addr}, true
@@ -2501,7 +2502,7 @@ parse_rewrite_answer :: proc(
 		case dns.name_equal_fold(head, "aaaa"):
 			addr, is6 := netx.parse_address(rest).(net.IP6_Address)
 			if !is6 {
-				errorf(l, "%s: AAAA needs an IPv6 address, got %q", path, rest)
+				errorf(l, "%s: AAAA needs an IPv6 address, got %q", path, quote.Quoted(rest))
 				return {}, false
 			}
 			return v6_rewrite_answer(addr), true
@@ -2544,7 +2545,7 @@ parse_rewrite_answer :: proc(
 			l,
 			"%s: %q is not an answer this understands - name a record type first (A, AAAA, CNAME, MX, TXT, SRV), or write one address, one name, or `block`",
 			path,
-			trimmed,
+			quote.Quoted(trimmed),
 		)
 		return {}, false
 	}
@@ -2577,7 +2578,7 @@ parse_mx_answer :: proc(l: ^Loader, rest, path: string) -> (ans: Rewrite_Answer,
 	}
 	pref, pref_ok := parse_rdata_u16(fields[0])
 	if !pref_ok {
-		errorf(l, "%s: MX preference %q is not a number from 0 to 65535", path, fields[0])
+		errorf(l, "%s: MX preference %q is not a number from 0 to 65535", path, quote.Quoted(fields[0]))
 		return {}, false
 	}
 	name := rdata_name(l, fields[1], path, "MX") or_return
@@ -2606,7 +2607,7 @@ parse_srv_answer :: proc(l: ^Loader, rest, path: string) -> (ans: Rewrite_Answer
 	for i in 0 ..< 3 {
 		v, v_ok := parse_rdata_u16(fields[i])
 		if !v_ok {
-			errorf(l, "%s: SRV %s %q is not a number from 0 to 65535", path, names[i], fields[i])
+			errorf(l, "%s: SRV %s %q is not a number from 0 to 65535", path, names[i], quote.Quoted(fields[i]))
 			return {}, false
 		}
 		numbers[i] = v
@@ -2666,7 +2667,7 @@ parse_txt_strings :: proc(l: ^Loader, rest, path: string) -> (out: []string, ok:
 			continue
 		}
 		if rest[i] != '"' {
-			errorf(l, "%s: TXT has %q outside a quoted string", path, rest[i:])
+			errorf(l, "%s: TXT has %q outside a quoted string", path, quote.Quoted(rest[i:]))
 			return nil, false
 		}
 		i += 1
@@ -2769,7 +2770,7 @@ rdata_name :: proc(l: ^Loader, text, path, type: string) -> (name: string, ok: b
 	// A space inside, outside ASCII too, splits two fields meant to be one; one
 	// at an edge is `canonical_domain`'s to refuse.
 	if trimmed == "" || strings.index_proc(strings.trim_space(trimmed), unicode.is_space) >= 0 {
-		errorf(l, "%s: %s needs one host name, got %q", path, type, text)
+		errorf(l, "%s: %s needs one host name, got %q", path, type, quote.Quoted(text))
 		return "", false
 	}
 	// A host, though a colon or a bracket is legal in a name: an address, a
@@ -2778,22 +2779,22 @@ rdata_name :: proc(l: ^Loader, text, path, type: string) -> (name: string, ok: b
 	if netx.parse_address(trimmed) != nil {
 		// MX and SRV are said letter by letter, so take "an".
 		article := "an" if type == "MX" || type == "SRV" else "a"
-		errorf(l, "%s: %s host %q is an address, and %s %s points at a name", path, type, trimmed, article, type)
+		errorf(l, "%s: %s host %q is an address, and %s %s points at a name", path, type, quote.Quoted(trimmed), article, type)
 		return "", false
 	}
 	if netx.has_port(trimmed) {
-		errorf(l, "%s: %s host %q has a port, and a host has none", path, type, trimmed)
+		errorf(l, "%s: %s host %q has a port, and a host has none", path, type, quote.Quoted(trimmed))
 		return "", false
 	}
 	if strings.contains_any(trimmed, "[]") {
-		errorf(l, "%s: %s host %q has brackets; an address goes without them", path, type, trimmed)
+		errorf(l, "%s: %s host %q has brackets; an address goes without them", path, type, quote.Quoted(trimmed))
 		return "", false
 	}
 	if netx.is_numeric_name(trimmed) {
-		errorf(l, "%s: %s host %q ends in a number, so it is no name, and it is no IPv4 address either", path, type, trimmed)
+		errorf(l, "%s: %s host %q ends in a number, so it is no name, and it is no IPv4 address either", path, type, quote.Quoted(trimmed))
 		return "", false
 	}
-	what := fmt.tprintf("%s: %s host %q", path, type, trimmed)
+	what := fmt.tprintf("%s: %s host %q", path, type, quote.Quoted(trimmed))
 	canonical := canonical_domain(l, trimmed, what) or_return
 	if !name_fits_the_wire(l, canonical, what) {
 		return "", false
@@ -2984,10 +2985,10 @@ check_tls :: proc(l: ^Loader, ln: Listener, name: string) {
 		return
 	}
 	if !os.exists(ln.cert_file) {
-		errorf(l, "listeners.%s.cert_file: %q does not exist", name, ln.cert_file)
+		errorf(l, "listeners.%s.cert_file: %q does not exist", name, quote.Quoted(ln.cert_file))
 	}
 	if !os.exists(ln.key_file) {
-		errorf(l, "listeners.%s.key_file: %q does not exist", name, ln.key_file)
+		errorf(l, "listeners.%s.key_file: %q does not exist", name, quote.Quoted(ln.key_file))
 	}
 }
 
@@ -3002,7 +3003,7 @@ validate_metrics :: proc(l: ^Loader, cfg: ^Config) {
 			errorf(l, "metrics.port: must be between 1 and 65535")
 		}
 		if netx.parse_address(cfg.metrics.address) == nil {
-			errorf(l, "metrics.address: %q is not an IP address%s", cfg.metrics.address, address_hint(cfg.metrics.address))
+			errorf(l, "metrics.address: %q is not an IP address%s", quote.Quoted(cfg.metrics.address), address_hint(cfg.metrics.address))
 		}
 	}
 }
@@ -3015,8 +3016,8 @@ check_bootstrap :: proc(l: ^Loader, specs: []Upstream_Spec) {
 			errorf(
 				l,
 				"upstream server %q uses hostname %q but no bootstrap resolver is configured",
-				spec.name,
-				spec.hostname,
+				quote.Quoted(spec.name),
+				quote.Quoted(spec.hostname),
 			)
 		}
 	}
@@ -3270,7 +3271,7 @@ check_trust_anchors :: proc(l: ^Loader, cfg: ^Config) {
 	for anchor, i in cfg.dnssec.trust_anchors {
 		read, ok := dnssec.parse_trust_anchor(anchor, context.temp_allocator)
 		if !ok {
-			errorf(l, "dnssec.trust_anchors[%d]: %q is not a DS record", i, anchor)
+			errorf(l, "dnssec.trust_anchors[%d]: %q is not a DS record", i, quote.Quoted(anchor))
 			all_anchors_read = false
 			continue
 		}
@@ -3278,7 +3279,7 @@ check_trust_anchors :: proc(l: ^Loader, cfg: ^Config) {
 		// A-label, or in the bare form the key tag the parser read as digits.
 		rest := anchor
 		owner, has_owner := strings.fields_iterator(&rest)
-		if has_owner && !ascii_only(l, owner, fmt.tprintf("dnssec.trust_anchors[%d]: %q", i, anchor)) {
+		if has_owner && !ascii_only(l, owner, fmt.tprintf("dnssec.trust_anchors[%d]: %q", i, quote.Quoted(anchor))) {
 			all_anchors_read = false
 			continue
 		}
