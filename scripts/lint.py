@@ -236,6 +236,29 @@ def workflow_files():
     return [p for p in out.split() if os.path.exists(os.path.join(ROOT, p))]
 
 
+# Shell scripts under pipefail. (name, pattern, applies-to-path, message)
+SHELL = [
+    ("pipe-grep-q", r"(?<!\|)\|\s*grep\s+(-[a-zA-Z]*q[a-zA-Z]*|--quiet)\b", lambda p: True,
+     "grep -q stops at its first match, so the writer can die of SIGPIPE on the rest and pipefail fails the pipeline; "
+     "read the output whole (`grep -q x <<<\"$(cmd)\"`)"),
+]
+
+
+def shell_scripts(hits):
+    """Check every shell script that sets pipefail against `SHELL`."""
+    out = subprocess.run(["git", "ls-files", "*.sh"], cwd=ROOT,  # nosec B603 B607
+                         capture_output=True, text=True, check=True).stdout
+    for path in out.split():
+        full = os.path.join(ROOT, path)
+        if not os.path.exists(full):
+            continue
+        with open(full, encoding="utf-8") as f:
+            source = f.read()
+        if "pipefail" in source:
+            for n, text in enumerate(source.splitlines(), 1):
+                check(SHELL, path, n, text, hits)
+
+
 def odin_files():
     out = subprocess.run(["git", "ls-files", "src/*.odin", "scripts/*.odin"], cwd=ROOT,  # nosec B603 B607
                          capture_output=True, text=True, check=True).stdout
@@ -556,6 +579,7 @@ def main():
     for path in workflow_files():
         with open(os.path.join(ROOT, path), encoding="utf-8") as f:
             workflow_steps(path, f.read(), hits)
+    shell_scripts(hits)
     code = {}
     for path, n, text in added_lines(resolve_base()):
         check(ADDED, path, n, text, hits)

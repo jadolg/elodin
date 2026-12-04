@@ -39,9 +39,13 @@ pass() {
 
 # Wait up to `$1` seconds for a log line matching `$2`, which may already be
 # there. Lists download before `ready`, hence the minute.
+#
+# Every output here is read whole before it is searched. Piped into `grep -q`,
+# which stops at its first match, the writer can die of SIGPIPE on the rest, and
+# pipefail then counts a match as a failure.
 wait_log() {
 	local deadline=$((SECONDS + $1))
-	until docker logs "$name" 2>&1 | grep -qE "$2"; do
+	until grep -qE "$2" <<<"$(docker logs "$name" 2>&1)"; do
 		if [ "$(docker inspect -f '{{.State.Running}}' "$name")" != true ]; then
 			return 1
 		fi
@@ -92,24 +96,24 @@ else
 	fail "runs as uid ${uid:-?}, want 65532"
 fi
 
-if q -p "$dns_port" +short example.com A | grep -qE '^[0-9]+\.'; then
+if grep -qE '^[0-9]+\.' <<<"$(q -p "$dns_port" +short example.com A)"; then
 	pass "UDP answers"
 else
 	fail "no A for example.com over UDP"
 fi
-if q -p "$tcp_port" +tcp +short example.org A | grep -qE '^[0-9]+\.'; then
+if grep -qE '^[0-9]+\.' <<<"$(q -p "$tcp_port" +tcp +short example.org A)"; then
 	pass "TCP answers"
 else
 	fail "no A for example.org over TCP"
 fi
 # The AD bit needs both upstream TLS checked against the image's CA bundle and
 # DNSSEC validated with the image's libcrypto.
-if q -p "$dns_port" +dnssec cloudflare.com A | grep -q 'flags:.* ad;'; then
+if grep -q 'flags:.* ad;' <<<"$(q -p "$dns_port" +dnssec cloudflare.com A)"; then
 	pass "DNSSEC validates"
 else
 	fail "no AD bit for cloudflare.com"
 fi
-if q -p "$dns_port" doubleclick.net A | grep -q 'status: NXDOMAIN'; then
+if grep -q 'status: NXDOMAIN' <<<"$(q -p "$dns_port" doubleclick.net A)"; then
 	pass "blocks"
 else
 	fail "doubleclick.net was not blocked"
@@ -117,7 +121,10 @@ fi
 
 # Every list downloaded over HTTPS, and was written into the volume as the
 # image's account.
-docker logs "$name" 2>&1 | grep -q 'download failed' && fail "a blocklist download failed: $(docker logs "$name" 2>&1 | grep 'download failed' | head -1)"
+logs=$(docker logs "$name" 2>&1)
+if grep -q 'download failed' <<<"$logs"; then
+	fail "a blocklist download failed: $(grep -m1 'download failed' <<<"$logs")"
+fi
 cached=$(docker cp "$name:/var/cache/elodin" - | tar -tv --numeric-owner | awk '$NF ~ /\.list$/ && $2 == "65532/65532"' | wc -l)
 if [ "$cached" -ge 1 ]; then
 	pass "$cached blocklists cached in the volume"
@@ -125,7 +132,7 @@ else
 	fail "no blocklist was cached in /var/cache/elodin"
 fi
 
-if curl -fsS "http://127.0.0.1:$metrics_port/metrics" | grep -q '^elodin_'; then
+if metrics=$(curl -fsS "http://127.0.0.1:$metrics_port/metrics") && grep -q '^elodin_' <<<"$metrics"; then
 	pass "metrics served"
 else
 	fail "no elodin_ metrics on 9153"
