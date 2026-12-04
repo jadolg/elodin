@@ -11,22 +11,41 @@ import "elodin:dns"
 UPSTREAM_WAITS :: 6
 
 /*
+How long each query waits for its answer: well inside the upstream `timeout`
+and the `stale_timeout` a query sent to the held upstream would wait out, so
+running out of it says the query went there, and a host stalled for seconds
+does not.
+*/
+@(private = "file")
+ANSWER_WAIT :: 10 * time.Second
+
+/*
 Issue #623: misses held by a dead upstream fill `server.max_pending`, and then
 the readers shed cache hits with them.
 
 `max_pending` is 8, so `UPSTREAM_WAITS` may wait on an upstream and the rest are
-kept for answers that need none. The upstream goes silent after the cache is filled, with a
-five-second timeout and one attempt, so every miss sent to it holds its place
-for the rest of the cases. What says the places are taken is the mock having
-been asked by `UPSTREAM_WAITS` of them: a miss reaches the upstream only once it has one.
+kept for answers that need none. Once the cache is filled the mock holds every
+reply until the case ends, under a timeout far longer than the case, so every
+miss sent to it holds its place however long the steps take; were one to time
+out, the failures would park the upstream (`upstream.COOLDOWN`) and a late miss
+would be refused for that instead. What says the places are taken is the mock
+having been asked by `UPSTREAM_WAITS` of them: a miss reaches the upstream only
+once it has one.
 */
 run_upstream_wait_cases :: proc(r: ^Runner) {
 	hit := "hit.waits.example."
 	old := "old.waits.example."
 	upstream_port := next_port(r)
 	mock := mock_make("waits", upstream_port)
-	mock_synth(mock, hit, u16(dns.Type.A), {203, 0, 113, 1}, ttl = 300)
-	mock_synth(mock, old, u16(dns.Type.A), {203, 0, 113, 2}, ttl = 1)
+	// Delayed by nothing, so a hold catches them: a query that reaches the
+	// held upstream waits however it is answered.
+	hit_answer := make_a_response(hit, {203, 0, 113, 1}, 300)
+	defer delete(hit_answer)
+	old_answer := make_a_response(old, {203, 0, 113, 2}, 1)
+	defer delete(old_answer)
+	mock_delay(mock, hit, u16(dns.Type.A), 0, hit_answer)
+	mock_delay(mock, old, u16(dns.Type.A), 0, old_answer)
+	mock_delay_all(mock, 0, nil)
 	if !mock_start_or_skip(r, mock, "upstream waits") {
 		return
 	}
@@ -37,9 +56,9 @@ run_upstream_wait_cases :: proc(r: ^Runner) {
 		udp_port,
 		upstream_at(upstream_port),
 		log = "{ level: error }",
-		timeout = "5s",
+		timeout = "60s",
 		upstream_extra = "  attempts: 1",
-		cache = "{ enabled: true, max_entries: 100, serve_stale: true, stale_timeout: 3s }",
+		cache = "{ enabled: true, max_entries: 100, serve_stale: true, stale_timeout: 30s }",
 		extra = fmt.tprintf(
 			"server:\n  max_pending: 8\n  rate_limit: {{ enabled: false }}\nmetrics: {{ enabled: true, address: \"127.0.0.1\", port: %d }}",
 			metrics_port,
@@ -50,6 +69,8 @@ run_upstream_wait_cases :: proc(r: ^Runner) {
 		return
 	}
 	defer stop_server(&srv)
+	// Before the stop, so a graceful one has nothing left to wait out.
+	defer mock_release_hold(mock)
 
 	start_case(r, "upstream waits: a cache hit is answered while misses hold a silent upstream")
 	{
@@ -61,7 +82,7 @@ run_upstream_wait_cases :: proc(r: ^Runner) {
 		}
 		// Past `old`'s one-second TTL, so `serve_stale` is all that keeps it.
 		time.sleep(1200 * time.Millisecond) // lint:allow a TTL runs out on the server's clock; no event marks it
-		mock_go_silent(mock)
+		mock_hold_until(mock, max(int)) // released by `mock_release_hold`, not by a count
 		mock_reset_counts(mock)
 
 		flood, err := net.make_unbound_udp_socket(.IP4)
@@ -88,7 +109,7 @@ run_upstream_wait_cases :: proc(r: ^Runner) {
 
 		back, inflight := places_back(&srv, metrics_port)
 		check(r, back, "the refused misses kept their places: %d in flight", inflight)
-		res := query_udp(udp_port, build_query(hit, u16(dns.Type.A), id = 3), timeout = time.Second)
+		res := query_udp(udp_port, build_query(hit, u16(dns.Type.A), id = 3), timeout = ANSWER_WAIT)
 		if check(r, res.ok, "the cache hit was shed with the misses") {
 			check_eq_str(r, first_address(r, res.wire), "203.0.113.1", "the cached answer")
 		}
@@ -96,23 +117,23 @@ run_upstream_wait_cases :: proc(r: ^Runner) {
 		// A miss past the bound is told SERVFAIL now, not held for the timeout.
 		back, inflight = places_back(&srv, metrics_port)
 		check(r, back, "the cache hit kept its place: %d in flight", inflight)
-		begun := time.tick_now()
-		miss := query_udp(udp_port, build_query("late.waits.example.", u16(dns.Type.A), id = 4), timeout = time.Second)
+		miss := query_udp(udp_port, build_query("late.waits.example.", u16(dns.Type.A), id = 4), timeout = ANSWER_WAIT)
 		if check(r, miss.ok, "a miss past the bound went unanswered") {
 			check(r, dns.peek_rcode(miss.wire) == .Serv_Fail, "a miss past the bound answered %v", dns.peek_rcode(miss.wire))
-			check(r, time.tick_since(begun) < 500 * time.Millisecond, "a miss past the bound waited %v", time.tick_since(begun))
 		}
 
 		// And an expired entry goes out at once rather than after `stale_timeout`.
 		back, inflight = places_back(&srv, metrics_port)
 		check(r, back, "the late miss kept its place: %d in flight", inflight)
-		begun = time.tick_now()
-		stale := query_udp(udp_port, build_query(old, u16(dns.Type.A), id = 5), timeout = 2 * time.Second)
+		stale := query_udp(udp_port, build_query(old, u16(dns.Type.A), id = 5), timeout = ANSWER_WAIT)
 		if check(r, stale.ok, "the expired entry was shed with the misses") {
 			check_eq_str(r, first_address(r, stale.wire), "203.0.113.2", "the expired answer")
-			check(r, time.tick_since(begun) < 500 * time.Millisecond, "the expired entry waited %v", time.tick_since(begun))
 		}
 		check_eq_int(r, mock_total(mock), UPSTREAM_WAITS, "queries that reached the silent upstream in all")
+		// The premise: the misses still wait at the upstream, so it was the bound
+		// that refused the late miss, not a cooldown their timeouts began.
+		back, inflight = places_back(&srv, metrics_port)
+		check(r, back && inflight == UPSTREAM_WAITS, "%d in flight, not the %d misses held at the upstream", inflight, UPSTREAM_WAITS)
 	}
 	end_case(r)
 }

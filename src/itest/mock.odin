@@ -131,6 +131,7 @@ Mock :: struct {
 	counts the replies held, up to `hold_until`, and reaching it is the event
 	the case reads; a reply after that keeps its rule's delay. Atomic, both:
 	set once the server under test is up, so its startup probes are not held.
+	`mock_release_hold` sends what is held without waiting for the count.
 	*/
 	hold_until:  int,
 	held:        int,
@@ -245,6 +246,11 @@ mock_hold_until :: proc(m: ^Mock, n: int) {
 	m.udp_before_hold = m.udp_queries
 	sync.mutex_unlock(&m.mu)
 	sync.atomic_store(&m.hold_until, n)
+}
+
+// Send every held reply now and hold no more, whatever the count. See `Mock.hold_until`.
+mock_release_hold :: proc(m: ^Mock) {
+	sync.atomic_store(&m.hold_until, 0)
 }
 
 /*
@@ -894,6 +900,10 @@ mock_udp_loop :: proc(m: ^Mock) {
 	}
 
 	for !sync.atomic_load(&m.stop) {
+		// Released by `mock_release_hold`, noticed within a poll interval.
+		if len(held) > 0 && sync.atomic_load(&m.hold_until) == 0 {
+			send_held(&held)
+		}
 		n, client, err := net.recv_udp(m.udp_socket, buf)
 		if err != nil {
 			// Either the poll interval elapsed or the socket was closed; both
@@ -925,12 +935,7 @@ mock_udp_loop :: proc(m: ^Mock) {
 				sync.cond_broadcast(&m.changed)
 				sync.mutex_unlock(&m.mu)
 				if reached {
-					// The hold stands in for the rule's delay: all of them go out now.
-					for h in held {
-						h.rule.delay = 0
-						send_delayed_reply(h)
-					}
-					clear(&held)
+					send_held(&held)
 				}
 				free_all(context.temp_allocator)
 				continue
@@ -963,6 +968,16 @@ Delayed_Reply :: struct {
 	client: net.Endpoint,
 	query:  []u8,
 	rule:   Mock_Rule,
+}
+
+// Send and free every reply in `held` at once: the hold stands in for their rules' delay.
+@(private = "file")
+send_held :: proc(held: ^[dynamic]^Delayed_Reply) {
+	for h in held {
+		h.rule.delay = 0
+		send_delayed_reply(h)
+	}
+	clear(held)
 }
 
 @(private = "file")
