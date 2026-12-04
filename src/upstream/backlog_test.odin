@@ -52,6 +52,17 @@ note_wait :: proc(c: ^Pipe_Conn, waited: time.Duration) {
 	pipe_note_wait(c, waited, time.tick_add(loop.tick_now(), -waited), answered = true)
 }
 
+// When the latest query in `c`'s window was asked.
+@(private = "file")
+latest_asked :: proc(c: ^Pipe_Conn) -> (latest: time.Tick) {
+	for asked in c.backlog.asked {
+		if time.tick_diff(latest, asked) > 0 {
+			latest = asked
+		}
+	}
+	return
+}
+
 // Whether `pipe_admit` would find the gate shut.
 @(private = "file")
 backlogged :: proc(c: ^Pipe_Conn, left: time.Duration) -> bool {
@@ -145,12 +156,23 @@ test_the_gauge_decides_whether_slow_replies_are_a_queue :: proc(t: ^testing.T) {
 	g.gauge_out = false
 
 	// It speaks for the queries asked up to when it went, and no later.
-	asked := g.asked
+	asked := latest_asked(b.c)
 	g.gauge_went = asked
 	testing.expect(t, !backlogged(b.c, left), "a quick gauge did not clear a reply to a query asked as it went")
 	g.gauge_went = time.tick_add(asked, -time.Millisecond)
 	testing.expect(t, backlogged(b.c, left), "a quick gauge cleared a reply to a query asked after it went")
 	g.gauge_went = asked
+
+	// For every reply in the window, not the newest alone: a slow name asked
+	// before it went, answered out of order behind replies to queries asked
+	// since, clears none of them.
+	window := g.asked
+	for &a in g.asked {
+		a = time.tick_add(asked, time.Millisecond)
+	}
+	g.asked[(g.next + PIPE_BACKLOG_SAMPLES - 1) % PIPE_BACKLOG_SAMPLES] = asked
+	testing.expect(t, backlogged(b.c, left), "a quick gauge cleared replies to queries asked after it went on the strength of the newest")
+	g.asked = window
 
 	g.gauge_waited = left
 	testing.expect(t, backlogged(b.c, left), "a slow gauge did not shut the gate")
@@ -481,7 +503,7 @@ test_a_gauge_out_a_whole_timeout_is_given_up :: proc(t: ^testing.T) {
 	// The one back before it was quick, but went before the newest reply's
 	// query was asked.
 	g.gauge_waited = 0
-	g.gauge_went = time.tick_add(g.asked, -time.Millisecond)
+	g.gauge_went = time.tick_add(latest_asked(c), -time.Millisecond)
 	g.gauge_out, g.gauge_id = true, 40
 	g.gauge_sent = time.tick_add(loop.tick_now(), -c.timeout)
 
@@ -552,7 +574,7 @@ test_a_gauge_nobody_is_left_to_read_says_nothing :: proc(t: ^testing.T) {
 	c := b.c
 	g := &c.backlog
 	g.gauge_waited = 0
-	g.gauge_went = time.tick_add(g.asked, -time.Millisecond)
+	g.gauge_went = time.tick_add(latest_asked(c), -time.Millisecond)
 	g.gauge_out, g.gauge_id = true, 40
 	g.gauge_sent = time.tick_add(loop.tick_now(), -left)
 
@@ -571,7 +593,7 @@ test_a_gauge_nobody_is_left_to_read_says_nothing :: proc(t: ^testing.T) {
 	// A quick gauge that went once the newest reply's query was asked
 	// outlasts one given up unread since.
 	c.waiters[7] = &w
-	g.gauge_went = g.asked
+	g.gauge_went = latest_asked(c)
 	g.gauge_out, g.gauge_id = true, 41
 	g.gauge_sent = loop.tick_now()
 	delete_key(&c.waiters, 7)
@@ -582,7 +604,7 @@ test_a_gauge_nobody_is_left_to_read_says_nothing :: proc(t: ^testing.T) {
 
 	// But not a reply to a query asked after it went: the gauge given up might
 	// have been held up by the same queue.
-	g.asked = time.tick_add(g.asked, time.Millisecond)
+	g.asked[(g.next + PIPE_BACKLOG_SAMPLES - 1) % PIPE_BACKLOG_SAMPLES] = time.tick_add(latest_asked(c), time.Millisecond)
 	testing.expect(t, backlogged(c, left), "a quick gauge cleared a reply to a query asked after it went")
 }
 

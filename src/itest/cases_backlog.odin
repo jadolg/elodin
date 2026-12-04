@@ -297,8 +297,10 @@ attack_and_victim :: proc(udp_port: int, mock: ^Mock) -> (answered, slow, failed
 			gauged = mock_saw_type(mock, int(dns.Type.NS))
 			sync.mutex_unlock(&mock.mu)
 		}
-		// Paced as the attack is: a refusal comes back at once.
-		if slow > 0 && !synced && !sync_out && time.tick_since(sync_asked) >= ATTACK_PACE {
+		// Paced as the attack is: a refusal comes back at once. One with no
+		// answer in the timeout is lost, and another goes.
+		sync_lost := sync_out && time.tick_since(sync_asked) >= SLOW_NAME_TIMEOUT
+		if slow > 0 && !synced && (!sync_out || sync_lost) && time.tick_since(sync_asked) >= ATTACK_PACE {
 			query := build_query(fmt.tprintf("s%d.quick.test.", syncs), u16(dns.Type.A), id = u16(SYNC_ID + syncs))
 			if _, serr := net.send_udp(socket, query, endpoint); serr != nil {
 				return -1, 0, 0

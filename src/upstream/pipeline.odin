@@ -199,9 +199,10 @@ PIPE_GAUGE_EVERY :: time.Second
 Pipe_Backlog :: struct {
 	waited:   [PIPE_BACKLOG_SAMPLES]time.Duration,
 	next:     int,
-	// When the newest was taken, and when its query was asked.
+	// When each one's query was asked, beside its wait.
+	asked:    [PIPE_BACKLOG_SAMPLES]time.Tick,
+	// When the newest was taken.
 	at:       time.Tick,
-	asked:    time.Tick,
 	/*
 	The latest any query was asked whose caller gave up on it: a reply that
 	comes for nobody answers one of those, so its query was asked no later.
@@ -476,8 +477,8 @@ pipe_state :: proc(c: ^Pipe_Conn, idle_timeout: time.Duration, limit: int) -> Pi
 Whether the connection's own `PIPE_GAUGE` says the replies in the window
 queued for nothing, which keeps the gate (`pipe_admit`) open to a query with
 `left` to wait however slow they are: the latest gauge back waited less than
-half of `left` beyond the floor and went out no earlier than the newest reply's
-query was asked, and no gauge out now has waited that long. Called with
+half of `left` beyond the floor and went out no earlier than any query in the
+window was asked, and no gauge out now has waited that long. Called with
 `c.mu`.
 
 One connection carries a server's queries (RFC 7766 section 6.2.2), and on a
@@ -505,8 +506,8 @@ gauge says otherwise: the clients choose the names, and a server answers a name
 it is slow on out of order (RFC 7766 section 7), holding up nobody else's. A
 gauge back quickly is a connection that queued nothing when it went, however
 slow the names on it are (issue #799). It speaks for the queries asked before
-then and for no later one, which may be behind a queue formed since, so once
-the newest reply is one of those the window decides again, until the next
+then and for no later one, which may be behind a queue formed since, so while
+any reply in the window is one of those the window decides, until the next
 gauge is back. A gauge not back, given up or never sent says nothing either
 way, so a queue shuts the gate as soon as the replies show it rather than once
 a gauge has waited as long, and a server that never answers `. IN NS` is
@@ -518,7 +519,15 @@ pipe_gauge_quick :: proc(c: ^Pipe_Conn, left: time.Duration) -> bool {
 	if b.gauge_out && loop.tick_since(b.gauge_sent) - b.floor >= left / 2 {
 		return false
 	}
-	return b.gauge_went != {} && time.tick_diff(b.asked, b.gauge_went) >= 0 && b.gauge_waited - b.floor < left / 2
+	if b.gauge_went == {} || b.gauge_waited - b.floor >= left / 2 {
+		return false
+	}
+	for asked in b.asked {
+		if time.tick_diff(asked, b.gauge_went) < 0 {
+			return false
+		}
+	}
+	return true
 }
 
 /*
@@ -612,9 +621,9 @@ pipe_note_wait :: proc(c: ^Pipe_Conn, waited: time.Duration, asked: time.Tick, a
 	if loop.tick_since(b.at) >= c.timeout {
 		b.waited = {}
 	}
-	b.waited[b.next] = waited
+	b.waited[b.next], b.asked[b.next] = waited, asked
 	b.next = (b.next + 1) % PIPE_BACKLOG_SAMPLES
-	b.at, b.asked = loop.tick_now(), asked
+	b.at = loop.tick_now()
 	if answered && (b.floor == 0 || waited < b.floor) {
 		b.floor = waited
 	}
