@@ -174,10 +174,11 @@ strip_priority :: proc(payload: []u8, flags: u8) -> (out: []u8, ok: bool) {
 /*
 Fill `buf` from the transport, client and server alike. One whole thing off the
 wire starts here: everything this package reads it reads through this, so this
-is the one place that has to say so. See `IO`.
+is the one place that has to say so. See `IO`. With `torn`, a failure says
+whether any of `buf` had been read.
 */
 @(private)
-io_read_exact :: proc(io: IO, buf: []u8, starts_frame := true) -> bool {
+io_read_exact :: proc(io: IO, buf: []u8, starts_frame := true, torn: ^bool = nil) -> bool {
 	if io.begin != nil {
 		io.begin(io.user, starts_frame)
 	}
@@ -185,6 +186,9 @@ io_read_exact :: proc(io: IO, buf: []u8, starts_frame := true) -> bool {
 	for got < len(buf) {
 		n, ok := io.read(io.user, buf[got:])
 		if !ok || n <= 0 {
+			if torn != nil {
+				torn^ = got > 0
+			}
 			return false
 		}
 		got += n
@@ -207,7 +211,9 @@ io_write_locked :: proc(io: IO, mu: ^loop.Mutex, closed: ^bool, buf: []u8) -> bo
 /*
 The next frame off the wire, client and server alike, its payload in
 `context.temp_allocator`. False once nothing more can be read; `refuse` set as well is the GOAWAY code
-the caller sends before it stops. A payload there is no room for is
+the caller sends before it stops. With `torn`, a read that failed is told apart
+from one that failed partway through a frame, after which the next frame's
+start is unknown. A payload there is no room for is
 INTERNAL_ERROR: its bytes are still on the wire, and the next frame header cannot
 be found without reading them.
 
@@ -229,6 +235,7 @@ See `loop.take_turn`.
 read_frame :: proc(
 	io: IO,
 	continuation_on: u32,
+	torn: ^bool = nil,
 ) -> (
 	h: Frame_Header,
 	payload: []u8,
@@ -237,7 +244,7 @@ read_frame :: proc(
 ) {
 	loop.take_turn()
 	header: [FRAME_HEADER_SIZE]u8
-	if !io_read_exact(io, header[:]) {
+	if !io_read_exact(io, header[:], torn = torn) {
 		return
 	}
 	h = parse_frame_header(header[:]) or_return
@@ -251,6 +258,9 @@ read_frame :: proc(
 			return h, nil, .Internal_Error, false
 		}
 		if !io_read_exact(io, payload, starts_frame = false) {
+			if torn != nil {
+				torn^ = true
+			}
 			return h, nil, nil, false
 		}
 	}

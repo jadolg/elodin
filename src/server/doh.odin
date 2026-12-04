@@ -904,8 +904,9 @@ serve_doh :: proc(s: ^Server, conn: Conn, client: string) {
 		}
 
 		req, status, ok := read_http_request(&r)
-		// A read the shutdown cut short is no request to refuse.
-		if !ok && conn_stopping(conn) {
+		// A read the shutdown cut short is no request to refuse; a whole request
+		// refused is answered as at any other time.
+		if !ok && status == 0 && conn_stopping(conn) {
 			free_all(context.temp_allocator)
 			doh_wind_down(conn, answered)
 			return

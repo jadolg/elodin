@@ -288,3 +288,74 @@ test_a_stopping_doh_connection_drains_a_request_cut_short :: proc(t: ^testing.T)
 	testing.expect(t, sync.sema_wait_with_timeout(&pr.done, LINGER_WAIT), "the reader never finished")
 	testing.expectf(t, pr.left == .Would_Block, "the rest of the request was left unread (%v)", pr.left)
 }
+
+/*
+A whole request read after the stop is set, and refused, is answered with its
+refusal as at any other time: only a read the shutdown cut short goes without
+one.
+*/
+@(test)
+test_a_stopping_doh_connection_answers_a_refused_request :: proc(t: ^testing.T) {
+	client, accepted, paired := loopback_tcp_pair(t)
+	if !paired {
+		return
+	}
+	defer net.close(client)
+	defer net.close(accepted)
+	if !testing.expect(t, net.set_blocking(accepted, false) == nil, "cannot make the socket non-blocking") {
+		return
+	}
+	if !set_wait(t, client, .Receive_Timeout, LINGER_WAIT) {
+		return
+	}
+	tl: Test_Loop
+	if !testing.expect(t, start_test_loop(&tl), "no loop") {
+		return
+	}
+	defer stop_test_loop(&tl)
+
+	cfg := config.default_config()
+	s := Server {
+		cfg = &cfg,
+	}
+	stop := false
+	pr := Pipelined_Reader {
+		s    = &s,
+		conn = Conn{socket = accepted, peer = net.Endpoint{address = net.IP4_Loopback, port = 1}, stop = &stop},
+	}
+	h, spawned := loop.spawn(tl.loops[0], proc(data: rawptr) {
+		pr := (^Pipelined_Reader)(data)
+		serve_doh(pr.s, pr.conn, "test")
+		sync.sema_post(&pr.done)
+	}, &pr)
+	if !testing.expect(t, spawned, "no fiber") {
+		return
+	}
+	// The premise: the reader waits in the read of its first request when the
+	// stop is set, so it reads the request whole.
+	began := time.tick_now()
+	for sync.atomic_load(&h.fiber.state) != .Parked && time.tick_since(began) < LINGER_WAIT {
+		time.sleep(time.Millisecond) // lint:allow a fiber's state moves on its loop's thread; nothing signals it
+	}
+	if !testing.expect(t, sync.atomic_load(&h.fiber.state) == .Parked, "the reader never waited on the request") {
+		return
+	}
+	sync.atomic_store(&stop, true)
+
+	// A version this server does not speak: refused with a 505 (`http_version_status`).
+	refused :: "GET /dns-query HTTP/2.0\r\nHost: dns.example\r\n\r\n"
+	if _, serr := net.send_tcp(client, transmute([]u8)string(refused)); !testing.expectf(t, serr == nil, "cannot send: %v", serr) {
+		return
+	}
+	buf: [len("HTTP/1.1 505")]u8
+	got := 0
+	for got < len(buf) {
+		n, rerr := net.recv_tcp(client, buf[got:])
+		if !testing.expectf(t, rerr == nil && n > 0, "no answer to the refused request (%v after %q)", rerr, string(buf[:got])) {
+			break
+		}
+		got += n
+	}
+	testing.expectf(t, string(buf[:got]) == "HTTP/1.1 505", "the refusal began %q", string(buf[:got]))
+	testing.expect(t, sync.sema_wait_with_timeout(&pr.done, LINGER_WAIT), "the reader never finished")
+}

@@ -74,8 +74,8 @@ shutdown the listener sends GOAWAY(NO_ERROR) naming the last stream a query
 was started for, or none on a connection whose preface had not been read, and
 refuses a stream whose request had not arrived whole as REFUSED_STREAM (section
 8.7). It starts no further query, and closes once the queries started are
-answered, reading on only for the window an answer still waits on, up to
-`server.client_timeout`. An upstream's
+answered, reading on only while an answer still waits on the client's window,
+which it gives up on as at any other time (`server.client_timeout`). An upstream's
 GOAWAY takes the connection out of use for new queries, lets the queries at or
 below its last stream id finish, and fails those above it as refused, which are
 asked again on a fresh connection. A GOAWAY carrying an error code is the peer

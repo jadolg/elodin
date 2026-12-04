@@ -231,8 +231,9 @@ docker run --rm -v "$PWD/elodin.yaml:/etc/elodin/elodin.yaml:ro" ghcr.io/jadolg/
 Certificates for DoT or DoH and `file:` lists are mounted the same way; the
 account has to be able to read them. `docker kill -s HUP elodin` reloads as
 `SIGHUP` does [below](#signals). Allow `docker stop` more than two
-`upstream.timeout`s and `server.client_timeout` added together (`-t 25` with the
-defaults), or SIGKILL may cut a slow stop short.
+`upstream.timeout`s and two `server.client_timeout`s added together (`-t 35`
+with the defaults; see [Signals](#signals)), or SIGKILL may cut a slow stop
+short.
 
 **Ports.** The image runs as uid 65532 from the start, and binds port 53 without
 any capability because Docker lets an unprivileged process bind low ports in a
@@ -441,8 +442,12 @@ they had only partly sent; an HTTP/1.1 client does not send a `POST` again on it
 own, so its application sees the error.
 Stopping usually takes well under a second. What holds it longer is a query
 still waiting on its upstreams, for up to two `upstream.timeout`s, and then a
-client slow to read its answer, for up to `server.client_timeout`: twenty
-seconds in all with the defaults. A
+client slow to read its answer. Over TCP, DoT and HTTP/1.1 that is up to
+`server.client_timeout`. Over HTTP/2, an answer waiting on the client's
+flow-control window is given up on at the first frame the client sends after
+`server.client_timeout`, or once it has sent none for another one. That is
+thirty seconds in all with the defaults, and a second or two more to close the
+listeners. A
 second signal terminates immediately. Blocklists are downloaded and the rule sets built on a
 thread of their own, so a signal is acted on at once whatever a download is
 waiting for; a stop does not wait for a rebuild in progress (`blocklists: not

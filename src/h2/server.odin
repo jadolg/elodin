@@ -425,12 +425,13 @@ serve :: proc(c: ^Conn) {
 			drain(c)
 			return
 		}
-		h, payload, refuse, ok := read_frame(c.io, c.continuation_on)
+		torn := false
+		h, payload, refuse, ok := read_frame(c.io, c.continuation_on, &torn)
 		if !ok {
 			if code, bad := refuse.?; bad {
 				goaway(c, code)
 			} else if stopping(c) {
-				drain(c)
+				drain(c, framed = !torn)
 			}
 			return
 		}
@@ -472,10 +473,14 @@ The streams the GOAWAY names may still complete (section 6.8), so while a body
 is left on a stream for the peer's window, frames are read for its credit and
 `send_deferred` writes it, holding it to its deadline. A stream the peer opens
 meanwhile is past the GOAWAY and ignored (`dispatch`). The shutdown's interrupt
-is for the read that brought the stop, so it ends none of these.
+is for the read that brought the stop, so it ends none of these. Not `framed`, a
+read the stop cut short partway through a frame has left the next one's start
+unknown, and nothing more is read. A connection error in what is read is said
+with a second GOAWAY carrying its code, under the last stream id already named
+(sections 5.4.1 and 6.8).
 */
 @(private)
-drain :: proc(c: ^Conn) {
+drain :: proc(c: ^Conn, framed := true) {
 	refused := make([dynamic]^Stream, context.temp_allocator)
 	loop.lock(&c.mu)
 	frame, claimed := goaway_claim_locked(c, .No_Error, acted_only = true)
@@ -497,13 +502,19 @@ drain :: proc(c: ^Conn) {
 		}
 	}
 	conn_wait_idle(c)
-	if !has_deferred(c) {
+	if !framed || !has_deferred(c) {
 		return
 	}
 	loop.interrupts_off()
 	for has_deferred(c) {
 		free_all(context.temp_allocator)
-		h, payload, _, ok := read_frame(c.io, c.continuation_on)
+		h, payload, refuse, ok := read_frame(c.io, c.continuation_on)
+		if code, bad := refuse.?; bad {
+			loop.lock(&c.mu)
+			again := goaway_frame(c.goaway_last, code)
+			loop.unlock(&c.mu)
+			_ = write_all(c, again[:])
+		}
 		if !ok || !handle_frame(c, h, payload) || !send_deferred(c, credit = h.type == .Window_Update || h.type == .Settings) {
 			return
 		}
@@ -1776,7 +1787,8 @@ goaway :: proc(c: ^Conn, code: Error_Code) {
 }
 
 /*
-The one GOAWAY this end sends, claimed under `c.mu`: false when one already was.
+The GOAWAY this end sends, claimed under `c.mu`: false when one already was.
+Only `drain` sends another after it, to give a connection error its code.
 Its last stream id is read in the same hold, so a caller that decided under the
 lock to send it names no stream the reader opened after that decision.
 */

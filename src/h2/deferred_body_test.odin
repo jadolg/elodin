@@ -249,11 +249,24 @@ Stopping_Harness :: struct {
 	// Set once `stop_at` bytes of the script have been read, as a shutdown would.
 	stop:    bool,
 	stop_at: int,
+	// Unless 0, the one read that fails, as the shutdown's interrupt ends it,
+	// once `fail_at` bytes have been read; it sets `stop` too.
+	fail_at: int,
+	failed:  bool,
 }
 
 @(private = "file")
 stopping_read :: proc(user: rawptr, buf: []u8) -> (n: int, ok: bool) {
 	s := cast(^Stopping_Harness)user
+	buf := buf
+	if s.fail_at > 0 && !s.failed {
+		if s.h.in_pos == s.fail_at {
+			s.failed = true
+			sync.atomic_store(&s.stop, true)
+			return 0, false
+		}
+		buf = buf[:min(len(buf), s.fail_at - s.h.in_pos)]
+	}
 	n, ok = serve_harness_read(&s.h, buf)
 	if s.h.in_pos >= s.stop_at {
 		sync.atomic_store(&s.stop, true)
@@ -325,6 +338,114 @@ test_a_drain_writes_a_left_body_as_credit_comes :: proc(t: ^testing.T) {
 	)
 	delete(sh.h.written)
 	conn_done(t, c, &track, "drain writing a left body")
+}
+
+/*
+The shutdown's interrupt ends a read where it lands. At a frame's start the drain
+reads on for credit; partway through a frame it reads nothing more, since what
+follows is not a frame's start, and the body left goes unsent.
+*/
+@(test)
+test_a_drain_reads_on_only_from_a_frames_start :: proc(t: ^testing.T) {
+	Row :: struct {
+		name:     string,
+		// Bytes of the WINDOW_UPDATE read before the read that fails.
+		cut_into: int,
+		sent:     bool,
+	}
+	rows := [?]Row {
+		{name = "at a frame's start", sent = true},
+		{name = "partway through a frame header", cut_into = 4},
+		{name = "partway through a payload", cut_into = FRAME_HEADER_SIZE + 2},
+	}
+	shut := [6]u8{0, u8(Setting.Initial_Window_Size), 0, 0, 0, 0}
+	increment := [4]u8{0, 0, 1, 0}
+	ping := [8]u8{}
+	for row in rows {
+		track: mem.Tracking_Allocator
+		allocator := track_allocations(&track)
+		released: Released
+		head := concat(
+			transmute([]u8)string(PREFACE),
+			frame_bytes(.Settings, 0, 0, shut[:]),
+			frame_bytes(.Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 1, request_block()),
+		)
+		trailing_len := FRAME_HEADER_SIZE + len(ping)
+		// Off the temp allocator, which `serve` resets between frames.
+		input := concat(head, frame_bytes(.Window_Update, 0, 1, increment[:]), frame_bytes(.Ping, 0, 0, ping[:]), allocator = context.allocator)
+		sh := Stopping_Harness {
+			h       = {in_data = input},
+			stop_at = len(input) + 1,
+			fail_at = len(head) + row.cut_into,
+		}
+		c := make_conn(IO{user = &sh, read = stopping_read, write = serve_harness_write}, answer_owned, &released, allocator)
+		c.release = count_release
+		c.write_timeout = REGRESSION_WAIT
+		c.stop = &sh.stop
+
+		serve(c)
+
+		bytes, ended := 0, false
+		pos := 0
+		for fh in next_frame(sh.h.written[:], &pos) {
+			if fh.type == .Data && fh.stream_id == 1 {
+				bytes += fh.length
+				ended = fh.flags & FLAG_END_STREAM != 0
+			}
+		}
+		testing.expectf(t, sh.failed, "%s: the read never failed", row.name)
+		testing.expectf(t, sh.h.saw_goaway && sh.h.last == 1, "%s: GOAWAY %v, last %d", row.name, sh.h.saw_goaway, sh.h.last)
+		testing.expectf(t, (bytes == ANSWER_SIZE && ended) == row.sent, "%s: %d bytes of DATA, ended %v", row.name, bytes, ended)
+		want := len(input) - trailing_len if row.sent else sh.fail_at
+		testing.expectf(t, sh.h.in_pos == want, "%s: read %d bytes, want %d", row.name, sh.h.in_pos, want)
+		delete(input)
+		delete(sh.h.written)
+		conn_done(t, c, &track, row.name)
+	}
+}
+
+/*
+A connection error in a frame the drain reads is said with a second GOAWAY
+carrying its code, under the last stream id the first named (RFC 9113 5.4.1, 6.8).
+*/
+@(test)
+test_a_drain_says_a_connection_error_with_its_code :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	allocator := track_allocations(&track)
+	released: Released
+	shut := [6]u8{0, u8(Setting.Initial_Window_Size), 0, 0, 0, 0}
+	head := concat(
+		transmute([]u8)string(PREFACE),
+		frame_bytes(.Settings, 0, 0, shut[:]),
+		frame_bytes(.Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 1, request_block()),
+	)
+	// A frame header announcing more than the frame size this end allows.
+	oversized := [FRAME_HEADER_SIZE]u8{0xff, 0xff, 0xff, u8(Frame_Type.Ping), 0, 0, 0, 0, 0}
+	input := concat(head, oversized[:], allocator = context.allocator)
+	defer delete(input)
+	sh := Stopping_Harness {
+		h       = {in_data = input},
+		stop_at = len(head),
+	}
+	c := make_conn(IO{user = &sh, read = stopping_read, write = serve_harness_write}, answer_owned, &released, allocator)
+	c.release = count_release
+	c.write_timeout = REGRESSION_WAIT
+	c.stop = &sh.stop
+
+	serve(c)
+
+	goaways := 0
+	pos := 0
+	for fh in next_frame(sh.h.written[:], &pos) {
+		if fh.type == .Goaway {
+			goaways += 1
+		}
+	}
+	testing.expect_value(t, goaways, 2)
+	testing.expect_value(t, sh.h.code, Error_Code.Frame_Size_Error)
+	testing.expect_value(t, sh.h.last, 1)
+	delete(sh.h.written)
+	conn_done(t, c, &track, "drain refusing a frame")
 }
 
 @(private = "file")

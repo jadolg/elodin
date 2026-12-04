@@ -33,9 +33,10 @@ services:
     security_opt: [no-new-privileges:true]
     # A SIGTERM stops the listeners and lets queries in flight finish; client
     # connections close once the queries they took up are answered. A query can
-    # wait two `upstream.timeout`s and then a client slow to read its answer
-    # `server.client_timeout`, 20 s in all by default, past Docker's own 10 s.
-    stop_grace_period: 25s
+    # wait two `upstream.timeout`s, and a client slow to read its answer up to
+    # two `server.client_timeout`s more (HTTP/2), 30 s in all by default, past
+    # Docker's own 10 s.
+    stop_grace_period: 35s
     # Docker's default of 1,024 descriptors is short of what this configuration
     # can want (512 connections, plus a descriptor for each query in flight),
     # which elodin warns about at startup.

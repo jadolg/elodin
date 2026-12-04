@@ -233,9 +233,9 @@ services:
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
-    # Longer than two `upstream.timeout`s and `server.client_timeout` added
-    # together (20 s by default), so SIGKILL does not cut a slow stop short.
-    stop_grace_period: 25s
+    # Longer than two `upstream.timeout`s and two `server.client_timeout`s
+    # added together (30 s by default), so SIGKILL does not cut a slow stop short.
+    stop_grace_period: 35s
     # 2,048 connections and the queries in flight need more than Docker's
     # default of 1,024 descriptors.
     ulimits:
