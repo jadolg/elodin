@@ -403,8 +403,9 @@ Ended :: struct {
 }
 
 /*
-Two queries on a connection with `charged` bytes of answers already waiting,
-on a loop whose fibers cannot allocate `refuse` bytes; zero refuses nothing.
+Two queries on a connection with `charged` bytes of answers already waiting, on
+a server whose `answer_pool` is full, on a loop whose fibers cannot allocate
+`refuse` bytes; zero refuses nothing.
 
 An answer far past the stalled buffers holds the write, so both answers would
 wait: the first query's in the connection's own place and the second's counted,
@@ -432,9 +433,11 @@ refused_stream_answer :: proc(t: ^testing.T, charged: int, refuse := 0) -> (e: E
 	cfg := config.default_config()
 	cfg.cache.enabled = false
 	cfg.blocking.enabled = false
+	cfg.server.max_pending = 1
 	s := Server {
-		cfg   = &cfg,
-		loops = tl.loops[:],
+		cfg         = &cfg,
+		loops       = tl.loops[:],
+		answer_pool = MAX_ANSWER_COPY,
 	}
 	session := Stream_Session {
 		server       = &s,
@@ -472,13 +475,13 @@ refused_stream_answer :: proc(t: ^testing.T, charged: int, refuse := 0) -> (e: E
 
 /*
 A connection whose answers would go past `STREAM_MAX_ANSWER_BYTES` waiting on its
-client is closed, and the place of the answer that found it full given back: the
-client has that much unread already. The answer already going out still
+client, on a server whose `answer_pool` other connections hold, is closed, and
+the place of the answer that found both full given back. The answer already going out still
 arrives whole once the client reads: what is closed is the rest of the
 connection, not the answer under way.
 */
 @(test)
-test_stream_an_answer_past_the_connection_budget_ends_it :: proc(t: ^testing.T) {
+test_stream_an_answer_past_the_connection_budget_and_the_pool_ends_it :: proc(t: ^testing.T) {
 	// No other test refuses a TCP answer for its budget.
 	sync.atomic_store(&answer_budget_reported[.TCP], false)
 	e := refused_stream_answer(t, charged = STREAM_MAX_ANSWER_BYTES)

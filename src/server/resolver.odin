@@ -251,6 +251,9 @@ Server :: struct {
 	pending:      int,
 	// Those of them waiting on an upstream, against `upstream_wait_ceiling`.
 	upstream_waits: int,
+	// Bytes of answers waiting on their clients past their connections' own
+	// share, against `answer_pool_size`; see `answer_charge`. Atomic.
+	answer_pool:  int,
 	// Where the next accepted connection goes; see `next_loop`.
 	next_loop:    uint,
 	// Race legs in flight in every group, against `max_pending`; see `build_upstreams`.

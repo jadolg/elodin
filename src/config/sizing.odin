@@ -93,7 +93,8 @@ whose client stops reading holds the answers waiting on it, up to the server
 package's `STREAM_MAX_ANSWER_BYTES`, and a parked fiber for each answer being
 written, up to its `STREAM_MAX_IN_FLIGHT`, besides what it holds idle (#801):
 measured at ~200 KB over DoT and ~290 KB over HTTP/2 with that many queries
-asked for answers that fill the bound.
+asked for answers that fill the bound. Answers past that bound are the server's
+to hold, not the connection's: a pool `server.max_pending` sizes.
 */
 CONNECTION_MEMORY_BYTES :: 384 * 1024
 

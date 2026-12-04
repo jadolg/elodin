@@ -3,6 +3,7 @@ package itest
 import "core:fmt"
 import "core:net"
 import "elodin:dns"
+import "elodin:server"
 import "elodin:testkit"
 
 /*
@@ -34,6 +35,14 @@ BIG_RECORDS :: 230
 // connection's own.
 @(private = "file")
 PENDING :: 2
+// `max_pending` for the server whose pool has room for every answer `OVER`
+// asks for: the smallest derived figure.
+@(private = "file")
+ROOMY_PENDING :: 64
+// Large answers pipelined at once, several times one connection's own share of
+// the answers waiting on it.
+@(private = "file")
+OVER :: server.STREAM_MAX_IN_FLIGHT
 // Long enough that a stalled write is still stalled while each case looks.
 @(private = "file")
 SLOW_CLIENT_TIMEOUT :: "20s"
@@ -78,6 +87,15 @@ run_slow_reader_cases :: proc(r: ^Runner) {
 			end_case(r)
 		}
 		stop_server(&tight.srv)
+	}
+	roomy: Slow_Server
+	if slow_server_start(r, &roomy, upstream_port, ROOMY_PENDING) {
+		for transport in Slow_Reader_Transport {
+			start_case(r, fmt.tprintf("%v: a client whose large answers have room in the pool keeps its connection", transport))
+			kept_with_room(r, &roomy, transport)
+			end_case(r)
+		}
+		stop_server(&roomy.srv)
 	}
 }
 
@@ -233,4 +251,43 @@ holds_no_place :: proc(r: ^Runner, s: ^Slow_Server, mock: ^Mock, transport: Slow
 		}
 	}
 	check_eq_int(r, bigs, PENDING, "large answers")
+}
+
+/*
+A client that pipelines more large answers than its connection's own share of
+the answers waiting on it, and reads them only once every one is built, gets
+them all (#816): those past the share wait in the server's pool, which has room
+for them, and a client that reads is no attack (RFC 7766 section 6.2.4).
+*/
+@(private = "file")
+kept_with_room :: proc(r: ^Runner, s: ^Slow_Server, transport: Slow_Reader_Transport) {
+	srv, metrics_port := &s.srv, s.metrics_port
+	before := metric_value(metrics_page(srv, metrics_port), "elodin_queries_total")
+	if !check(r, before >= 0, "elodin_queries_total is not in the scrape") {
+		return
+	}
+	c, ok := stall_queries(r, transport, s.tcp_port if transport == .TCP else s.dot_port, big_queries(OVER))
+	if !ok {
+		return
+	}
+	defer close_slow(&c)
+	took, total := wait_metric_at_least(srv, metrics_port, "elodin_queries_total", before + OVER)
+	if !check(r, took, "elodin_queries_total read %d, short of the %d queries on top of %d", total, OVER, before) {
+		return
+	}
+	settled, inflight := wait_metric_at_most(srv, metrics_port, "elodin_queries_inflight", 0)
+	if !check(r, settled, "elodin_queries_inflight read %d while the answers waited on the client", inflight) {
+		return
+	}
+	// The premise: the answers are more than one connection may hold on its own.
+	if !check(r, OVER * s.answer_size > server.STREAM_MAX_ANSWER_BYTES, "%d answers of %d bytes fit one connection's %d", OVER, s.answer_size, server.STREAM_MAX_ANSWER_BYTES) {
+		return
+	}
+	for i in 0 ..< OVER {
+		answer := stream_read_answer(&c, context.temp_allocator)
+		if !check(r, answer.ok, "answer %d of %d did not arrive: the connection was ended with room for it", i + 1, OVER) {
+			return
+		}
+		check_eq_int(r, len(answer.wire), s.answer_size, "answer length")
+	}
 }

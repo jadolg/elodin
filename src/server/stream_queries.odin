@@ -49,11 +49,13 @@ What holds an answer on a connection is its client, and an answer is up to
 `dns.MAX_MESSAGE`, of a name the client chose: without this, a client that
 stops reading would hold one of the largest it can find for every query it has
 in flight. Two of the largest, as `h2.MAX_CONN_REQUEST` is two of the largest
-requests, so any one answer fits on a connection with nothing waiting. Past it
-an HTTP/2 answer is replaced by a 503 and a TCP or DoT connection is closed.
-What counts is every answer the client has not taken yet, those queued behind
-the ones being written included, so a client reading slowly that asks for
-several large answers at once can reach it as well.
+requests, so any one answer fits on a connection with nothing waiting. What
+counts is every answer the client has not taken yet, those queued behind the
+ones being written included. What a connection's answers come to past it is
+charged to the server's `answer_pool` (`answer_charge`), so a client reading
+slowly that asks for several large answers at once is answered; only where
+that is full as well is an HTTP/2 answer replaced by a 503 and a TCP or DoT
+connection closed.
 */
 STREAM_MAX_ANSWER_BYTES :: 2 * MAX_ANSWER_COPY
 
@@ -189,10 +191,11 @@ stream_query_job :: proc(data: rawptr) {
 /*
 Answer one query on `session`, writing it behind its length prefix once it is
 moved off the fiber's scratch (`answer_off_scratch`): what waits on a client
-that does not read is the answer, charged to `STREAM_MAX_ANSWER_BYTES`, and not
-the scratch and stack it took to work out (#801). An answer there is no room to
-frame or move, or that would take the connection past `STREAM_MAX_ANSWER_BYTES`,
-ends the connection (`stream_end`) instead.
+that does not read is the answer, charged to the connection and past its
+`STREAM_MAX_ANSWER_BYTES` to the server's pool (`answer_charge`), and not the
+scratch and stack it took to work out (#801). An answer there is no room to
+frame or move, or that `answer_charge` refuses, ends the connection
+(`stream_end`) instead.
 
 With `counted`, the query holds a place in `max_pending`, given back once the
 answer is moved or refused: what is left is waiting on the client, which is not
@@ -221,7 +224,7 @@ stream_answer :: proc(session: ^Stream_Session, message: []u8, pool: dnssec.Walk
 	owned: []u8
 	moved := Off_Scratch.No_Room
 	if built {
-		owned, moved = answer_off_scratch(&session.answer_bytes, &framed)
+		owned, moved = answer_off_scratch(session.server, &session.answer_bytes, &framed)
 	}
 	defer delete(owned)
 	if counted {
@@ -231,7 +234,7 @@ stream_answer :: proc(session: ^Stream_Session, message: []u8, pool: dnssec.Walk
 		size := len(response) + size_of(u16)
 		free_all(context.temp_allocator)
 		if moved == .Over_Budget {
-			report_answer_budget(session.proto, session.client, waiting = sync.atomic_load(&session.answer_bytes), size = size)
+			report_answer_budget(session.server, session.proto, session.client, waiting = sync.atomic_load(&session.answer_bytes), size = size)
 		}
 		stream_end(session)
 		return
@@ -240,7 +243,7 @@ stream_answer :: proc(session: ^Stream_Session, message: []u8, pool: dnssec.Walk
 	loop.set_idle(true)
 	stream_write(session, framed)
 	loop.set_idle(false)
-	sync.atomic_sub(&session.answer_bytes, len(owned))
+	answer_discharge(session.server, &session.answer_bytes, len(owned))
 }
 
 /*

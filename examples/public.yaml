@@ -68,7 +68,8 @@ server:
   #
   # 2,048 concurrent TCP/DoT/DoH connections, each of which is a fiber - about
   # 5 KB held, 39 KB with the OpenSSL session for DoT and DoH, and up to about
-  # 300 KB while a client that stops reading has answers waiting on it - and a
+  # 300 KB while a client that stops reading has answers waiting on it, besides
+  # its share of a pool max_pending sizes (docs/sizing.md) - and a
   # file descriptor, so this is also a claim about what the box will give the
   # process, in two limits rather than one. Charged at 384 KB a connection,
   # this table is more than a quarter of a box under 3 GiB, which elodin says
