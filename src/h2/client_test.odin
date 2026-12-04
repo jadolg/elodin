@@ -539,8 +539,20 @@ test_client_takes_no_request_once_stream_ids_are_exhausted :: proc(t: ^testing.T
 	// real requests, this drives the counter to the boundary directly and
 	// checks client_request refuses to allocate past it instead of wrapping
 	// the id and reusing one still live in c.streams.
-	// The peer takes the preface, sends its SETTINGS and nothing else.
-	p := Peer{script = proc(client: net.TCP_Socket, _: rawptr) {}}
+	// The peer takes the preface, sends its SETTINGS and nothing else, and
+	// holds the connection until the client goes: one it closed first would
+	// end the request as `Closed` before it reached the exhaustion check.
+	p := Peer {
+		script = proc(client: net.TCP_Socket, _: rawptr) {
+			buf: [64]u8
+			for {
+				n, err := net.recv_tcp(client, buf[:])
+				if err != nil || n == 0 {
+					return
+				}
+			}
+		},
+	}
 	if !start_peer(t, &p) {
 		return
 	}
