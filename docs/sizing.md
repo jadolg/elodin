@@ -36,7 +36,7 @@ refused as unknown keys. Remove them.
 
 elodin answers everything on a few event loops, one thread each. A query or a
 connection that waits - on an upstream, on another client's identical query, on
-a DoH client's flow-control window - parks and costs no thread while it waits, so
+a client slow to read its answer - parks and costs no thread while it waits, so
 how many cache misses can be in flight is not a thread count: one loop carries
 thousands. The loops are sized by the cores because a loop is either running or
 asleep in `epoll_wait`, and one past the core count adds contention rather than
@@ -113,7 +113,9 @@ answers being written at once, each on a fiber (a TCP or DoT connection has at
 most 16 queries in flight; an HTTP/2 one works out all its requests at once and
 queues the answers past 16, built, in the order they were built), and 128 KiB of
 answers waiting on the client, behind its window or behind the answers ahead of
-them. Past that an HTTP/2 answer is replaced by a `503` and a TCP or DoT
+them. An HTTP/2 answer waiting on the client's flow-control window leaves its
+fiber and waits as bytes, so those 16 fibers are held only by a client that
+stops reading the socket. Past that an HTTP/2 answer is replaced by a `503` and a TCP or DoT
 connection is closed; the first time on each transport says so at `warn`:
 
 ```

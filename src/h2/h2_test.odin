@@ -1617,8 +1617,8 @@ test_write_body_deadline_marks_the_stream_cancelled :: proc(t: ^testing.T) {
 	clear(&log.frames)
 	// write_body blocks here for c.write_timeout, then gives up - synchronous,
 	// so no worker thread is needed to observe it.
-	sent := write_body(c, 1, []u8{1, 2, 3, 4})
-	testing.expect(t, !sent, "write_body should have given up once its deadline passed")
+	outcome := write_body(c, 1, []u8{1, 2, 3, 4})
+	testing.expectf(t, outcome == .Failed, "write_body should have given up once its deadline passed, got %v", outcome)
 
 	testing.expect(t, saw_frame(&log, .Rst_Stream, 1), "no RST_STREAM was sent for the flow-control deadline")
 

@@ -317,6 +317,22 @@ wait_metric :: proc(
 	return false, last
 }
 
+// The sum of `name`'s samples on `page` across every label set; 0 for none.
+metric_sum :: proc(page: string, name: string) -> int {
+	total := 0
+	rest := page
+	for line in strings.split_lines_iterator(&rest) {
+		if !strings.has_prefix(line, name) || len(line) == len(name) || (line[len(name)] != ' ' && line[len(name)] != '{') {
+			continue
+		}
+		space := strings.last_index_byte(line, ' ')
+		if value, ok := netx.parse_decimal(line[space + 1:], u64(max(int))); ok {
+			total += int(value)
+		}
+	}
+	return total
+}
+
 // The sample `name` on `page`, or -1 when it is not there or not a plain count,
 // which no counter on the page can be.
 metric_value :: proc(page: string, name: string) -> int {

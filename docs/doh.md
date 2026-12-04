@@ -22,9 +22,11 @@ listeners:
 - Requests on one HTTP/2 connection are answered in parallel, each on a fiber
   of its own counted against `server.max_pending` until its answer is built, so
   a browser's A and AAAA lookups run at the same time. An answer waiting on the
-  client's flow-control window holds no place in `max_pending`: 16 are written
-  at once and the rest wait built, and a connection with 128 KiB of answers
-  waiting gets `503` for the next. See
+  client's flow-control window holds no place in `max_pending` and no fiber,
+  only its bytes, which the connection writes as the window opens; a connection
+  with 128 KiB of answers waiting gets `503` for the next. A client that stops
+  reading the socket holds at most 16 answers' fibers, the rest waiting built.
+  See
   [queries in flight](sizing.md#queries-in-flight).
 - `Cache-Control: max-age` is the smallest TTL in the response as sent, after
   `cache.max_ttl` (7 days with the cache off). For a denial (NXDOMAIN, NODATA, or NODATA after a CNAME) it
