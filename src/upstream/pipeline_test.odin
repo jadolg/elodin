@@ -38,8 +38,8 @@ Pipe_Mock :: struct {
 
 @(private = "file")
 pipe_mock_loop :: proc(m: ^Pipe_Mock) {
-	client, _, aerr := net.accept_tcp(m.listener)
-	if aerr != nil {
+	client, accepted := accept_until_stop(m.listener, &m.stop)
+	if !accepted {
 		return
 	}
 	sync.atomic_add(&m.conns, 1)
@@ -437,8 +437,8 @@ Handoff_Mock :: struct {
 
 @(private = "file")
 handoff_mock_loop :: proc(m: ^Handoff_Mock) {
-	client, _, aerr := net.accept_tcp(m.listener)
-	if aerr != nil {
+	client, accepted := accept_until_stop(m.listener, &m.stop)
+	if !accepted {
 		return
 	}
 	defer net.close(client)
@@ -903,8 +903,8 @@ Split_Mock :: struct {
 
 @(private = "file")
 split_mock_loop :: proc(m: ^Split_Mock) {
-	client, _, aerr := net.accept_tcp(m.listener)
-	if aerr != nil {
+	client, accepted := accept_until_stop(m.listener, &m.stop)
+	if !accepted {
 		return
 	}
 	defer net.close(client)
@@ -1427,8 +1427,8 @@ Stall_Mock :: struct {
 
 @(private = "file")
 stall_mock_loop :: proc(m: ^Stall_Mock) {
-	client, _, aerr := net.accept_tcp(m.listener)
-	if aerr != nil {
+	client, accepted := accept_until_stop(m.listener, &m.stop)
+	if !accepted {
 		return
 	}
 	defer net.close(client)

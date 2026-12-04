@@ -66,6 +66,7 @@ test_a_failover_query_waits_out_two_timeouts_and_no_more :: proc(t: ^testing.T) 
 	delete(resp, context.allocator)
 
 	testing.expect(t, err != .None, "a group of silent members produced an answer")
+	testing.expect(t, await_hits(&mocks[0], 1) && await_hits(&mocks[1], 1), "the first two members were not both asked")
 	testing.expect(t, sync.atomic_load(&mocks[0].hits) == 1 && sync.atomic_load(&mocks[1].hits) == 1, "the first two members were not each asked once")
 	testing.expectf(t, sync.atomic_load(&mocks[2].hits) == 0, "a third member was asked after two timeouts had gone")
 	// Under three timeouts, the design's worst case, so a loaded runner has a
@@ -187,6 +188,7 @@ test_a_retry_round_asks_a_parked_member_before_a_failed_one :: proc(t: ^testing.
 	defer delete(resp, context.allocator)
 	testing.expect_value(t, err, Error.None)
 	testing.expect(t, winner == bu, "the parked member that came back was not asked")
+	testing.expect(t, await_hits(&quiet, 1), "the quiet member was never asked")
 	testing.expect_value(t, sync.atomic_load(&quiet.hits), 1)
 	free_all(context.temp_allocator)
 }
@@ -223,6 +225,7 @@ test_a_member_parked_by_this_query_is_not_asked_again_first :: proc(t: ^testing.
 	defer delete(resp, context.allocator)
 	testing.expect_value(t, err, Error.None)
 	testing.expect(t, winner == bu, "the parked member that came back was not asked")
+	testing.expect(t, await_hits(&quiet, 1), "the quiet member was never asked")
 	testing.expect_value(t, sync.atomic_load(&quiet.hits), 1)
 	free_all(context.temp_allocator)
 }

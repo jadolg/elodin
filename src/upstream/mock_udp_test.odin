@@ -204,6 +204,26 @@ hold_until_stop :: proc(stop: ^bool) {
 }
 
 /*
+The next connection on `listener`, or false once `stop` is set or `accept`
+fails other than by the listener's receive timeout. That timeout bounds each
+`accept` only so that `stop` is seen: a connect slower than it, which a loaded
+machine makes, is waited for rather than taken for no connection at all.
+*/
+@(private)
+accept_until_stop :: proc(listener: net.TCP_Socket, stop: ^bool) -> (net.TCP_Socket, bool) {
+	for !sync.atomic_load(stop) {
+		client, _, err := net.accept_tcp(listener)
+		if err == nil {
+			return client, true
+		}
+		if !netx.timed_out(err) {
+			return {}, false
+		}
+	}
+	return {}, false
+}
+
+/*
 Whether `ready(data)` holds within `within`, polled every millisecond: for a
 state another thread reaches, a pool worker or a reader, that signals nothing a
 test can wait on.
@@ -215,6 +235,21 @@ wait_until :: proc(data: ^$T, ready: proc(data: ^T) -> bool, within: time.Durati
 		time.sleep(time.Millisecond) // lint:allow the poll interval of a deadline-bounded wait
 	}
 	return ready(data)
+}
+
+/*
+Whether `m` has counted `n` queries within `within`. A mute mock sends nothing
+back, so nothing orders its count before the caller's timeout: the caller can
+be done while the mock's thread has yet to read what it was sent.
+*/
+@(private)
+await_hits :: proc(m: ^Echo_Mock, n: int, within := 5 * time.Second) -> bool {
+	Want :: struct {
+		m: ^Echo_Mock,
+		n: int,
+	}
+	want := Want{m, n}
+	return wait_until(&want, proc(w: ^Want) -> bool {return sync.atomic_load(&w.m.hits) >= w.n}, within)
 }
 
 // `msg` behind its two-byte length prefix (RFC 1035 section 4.2.2), in `allocator`.

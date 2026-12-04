@@ -63,16 +63,9 @@ Stall_Peer :: struct {
 
 @(private = "file")
 stall_peer_loop :: proc(p: ^Stall_Peer) {
-	client: net.TCP_Socket
-	for {
-		if sync.atomic_load(&p.stop) {
-			return
-		}
-		accepted, _, aerr := net.accept_tcp(p.listener)
-		if aerr == nil {
-			client = accepted
-			break
-		}
+	client, accepted := accept_until_stop(p.listener, &p.stop)
+	if !accepted {
+		return
 	}
 	defer net.close(client)
 	_ = net.set_blocking(client, false)
