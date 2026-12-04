@@ -907,6 +907,12 @@ test_confine_refuses_memory_written_then_run_unless_off :: proc(t: ^testing.T) {
 			return 1
 		}
 		linux.close(self_mem)
+		// Opened first: under strict, Landlock refuses reading the binary.
+		exe, open_err := linux.open("/proc/self/exe", {.CLOEXEC})
+		if open_err != .NONE {
+			return 1
+		}
+		defer linux.close(exe)
 		report, ok := confine({mode = mode})
 		if !ok {
 			return 1
@@ -924,11 +930,6 @@ test_confine_refuses_memory_written_then_run_unless_off :: proc(t: ^testing.T) {
 		}
 		_, rwx := linux.mmap(0, PAGE, {.READ, .WRITE, .EXEC}, {.PRIVATE, .ANONYMOUS})
 		failed |= u8(rwx != .EACCES) << 3
-		exe, open_err := linux.open("/proc/self/exe", {.CLOEXEC})
-		if open_err != .NONE {
-			return failed | 1 << 4
-		}
-		defer linux.close(exe)
 		if mapped, map_err := linux.mmap(0, PAGE, {.READ, .EXEC}, {.PRIVATE}, exe); map_err != .NONE {
 			failed |= 1 << 4
 		} else {
