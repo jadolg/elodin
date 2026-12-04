@@ -363,16 +363,13 @@ test_an_upstream_opt_this_server_cannot_account_for_is_refused :: proc(t: ^testi
 @(private = "file")
 with_one_option :: proc(reply: dns.Message) -> dns.Message {
 	unparsed := reply
-	unparsed.additional = make([]dns.Record, 1, context.temp_allocator)
-	unparsed.additional[0] = dns.make_opt(4096, false)
 	options := make([]dns.EDNS_Option, 1, context.temp_allocator)
 	options[0] = dns.EDNS_Option {
 		code = 65001,
 		data = {1, 2, 3, 4},
 	}
-	unparsed.additional[0].data = dns.Rdata_OPT {
-		options = options,
-	}
+	unparsed.additional = make([]dns.Record, 1, context.temp_allocator)
+	unparsed.additional[0] = opt_record(4096, options = options)
 	return unparsed
 }
 
