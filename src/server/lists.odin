@@ -72,8 +72,9 @@ List_Load :: enum u8 {
 /*
 Build a fresh pair of rule sets from the configuration.
 
-Returns them ready to hand to `filter.engine_swap`; the caller is responsible
-for destroying whatever that swap displaces. When `loads` is given it has one
+Returns them ready to hand to `filter.engine_swap`, the operator's own rules
+in each one's `own` set; the caller is responsible for destroying whatever that
+swap displaces. When `loads` is given it has one
 slot per list, `blocking.lists` then `blocking.allowlists`, and says how each
 one fared.
 
@@ -98,15 +99,28 @@ build_filter_sets :: proc(
 	for &load in loads {
 		load = .No_Memory
 	}
-	block = filter.set_make()
-	allow = filter.set_make()
-	if block == nil || allow == nil {
-		filter.set_destroy(block)
-		filter.set_destroy(allow)
+	block, allow = make_filter_sets()
+	if block == nil {
 		return nil, nil, false
 	}
 	whole = load_lists(cfg, block, allow, allow_network, loads, passes) && add_operator_rules(cfg, block, allow)
 	return
+}
+
+// An empty pair of sets with their `own` sets, or nils when there is no memory
+// for them.
+@(private)
+make_filter_sets :: proc() -> (block, allow: ^filter.Set) {
+	block, allow = filter.set_make(), filter.set_make()
+	if block != nil && allow != nil {
+		block.own, allow.own = filter.set_make(), filter.set_make()
+		if block.own != nil && allow.own != nil {
+			return
+		}
+	}
+	filter.set_destroy(block)
+	filter.set_destroy(allow)
+	return nil, nil
 }
 
 // What the builds of one rebuild have done with a list so far.
@@ -175,24 +189,16 @@ ran_out_of_memory :: proc(loads: []List_Load, passes: []List_Pass) -> int {
 	return -1
 }
 
-// Add `blocking.rules` and `blocking.allow_rules`; false when there was no
-// memory to hold them, and the sets are not whole.
+/*
+Add `blocking.rules` and `blocking.allow_rules` to the `own` sets of `block`
+and `allow`, which no list's allow rule or `$badfilter` reaches; false when
+there was no memory to hold them, and the sets are not whole. The operator's
+`$badfilter` cancels what the lists added as well.
+*/
 @(private)
 add_operator_rules :: proc(cfg: ^config.Config, block, allow: ^filter.Set) -> bool {
-	// A list's `$badfilter` takes back rules lists carry, not the operator's
-	// own: forget them before those are added. The operator's `$badfilter`
-	// still cancels what the lists added.
-	clear(&block.cancelled)
-	clear(&allow.cancelled)
 	for rule in cfg.blocking.rules {
-		takes := operator_rule_takes(block, allow, rule)
-		// A rule refused for want of memory is no rule to warn of.
-		if !filter.set_whole(block) || !filter.set_whole(allow) {
-			return false
-		}
-		if !takes {
-			warn_rule_adds_nothing(rule)
-		}
+		add_operator_rule(block, allow, rule, rule) or_return
 	}
 	for rule in cfg.blocking.allow_rules {
 		// Entries here are allow rules whether or not they carry the @@ prefix.
@@ -204,13 +210,28 @@ add_operator_rules :: proc(cfg: ^config.Config, block, allow: ^filter.Set) -> bo
 			}
 			text = prefixed
 		}
-		takes := operator_rule_takes(block, allow, text)
-		if !filter.set_whole(block) || !filter.set_whole(allow) {
+		add_operator_rule(block, allow, text, rule) or_return
+	}
+	return true
+}
+
+// `add_operator_rules` for one rule, `text` as parsed and `rule` as written;
+// false when there was no memory to hold it.
+@(private)
+add_operator_rule :: proc(block, allow: ^filter.Set, text, rule: string) -> bool {
+	cancels := block.own.cancels + allow.own.cancels
+	takes := operator_rule_takes(block.own, allow.own, text)
+	if block.own.cancels + allow.own.cancels > cancels {
+		filter.parse_rule(block, allow, text)
+	}
+	// A rule refused for want of memory is no rule to warn of.
+	for set in ([]^filter.Set{block, allow, block.own, allow.own}) {
+		if !filter.set_whole(set) {
 			return false
 		}
-		if !takes {
-			warn_rule_adds_nothing(rule)
-		}
+	}
+	if !takes {
+		warn_rule_adds_nothing(rule)
 	}
 	return true
 }
@@ -292,17 +313,19 @@ move_query_named_caches :: proc(cfg: ^config.Config) {
 	}
 }
 
-// What a pair of sets holds. Said of the sets being swapped in, so that a
-// refresh `reload_filters_from` drops does not log a count nothing is enforcing.
+// What a pair of sets, and their `own` sets, hold. Said of the sets being
+// swapped in, so that a refresh `reload_filters_from` drops does not log a
+// count nothing is enforcing.
 @(private)
 log_filter_sets :: proc(block, allow: ^filter.Set) {
 	logx.infof(
 		"filter: %d block rules (%d regex), %d allow rules (%d regex)",
-		block.count,
-		len(block.regexes),
-		allow.count,
-		len(allow.regexes),
+		filter.set_count(block),
+		len(block.regexes) + len(block.own.regexes),
+		filter.set_count(allow),
+		len(allow.regexes) + len(allow.own.regexes),
 	)
+	// The operator's refused rules each have their own warning.
 	if refused := block.regex_refused + allow.regex_refused; refused > 0 {
 		logx.warnf(
 			"filter: %d regex rules skipped: a set holds %d of regex cost (compiled bytes, plus one for each character or range a class lists), and the lists loaded first used it up",
@@ -329,7 +352,7 @@ operator_rule_takes :: proc(block, allow: ^filter.Set, text: string) -> bool {
 warn_rule_adds_nothing :: proc(rule: string) {
 	// A dnsmasq route has its own warning at startup.
 	if !strings.has_prefix(strings.trim_space(rule), "server=/") {
-		logx.warnf("blocking rule %q adds nothing: it carries a modifier DNS cannot honour or a $dnstype this engine cannot read, that takes its name past %d types, or that needs one set of types past the %d the lists loaded first left room for, is cosmetic, is a wildcard or path rule, is a regex this engine cannot run as AdGuard Home does (see docs/blocking.md), over %d compiled bytes or over %d written to compile it, or no longer fits the regex budget, names no domain, a $badfilter cancels it, or its name is not ASCII (write an international name in punycode, xn--...)", quote.Quoted(rule), filter.MAX_RULE_TYPES, filter.MAX_TYPE_FILTERS, filter.MAX_REGEX_PROGRAM, filter.MAX_REGEX_WORK)
+		logx.warnf("blocking rule %q adds nothing: it carries a modifier DNS cannot honour or a $dnstype this engine cannot read, that takes its name past %d types, or that needs one set of types past the %d the rules above it left room for, is cosmetic, is a wildcard or path rule, is a regex this engine cannot run as AdGuard Home does (see docs/blocking.md), over %d compiled bytes or over %d written to compile it, or no longer fits the regex budget, names no domain, a $badfilter cancels it, or its name is not ASCII (write an international name in punycode, xn--...)", quote.Quoted(rule), filter.MAX_RULE_TYPES, filter.MAX_TYPE_FILTERS, filter.MAX_REGEX_PROGRAM, filter.MAX_REGEX_WORK)
 	}
 }
 
@@ -367,6 +390,7 @@ load_one_list :: proc(
 	if as_allowlist {
 		target_block = allow
 	}
+	allowed, broad := allow.taken, allow.broad
 
 	added, held_rules, not_ascii := parse_list_text(target_block, target_allow, text, list.format)
 	// What the text holds is not known, so a download neither replaces the
@@ -408,10 +432,23 @@ load_one_list :: proc(
 		}
 	}
 	if !again {
-		logx.infof("list %s: %d rules", list.name, added)
+		logx.infof("list %s: %d rules, %d allow", list.name, added, allow.taken - allowed)
 		warn_not_ascii(list.name, not_ascii)
+		warn_broad_allow(list.name, allow.broad - broad)
 	}
 	return load
+}
+
+/*
+A list's allow rule lifts every list's blocks, though not the operator's own
+(`filter.engine_match`), so one that covers a whole top-level domain or every
+name all but turns the lists off: worth a word, as nothing else would show it.
+*/
+@(private)
+warn_broad_allow :: proc(name: string, broad: int) {
+	if broad > 0 {
+		logx.warnf("list %s: %d allow rules lift a whole top-level domain or every name from the lists' blocks", name, broad)
+	}
 }
 
 /*

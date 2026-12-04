@@ -148,6 +148,10 @@ operators add to precisely because they had to unbreak something.
 So the only whole-answer exemption is an allow rule on the *question*, matched
 above before any of this runs. That one is safe because the question is the
 client's, not the responder's: nobody but the client chooses what gets asked.
+It exempts the answer from the rules it would lift asked about the question
+(`filter.engine_walk`): a list's from the lists', and the operator's from every
+one. A list's allow rule cannot lift `blocking.rules` by naming the alias in
+front of what they block (#802).
 It is also the escape hatch to reach for when a first-party name resolves
 through a CDN somebody has listed - name the first-party lookup, not the CDN.
 
@@ -210,7 +214,8 @@ cloaked_chain_target :: proc(
 		return "", .Clear
 	}
 
-	if filter.engine_match(s.filters, qname, qtype) == .Allowed {
+	walk := filter.engine_walk(s.filters, qname, qtype)
+	if walk == .Nothing {
 		return "", .Clear
 	}
 
@@ -318,7 +323,7 @@ cloaked_chain_target :: proc(
 			tail += 1
 
 			typed_only: bool
-			switch filter.engine_match(s.filters, v.name, qtype, &typed_only) {
+			switch filter.engine_match(s.filters, v.name, qtype, &typed_only, own_only = walk == .Own) {
 			case .Blocked:
 				if target == "" {
 					target = v.name

@@ -257,7 +257,8 @@ blocking:
   # The other half of running lists on a network other people use: something
   # will break, and this is where it goes. An entry here outranks every list.
   # `allow` takes adblock syntax; `allowlists` takes whole files or URLs of the
-  # same, for a maintained exception list.
+  # same, for a maintained exception list, which lifts the lists' blocks but
+  # not `rules`.
   # allow:
   #   - "||some-shop.example^"
   allowlists: []

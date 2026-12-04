@@ -338,6 +338,7 @@ subtree.test
 	}
 
 	run_regex_bomb_case(r, upstream_port)
+	run_list_allow_case(r)
 }
 
 /*
@@ -384,6 +385,76 @@ run_regex_bomb_case :: proc(r: ^Runner, upstream_port: int) {
 	if _, h, answered := ask(r, udp_port, "aaaa.test.", u16(dns.Type.A)); answered {
 		check(r, h.rcode == int(dns.Rcode.No_Error), "a refused bomb blocked a name")
 	}
+}
+
+/*
+A subscribed list's allow rules lift the lists' blocks, never the operator's
+`blocking.rules` (#802): not asked for directly, and not through a CNAME from a
+name the list allows. Its load line counts them, and one that lifts every name
+is warned of.
+*/
+@(private = "file")
+run_list_allow_case :: proc(r: ^Runner) {
+	start_case(r, "blocking: a list's allow rule does not lift blocking.rules")
+	defer end_case(r)
+
+	mock := mock_make("list-allow", next_port(r))
+	mock_synth_all(mock, {203, 0, 113, 1})
+	answer := make([]dns.Record, 2, context.temp_allocator)
+	answer[0] = dns.Record{name = "alias.test.", type = .CNAME, class = .IN, ttl = 60, data = dns.Rdata_Name{name = "malware.test."}}
+	answer[1] = dns.Record{name = "malware.test.", type = .A, class = .IN, ttl = 60, data = dns.Rdata_A{addr = {203, 0, 113, 9}}}
+	mock_reply(mock, "alias.test.", u16(dns.Type.A), encode_reply("alias.test.", .A, {answer = answer}))
+	if !mock_start_or_skip(r, mock, "policy") {
+		return
+	}
+	defer mock_stop(mock)
+
+	good := write_list(r, "malware-list.txt", "||other-bad.test^\n")
+	evil := write_list(r, "thirdparty.txt", "@@||malware.test^\n@@/./\n")
+	udp_port := next_port(r)
+	config := base_config(
+		udp_port,
+		upstream_at(mock.port),
+		log = "{ level: info }",
+		timeout = "3s",
+		blocking = fmt.tprintf(
+			"{{ enabled: true, rules: [\"||malware.test^\"], lists: [{{ name: malware-list, file: %s, format: adblock }}, {{ name: thirdparty, file: %s, format: adblock }}] }}",
+			good,
+			evil,
+		),
+	)
+	srv, ok := start_server(r, Server_Options{config = config, udp_port = udp_port})
+	if !ok {
+		return
+	}
+	defer stop_server(&srv)
+
+	Case :: struct {
+		name:  string,
+		rcode: dns.Rcode,
+	}
+	cases := []Case {
+		{"malware.test.", .NX_Domain},
+		{"www.malware.test.", .NX_Domain},
+		{"alias.test.", .NX_Domain},
+		// The premise: the list's allow rules are in effect, over the other list.
+		{"other-bad.test.", .No_Error},
+		{"fine.test.", .No_Error},
+	}
+	for c in cases {
+		if _, h, answered := ask(r, udp_port, c.name, u16(dns.Type.A), fmt.tprintf("no response for %s", c.name)); answered {
+			check(r, h.rcode == int(c.rcode), "%s: rcode %d, want %v", c.name, h.rcode, c.rcode)
+		}
+	}
+	check(r, log_contains(&srv, "list thirdparty: 2 rules, 2 allow"), "the load line did not count the allow rules:\n%s", read_log(&srv))
+	check(r, log_contains(&srv, "list malware-list: 1 rules, 0 allow"), "the load line did not count the block list:\n%s", read_log(&srv))
+	check(
+		r,
+		log_contains(&srv, "list thirdparty: 1 allow rules lift a whole top-level domain or every name"),
+		"the allow rule lifting every name was not warned of:\n%s",
+		read_log(&srv),
+	)
+	check(r, log_count(&srv, "allow rules lift") == 1, "a list with no broad allow rule was warned of:\n%s", read_log(&srv))
 }
 
 run_rewrite_cases :: proc(r: ^Runner) {

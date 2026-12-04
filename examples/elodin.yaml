@@ -466,10 +466,12 @@ blocking:
     # - https://lists.cyberhost.uk/malware.txt
     # - /etc/elodin/blocklist.txt
 
-  # Names that must never be blocked, whatever the lists say.
+  # Names the lists must never block. They lift every list's blocks, not the
+  # `rules` below.
   allowlists: []
 
-  # Inline rules, in adblock syntax.
+  # Inline rules, in adblock syntax. No list's allow rule lifts these; only
+  # `allow` below does.
   rules:
     - "||doubleclick.net^"
 
