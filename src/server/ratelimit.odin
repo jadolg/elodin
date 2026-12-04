@@ -1444,7 +1444,8 @@ stop_rate_limiter :: proc(l: ^Live) {
 	l.limiter = nil
 }
 
-// Read for the periodic stats line and by tests.
+// What the rate limiter has refused: queries limited, those slipped a TC reply
+// instead, and connections refused.
 rate_limit_stats :: proc(r: ^Rate_Limiter) -> (limited, slipped, conn_limited: u64) {
 	if r == nil {
 		return 0, 0, 0

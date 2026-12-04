@@ -15,8 +15,9 @@ refresh of an expired or expiring entry.
 A query that waits on an upstream parks its fiber and the loop runs others, so
 how many can be in flight at once is not a count of threads. What bounds it is
 `server.max_pending`, counted here: a query is counted from the moment it is
-admitted until its fiber returns, which is the whole of the time it holds memory
-- its stack, its scratch, the buffers it reads its answers into. Past the bound
+admitted until its answer is built, the time its stack, its scratch and the
+buffers it reads its answers into are at work. An answer left waiting on its
+client holds only its copy (`answer_off_scratch`). Past the bound
 a datagram is dropped, an HTTP/2 request answered 503, and a TCP or DoT query
 waits for its connection's own place (see `max_pending` in `docs/sizing.md`).
 

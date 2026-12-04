@@ -492,9 +492,6 @@ parse_reverse_v6 :: proc(name: string) -> (addr: [16]u8, ok: bool) {
 
 @(private)
 decimal_octet :: proc(label: string) -> (v: u8, ok: bool) {
-	if len(label) == 0 || len(label) > 3 {
-		return 0, false
-	}
 	// "050" is not how the reverse tree spells 50, and taking it would give one
 	// address several names to be looked up by.
 	if len(label) > 1 && label[0] == '0' {
