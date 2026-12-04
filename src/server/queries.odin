@@ -197,7 +197,7 @@ what does not is taken from the server's `answer_pool`, up to
 `answer_pool_size`. False, with nothing charged, where the pool has no room for
 it: RFC 7766 section 6.2.4 lets a server end a connection "defending against an
 attack or system failure", and a client that reads, however slowly, is closed
-only when other connections hold the whole pool.
+only when the pool is full, its own answers past its share counted in it.
 
 Each charge moves the pool by what it moves the connection's overflow, and
 `answer_discharge` does the same, so the pool is always at least the sum of

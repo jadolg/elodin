@@ -2,6 +2,7 @@ package itest
 
 import "core:fmt"
 import "core:net"
+import "elodin:config"
 import "elodin:dns"
 import "elodin:server"
 import "elodin:testkit"
@@ -38,7 +39,7 @@ PENDING :: 2
 // `max_pending` for the server whose pool has room for every answer `OVER`
 // asks for: the smallest derived figure.
 @(private = "file")
-ROOMY_PENDING :: 64
+ROOMY_PENDING :: config.MIN_DERIVED_PENDING
 // Large answers pipelined at once, several times one connection's own share of
 // the answers waiting on it.
 @(private = "file")

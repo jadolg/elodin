@@ -122,8 +122,8 @@ largest answer, about 64 KiB, for each place in `max_pending`. That is 4 MiB at
 the smallest derived `max_pending`, as Unbound's `stream-wait-size`, and 64 MiB
 at the 1024 used where memory could not be measured. A client that
 reads more slowly than its large answers are built is answered from it. Only
-when other connections hold the whole pool is an HTTP/2 answer past the 128 KiB
-replaced by a `503` and a TCP or DoT connection closed; the first time on each
+when the pool is full, by any connection's answers or its own, is an HTTP/2
+answer past the 128 KiB replaced by a `503` and a TCP or DoT connection closed; the first time on each
 transport says so at `warn`:
 
 ```

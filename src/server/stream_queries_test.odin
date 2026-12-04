@@ -475,7 +475,7 @@ refused_stream_answer :: proc(t: ^testing.T, charged: int, refuse := 0) -> (e: E
 
 /*
 A connection whose answers would go past `STREAM_MAX_ANSWER_BYTES` waiting on its
-client, on a server whose `answer_pool` other connections hold, is closed, and
+client, on a server whose `answer_pool` is full, is closed, and
 the place of the answer that found both full given back. The answer already going out still
 arrives whole once the client reads: what is closed is the rest of the
 connection, not the answer under way.
