@@ -319,8 +319,11 @@ def expect_formats(path, source, hits):
             hits.append(f"{path}:{n}: expect-format: testing.expect does not format its message; use testing.expectf\n    {line.strip()}")
 
 
-# A `fmt` verb: flags, an argument index, width and precision, then the verb's letter.
-VERB = re.compile(r"%([-+# 0]*)(\[\d+\])?(\d+|\*)?(?:\.(\d+|\*))?([a-zA-Z%])")
+# A `fmt` verb: flags, an argument index, width and precision (its `.` kept, as
+# `%.q` sets one), then the verb's letter; or a `{...}` placeholder, or `{{`.
+VERB = re.compile(r"%([-+# 0]*)(\[\d+\])?(\d+|\*)?(\.\d*|\.\*)?([a-zA-Z%])|(\{\{|\{[^{}]*\})")
+# The verbs that write a rune past ASCII as itself: `{q` is a `{:q}` or `{:w}` placeholder.
+RAW = ("q", "w", "{q")
 # One string literal, raw or not.
 LITERAL = r'(?:"(?:[^"\\]|\\.)*"|`[^`]*`)'
 # A format written as one literal, or several joined with `+`.
@@ -332,12 +335,26 @@ QUOTED = "quote.Quoted("
 
 def verb_text(flags, width, prec, verb):
     """A verb as written."""
-    return f"%{flags}{width}{'.' + prec if prec else ''}{verb}"
+    return f"%{flags}{width}{prec}{verb}"
+
+
+def verbs_of(text):
+    """The verbs of `text` as (flags, index, width, precision, verb), `%%` and `{{` left out."""
+    # A placeholder is verb `{`, or `{q` if it writes as `q` or `w` does.
+    out = []
+    for flags, index, width, prec, verb, brace in VERB.findall(text):
+        if brace and brace != "{{":
+            out.append(("", "", "", "", "{q" if ":" in brace and brace[-2] in "qw" else "{"))
+        elif verb and verb != "%":
+            out.append((flags, index, width, prec, verb))
+    return out
 
 
 def quoted_miss(flags, width, prec, verb, value):
     """What is wrong with `verb` taking `value`, or None."""
     wrapped = value.startswith(QUOTED)
+    if verb == "w":
+        return f"%w writes a rune past ASCII as itself; give {value} with a plain %q of quote.Quoted(...)"
     if verb != "q":
         return f"quote.Quoted takes %q; %{verb} writes %!{verb}(quote.Quoted)" if wrapped else None
     if not wrapped:
@@ -353,8 +370,10 @@ def format_misses(verbs, values):
     for flags, index, width, prec, verb in verbs:
         if index:
             return [f"{verb_text(flags, index + width, prec, verb)} names its argument; give the values in order, so each %q can be checked"]
+        if verb.startswith("{"):
+            return ["a {} placeholder cannot be paired with the values in order, and {:q} writes a rune past ASCII as itself; use % verbs and a plain %q of quote.Quoted(...)"]
         # A `*` width or precision takes a value of its own first.
-        values = values[(width == "*") + (prec == "*"):]
+        values = values[(width == "*") + (prec == ".*"):]
         if not values:
             break
         misses.append(quoted_miss(flags, width, prec, verb, values[0]))
@@ -375,31 +394,31 @@ def call_misses(given):
 
 
 def format_verbs(arg):
-    """The verbs of `arg` if it is made of literals, `%%` left out."""
-    return [v for v in VERB.findall(arg) if v[4] != "%"] if FORMAT.fullmatch(arg) else []
+    """The verbs of `arg` if it is made of literals."""
+    return verbs_of(arg) if FORMAT.fullmatch(arg) else []
 
 
 def quoting(verbs, values):
-    """Whether a format quotes: a `%q` among `verbs`, or a `quote.Quoted` among `values`."""
-    return any(v[4] == "q" for v in verbs) or any(a.startswith(QUOTED) for a in values)
+    """Whether a format quotes: a verb in `RAW` among `verbs`, or a `quote.Quoted` among `values`."""
+    return any(v[4] in RAW for v in verbs) or any(a.startswith(QUOTED) for a in values)
 
 
 def q_literals(source):
-    """Where each string literal outside the comments that holds a `%q` starts."""
+    """Where each string literal outside the comments that holds a verb in `RAW` starts."""
     at, i = [], 0
     while i < len(source):
         end = token_end(source, i)
         if end is None:
             i += 1
             continue
-        if source[i] in "\"`" and any(v[4] == "q" for v in VERB.findall(source[i:end])):
+        if source[i] in "\"`" and any(v[4] in RAW for v in verbs_of(source[i:end])):
             at.append(i)
         i = end
     return at
 
 
 def report_quoted(path, source, span, misses, hits):
-    """`misses` at the line `span` starts on, unless a line it covers says lint:allow."""
+    """`misses` at the line `span` starts on, unless a line it reaches says lint:allow."""
     lines = source.split("\n")
     first, last = source.count("\n", 0, span[0]), source.count("\n", 0, span[1])
     if any(ALLOW.search(line) for line in lines[first:last + 1]):
@@ -413,8 +432,10 @@ def quoted_formats(path, source, hits):
     # `fmt`'s `%q` writes a printable rune past ASCII as itself, so a name spelled in
     # look-alike letters reads as the name it imitates; `quote.Quoted` escapes them.
     # Calls are found in the code alone and read with their literals, comments
-    # blanked. A literal holding `%q` that no call reads as its format - a constant,
-    # or one joined to a constant - cannot be checked, and is refused.
+    # blanked. `%w` and a `{:q}` placeholder write as `%q` does, and any placeholder
+    # in a format that quotes is refused, as it cannot be paired with the values in
+    # order. A literal holding such a verb that no call reads as its format - a
+    # constant, or one joined to a constant - cannot be checked, and is refused.
     if not path.startswith("src/") or is_test(path) or path.startswith("src/quote/"):
         return
     code, text = blanked(source, literals=True), blanked(source)
@@ -425,8 +446,9 @@ def quoted_formats(path, source, hits):
         if k is None:
             continue
         unread = {i for i in unread if not spans[k][0] <= i < spans[k][1]}
-        # The first `)` past the last argument closes the call: its comments are blanked.
-        report_quoted(path, source, (m.start(), text.find(")", spans[-1][1])), misses, hits)
+        # An allow counts from the call's name to the end of its format, not on a
+        # value's line, where it may be for another rule.
+        report_quoted(path, source, (m.start(), spans[k][1]), misses, hits)
     for i in sorted(unread):
         report_quoted(path, source, (i, i), ["%q in a format no call reads; write the format as literals at the call, its values after it"], hits)
 

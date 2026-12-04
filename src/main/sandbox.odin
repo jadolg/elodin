@@ -56,9 +56,9 @@ confine_process :: proc(cfg: ^config.Config, config_path: string) -> (landlock_a
 		warn_unreachable_later(cfg)
 		for file in pinned {
 			logx.warnf(
-				"server.sandbox: %q is directly in %s, so the sandbox reaches only that file and not the directory; one that replaces it - an editor, a renewal, a log rotation - is not seen until a restart: give it a directory of its own",
+				"server.sandbox: %q is directly in %q, so the sandbox reaches only that file and not the directory; one that replaces it - an editor, a renewal, a log rotation - is not seen until a restart: give it a directory of its own",
 				quote.Quoted(file),
-				filepath.dir(file),
+				quote.Quoted(filepath.dir(file)),
 			)
 		}
 		if plan.mode == .Strict {

@@ -142,9 +142,24 @@ QUOTED = [
     (PROD, 'MSG :: "rule %q adds nothing"\nlogx.warnf(MSG, quote.Quoted(rule))\n', True),
     (PROD, 'logx.warnf("rule %q " + HINT, quote.Quoted(rule))\n', True),
     (PROD, 'MSG :: "rule %q adds nothing" // lint:allow an enum name\n', False),
-    # lint:allow on any line of the call.
+    # lint:allow on a line from the call's name to its format's end.
     (PROD, 'logx.warnf(\n\t"x %q", // lint:allow an enum name\n\tname,\n)\n', False),
-    (PROD, 'logx.warnf(\n\t"x %q",\n\tname,\n) // lint:allow an enum name\n', False),
+    # Not past it: an allow for another rule on a value's line hides nothing.
+    (PROD, 'logx.warnf(\n\t"x %q",\n\tname,\n) // lint:allow an enum name\n', True),
+    (PROD, 'errorf(\n\tl,\n\t"%q is %d",\n\tname, // lint:allow strconv: a kernel figure\n\tn,\n)\n', True),
+    # A precision of no digits is a precision.
+    (PROD, 'logx.warnf("list %.q", name)\n', True),
+    (PROD, 'logx.warnf("list %5.q", quote.Quoted(name))\n', True),
+    # %w and {:q} write a rune past ASCII as themselves; {} cannot be paired with %q's values.
+    (PROD, 'logx.warnf("list %w", name)\n', True),
+    (PROD, 'logx.warnf("list %w", quote.Quoted(name))\n', True),
+    (PROD, 'logx.warnf("rule {:q} adds nothing", rule)\n', True),
+    (PROD, 'logx.warnf("rule {0:w}", rule)\n', True),
+    (PROD, 'logx.warnf("{} %q", quote.Quoted(a), b)\n', True),
+    (PROD, 'MSG :: "rule {:q}"\n', True),
+    # {{ is a brace, and {} with no %q quotes nothing.
+    (PROD, 'logx.warnf("{{%q}}", quote.Quoted(a))\n', False),
+    (PROD, 'ok := strings.contains_any(s, "[]{}")\n', False),
     # Offsets hold past CRLF line ends and a form feed.
     (PROD, 'x := 1\r\ny := 2\f\r\nlogx.warnf("a %s b %q", x, y)\r\n', True),
     (PROD, 'x := 1\r\ny := 2\f\r\nlogx.warnf("a %s b %q", x, quote.Quoted(y))\r\n', False),
