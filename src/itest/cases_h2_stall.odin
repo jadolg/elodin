@@ -2,12 +2,19 @@ package itest
 
 import "core:fmt"
 import "core:time"
+import "elodin:dns"
 import "elodin:testkit"
 
 /*
 Issue #792: a response waiting on a client's flow-control window held its place
 in `server.max_pending` for `client_timeout`, so one HTTP/2 connection that
 never opened its window shed every UDP query, cache hits included.
+
+Issue #806: each of those answers held a fiber as well, one of the connection's
+`STREAM_MAX_IN_FLIGHT` writers, and the answers queued behind them waited for
+one. Every answer now starts, none waiting on a fiber, the server runs no more
+fibers than the connection's reader for them, and opened, the windows let every
+one finish.
 
 `max_pending` is `STALL_PLACES`, which is also how many requests one connection
 runs at once (the server's `STREAM_MAX_IN_FLIGHT`), and the connection opens with
@@ -28,13 +35,22 @@ reads.
 @(private = "file")
 IN_FLIGHT_SETTLES :: 30 * time.Second
 /*
-The case's `client_timeout`: past the start of the answers, which can run one
-pump of `CLIENT_TIMEOUT` over its deadline, and both waits, each of which can
-run one metrics read of two requests over its bound.
+The case's `client_timeout`, which is also how long an answer left on its
+stream waits for the window before it is reset: past both waits for the answers
+to start, each of which can run one pump of `CLIENT_TIMEOUT` over its deadline,
+the three metric waits, each of which can run one metrics read of two requests
+over its bound, and the wait for the opened answers to finish, which can run one
+pump over its own.
 */
 @(private = "file")
-STALL_CLIENT_TIMEOUT :: 180 * time.Second
-#assert(2 * CLIENT_TIMEOUT + 2 * time.Second + 2 * (IN_FLIGHT_SETTLES + 2 * CLIENT_TIMEOUT) < STALL_CLIENT_TIMEOUT)
+STALL_CLIENT_TIMEOUT :: 240 * time.Second
+#assert(
+	2 * (2 * CLIENT_TIMEOUT + 2 * time.Second) + 3 * (IN_FLIGHT_SETTLES + 2 * CLIENT_TIMEOUT) + H2_COLLECT_WAIT + CLIENT_TIMEOUT <
+	STALL_CLIENT_TIMEOUT,
+)
+// How long the opened answers have to finish.
+@(private = "file")
+H2_COLLECT_WAIT :: 10 * time.Second
 
 run_h2_stall_case :: proc(r: ^Runner) {
 	fix := fixture("a")
@@ -67,7 +83,7 @@ run_h2_stall_case :: proc(r: ^Runner) {
 	}
 	defer stop_server(&srv)
 
-	start_case(r, "h2: a client that keeps its window shut holds no place in max_pending")
+	start_case(r, "h2: a client that keeps its window shut holds no place in max_pending, nor a fiber")
 	defer end_case(r)
 	query := build_query(fix.qname, fix.qtype, id = 0x7920, allocator = context.allocator)
 	defer delete(query)
@@ -81,6 +97,10 @@ run_h2_stall_case :: proc(r: ^Runner) {
 		return
 	}
 	before += before_dropped
+	idle_fibers := metric_sum(page, "elodin_fibers")
+	if !check(r, idle_fibers > 0, "elodin_fibers is not on the scrape") {
+		return
+	}
 	c, cok := h2_connect(doh_port, H2_Settings{initial_window = 1})
 	if !check(r, cok, "cannot open an h2 connection") {
 		return
@@ -130,6 +150,64 @@ run_h2_stall_case :: proc(r: ^Runner) {
 
 	res := query_udp(udp_port, query, timeout = time.Second)
 	check(r, res.ok, "a cache hit over UDP went unanswered while one h2 connection kept its window shut")
+
+	// Every request has its response started, a 200 or the 503 of one turned
+	// away: no answer waits for a fiber to write it.
+	responded := responses_started(c)
+	deadline = time.tick_add(time.tick_now(), CLIENT_TIMEOUT + 2 * time.Second)
+	for responded < 2 * STALL_PLACES && time.tick_diff(time.tick_now(), deadline) > 0 && h2_pump(c) {
+		responded = responses_started(c)
+	}
+	if !check(r, responded == 2 * STALL_PLACES, "only %d of %d responses started", responded, 2 * STALL_PLACES) {
+		return
+	}
+
+	// The connection's reader is the one fiber it holds. A writer ends once its
+	// frames are on the socket, so this is waited for, not read once. A scrape
+	// that failed sums to 0, which is no sample: the server always runs fibers.
+	fibers := 0
+	settle := time.tick_add(time.tick_now(), IN_FLIGHT_SETTLES)
+	for time.tick_diff(time.tick_now(), settle) > 0 {
+		fibers = metric_sum(metrics_page(&srv, metrics_port), "elodin_fibers")
+		if fibers > 0 && fibers <= idle_fibers + 1 {
+			break
+		}
+		time.sleep(10 * time.Millisecond) // lint:allow the poll's interval; the deadline above bounds it, and a fiber ending posts nothing
+	}
+	check(r, fibers > 0 && fibers <= idle_fibers + 1, "%d fibers with answers waiting on the window, %d before the connection", fibers, idle_fibers)
+
+	// Opened, the windows let every answer started finish.
+	ids := make([dynamic]u32, 0, 2 * STALL_PLACES, context.temp_allocator)
+	for id, res in c.results {
+		if res.status == 200 {
+			append(&ids, id)
+		}
+	}
+	for id in ids {
+		if !check(r, h2_send_window_update(c, id, dns.MAX_MESSAGE), "cannot open stream %d's window", id) {
+			return
+		}
+	}
+	if !check(r, h2_collect(c, ids[:], timeout = H2_COLLECT_WAIT), "the answers did not finish once their windows opened") {
+		return
+	}
+	for id in ids {
+		res := stream_result(r, c, id)
+		check(r, !res.reset, "stream %d was reset", id)
+		check(r, len(res.body) > 2 && res.body[0] == 0x79 && res.body[1] == 0x20, "stream %d's answer is not the one asked for", id)
+	}
+}
+
+// How many streams have had a response begin, of any status.
+@(private = "file")
+responses_started :: proc(c: ^H2_Client) -> int {
+	n := 0
+	for _, res in c.results {
+		if res.status != 0 {
+			n += 1
+		}
+	}
+	return n
 }
 
 // How many streams have had a 200 begin.
