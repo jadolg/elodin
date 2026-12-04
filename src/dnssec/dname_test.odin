@@ -1,5 +1,6 @@
 package dnssec
 
+import "core:fmt"
 import "core:testing"
 import "elodin:dns"
 
@@ -436,5 +437,100 @@ test_dname_to_the_root_refuses_a_cname_it_did_not_produce :: proc(t: ^testing.T)
 		result.status,
 		result.reason,
 	)
+	free_all(context.temp_allocator)
+}
+
+/*
+`dname_answer` with `cnames` more CNAMEs the DNAME synthesizes, `xN.dnametest.`
+to `xN.target.example.`, and with the DNAME's signature broken when `forge` is
+set, keeping its key tag so the validator spends a verification on it.
+*/
+@(private = "file")
+dname_answer_with_cnames :: proc(t: ^testing.T, cnames: int, forge: bool) -> (msg: dns.Message, ok: bool) {
+	derr: dns.Decode_Error
+	msg, derr = dns.decode_message(scenario_fixture(DNAME_FIXTURES, "dname_answer"), context.temp_allocator)
+	if !testing.expect_value(t, derr, dns.Decode_Error.None) {
+		return {}, false
+	}
+	answer := make([dynamic]dns.Record, 0, len(msg.answer) + cnames, context.temp_allocator)
+	forged := false
+	for rec in msg.answer {
+		out := rec
+		if rdata, is_raw := raw_rdata(rec); is_raw && rec.type == .RRSIG && forge {
+			copied := make([]u8, len(rdata), context.temp_allocator)
+			copy(copied, rdata)
+			copied[len(copied) - 1] ~= 0xff
+			out.data = dns.Rdata_Raw{data = copied}
+			forged = true
+		}
+		append(&answer, out)
+	}
+	if !testing.expect(t, forged || !forge, "the fixture carried no RRSIG to forge") {
+		return {}, false
+	}
+	for i in 0 ..< cnames {
+		label := fmt.tprintf("x%d", i)
+		append(
+			&answer,
+			dns.Record {
+				name = fmt.tprintf("%s.dnametest.", label),
+				type = .CNAME,
+				class = .IN,
+				ttl = 3600,
+				data = dns.Rdata_Name{name = fmt.tprintf("%s.target.example.", label)},
+			},
+		)
+	}
+	msg.answer = answer[:]
+	return msg, true
+}
+
+// What judging `dname_answer_with_cnames(cnames, forge)` spends, and its verdict.
+@(private = "file")
+dname_judged :: proc(t: ^testing.T, cnames: int, forge: bool) -> (verifications: int, verdict: Answer_Verdict, ok: bool) {
+	v := scenario_validator(&DNAME_FIXTURES, DNAME_ANCHOR)
+	defer destroy_validator(v)
+	msg := dname_answer_with_cnames(t, cnames, forge) or_return
+	budget := query_budget(v)
+	verdict = judge_answer(v, &budget, msg, .IN, u32(FIXTURE_TIME), fixture_now(), context.temp_allocator)
+	return budget.verifications, verdict, true
+}
+
+/*
+A DNAME is judged once however many CNAMEs it is asked to cover. Checked again
+for each, a forged one costs a verification per CNAME, and the signatures around
+it a pass each (issue #795).
+*/
+@(test)
+test_a_forged_dname_is_checked_once :: proc(t: ^testing.T) {
+	one, one_verdict, one_ok := dname_judged(t, 1, forge = true)
+	many, many_verdict, many_ok := dname_judged(t, 16, forge = true)
+	if !one_ok || !many_ok {
+		return
+	}
+	testing.expect_value(t, one_verdict.worst, Status.Bogus)
+	testing.expect_value(t, many_verdict.worst, Status.Bogus)
+	// The forged signature was tried, which is what costs.
+	testing.expectf(t, one > 0, "judging a forged DNAME verified nothing")
+	testing.expectf(t, many == one, "a forged DNAME covering 16 more CNAMEs took %d verifications against %d for one", many, one)
+	free_all(context.temp_allocator)
+}
+
+/*
+A DNAME judged once vouches for each further CNAME at the price of the
+verification checking it again would have cost, so an answer of thousands of
+synthesized CNAMEs cannot have them all authenticated on one signature.
+*/
+@(test)
+test_a_dname_vouches_within_the_verification_budget :: proc(t: ^testing.T) {
+	_, few, few_ok := dname_judged(t, 3, forge = false)
+	spent, many, many_ok := dname_judged(t, MAX_VERIFICATIONS_PER_QUERY, forge = false)
+	if !few_ok || !many_ok {
+		return
+	}
+	testing.expectf(t, few.worst == .Secure, "a DNAME and four CNAMEs it synthesizes: %v (%s)", few.worst, few.reason)
+	testing.expect_value(t, spent, MAX_VERIFICATIONS_PER_QUERY)
+	testing.expectf(t, many.worst != .Secure, "%d synthesized CNAMEs were all authenticated", MAX_VERIFICATIONS_PER_QUERY + 1)
+	testing.expectf(t, len(many.authenticated) < MAX_VERIFICATIONS_PER_QUERY, "%d sets authenticated", len(many.authenticated))
 	free_all(context.temp_allocator)
 }

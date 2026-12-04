@@ -930,3 +930,34 @@ test_padding_a_hint_cannot_take_the_answer_with_it :: proc(t: ^testing.T) {
 	)
 	free_all(context.temp_allocator)
 }
+
+/*
+An address of another class at the target, ahead of the signed one, hides
+nothing. The walk over the additional section reads the query's class alone,
+so the first record of that class leads its RRset, whatever precedes it.
+*/
+@(test)
+test_a_hint_of_another_class_hides_no_hint :: proc(t: ^testing.T) {
+	msg, derr := dns.decode_message(scenario_fixture(SH_FIXTURES, "sh_srv_same_zone"), context.temp_allocator)
+	if !testing.expect_value(t, derr, dns.Decode_Error.None) {
+		return
+	}
+	additional := make([dynamic]dns.Record, 0, len(msg.additional) + 1, context.temp_allocator)
+	append(&additional, dns.Record{name = "svc.hinttest.", type = .A, class = .CH, ttl = 300, data = dns.Rdata_A{addr = {192, 0, 2, 99}}})
+	append(&additional, ..msg.additional)
+	msg.additional = additional[:]
+	wire, truncated, enc := dns.encode_message(msg, context.temp_allocator, dns.MAX_MESSAGE)
+	if !testing.expect_value(t, enc, dns.Encode_Error.None) || !testing.expect(t, !truncated, "the answer was truncated rebuilding it") {
+		return
+	}
+
+	v := make_validator(sh_query, nil, Options{anchors = fixture_anchors(SH_ANCHOR)})
+	defer destroy_validator(v)
+	result, pruned, ok := sh_prune(t, v, wire, "_svc._tcp.hinttest.", .SRV)
+	if !ok {
+		return
+	}
+	testing.expect_value(t, result.status, Status.Secure)
+	testing.expect(t, holds(pruned.additional, "svc.hinttest.", .A), "the signed A hint behind an address of another class was dropped")
+	free_all(context.temp_allocator)
+}

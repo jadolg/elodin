@@ -165,19 +165,16 @@ validated_hints :: proc(
 	}
 
 	out := make([dynamic]Authenticated_Set, 0, 2 * len(targets), allocator)
-	seen := make([dynamic]dns.Question, 0, 2 * len(targets), allocator)
-	for rec in msg.additional {
+	additional := group_section(msg.additional, allocator)
+	for rec, i in additional.records {
 		if rec.class != class || (rec.type != .A && rec.type != .AAAA) {
 			continue
 		}
-		if !name_listed(targets, rec.name) {
-			continue
-		}
-		if !first_of_rrset(&seen, rec) {
+		if !name_listed(targets, rec.name) || !first_of_class(additional, i) {
 			continue
 		}
 
-		records, sigs := rrset_with_sigs(msg.additional, rec.name, rec.type, class, allocator)
+		records, sigs := rrset_with_sigs(additional, rec.name, rec.type, class)
 		status, encloser, _, signer, carried, _ := validate_rrset(
 			v,
 			budget,
@@ -525,16 +522,14 @@ judge_answer :: proc(
 		expansions    = make([dynamic]Wildcard_Expansion, 0, 1, allocator),
 		authenticated = make([dynamic]Authenticated_Set, 0, len(msg.answer), allocator),
 	}
-	seen := make([dynamic]dns.Question, 0, len(msg.answer), allocator)
-	for rec in msg.answer {
-		if rec.type == .RRSIG || rec.type == .OPT {
-			continue
-		}
-		if !first_of_rrset(&seen, rec) {
+	answer := group_section(msg.answer, allocator)
+	dnames := make(map[string]Dname_Verdict, allocator)
+	for rec, i in answer.records {
+		if rec.type == .RRSIG || rec.type == .OPT || !answer.leads[i] {
 			continue
 		}
 
-		status, encloser, why, signer, carried, why_lapsed, broken, ceiling := judge_rrset(v, budget, msg, rec, class, unix, now, allocator)
+		status, encloser, why, signer, carried, why_lapsed, broken, ceiling := judge_rrset(v, budget, answer, &dnames, rec, class, unix, now, allocator)
 		if encloser != "" {
 			append(&a.expansions, Wildcard_Expansion{owner = rec.name, encloser = encloser})
 		}
@@ -572,7 +567,8 @@ ceiling of what vouched for the set.
 judge_rrset :: proc(
 	v: ^Validator,
 	budget: ^Budget,
-	msg: dns.Message,
+	answer: Grouped_Section,
+	dnames: ^map[string]Dname_Verdict,
 	rec: dns.Record,
 	class: dns.Class,
 	unix: u32,
@@ -588,7 +584,7 @@ judge_rrset :: proc(
 	broken: string,
 	ceiling: u32,
 ) {
-	records, sigs := rrset_with_sigs(msg.answer, rec.name, rec.type, class, allocator)
+	records, sigs := rrset_with_sigs(answer, rec.name, rec.type, class)
 
 	status, encloser, why, signer, carried, why_lapsed = validate_rrset(
 		v,
@@ -608,7 +604,7 @@ judge_rrset :: proc(
 	ceiling = signed_ttl_ceiling(carried, unix)
 	if status != .Secure && rec.type == .CNAME && len(sigs) == 0 {
 		covered: bool
-		if covered, ceiling = dname_rescues(v, budget, msg, records, class, unix, now, allocator, &why_lapsed); covered {
+		if covered, ceiling = dname_rescues(v, budget, answer, dnames, records, class, unix, now, allocator, &why_lapsed); covered {
 			status = .Secure
 			why = ""
 		}
@@ -647,7 +643,7 @@ judge_rrset :: proc(
 
 	`signed_labels` drops a literal leading `*.`, so a zone's own
 	`*.zone. NSEC`, asked for by name, comes back with no encloser and
-	still passes. This is the answer-section half of what `verified_rrset`
+	still passes. This is the answer-section half of what `verified_set`
 	refuses for the authority section and the chain walk refuses for a DS.
 	*/
 	if status == .Secure &&
@@ -683,7 +679,8 @@ produced; the loop stops at the first record no DNAME accounts for.
 dname_rescues :: proc(
 	v: ^Validator,
 	budget: ^Budget,
-	msg: dns.Message,
+	answer: Grouped_Section,
+	dnames: ^map[string]Dname_Verdict,
 	records: []dns.Record,
 	class: dns.Class,
 	unix: u32,
@@ -698,7 +695,7 @@ dname_rescues :: proc(
 	// No signature of its own, so the DNAME's sets its ceiling.
 	ceiling = max(u32)
 	for r in records {
-		ok, by, dname_lapsed := dname_covered(v, budget, msg, r, class, unix, now, allocator)
+		ok, by, dname_lapsed := dname_covered(v, budget, answer, dnames, r, class, unix, now, allocator)
 		if !ok {
 			// Unsigned because its DNAME lapsed: the window is why.
 			keep_lapse(why_lapsed, dname_lapsed)
@@ -1365,7 +1362,7 @@ signed_zone_verdict :: proc(
 	is turned away before its signer is walked - so the zone's keys are read
 	here, off the walk that just established the holder, and checking a
 	signature against them is a comparison of two fields apiece. A set that had
-	one tried is `refuted`, as in `verified_rrset`.
+	one tried is `refuted`, as in `verified_set`.
 	*/
 	if trial.tried {
 		return .Bogus, missing, {refuted = true}
@@ -1762,17 +1759,14 @@ validated_denial_records :: proc(
 	out_nsec := make([dynamic]Nsec_Rr, 0, 4, allocator)
 	out_nsec3 := make([dynamic]Nsec3_Rr, 0, 4, allocator)
 	out_verified := make([dynamic]Authenticated_Set, 0, 4, allocator)
-	seen := make([dynamic]dns.Question, 0, 4, allocator)
-
-	for rec in authority {
-		if rec.type != .NSEC && rec.type != .NSEC3 {
-			continue
-		}
-		if !first_of_rrset(&seen, rec) {
+	grouped := group_section(authority, allocator)
+	for rec, i in grouped.records {
+		if (rec.type != .NSEC && rec.type != .NSEC3) || !grouped.leads[i] {
 			continue
 		}
 
-		records, signer, carried, ok, spent, dropped := verified_rrset(budget, authority, rec.name, rec.type, class, zone, keys, unix, allocator)
+		set, sigs := rrset_with_sigs(grouped, rec.name, rec.type, class)
+		records, signer, carried, ok, spent, dropped := verified_set(budget, set, sigs, rec.name, rec.type, class, zone, keys, unix, allocator)
 		if spent {
 			// The allowance, not the records. Stop and say so rather than
 			// carrying on to report an empty proof as a forged one.
@@ -1814,9 +1808,11 @@ key the zone published. Running the budget out here is reported back as
 things to say about a zone.
 */
 @(private)
-verified_rrset :: proc(
+verified_set :: proc(
 	budget: ^Budget,
-	section: []dns.Record,
+	// The set, and the signatures covering it, both from one section.
+	set: []dns.Record,
+	sigs: []Rrsig,
 	owner: string,
 	type: dns.Type,
 	class: dns.Class,
@@ -1838,7 +1834,7 @@ verified_rrset :: proc(
 	// See `Lapsed`.
 	lapsed: Lapsed,
 ) {
-	records = records_of(section, owner, type, class, allocator)
+	records = set
 	if len(records) == 0 {
 		return nil, "", {}, false, false, {}
 	}
@@ -1847,7 +1843,7 @@ verified_rrset :: proc(
 	// away for expanding a wildcard did not fail, and leaves the window open.
 	refuted := false
 	scratch := Signing_Scratch{budget = budget}
-	for sig in sigs_covering(section, owner, type, class, allocator) {
+	for sig in sigs {
 		if !dns.name_equal_fold(sig.signer, zone) {
 			continue
 		}
@@ -1902,7 +1898,34 @@ verified_rrset :: proc(
 	return nil, "", {}, false, false, Lapsed{refuted = true} if refuted else lapsed
 }
 
-// `verified_rrset`'s result for a set dropped because `what` ran out before a
+// `verified_set` over `owner`'s `type` in `section`, for a caller after that one set.
+@(private)
+verified_rrset :: proc(
+	budget: ^Budget,
+	section: []dns.Record,
+	owner: string,
+	type: dns.Type,
+	class: dns.Class,
+	zone: string,
+	keys: []Dnskey,
+	unix: u32,
+	allocator: mem.Allocator,
+) -> (
+	records: []dns.Record,
+	signer: string,
+	rrsig: Rrsig,
+	ok: bool,
+	exhausted: bool,
+	lapsed: Lapsed,
+) {
+	set := records_of(section, owner, type, class, allocator)
+	if len(set) == 0 {
+		return nil, "", {}, false, false, {}
+	}
+	return verified_set(budget, set, sigs_covering(section, owner, type, class, allocator), owner, type, class, zone, keys, unix, allocator)
+}
+
+// `verified_set`'s result for a set dropped because `what` ran out before a
 // signature held, said in the debug log.
 @(private)
 spent_set :: proc(

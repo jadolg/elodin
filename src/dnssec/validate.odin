@@ -3,6 +3,7 @@ package dnssec
 import "core:crypto"
 import "core:mem"
 import "core:slice"
+import "core:sort"
 import "core:strings"
 import "core:sync"
 import "core:time"
@@ -313,7 +314,7 @@ MAX_LOOKUPS_PER_QUERY :: 32
 /*
 Signatures kept beside one RRset when the response is pruned.
 
-Not an attempt limit: `validate_rrset` and `verified_rrset` both spend
+Not an attempt limit: `validate_rrset` and `verified_set` both spend
 `MAX_VERIFICATIONS_PER_QUERY` instead, since a per-RRset cap is one an
 attacker could fill. What is left is what `strip_unauthenticated` will hand on
 besides the signature that actually verified, which is exempt - a set carries
@@ -686,7 +687,7 @@ Lapsed :: struct {
 	window: Sig_Window,
 	// The expiration of an expired signature, the inception of one not yet valid.
 	at:      u32,
-	// Set by `verified_rrset` on a set whose signature inside its window was
+	// Set by `verified_set` on a set whose signature inside its window was
 	// tried and failed, and passed on by `validated_denial_records`, so a
 	// proof missing that set rests on a signature that does not verify rather
 	// than on a window. `window` is then `.Current`.
@@ -889,7 +890,7 @@ an attacker chose; the genuine one is what it would keep out.
 Counted across the question instead, and spent only on signatures that could
 actually verify - see `signature_worth_trying`, which refuses the rest for
 nothing. Every verification a question can reach comes from here, at three call
-sites: `validate_rrset` for an answer's own RRsets, `verified_rrset` for a
+sites: `validate_rrset` for an answer's own RRsets, `verified_set` for a
 denial's proof and for the DS set and CNAME `zone_step` reads, and the RRSIGs
 over a DNSKEY set in `fetch_keys`. The chain walk's sets come out of a response,
 so the length of their signature list is whoever answered the lookup's to
@@ -1611,6 +1612,14 @@ name_the_window :: proc(result: Result, now: time.Time, allocator: mem.Allocator
 // Small helpers
 // ---------------------------------------------------------------------------
 
+// A DNAME set's verdict, reached once however many CNAMEs it is asked to cover.
+@(private)
+Dname_Verdict :: struct {
+	status: Status,
+	sig:    Rrsig,
+	lapsed: Lapsed,
+}
+
 /*
 Is this CNAME one that a DNAME in the same answer produced?
 
@@ -1628,7 +1637,11 @@ them.
 dname_covered :: proc(
 	v: ^Validator,
 	budget: ^Budget,
-	msg: dns.Message,
+	// The answer section the CNAME came in.
+	answer: Grouped_Section,
+	// The verdicts on the DNAMEs of `answer` reached so far, by the owner as
+	// the first record of the set spells it; this adds the ones it reaches.
+	dnames: ^map[string]Dname_Verdict,
 	cname: dns.Record,
 	class: dns.Class,
 	unix: u32,
@@ -1647,15 +1660,19 @@ dname_covered :: proc(
 		return false, {}, {}
 	}
 
-	seen := make([dynamic]dns.Question, 0, 2, allocator)
-	for rec in msg.answer {
-		if rec.type != .DNAME || rec.class != class {
+	/*
+	Only a DNAME at an ancestor of the CNAME's owner redirects it, so the walk
+	goes up that name, a lookup per label, rather than across the section once
+	per CNAME (issue #795).
+	*/
+	owner := cname.name
+	for owner != "." {
+		owner = dns.name_parent(owner)
+		records, sigs := rrset_with_sigs(answer, owner, .DNAME, class)
+		if len(records) == 0 {
 			continue
 		}
-		if !first_of_rrset(&seen, rec) {
-			continue
-		}
-
+		rec := records[0]
 		dname, dname_is_name := rec.data.(dns.Rdata_Name)
 		if !dname_is_name {
 			continue
@@ -1676,12 +1693,24 @@ dname_covered :: proc(
 		ever consults a DNAME from somewhere other than `msg.answer` has to
 		bring that proof with it. `wildcard_denial_test.odin` pins both halves.
 		*/
-		records, sigs := rrset_with_sigs(msg.answer, rec.name, .DNAME, class, allocator)
-		status, _, _, _, sig, why_lapsed := validate_rrset(v, budget, rec.name, .DNAME, class, records, sigs, unix, now, allocator)
-		if status == .Secure {
-			return true, sig, {}
+		verdict, judged := dnames[rec.name]
+		if !judged {
+			status, _, _, _, sig, why_lapsed := validate_rrset(v, budget, rec.name, .DNAME, class, records, sigs, unix, now, allocator)
+			verdict = {status, sig, why_lapsed}
+			dnames[rec.name] = verdict
 		}
-		keep_lapse(&lapsed, why_lapsed)
+		if verdict.status == .Secure {
+			/*
+			Each further CNAME is charged the verification checking the DNAME
+			again would spend, so the sets one answer authenticates stay within
+			`MAX_VERIFICATIONS_PER_QUERY`, which the walks over them assume.
+			*/
+			if judged && !spend_verification(budget) {
+				return false, {}, lapsed
+			}
+			return true, verdict.sig, {}
+		}
+		keep_lapse(&lapsed, verdict.lapsed)
 	}
 	return false, {}, lapsed
 }
@@ -1744,34 +1773,195 @@ answerable_rcode :: proc(msg: dns.Message) -> bool {
 }
 
 /*
-Whether `rec` is the first record of its RRset (owner, folded, and type) that a
-walk over a section reaches, remembering it in `seen` when it is: each RRset is
-then judged once however many records it holds.
+A section with its RRsets found by one sort of it, where a scan of the section
+per RRset would make a section of thousands of RRsets cost their square
+(issue #795).
+
+`keys[i]` is the owner, type and class of `records[i]`, and `order` lists the
+records by `rrset_order` and, within an RRset, by place in the section, with
+`sorted` holding them in that order, so an RRset is one run of `sorted`.
+`sig_keys`, `sig_order` and `sigs` do the same for every RRSIG in the section
+that parses, by the type it covers. `leads[i]` says whether `records[i]` is the
+first record of its RRset (owner, folded, and type, in any class) that a walk of
+the section meets, so the walk judges each RRset once however many records it
+holds. `first_of_class` is the same test for a walk that reads one class alone.
 */
 @(private)
-first_of_rrset :: proc(seen: ^[dynamic]dns.Question, rec: dns.Record) -> bool {
-	for q in seen {
-		if q.type == rec.type && dns.name_equal_fold(q.name, rec.name) {
-			return false
-		}
-	}
-	append(seen, dns.Question{name = rec.name, type = rec.type})
-	return true
+Grouped_Section :: struct {
+	records:   []dns.Record,
+	leads:     []bool,
+	keys:      []Rrset_Key,
+	order:     []int,
+	sorted:    []dns.Record,
+	sig_keys:  []Rrset_Key,
+	sig_order: []int,
+	sigs:      []Rrsig,
 }
 
-// The records of `owner`'s `type` in `section`, and the signatures covering them.
 @(private)
-rrset_with_sigs :: proc(
-	section: []dns.Record,
+Rrset_Key :: struct {
 	owner: string,
-	type: dns.Type,
+	type:  dns.Type,
 	class: dns.Class,
-	allocator: mem.Allocator,
-) -> (
-	records: []dns.Record,
-	sigs: []Rrsig,
-) {
-	return records_of(section, owner, type, class, allocator), sigs_covering(section, owner, type, class, allocator)
+}
+
+// `section` grouped by RRset, parsing each RRSIG once. An allocator that refuses
+// leaves the group empty, and `validate` then answers `READING_OVER_BUDGET`.
+@(private)
+group_section :: proc(section: []dns.Record, allocator: mem.Allocator) -> Grouped_Section {
+	signatures := 0
+	for rec in section {
+		if rec.type == .RRSIG {
+			signatures += 1
+		}
+	}
+	g: Grouped_Section
+	ok: [8]bool
+	g.leads, ok[0] = dns.alloc_slice([]bool, len(section), allocator)
+	g.keys, ok[1] = dns.alloc_slice([]Rrset_Key, len(section), allocator)
+	g.order, ok[2] = dns.alloc_slice([]int, len(section), allocator)
+	g.sorted, ok[3] = dns.alloc_slice([]dns.Record, len(section), allocator)
+	g.sig_keys, ok[4] = dns.alloc_slice([]Rrset_Key, signatures, allocator)
+	g.sig_order, ok[5] = dns.alloc_slice([]int, signatures, allocator)
+	g.sigs, ok[6] = dns.alloc_slice([]Rrsig, signatures, allocator)
+	parsed: []Rrsig
+	parsed, ok[7] = dns.alloc_slice([]Rrsig, signatures, allocator)
+	if slice.contains(ok[:], false) {
+		return {}
+	}
+	n := 0
+	for rec, i in section {
+		g.keys[i] = {owner = rec.name, type = rec.type, class = rec.class}
+		g.order[i] = i
+		if rec.type != .RRSIG {
+			continue
+		}
+		rdata, is_raw := raw_rdata(rec)
+		if !is_raw {
+			continue
+		}
+		sig, err := parse_rrsig(rdata, allocator)
+		if err != .None {
+			continue
+		}
+		g.sig_keys[n] = {owner = rec.name, type = sig.type_covered, class = rec.class}
+		g.sig_order[n] = n
+		parsed[n] = sig
+		n += 1
+	}
+	g.records = section
+	g.sig_keys, g.sig_order, g.sigs = g.sig_keys[:n], g.sig_order[:n], g.sigs[:n]
+	order_by_key(g.keys, g.order)
+	order_by_key(g.sig_keys, g.sig_order)
+	for at, i in g.order {
+		g.sorted[i] = section[at]
+	}
+	for at, i in g.sig_order {
+		g.sigs[i] = parsed[at]
+	}
+	// The class sorts last, so the records of one owner and type in every class
+	// are one stretch of `order`, and the first of them in the section leads it.
+	for i := 0; i < len(g.order); {
+		head := g.keys[g.order[i]]
+		first := g.order[i]
+		j := i + 1
+		for j < len(g.order) && g.keys[g.order[j]].type == head.type && dns.name_equal_fold(g.keys[g.order[j]].owner, head.owner) {
+			first = min(first, g.order[j])
+			j += 1
+		}
+		g.leads[first] = true
+		i = j
+	}
+	return g
+}
+
+/*
+Sort `order`, the places of `keys`, by `rrset_order` of the keys they name,
+keeping equal keys in place order. Through `sort.Interface` rather than
+`slice.sort_by`, which compiles a sort of its own for every element type.
+*/
+@(private)
+order_by_key :: proc(keys: []Rrset_Key, order: []int) {
+	Ordered :: struct {
+		keys:  []Rrset_Key,
+		order: []int,
+	}
+	o := Ordered{keys, order}
+	sort.sort(
+		{
+			collection = &o,
+			len = proc(it: sort.Interface) -> int {return len((^Ordered)(it.collection).order)},
+			less = proc(it: sort.Interface, i, j: int) -> bool {
+				o := (^Ordered)(it.collection)
+				return rrset_order(o.keys[o.order[i]], o.keys[o.order[j]]) == .Less
+			},
+			swap = proc(it: sort.Interface, i, j: int) {
+				o := (^Ordered)(it.collection).order
+				o[i], o[j] = o[j], o[i]
+			},
+		},
+	)
+}
+
+// Type, then owner byte by byte with ASCII case folded - equal exactly where
+// `dns.name_equal_fold` is - then class.
+@(private)
+rrset_order :: proc(a, b: Rrset_Key) -> slice.Ordering {
+	if a.type != b.type {
+		return .Less if a.type < b.type else .Greater
+	}
+	for i in 0 ..< min(len(a.owner), len(b.owner)) {
+		x, y := dns.fold_byte(a.owner[i]), dns.fold_byte(b.owner[i])
+		if x != y {
+			return .Less if x < y else .Greater
+		}
+	}
+	if len(a.owner) != len(b.owner) {
+		return slice.cmp(len(a.owner), len(b.owner))
+	}
+	return slice.cmp(a.class, b.class)
+}
+
+// Where `want`'s run lies in `order`, found by two binary searches: a set can be
+// thousands of records long, and it is looked up once per CNAME it may cover.
+@(private)
+rrset_run :: proc(keys: []Rrset_Key, order: []int, want: Rrset_Key) -> (start, end: int) {
+	lo, hi := 0, len(order)
+	for lo < hi {
+		mid := lo + (hi - lo) / 2
+		if rrset_order(keys[order[mid]], want) == .Less {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	start, hi = lo, len(order)
+	for lo < hi {
+		mid := lo + (hi - lo) / 2
+		if rrset_order(keys[order[mid]], want) == .Greater {
+			hi = mid
+		} else {
+			lo = mid + 1
+		}
+	}
+	return start, lo
+}
+
+// Whether `g.records[i]` is the first record of its RRset, in its own class.
+@(private)
+first_of_class :: proc(g: Grouped_Section, i: int) -> bool {
+	start, _ := rrset_run(g.keys, g.order, g.keys[i])
+	return g.order[start] == i
+}
+
+// The records of `owner`'s `type` in `class`, and the signatures covering them,
+// in section order; slices of `g`, never copies.
+@(private)
+rrset_with_sigs :: proc(g: Grouped_Section, owner: string, type: dns.Type, class: dns.Class) -> (records: []dns.Record, sigs: []Rrsig) {
+	want := Rrset_Key{owner = owner, type = type, class = class}
+	start, end := rrset_run(g.keys, g.order, want)
+	sig_start, sig_end := rrset_run(g.sig_keys, g.sig_order, want)
+	return g.sorted[start:end], g.sigs[sig_start:sig_end]
 }
 
 @(private)

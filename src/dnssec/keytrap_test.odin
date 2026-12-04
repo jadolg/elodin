@@ -8,7 +8,7 @@ import "elodin:dns"
 /*
 The chain walk's own signature checks, under a response written to make it work.
 
-`validate_rrset` and `verified_rrset` are bounded: both spend
+`validate_rrset` and `verified_set` are bounded: both spend
 `MAX_VERIFICATIONS_PER_QUERY` and both throw the hopeless signatures out for
 nothing through `signature_worth_trying`. The two sets that build the chain of
 trust - the DS set `zone_step` checks through `verified_rrset`, and the DNSKEY
