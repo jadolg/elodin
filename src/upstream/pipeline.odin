@@ -227,6 +227,13 @@ Pipe_Backlog :: struct {
 	// What the latest gauge to come back waited, and when it came.
 	gauge_waited: time.Duration,
 	gauge_back:   time.Tick,
+	/*
+	When the first gauge sent since `gauge_back` went out, out still or given
+	up; zero once one has come back, or while none has gone. The latest one
+	sent says less: the next goes when one is given up, and would hide how
+	long the connection has had no gauge back.
+	*/
+	gauge_unanswered: time.Tick,
 }
 
 @(private)
@@ -503,9 +510,7 @@ than once a gauge has waited as long, and a server that never answers
 @(private)
 pipe_gauge_quick :: proc(c: ^Pipe_Conn, left: time.Duration) -> bool {
 	b := &c.backlog
-	// Out, or given up: either way the latest gauge is not back.
-	not_back := b.gauge_out || time.tick_diff(b.gauge_back, b.gauge_sent) > 0
-	if not_back && loop.tick_since(b.gauge_sent) - b.floor >= left / 2 {
+	if b.gauge_unanswered != {} && loop.tick_since(b.gauge_unanswered) - b.floor >= left / 2 {
 		return false
 	}
 	// A zero `gauge_back` is none back, not one back at boot.
@@ -1022,6 +1027,9 @@ pipe_gauge_take :: proc(c: ^Pipe_Conn) -> (id: u16, ok: bool) {
 	id = pipe_take_id(c) or_return
 	b := &c.backlog
 	b.gauge_out, b.gauge_id, b.gauge_sent = true, id, loop.tick_now()
+	if b.gauge_unanswered == {} {
+		b.gauge_unanswered = b.gauge_sent
+	}
 	return id, true
 }
 
@@ -1032,6 +1040,9 @@ the next one back no longer. Called with `c.mu`.
 @(private)
 pipe_gauge_lost :: proc(c: ^Pipe_Conn, taken: bool, id: u16) {
 	if b := &c.backlog; taken && b.gauge_out && b.gauge_id == id {
+		if b.gauge_unanswered == b.gauge_sent {
+			b.gauge_unanswered = {}
+		}
 		b.gauge_out, b.gauge_sent = false, {}
 	}
 }
@@ -1326,7 +1337,7 @@ pipe_deliver :: proc(c: ^Pipe_Conn, msg: []u8) {
 		// quicker than the clients' names the floor is the quickest of.
 		pipe_note_wait(c, waited, false)
 		if dns.peek_is_response(msg) {
-			b.gauge_waited, b.gauge_back = waited, loop.tick_now()
+			b.gauge_waited, b.gauge_back, b.gauge_unanswered = waited, loop.tick_now(), {}
 		}
 		delete(msg, c.allocator)
 		return

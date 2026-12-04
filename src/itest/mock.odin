@@ -1095,7 +1095,8 @@ mock_tcp_conn :: proc(conn: ^Mock_Conn) {
 			if sync.atomic_load(&conn.mock.stop) {
 				return false
 			}
-			if conn.mock.idle_close > 0 && time.tick_diff(time.tick_now(), deadline) < 0 {
+			// Not idle while a held reply is still to go.
+			if conn.mock.idle_close > 0 && len(held^) == 0 && time.tick_diff(time.tick_now(), deadline) < 0 {
 				return false
 			}
 			n: int
