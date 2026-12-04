@@ -381,6 +381,30 @@ test_a_shut_gate_lets_one_probe_through :: proc(t: ^testing.T) {
 }
 
 /*
+A probe waits in its caller's frame, so once it has gone a later query can wait
+at the same address, and with the counted IDs come round, under the same ID.
+That query went on while the gate was open and is no probe: taking it for one
+would hold the gate shut behind a query nobody let through to open it.
+*/
+@(test)
+test_a_query_in_a_gone_probe_s_place_is_no_probe :: proc(t: ^testing.T) {
+	left := time.Second
+	b: Backlogged
+	make_backlogged(&b, time.Second)
+	defer free_conn(b.c)
+	c := b.c
+
+	// The probe from `make_backlogged` has gone, and a later query waits in its
+	// frame under its ID, 1.
+	b.probe.asked = loop.tick_now()
+	w: Pipe_Waiter
+	admitted, gauge := pipe_admit(c, &w, 7, left)
+	testing.expect(t, admitted, "a query in a gone probe's place, under its ID, was taken for the probe")
+	// The probe takes the next gauge, as `test_a_shut_gate_lets_one_probe_through` has it.
+	testing.expect(t, gauge, "the probe took no gauge with it")
+}
+
+/*
 What a reply is sampled as. One for a caller still waiting has waited since it
 was asked, and may lower the floor; one for a caller that gave up waited
 longer than that caller had, which the connection's timeout stands for, and

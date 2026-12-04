@@ -221,10 +221,13 @@ Pipe_Backlog :: struct {
 	/*
 	The query let on past a shut gate, while it is still on the connection
 	(`pipe_admit`). Only compared with `Pipe_Conn.waiters`, never followed: it
-	is the caller's, and gone once that caller returns.
+	is the caller's, and gone once that caller returns. A later query can wait
+	in the same frame under the same ID once the IDs come round, so the one
+	`waiters` holds there is the probe only if it was asked when the probe was.
 	*/
-	probe:    ^Pipe_Waiter,
-	probe_id: u16,
+	probe:       ^Pipe_Waiter,
+	probe_id:    u16,
+	probe_asked: time.Tick,
 	// Whether a `PIPE_GAUGE` is on the connection, under `gauge_id`, which no
 	// query is given while it is.
 	gauge_out:    bool,
@@ -599,10 +602,10 @@ pipe_admit :: proc(c: ^Pipe_Conn, w: ^Pipe_Waiter, id: u16, left: time.Duration)
 	if !pipe_window_slow(c, left) || pipe_gauge_quick(c, left) {
 		return true, gauge
 	}
-	if b.probe != nil && c.waiters[b.probe_id] == b.probe {
+	if held := c.waiters[b.probe_id]; held != nil && held == b.probe && held.asked == b.probe_asked {
 		return false, false
 	}
-	b.probe, b.probe_id = w, id
+	b.probe, b.probe_id, b.probe_asked = w, id, w.asked
 	return true, gauge
 }
 
@@ -980,8 +983,9 @@ pipe_query :: proc(
 	}
 	w.asked = loop.tick_now()
 	// `c.waiters` and the backlog's probe hold it only while this waits: `pipe_wait`
-	// or the reader takes it out of `c.waiters`, and the probe is only ever compared
-	// against what `c.waiters` holds. Through `rawptr` so the escape analysis takes that.
+	// or the reader takes it out of `c.waiters`, and the probe is never followed,
+	// only compared against what `c.waiters` holds. Through `rawptr` so the escape
+	// analysis takes that.
 	wp := (^Pipe_Waiter)(rawptr(&w))
 	admitted, gauge := pipe_admit(c, wp, id, time.tick_diff(w.asked, deadline))
 	if !admitted {

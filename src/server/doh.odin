@@ -1223,8 +1223,9 @@ doh_cache_control :: proc(max_age: u32) -> string {
 Decode the `dns` GET parameter.
 
 RFC 8484 section 6 has it base64url with the padding removed, which the decoder
-takes as it is. It is lenient, as elodin was before it: padding is accepted too,
-and the trailing bits are not checked, so a client that pads is still answered.
+takes as it is. It is lenient: padding is accepted too, as is any run of `=` at
+the end, and the trailing bits are not checked, so a client that pads is still
+answered.
 */
 @(private)
 decode_dns_param :: proc(encoded: string) -> (data: []u8, ok: bool) {

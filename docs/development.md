@@ -60,8 +60,8 @@ src/loop/      event loops: fibers, epoll, timers, waits that park, socket calls
                clocks (`loop.now`, `loop.tick_now`); `check` refuses core:time's, which
                skip the vDSO, outside the tests, itest and fuzz
 src/logx/      logging, in logfmt
-src/quote/     `quote.Quoted`, which `%q` writes as ASCII only: every value from outside a
-               message quotes goes through it, and `check` refuses one that does not
+src/quote/     `quote.Quoted`, which `%q` writes as ASCII only: every value a message shows
+               with `%q` goes through it, and `check` refuses one that does not
 src/netx/      core:net's address parsers, held to what an address and a port are; `check`
                refuses core:net's own outside the tests, itest and fuzz
 src/metrics/   Prometheus exposition format, and process figures out of /proc
