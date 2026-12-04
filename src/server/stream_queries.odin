@@ -34,9 +34,12 @@ connection writes at most this many answers at once for the same reason; see
 STREAM_MAX_IN_FLIGHT :: 16
 
 /*
-The most one answer's copy off the scratch can come to: the message, and what is
-moved beside it - TCP's two-byte length, or HTTP/2's `cache-control`, which is
-`max-age=` and a u32 (`doh_cache_control`).
+The most a TCP, DoT or HTTP/2 answer's copy off the scratch can come to: the
+message, and what is moved beside it - TCP's two-byte length, or HTTP/2's
+`cache-control`, which is `max-age=` and a u32 (`doh_cache_control`). An HTTP/1.1
+response moves its header block with its body (`send_http_ok`), which can come
+to more; it is charged alone, one response at a time, against
+`STREAM_MAX_ANSWER_BYTES`.
 */
 MAX_ANSWER_COPY :: dns.MAX_MESSAGE + len("max-age=") + len("4294967295")
 
@@ -214,6 +217,7 @@ stream_answer :: proc(session: ^Stream_Session, message: []u8, pool: dnssec.Walk
 		pool = pool,
 	)
 	if !ok || len(response) == 0 {
+		free_all(context.temp_allocator)
 		if counted {
 			query_done(session.server)
 		}
@@ -247,23 +251,20 @@ stream_answer :: proc(session: ^Stream_Session, message: []u8, pool: dnssec.Walk
 }
 
 /*
-Write `parts` one after another under the connection's write lock, so answers
-written from several fibers never interleave. A write that fails ends the
-connection (`stream_end`): every answer after it is dropped, and the reader ends
-the connection at once.
+Write `bytes` under the connection's write lock, so answers written from several
+fibers never interleave. A write that fails ends the connection (`stream_end`):
+every answer after it is dropped, and the reader ends the connection at once.
 */
 @(private)
-stream_write :: proc(session: ^Stream_Session, parts: ..[]u8) {
+stream_write :: proc(session: ^Stream_Session, bytes: []u8) {
 	loop.lock(&session.write_mu)
 	defer loop.unlock(&session.write_mu)
 	if sync.atomic_load(&session.broken) {
 		return
 	}
-	for part in parts {
-		if !conn_write_all(session.conn, part) {
-			stream_end(session)
-			return
-		}
+	if !conn_write_all(session.conn, bytes) {
+		stream_end(session)
+		return
 	}
 	sync.atomic_store(&session.last_answer._nsec, loop.tick_now()._nsec)
 }

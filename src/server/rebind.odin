@@ -233,8 +233,10 @@ rebind_reads_answer :: proc(s: ^Server, q: dns.Question) -> bool {
 
 // The detail of a rebinding check this server could not read for itself.
 REBIND_UNREAD :: "answer-unread"
-// The detail of an answer refused because it could not be read, and so checked.
+// The detail of an answer refused because it could not be read, and so not checked.
 REBIND_UNREADABLE :: "unreadable"
+// The detail of an answer refused for naming a private address.
+REBIND_PRIVATE :: "rebind"
 
 /*
 The answer to send instead, when the upstream's answer cannot be passed on.
@@ -281,9 +283,8 @@ rebind_refusal :: proc(
 		return out, REBIND_UNREAD, true
 	}
 	if !readable {
-		count_answer(&s.stats.rebind)
 		report_unreadable(q.name, err)
-		return rebind_nodata(s, query, q, limit, allocator), REBIND_UNREADABLE, true
+		return rebind_unreadable_nodata(s, query, q, limit, allocator), REBIND_UNREADABLE, true
 	}
 
 	// Decided once, from the question, rather than read out of the configuration
@@ -299,7 +300,14 @@ rebind_refusal :: proc(
 
 	count_answer(&s.stats.rebind)
 	report_rebind(q.name, addr, v6, allocator)
-	return rebind_nodata(s, query, q, limit, allocator), "rebind", true
+	return rebind_nodata(s, query, q, limit, allocator), REBIND_PRIVATE, true
+}
+
+// The NODATA for an answer this guard cannot read, counted as its refusal.
+@(private)
+rebind_unreadable_nodata :: proc(s: ^Server, query: dns.Message, q: dns.Question, limit: int, allocator: mem.Allocator) -> []u8 {
+	count_answer(&s.stats.rebind)
+	return rebind_nodata(s, query, q, limit, allocator)
 }
 
 /*

@@ -426,6 +426,11 @@ handle_query :: proc(
 		return pad_answer(out, msg, proto, limit, advertise, allocator), .Failed, built
 	}
 
+	ede: u16
+	// How long the answer is as stored, where it came out of the cache cut to
+	// `limit`; see `Resolution.answer_len`.
+	answer_len := 0
+
 	/*
 	A requestor asking in an EDNS version this server does not implement is told
 	so, and nothing is looked up on its behalf.
@@ -447,12 +452,7 @@ handle_query :: proc(
 	source away before there is a query at all. Logged for the same reason those
 	are - BADVERS answers leaving a server with nothing in the query log to
 	account for them are answers an operator has no way to trace back to here.
-	*/
-	ede: u16
-	// How long the answer is as stored, where it came out of the cache cut to
-	// `limit`; see `Resolution.answer_len`.
-	answer_len := 0
-	/*
+
 	Not for a QUERY asking more than one question, which is FORMERR whatever
 	version it asks in (RFC 9619 section 4): the count is read before the EDNS, as
 	Unbound reads it, and `answer_locally` answers it.
@@ -1260,15 +1260,17 @@ why it sits where it does:
 - `answer_locally`: the opcode, question count, cookie, class and XFR gates,
   then the rewrites, the block lists, the DDR zone and the special-use table -
   everything this server answers without looking anything up;
-- `answer_from_cache`: a fresh hit, the RD=0 gate, a remembered Bogus verdict
-  and the `serve_stale` refresh - everything that answers without an upstream;
+- `answer_from_cache`: a fresh hit, the RD=0 gate, a remembered refusal (a
+  Bogus verdict or a reply over the name budget) and the `serve_stale` refresh -
+  everything that answers without an upstream;
 - `shape_forwarded`: the outgoing query, built from the cache key rather than
   the client's message;
 - `join_flight`: one exchange for every identical question in flight;
 - `exchange_upstream`: the zone's route, and the apex `DS` carve-out;
 - `judge_reply`: a reply that is no answer, or that the client cannot read;
 - `validate_reply`: DNSSEC;
-- `finish_answer`: the TTL bounds, the rebinding and cloaking checks, the store.
+- `finish_answer`: the TTL bounds, the over-budget refusal, the rebinding and
+  cloaking checks, the store.
 
 A new rule goes into the stage it belongs to, and the stage's own order says
 where inside it.
@@ -1590,6 +1592,64 @@ a fresh cache hit, the RD=0 gate, a remembered refusal (a Bogus verdict or a
 reply over the name budget), and the wait on an expired entry's refresh. Settles the cache keys and `validating` for the
 stages after it.
 */
+/*
+Serve the refusal this question is remembered under, if there is one: the
+verdict it was refused under, or a reply that ran past the name budget. `found`
+false leaves the query to go on.
+
+Asked last in `answer_from_cache` rather than up with the answer lookup, and
+the position is the whole of what it means. This is the last thing before the
+query goes to an upstream, which is the cost it exists to save: a live answer is
+served before it is ever reached, and an RD=0 query - which makes no upstream
+call to save - is refused by the RD gate whatever verdict is held.
+
+That ordering also says what happens when a verdict and a fresh answer exist
+at once: the answer wins, which is the right way round for a zone that has
+been fixed and re-fetched by a request the verdict did not apply to.
+
+A verdict is served only while this request would have reached one of its own.
+`validating` is recomputed per query - a validator switched off by a reload,
+a zone since given an `upstream.zones` route, an anchor taken away from one
+that has one (`served_locally` reads an anchor as the operator asking for
+that zone to be validated, so adding one turns validation on rather than
+off) - and the entry carries no record of the rules it was refused under, so
+serving it to a request that is not being validated would be a verdict
+outliving the configuration that reached it.
+
+An expired verdict is passed over rather than lent out as the stale fallback. A
+verdict is not data to cover an outage with, which is the reading
+`serve_stale` is given where the upstream fails: the client is told
+SERVFAIL either way, and holding a minute-old refusal for a day to say it
+would be the memory outliving the thing it remembered. `cache.deadline`
+gives a verdict no stale window for that reason, so this asks a question the
+cache has already answered - and asks it anyway rather than resting on it.
+
+A reply refused for running past the name budget is served in the same place
+for the same reason, and for any request: the refusal is about the bytes this
+question brings back, which every reader of them refuses alike
+(`refuse_over_budget`).
+*/
+@(private)
+answer_remembered_refusal :: proc(st: ^Query_State) -> (result, found: bool) {
+	if st.validating {
+		if remembered, held := stored_verdict(st.s, st.verdict_key, st.allocator); held {
+			return answered(st, serve_verdict(st.s, remembered, .Bogus, st.query, st.msg, st.q, st.proto, st.client, st.started)), true
+		}
+	}
+	if remembered, held := stored_verdict(st.s, st.over_budget_key, st.allocator); held {
+		return serve_over_budget(st, remembered), true
+	}
+	return false, false
+}
+
+// The key `st`'s question is stored under as `kind`, built in `kind`'s `size`
+// bytes of `keys`.
+@(private)
+question_key :: proc(st: ^Query_State, keys: []u8, size: int, kind: cache.Key_Kind, policy: u64) -> string {
+	at := int(kind) * size
+	return cache.make_key(keys[at:at + size], st.q.name, st.q.type, st.q.class, dns.edns_do(st.msg), st.msg.flags.cd, kind = kind, policy = policy)
+}
+
 @(private)
 answer_from_cache :: proc(st: ^Query_State) -> bool {
 	// A client that sets CD is asking for the upstream's answer whatever we
@@ -1631,42 +1691,24 @@ answer_from_cache :: proc(st: ^Query_State) -> bool {
 	/*
 	In the request's arena rather than in `Query_State`, whose frame a query
 	waiting on an upstream holds for the whole wait: the keys are the name and
-	fifteen bytes, so they cost what the name does and not a `cache.KEY_MAX`
+	`cache.KEY_TAIL` bytes, so they cost what the name does and not a `cache.KEY_MAX`
 	each of every parked query's stack (#614). One allocation for all of them.
 
 	An arena that cannot give them is out of memory (`answered_dry`).
 	*/
 	size := cache.key_size(st.q.name)
-	keys, keys_built := dns.alloc_slice([]u8, 3 * size, st.allocator)
+	keys, keys_built := dns.alloc_slice([]u8, len(cache.Key_Kind) * size, st.allocator)
 	if !keys_built {
 		return answered_dry(st, "query")
 	}
-	st.key = cache.make_key(keys[:size], st.q.name, st.q.type, st.q.class, dns.edns_do(st.msg), st.msg.flags.cd, policy = policy)
+	st.key = question_key(st, keys, size, .Answer, policy)
 	// Where a `Bogus` verdict for this question is remembered, if one was
 	// reached. A key of its own so that the memory costs the answer under the
 	// question's own key nothing; see `remember_bogus_verdict`.
-	st.verdict_key = cache.make_key(
-		keys[size:2 * size],
-		st.q.name,
-		st.q.type,
-		st.q.class,
-		dns.edns_do(st.msg),
-		st.msg.flags.cd,
-		kind = .Bogus,
-		policy = policy,
-	)
+	st.verdict_key = question_key(st, keys, size, .Bogus, policy)
 	// And where a reply refused for running past the name budget is; see
 	// `refuse_over_budget`.
-	st.over_budget_key = cache.make_key(
-		keys[2 * size:],
-		st.q.name,
-		st.q.type,
-		st.q.class,
-		dns.edns_do(st.msg),
-		st.msg.flags.cd,
-		kind = .Over_Budget,
-		policy = policy,
-	)
+	st.over_budget_key = question_key(st, keys, size, .Over_Budget, policy)
 
 	/*
 	Which rule sets an answer is matched against here, read once and used for
@@ -1751,48 +1793,8 @@ answer_from_cache :: proc(st: ^Query_State) -> bool {
 		return answered(st, out, .Refused, built)
 	}
 
-	/*
-	And the verdict this question was refused under, if there is one.
-
-	Here rather than up with the answer lookup, and the position is the whole of
-	what it means. This is the last thing before the query goes to an upstream,
-	which is the cost it exists to save: a live answer is served above without
-	ever reaching it, and an RD=0 query - which makes no upstream call to save -
-	is refused by the gate above whatever verdict is held.
-
-	That ordering also says what happens when a verdict and a fresh answer exist
-	at once: the answer wins, which is the right way round for a zone that has
-	been fixed and re-fetched by a request the verdict did not apply to.
-
-	Only while this request would have reached a verdict of its own.
-	`validating` is recomputed per query - a validator switched off by a reload,
-	a zone since given an `upstream.zones` route, an anchor taken away from one
-	that has one (`served_locally` reads an anchor as the operator asking for
-	that zone to be validated, so adding one turns validation on rather than
-	off) - and the entry carries no record of the rules it was refused under, so
-	serving it to a request that is not being validated would be a verdict
-	outliving the configuration that reached it.
-
-	An expired one is passed over rather than lent out as the stale fallback. A
-	verdict is not data to cover an outage with, which is the reading
-	`serve_stale` is given where the upstream fails below: the client is told
-	SERVFAIL either way, and holding a minute-old refusal for a day to say it
-	would be the memory outliving the thing it remembered. `cache.deadline`
-	gives a verdict no stale window for that reason, so this asks a question the
-	cache has already answered - and asks it anyway rather than resting on it.
-	*/
-	if st.validating {
-		if remembered, found := stored_verdict(st.s, st.verdict_key, st.allocator); found {
-			return answered(st, serve_verdict(st.s, remembered, .Bogus, st.query, st.msg, st.q, st.proto, st.client, st.started))
-		}
-	}
-	/*
-	A reply refused for running past the name budget, in the same place for the
-	same reason, and for any request: the refusal is about the bytes this question
-	brings back, which every reader of them refuses alike (`refuse_over_budget`).
-	*/
-	if remembered, found := stored_verdict(st.s, st.over_budget_key, st.allocator); found {
-		return serve_over_budget(st, remembered)
+	if result, found := answer_remembered_refusal(st); found {
+		return result
 	}
 
 	/*
@@ -1816,8 +1818,9 @@ answer_from_cache :: proc(st: ^Query_State) -> bool {
 
 	Placed here rather than at the cache lookup so that everything which can
 	answer without an upstream has already had its turn: a fresh hit, the RD=0
-	gate - which serves these same bytes for a different reason - and a Bogus
-	verdict. Each of those would otherwise have a refresh started for a query
+	gate - which serves these same bytes for a different reason - and a
+	remembered refusal, a Bogus verdict or a reply over the name budget. Each of
+	those would otherwise have a refresh started for a query
 	that was never going to forward.
 
 	Nothing changes where the cache is not holding anything for this name, where
@@ -1924,12 +1927,9 @@ asking for less only costs a TCP retry upstream.
 */
 @(private)
 shape_forwarded :: proc(st: ^Query_State) -> bool {
-	// RFC 4035 section 3.2.1: a security-aware resolver "MUST set the DO bit
-	// when sending requests, regardless of the state of the DO bit in the
-	// initiating request", validating this one or not (CD, a route).
+	client: []dns.EDNS_Option
 	// The switch is also what keeps the option off an upstream that answers it
 	// FORMERR, whose ever it is.
-	client: []dns.EDNS_Option
 	if opt, has_opt := dns.find_opt(st.msg); has_opt && live(st.s).cfg.dnssec.trust_anchor_signaling {
 		if rdata, is_opt := opt.data.(dns.Rdata_OPT); is_opt {
 			client = rdata.options
@@ -1937,6 +1937,9 @@ shape_forwarded :: proc(st: ^Query_State) -> bool {
 	}
 	wire, built := upstream_query(
 		st.q,
+		// RFC 4035 section 3.2.1: a security-aware resolver "MUST set the DO bit
+		// when sending requests, regardless of the state of the DO bit in the
+		// initiating request", validating this one or not (CD, a route).
 		live(st.s).validator != nil || dns.edns_do(st.msg),
 		st.validating || st.msg.flags.cd,
 		st.allocator,
@@ -2935,8 +2938,9 @@ nodata_over_rewrite :: proc(st: ^Query_State) {
 }
 
 /*
-The last of the answer path: the TTL bounds, the rebinding and cloaking checks,
-the store and the flight's landing. Always answers.
+The last of the answer path: the TTL bounds, the over-budget refusal, the
+rebinding and cloaking checks, the store and the flight's landing. Always
+answers.
 */
 @(private)
 finish_answer :: proc(st: ^Query_State) {
@@ -3007,9 +3011,10 @@ finish_answer :: proc(st: ^Query_State) {
 	nodata_over_rewrite(st)
 
 	/*
-	Decoded once for the three things below that read it: the rebinding check
-	looks through the answer section for private addresses, the chain walk reads
-	that same section, and the cache reads the whole message. Decoding for each
+	Decoded once for the things below that read it: the over-budget refusal
+	reads why the whole message did not decode, the rebinding check looks through
+	the answer section for private addresses, the chain walk reads that same
+	section, and the cache reads the whole message. Decoding for each
 	of them separately would be two or three full passes over every forwarded
 	response, which is the one part of this that every query pays for.
 
@@ -3055,7 +3060,7 @@ finish_answer :: proc(st: ^Query_State) {
 				answered(st, out, .Failed, len(out) > 0)
 				return
 			}
-			if detail == "rebind" &&
+			if detail == REBIND_PRIVATE &&
 			   decoded.full &&
 			   !decoded.msg.flags.tc &&
 			   !(signed && signed_left == 0) &&
@@ -3583,8 +3588,8 @@ upstream_failed :: proc(
 /*
 The forwarded response, decoded once for everything on this path that reads it.
 
-Three things do, and they do not all want the same reading. The cache stores the
-whole message, and will not store one it could not read in full. The chain walk
+They do not all want the same reading. The over-budget refusal reads why the
+whole message did not decode (`full_err`). The cache stores the whole message, and will not store one it could not read in full. The chain walk
 and the rebinding check read the answer section, and refusing what they were
 about to check over a malformed record in a section neither of them looks at
 would take down a name that resolves today - so when the whole message will not
@@ -3828,8 +3833,7 @@ unreadable_rcode_refusal :: proc(
 
 /*
 The SERVFAIL that refuses an upstream's reply, explained by RFC 8914 extended
-error 0 carrying `why` where the client has an OPT record to read it from. For
-`unreadable_rcode_refusal` and the malformed-OPT refusal in `resolve_query`.
+error 0 carrying `why` where the client has an OPT record to read it from.
 */
 @(private)
 upstream_refusal :: proc(
@@ -3999,7 +4003,7 @@ resolver does: Unbound's `val-bogus-ttl` is keyed by the question. What bounds
 it is the minute, and what points at the cause is the warn, which names the
 upstream the refused answer came from.
 
-Under a key of its own (`cache.make_key`'s `verdict`), which is what lets this
+Under a key of its own (`cache.make_key`'s `kind = .Bogus`), which is what lets this
 be remembered at all without taking something away. An entry replaces what is
 under its key, and what is under the question's own key here is the expired
 answer `serve_stale` is holding for exactly the outage that may be starting - a
@@ -4136,8 +4140,7 @@ holds: a stub that sees SERVFAIL asks its other server; see `rebind.odin`.
 */
 @(private)
 over_budget_nodata :: proc(st: ^Query_State) -> bool {
-	count_answer(&st.s.stats.rebind)
-	out := rebind_nodata(st.s, st.msg, st.q, st.limit, st.allocator)
+	out := rebind_unreadable_nodata(st.s, st.msg, st.q, st.limit, st.allocator)
 	log_query(st.s, st.client, st.proto, st.q, .Blocked, REBIND_UNREADABLE, st.started)
 	return answered(st, out, .Blocked, true)
 }
@@ -4391,10 +4394,10 @@ serve_from_cache :: proc(
 	if hit.coalesced {
 		sync.atomic_add(&st.s.stats.coalesced, 1)
 	}
-	// Over this client's limit where the entry was stored for a client with a
-	// larger buffer, and left that way: `handle_query` fits it once
-	// `match_client_opt` has settled the OPT record, for the reason the
-	// forwarded path gives.
+	// Cut toward this client's limit where the entry was stored for a client
+	// with a larger buffer (`stored_answer`'s `fit`), and fitted by
+	// `handle_query` once `match_client_opt` has settled the OPT record, for the
+	// reason the forwarded path gives.
 	detail := "stale" if hit.stale else "coalesced" if hit.coalesced else "cache"
 	log_query(st.s, st.client, st.proto, st.q, .Cached, detail, st.started)
 	return wire, .Cached, true
@@ -4427,8 +4430,9 @@ response_limit :: proc(s: ^Server, msg: dns.Message, proto: Protocol) -> int {
 /*
 Shrink an already-encoded response to fit `limit`.
 
-Forwarded and cached answers arrive at whatever size the upstream or the entry
-made them, and are fitted here once the OPT record is settled. `limit` on UDP is
+Forwarded and cached answers may arrive already cut toward `limit` (`cache.get`'s
+`fit`, `match_client_opt`), and are fitted here once the OPT record is settled,
+judged by `cut_from` where they were cut. `limit` on UDP is
 the smaller of the client's buffer and `server.max_udp_response` - a number no
 upstream was ever told about. An answer over it is re-encoded here with the
 truncation rules and the TC bit set.
@@ -4789,6 +4793,21 @@ apply_rewrite :: proc(
 	return out, true, alias
 }
 
+/*
+The additional section a rewrite chase asks the target with: a DNSKEY
+question's without the client's key tags, which are for the zone it asked about,
+not the target's - RFC 8145 section 4.2: "A DNS client MUST NOT include Key
+Tag(s) for keys that are not learned via either a trust anchor or DS records."
+False where there is no memory to copy it.
+*/
+@(private)
+chase_additional :: proc(q: dns.Question, additional: []dns.Record, allocator: mem.Allocator) -> ([]dns.Record, bool) {
+	if q.type != .DNSKEY {
+		return additional, true
+	}
+	return without_key_tags(additional, allocator)
+}
+
 // `additional` with every `edns-key-tag` option taken out of its OPT record,
 // in a copy; false where `allocator` ran dry.
 @(private = "file")
@@ -4886,16 +4905,11 @@ chase_rewrite_alias :: proc(
 	append(&chain, alias)
 	next := msg
 	next.question = questions
-	// A client's key tags are for the zone it asked about, not the target's, and
-	// RFC 8145 section 4.2: "A DNS client MUST NOT include Key Tag(s) for keys
-	// that are not learned via either a trust anchor or DS records."
-	if q.type == .DNSKEY {
-		additional, stripped := without_key_tags(msg.additional, allocator)
-		if !stripped {
-			return chase_ran_dry(s, msg, limit, allocator, false)
-		}
-		next.additional = additional
+	additional, stripped := chase_additional(q, msg.additional, allocator)
+	if !stripped {
+		return chase_ran_dry(s, msg, limit, allocator, false)
 	}
+	next.additional = additional
 	rest: dns.Message
 	outcome := Outcome.Rewritten
 	code: u16
@@ -5301,7 +5315,8 @@ One line per query, once `log.queries` is on.
 name of the upstream that answered, on `outcome=forwarded`; a bare token naming
 the guard that decided, on everything else - `list`, `rewrite`, `cache`,
 `upstream`; or `reason:upstream` where a named server supplied an answer this
-server then refused - `dnssec:`, `rcode:` and `opt:`. The reason stays in front
+server then refused - `dnssec:`, `rcode:`, `opt:` and `answer-over-budget:`
+(`OVER_BUDGET_DETAIL`). The reason stays in front
 so that grepping the token still finds every one of them.
 */
 @(private)

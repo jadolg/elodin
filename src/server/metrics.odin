@@ -501,7 +501,7 @@ render_metrics :: proc(s: ^Server, l: ^Listeners, allocator := context.allocator
 		&b,
 		"elodin_rebind_refused_total",
 		.Counter,
-		"Answers withheld because a public name was pointed into private address space.",
+		"Answers withheld because a public name was pointed into private address space, or because the rebinding guard could not read them.",
 		st.rebind,
 	)
 
@@ -1004,7 +1004,7 @@ render_loop_metrics :: proc(b: ^strings.Builder, s: ^Server) {
 		metrics.sample(b, "elodin_fibers", i64(loop.fibers_alive(l)), metrics.Label{"loop", index_label(i)})
 	}
 
-	metrics.family(b, "elodin_queries_inflight", .Gauge, "Queries admitted on fibers of their own and not yet answered.")
+	metrics.family(b, "elodin_queries_inflight", .Gauge, "Queries admitted on fibers of their own whose answer is not yet built.")
 	metrics.sample(b, "elodin_queries_inflight", i64(queries_pending(s)))
 	metrics.family(
 		b,
