@@ -609,7 +609,8 @@ from a server with a clock.
 @(private)
 h2_respond :: proc(ctx: ^H2_Context, hc: ^h2.Conn, stream_id: u32, resp: h2.Response) {
 	resp := resp
-	// On the heap, as `h2.respond` keeps what it writes.
+	// On the heap, as `h2.respond` takes nothing from the scratch: a write the
+	// client does not read would hold the scratch the date is on (#801).
 	resp.date = now_http_date(context.allocator)
 	defer delete(resp.date)
 	if server_field(ctx.server) != "" {

@@ -405,6 +405,10 @@ stuck_hold_one :: proc(transport: Idle_Transport, tcp_port, dot_port, doh_port: 
 	if net.set_option(socket, .Receive_Timeout, CLIENT_TIMEOUT) != nil || net.set_option(socket, .Send_Timeout, CLIENT_TIMEOUT) != nil {
 		return s, false
 	}
+	if transport != .TCP {
+		// `tls_over` closes the socket where it fails, so a failed one leaves none to close.
+		s.c = {}
+	}
 	switch transport {
 	case .TCP:
 		return s, conn_write(&s.c, frame_all({query}))
@@ -416,7 +420,13 @@ stuck_hold_one :: proc(transport: Idle_Transport, tcp_port, dot_port, doh_port: 
 		return s, conn_write(&s.c, build_http_request("POST", "/dns-query", "application/dns-message", query))
 	case .DoH_H2:
 		s.c = tls_over(socket, []string{"h2"}) or_return
-		s.h = h2_over(s.c) or_return
+		h, over := h2_over(s.c)
+		if !over {
+			// `h2_over` closed the session; the socket is left to close.
+			s.c.tls = nil
+			return s, false
+		}
+		s.h = h
 		return s, h2_send_get(s.h, 1, "/dns-query", query)
 	}
 	return

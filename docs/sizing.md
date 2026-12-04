@@ -311,7 +311,7 @@ machine's memory, fails on its own and the server keeps running. It is
 answered SERVFAIL where there is room left to build one and gets no answer
 where there is not. A TCP, DoT or HTTP/1.1 DoH connection whose next request
 there is no room to read is closed, and so is a TCP or DoT connection whose
-pipelined answer there is no room to set aside while it waits for the client;
+answer there is no room to set aside while it waits for the client;
 over HTTP/2 that answer is replaced by a `503`. Over HTTP/2 a DoH request whose fields or
 body there is no room for is reset with REFUSED_STREAM, which the client may
 retry; a response there is no room to write is reset with INTERNAL_ERROR; and a
