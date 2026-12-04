@@ -138,7 +138,7 @@ run_superseded :: proc(t: ^testing.T, c: Superseded_Case, detached: bool) {
 	if c.block != "" {
 		engine = filter.engine_make()
 		block := filter.set_make()
-		filter.set_add(block, c.block, {.Apex, .Subdomains})
+		testing.expectf(t, filter.set_add(block, c.block, {.Apex, .Subdomains}), "%s did not take", c.block)
 		swap_rules(engine, block, filter.set_make())
 	}
 	defer if engine != nil {

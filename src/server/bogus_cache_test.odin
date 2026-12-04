@@ -94,12 +94,16 @@ counting_mock_serve :: proc(m: ^Counting_Mock) {
 		// The question back with an empty answer section: a zone that published
 		// no keys, which is a chain that fails rather than one that could not be
 		// read.
+		defer free_all(context.temp_allocator)
+		// Not a question this mock can read, so there is nothing to answer.
 		query, derr := dns.decode_message(buf[:n], context.temp_allocator)
+		if derr != .None {
+			continue
+		}
 		empty, _, eerr := dns.encode_message(dns.make_response(query, .No_Error, context.temp_allocator), context.temp_allocator)
-		if derr != .None || eerr != .None || !send_reply_as(m.socket, empty, buf[:n], remote) {
+		if eerr != .None || !send_reply_as(m.socket, empty, buf[:n], remote) {
 			sync.atomic_add(&m.unsent, 1)
 		}
-		free_all(context.temp_allocator)
 	}
 }
 

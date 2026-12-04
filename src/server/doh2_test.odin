@@ -253,7 +253,6 @@ serve_one :: proc(
 	if !h2_run_start(t, &r, cfg, loc = loc) {
 		return {}
 	}
-	defer h2_run_stop(&r)
 	if refuse_starts {
 		loop.stop(r.tl.loops[0])
 	}
@@ -264,10 +263,12 @@ serve_one :: proc(
 		gate.server = &r.s
 		// Opened and its loop stopped before this returns; through `rawptr` so the escape analysis takes that.
 		if !testing.expect(t, submit_query(&r.s, gate_job, rawptr(&gate), 0) == .Accepted, "the gate was not started", loc = loc) {
+			h2_run_stop(&r)
 			return {}
 		}
 		if !testing.expect(t, sync.sema_wait_with_timeout(&gate.holding, GATE_HOLDS), "the gate did not hold its loop", loc = loc) {
 			sync.sema_post(&gate.open)
+			h2_run_stop(&r)
 			return {}
 		}
 	}
@@ -288,6 +289,8 @@ serve_one :: proc(
 	sync.sema_post(&gate.open)
 	h2.conn_wait_idle(hc)
 	h2.conn_unref(hc)
+	// Read once the loop is stopped, so nothing on it is still counting.
+	h2_run_stop(&r)
 	return result_of(&r.s, &r.ctx, r.script.output, queued, opened)
 }
 

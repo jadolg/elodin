@@ -480,8 +480,9 @@ refused_stream_answer :: proc(t: ^testing.T, charged: int, refuse := 0) -> (e: E
 `answer_budget_reported` is the package's, and the tests run in parallel. A test
 that resets a transport's flag and reads it back after a refusal owns that
 transport's: a second test resetting the same one could land between the
-first's refusal and its read, or set it for a refusal the first never made.
-Held to one reset per transport across the package's tests.
+first's refusal and its read, or its own refusal set the flag for the first's
+read. Held to one reset per transport across the package's tests; a test that
+reaches a refusal without resetting the flag is not counted.
 */
 @(test)
 test_each_answer_budget_flag_has_one_test :: proc(t: ^testing.T) {

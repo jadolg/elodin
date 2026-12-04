@@ -58,7 +58,7 @@ TREE = [
      "core:sys/posix's O_DIRECTORY, O_NOFOLLOW, O_DIRECT and O_LARGEFILE are the x86 values on every architecture; open with core:sys/linux"),
     ("bound-udp", r"\bnet\.make_bound_udp_socket\(", lambda p: not p.startswith("src/netx/"),
      "net.make_bound_udp_socket hands back a socket it could not bind still open; call netx.bound_udp_socket"),
-    ("fail-nth-by-hand", r"\bprocedure\s*=\s*testkit\.fail_nth_proc\b", lambda p: True,
+    ("fail-nth-by-hand", r"\btestkit\.fail_nth_proc\b", lambda p: True,
      "a Fail_Nth allocator built by hand has no backing; call testkit.fail_nth(&f)"),
 ]
 
