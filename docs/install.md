@@ -124,7 +124,8 @@ Where it differs from the dynamic build:
   suites (see [what is implemented](protocol-support.md#what-is-implemented))
   and raise its TLS 1.2 floor with `CipherString`, `Ciphersuites` and
   `MinProtocol`, never widen or lower them. The listeners pick by elodin's own
-  suite order whatever `Options` says. A file that leaves no TLS elodin
+  suite order whatever `Options` says, and offer elodin's own key-exchange
+  groups whatever `Groups` says. A file that leaves no TLS elodin
   will speak (none of its TLS 1.2 suites within the version bounds, and no TLS
   1.3) fails every TLS context with `No_Suite` and the reason in the log: a DoT
   or DoH listener stops the server at startup, and a TLS upstream or list

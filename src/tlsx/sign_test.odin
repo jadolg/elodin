@@ -29,12 +29,12 @@ Each test has a directory of its own, named for the process and the test, so a
 run in another checkout neither overwrites a pair under a test nor removes it.
 It goes when the test's scope ends: the system temp directory is a small tmpfs.
 */
-@(private = "file", deferred_out = remove_sign_dir)
+@(private, deferred_out = remove_sign_dir)
 sign_dir :: proc(loc := #caller_location) -> string {
 	return fmt.aprintf("/tmp/elodin-tlsx-sign-test-%d-%s", posix.getpid(), loc.procedure)
 }
 
-@(private = "file")
+@(private)
 remove_sign_dir :: proc(dir: string) {
 	// Said, since what is left is a private key on the tmpfs.
 	if err := os.remove_all(dir); err != nil {
@@ -44,7 +44,7 @@ remove_sign_dir :: proc(dir: string) {
 }
 
 // The path of `name` in `dir`.
-@(private = "file")
+@(private)
 in_dir :: proc(dir, name: string) -> string {
 	return fmt.tprintf("%s/%s", dir, name)
 }
@@ -59,16 +59,16 @@ signer_pair :: proc(dir: string) -> (cert, key: string, ok: bool) {
 @(private)
 ELODIN_SAN :: "DNS:elodin.local,DNS:localhost,IP:127.0.0.1"
 
-// A self-signed P-256 pair written to `cert` and `key` in `dir`, which is made
-// if missing; `san` is the subjectAltName, or none when empty.
+// A self-signed pair on `curve` written to `cert` and `key` in `dir`, which is
+// made if missing; `san` is the subjectAltName, or none when empty.
 @(private)
-self_signed :: proc(dir, cert, key, days, subject, san: string) -> bool {
+self_signed :: proc(dir, cert, key, days, subject, san: string, curve := "prime256v1") -> bool {
 	// A directory that is already there, `testkit.private_dir`'s say, is used.
 	if !os.exists(dir) && os.make_directory(dir) != nil && !os.exists(dir) {
 		return false
 	}
 	args := make([dynamic]string, context.temp_allocator)
-	append(&args, "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes")
+	append(&args, "req", "-x509", "-newkey", "ec", "-pkeyopt", strings.concatenate({"ec_paramgen_curve:", curve}, context.temp_allocator), "-nodes")
 	append(&args, "-keyout", key, "-out", cert, "-days", days, "-subj", subject)
 	if san != "" {
 		append(&args, "-addext", strings.concatenate({"subjectAltName=", san}, context.temp_allocator))

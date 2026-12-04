@@ -145,7 +145,7 @@ listen_loopback :: proc(t: ^testing.T, loc := #caller_location) -> (listener: ne
 	return sock, ep, true
 }
 
-@(private = "file")
+@(private)
 Accept_Ctx :: struct {
 	listener: net.TCP_Socket,
 	ctx:      ^Context,
@@ -153,7 +153,7 @@ Accept_Ctx :: struct {
 	done:     bool,
 }
 
-@(private = "file")
+@(private)
 accept_worker :: proc(a: ^Accept_Ctx) {
 	defer sync.atomic_store(&a.done, true)
 	sock, _, err := net.accept_tcp(a.listener)
