@@ -969,9 +969,11 @@ test_doh2_queued_answers_are_written :: proc(t: ^testing.T) {
 // responses to have started.
 @(private = "file")
 all_answered_probe :: proc(script: ^Script, data: rawptr) -> []u8 {
+	p := cast(^Stall_Probe)data
+	assert(p.want_headers > 0, "a probe waiting for no headers is met before anything is written")
 	sync.mutex_lock(&script.mu)
 	defer sync.mutex_unlock(&script.mu)
-	wait_for_headers(script, cast(^Stall_Probe)data, time.tick_add(time.tick_now(), 2 * time.Second))
+	wait_for_headers(script, p, time.tick_add(time.tick_now(), 2 * time.Second))
 	return nil
 }
 
