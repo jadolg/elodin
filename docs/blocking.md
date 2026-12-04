@@ -18,8 +18,8 @@ blocking:
       file: /etc/elodin/blocklist.txt
 
   allowlists: []
-  rules: ["||doubleclick.net^"]
-  # allow: ["||googleadservices.com^"]   # an exception outranks every list
+  rules: ["||doubleclick.net^"]          # no list's allow rule lifts these
+  # allow: ["||googleadservices.com^"]   # an exception outranks every rule
 ```
 
 Downloaded lists are cached under `cache_dir`, every `refresh`. A download
@@ -152,7 +152,20 @@ digits, `-`, `_` and `.` become `_` in the file name, so `a/b` and `a_b` share o
 | `@@\|\|safe.foo.com^`      | never blocked                    |
 | `/^ads[0-9]+\.foo\.com$/`  | names the regex matches          |
 
-- Allow rules always win.
+- What wins, first to last: `blocking.allow` (and an `@@` rule in
+  `blocking.rules`), then `blocking.rules`, then an allow rule from any list
+  or allowlist, then a block rule from any list. A list's allow rule lifts any
+  list's block, its own or another's, but never `blocking.rules`: only
+  `blocking.allow` lifts those.
+- A list's load line counts its allow rules (`list NAME: N rules, M allow`),
+  as `N rules` counts, so a rule the list's own `$badfilter` takes back is
+  still counted. An allow rule covering a whole top-level domain (`@@||com^`,
+  `@@*.com`) or a regex matching names that share nothing but a dot (`@@/./`)
+  is warned of: `list NAME: N allow rules lift a whole top-level domain or
+  every name from the lists' blocks`. The check catches the plain cases only:
+  `@@/^[a-z]/` or `@@||co.uk^` lift nearly as much unwarned. One line can turn
+  every list's blocking off, so subscribe only to lists whose allow rules you
+  trust, and put what must stay blocked in `blocking.rules`.
 - In `blocking.rules` and `blocking.allow`, quote each rule: a leading `*`,
   `@`, `|` or `!` is YAML syntax, and the file is refused with it unquoted.
 - `format: auto`, the default, reads the list's first 50 lines that are
@@ -277,8 +290,9 @@ both sets.
   count is logged once at load: `filter: N regex rules skipped: a set holds 8192
   of regex cost (compiled bytes, plus one for each character or range a class
   lists), and the lists loaded first used it up`.
-  `blocking.rules` load after the lists, so a rule there that is dropped also
-  gets its own `adds nothing` warning.
+  `blocking.rules` and `blocking.allow` have a budget of their own, which no
+  list uses up, and a rule there that is dropped gets its own `adds nothing`
+  warning.
 - Regex rules are counted in `elodin_filter_rules` and in the startup line
   `filter: N block rules (N regex), N allow rules (N regex)`.
 
@@ -291,7 +305,9 @@ to sixteen names. That catches `metrics.brand.example` CNAME
 - The query log shows `outcome=blocked detail=cname` for a blocked hop, against
   `detail=list` for a listed question.
 - An allow rule on the *question* exempts the whole answer, for a first-party
-  name that resolves through a listed CDN. One matching a hop clears that hop
+  name that resolves through a listed CDN: from every rule when it is in
+  `blocking.allow`, and from the lists' rules when it is a list's, so a hop
+  `blocking.rules` blocks is still blocked. One matching a hop clears that hop
   only.
 
 ## Details to search for when a site breaks

@@ -66,7 +66,7 @@ Set :: struct {
 	regexes:       [dynamic]Regex_Rule,
 	// The patterns `regexes` holds, so a line is checked against them in one
 	// probe rather than a scan: past the budget every line still asks.
-	regex_held:    map[string]^Type_Filter,
+	regex_held:    map[string]^Held_Regex,
 	// What they cost, in `regex_cost`'s units: program bytes and class entries.
 	regex_bytes:   int,
 	// Patterns turned away because `regex_bytes` was already at its budget.
@@ -82,9 +82,20 @@ Set :: struct {
 	allocator: mem.Allocator,
 	// Names any rule covers, for any type, plus the regex patterns held.
 	count:     int,
+	// Rules taken, as `parse_list` counts them, and of those the ones that
+	// cover a whole top-level domain or more: a name rule on one label that
+	// covers what is below it, or a pattern matching both `BROAD_PROBES`.
+	taken:     int,
+	broad:     int,
 	// An allocation building the set failed, so it lacks a rule or a
 	// `$badfilter` it was given; see `set_whole`.
 	out_of_memory: bool,
+	/*
+	The operator's own rules of this set's kind, or nil: in a block set the
+	ones no list's allow rule lifts, and in an allow set the ones that lift any
+	block. `engine_match` says how. Destroyed and trimmed with this set.
+	*/
+	own:           ^Set,
 }
 
 Engine :: struct {
@@ -145,7 +156,7 @@ set_init :: proc(s: ^Set) -> bool {
 	s.cancelled = make(map[string]Rule_Flags, s.allocator)
 	s.filter_ids = make(map[string]u32, s.allocator)
 	s.regexes = make([dynamic]Regex_Rule, s.allocator)
-	s.regex_held = make(map[string]^Type_Filter, s.allocator)
+	s.regex_held = make(map[string]^Held_Regex, s.allocator)
 	// The zero filter, which a `.Typed` entry's id 0 names.
 	err: mem.Allocator_Error
 	s.filters, err = make([dynamic]Type_Filter, 1, s.allocator)
@@ -164,6 +175,7 @@ set_destroy :: proc(s: ^Set) {
 	if s == nil {
 		return
 	}
+	set_destroy(s.own)
 	table_destroy(&s.names)
 	virtual.arena_destroy(&s.regex_scratch)
 	virtual.arena_destroy(&s.arena)
@@ -205,6 +217,10 @@ set_add :: proc(s: ^Set, domain: string, flags: Rule_Flags, types := ANY_TYPE) -
 	}
 	if stored && !held {
 		s.count += 1
+	}
+	if stored {
+		s.taken += 1
+		s.broad += int(.Subdomains in add && strings.index_byte(key, '.') < 0)
 	}
 	return
 }
@@ -398,11 +414,10 @@ engine_destroy :: proc(e: ^Engine) {
 engine_swap :: proc(e: ^Engine, block, allow: ^Set) -> (old_block, old_allow: ^Set) {
 	// Before the lock: a set is done growing once it is swapped in, and this
 	// copies its slots, which no query should wait on.
-	if block != nil {
-		table_trim(&block.names)
-	}
-	if allow != nil {
-		table_trim(&allow.names)
+	for set in ([]^Set{block, allow, own(block), own(allow)}) {
+		if set != nil {
+			table_trim(&set.names)
+		}
 	}
 	brlock.write_lock(&e.lock)
 	defer brlock.write_unlock(&e.lock)
@@ -413,9 +428,23 @@ engine_swap :: proc(e: ^Engine, block, allow: ^Set) -> (old_block, old_allow: ^S
 	// lock-free readers in `engine_generation`, so a plain load here would be
 	// one half of a race with them.
 	sync.atomic_add(&e.generation, 1)
-	e.stats.block_rules = block.count if block != nil else 0
-	e.stats.allow_rules = allow.count if allow != nil else 0
+	e.stats.block_rules = set_count(block)
+	e.stats.allow_rules = set_count(allow)
 	return
+}
+
+// `s.own`, or nil when `s` is.
+@(private)
+own :: proc(s: ^Set) -> ^Set {
+	return s.own if s != nil else nil
+}
+
+// The rules `s` and `s.own` hold; none for nil.
+set_count :: proc(s: ^Set) -> int {
+	if s == nil {
+		return 0
+	}
+	return s.count + set_count(s.own)
 }
 
 /*
@@ -455,7 +484,11 @@ Decide what to do with a query name.
 
 `name` may be in either wire-presentation form ("ads.example.com.") or plain
 form; both normalise to the same key. Allow rules take precedence, matching how
-Pi-hole and AdGuard treat their allowlists.
+Pi-hole and AdGuard treat their allowlists, within each of two tiers asked in
+turn: the operator's own rules (`Set.own`), then the lists'. So the operator's
+allow rules lift any block, and a list's allow rule lifts only the lists'
+blocks, never the operator's (#802). With `own_only` only the operator's are
+asked.
 
 The regex rules come after the name tables, which settle most names in a few
 probes. An allow regex still has to be asked about a name the block table lists,
@@ -464,11 +497,11 @@ walk; a block regex only about a name no table has blocked for every type.
 
 `qtype` is the type the client asked for, which a `$dnstype` rule is matched
 against. `typed_only`, when given, is set on a block to whether the name keeps
-other types: only such rules made it, or a `$dnstype` allow rule exempts some of
-its types. Then the answer must not say it has none (RFC 8020 section 2), and
-the caller answers NODATA for NXDOMAIN.
+other types: only such rules made it, or a `$dnstype` allow rule that may lift
+it exempts some of its types. Then the answer must not say it has none (RFC 8020
+section 2), and the caller answers NODATA for NXDOMAIN.
 */
-engine_match :: proc(e: ^Engine, name: string, qtype: dns.Type, typed_only: ^bool = nil) -> Decision {
+engine_match :: proc(e: ^Engine, name: string, qtype: dns.Type, typed_only: ^bool = nil, own_only := false) -> Decision {
 	buf: [MAX_NORMALISED]u8
 	key, ok := normalise(name, buf[:])
 	if !ok {
@@ -477,32 +510,102 @@ engine_match :: proc(e: ^Engine, name: string, qtype: dns.Type, typed_only: ^boo
 
 	stripe := brlock.read_lock(&e.lock)
 	defer brlock.read_unlock(&e.lock, stripe)
+	return match_key(e, key, qtype, typed_only, own_only)
+}
 
-	if set_cover(e.allow, key, qtype) != .None {
+// `engine_match` for a normalised name, under the read lock.
+@(private)
+match_key :: proc(e: ^Engine, key: string, qtype: dns.Type, typed_only: ^bool, own_only: bool) -> Decision {
+	own_allow := own(e.allow)
+	decision := tier_match(own(e.block), own_allow, nil, key, qtype, typed_only)
+	if decision == .Blocked && typed_only != nil && typed_only^ && !own_only {
+		// The operator's block is for some types, but the lists may block the
+		// rest with nothing to exempt one, and then the name keeps none.
+		lists_typed: bool
+		if tier_match(e.block, e.allow, own_allow, key, qtype, &lists_typed) == .Blocked && !lists_typed {
+			typed_only^ = false
+		}
+	}
+	if decision != .None || own_only {
+		return decision
+	}
+	return tier_match(e.block, e.allow, own_allow, key, qtype, typed_only)
+}
+
+/*
+What one tier's `block` and `allow` say of `key`. `also_allow`, the operator's
+allow rules when these are the lists', may also exempt some of a blocked name's
+types for `typed_only`.
+*/
+@(private)
+tier_match :: proc(block, allow, also_allow: ^Set, key: string, qtype: dns.Type, typed_only: ^bool) -> Decision {
+	if set_cover(allow, key, qtype) != .None {
 		return .Allowed
 	}
-	listed := set_cover(e.block, key, qtype)
-	if regex_lookup(e.allow, key, qtype, first = true) != .None {
+	listed := set_cover(block, key, qtype)
+	if regex_lookup(allow, key, qtype, first = true) != .None {
 		return .Allowed
 	}
 	// Past a block for some types, the regexes are asked only for whether it
 	// was one for every type, which only `typed_only` wants to know.
 	if listed == .None || (listed == .Typed && typed_only != nil) {
-		listed = max(listed, regex_lookup(e.block, key, qtype, first = typed_only == nil))
+		listed = max(listed, regex_lookup(block, key, qtype, first = typed_only == nil))
 	}
 	if listed == .None {
 		return .None
 	}
 	if typed_only != nil {
-		// The zero filter alone in `filters`: the allow set holds no `$dnstype`
-		// rule (`type_keep`), and most never do.
-		typed_only^ =
-			listed == .Typed ||
-			(e.allow != nil &&
-					len(e.allow.filters) > 1 &&
-					(set_covers_some_type(e.allow, key) || regex_lookup(e.allow, key, qtype, some_type = true) != .None))
+		typed_only^ = listed == .Typed || allows_some_type(allow, key, qtype) || allows_some_type(also_allow, key, qtype)
 	}
 	return .Blocked
+}
+
+// Whether a `$dnstype` rule in `allow` covers `key` for some type.
+@(private)
+allows_some_type :: proc(allow: ^Set, key: string, qtype: dns.Type) -> bool {
+	// The zero filter alone in `filters`: the set holds no `$dnstype` rule
+	// (`type_keep`), and most never do.
+	return(
+		allow != nil &&
+		len(allow.filters) > 1 &&
+		(set_covers_some_type(allow, key) || regex_lookup(allow, key, qtype, some_type = true) != .None) \
+	)
+}
+
+// Which rules the names an answer's CNAMEs lead to are matched against, for
+// `engine_walk`.
+Walk :: enum u8 {
+	// Every rule: no allow rule covers the question.
+	All,
+	// Only the operator's: a list's allow rule covers the question, which lifts
+	// only the lists' rules, and the operator has block rules.
+	Own,
+	// None: the operator's allow rule covers the question, or a list's does
+	// and the operator has no block rule.
+	Nothing,
+}
+
+/*
+What the names an answer to `name` leads to are still matched against
+(`Walk`): an allow rule on the question exempts the whole answer from the
+rules it may lift.
+*/
+engine_walk :: proc(e: ^Engine, name: string, qtype: dns.Type) -> Walk {
+	buf: [MAX_NORMALISED]u8
+	key, ok := normalise(name, buf[:])
+	if !ok {
+		return .All
+	}
+
+	stripe := brlock.read_lock(&e.lock)
+	defer brlock.read_unlock(&e.lock, stripe)
+	switch {
+	case match_key(e, key, qtype, nil, false) != .Allowed:
+		return .All
+	case set_count(own(e.block)) > 0 && match_key(e, key, qtype, nil, true) != .Allowed:
+		return .Own
+	}
+	return .Nothing
 }
 
 engine_stats :: proc(e: ^Engine) -> Stats {

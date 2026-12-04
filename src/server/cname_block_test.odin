@@ -1054,3 +1054,58 @@ test_a_cloak_refusal_that_built_nothing_is_counted_failed :: proc(t: ^testing.T)
 	testing.expect_value(t, s.stats.blocked, 0)
 	testing.expect_value(t, s.stats.failed, 1)
 }
+
+/*
+An answer section that does not decode is served only where an allow rule on
+the question exempts it from every rule a walk would still owe (#802): the
+operator's own allow, or a list's while the operator blocks nothing. A list's
+allow lifts only the lists' rules, so with `blocking.rules` blocking something
+the walk is still owed, and what cannot be walked is refused.
+*/
+@(test)
+test_a_lists_allow_on_the_question_serves_no_unreadable_answer_past_the_operators_rules :: proc(t: ^testing.T) {
+	// ANCOUNT 1 and a record whose RDLENGTH runs past the end of the message.
+	junk := make([dynamic]u8, 0, 64, context.temp_allocator)
+	append(&junk, ..test_reply("www.brand.example.", .A))
+	junk[7] = 1
+	append(&junk, 0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 32)
+	wire := junk[:]
+	if _, err := dns.decode_through_answer(wire, context.temp_allocator); !testing.expect(t, err != .None, "the answer section was meant not to decode") {
+		return
+	}
+	Case :: struct {
+		list_allow, own_allow, own_block: string,
+		want:                             Outcome,
+	}
+	cases := []Case {
+		{"www.brand.example", "", "tracker.evil.example", .Failed},
+		{"www.brand.example", "", "", .Forwarded},
+		{"", "www.brand.example", "tracker.evil.example", .Forwarded},
+		// The premise: with no allow rule the answer is refused.
+		{"", "", "tracker.evil.example", .Failed},
+	}
+	for c in cases {
+		h: Harness
+		if !blocking_harness(t, &h, false, nil) {
+			return
+		}
+		block, allow := filter.set_make(), filter.set_make()
+		block.own, allow.own = filter.set_make(), filter.set_make()
+		add :: proc(t: ^testing.T, set: ^filter.Set, name: string) {
+			if name != "" {
+				testing.expectf(t, filter.set_add(set, name, {.Apex, .Subdomains}), "%s did not take", name)
+			}
+		}
+		add(t, allow, c.list_allow)
+		add(t, allow.own, c.own_allow)
+		add(t, block.own, c.own_block)
+		ob, oa := filter.engine_swap(h.srv.filters, block, allow)
+		filter.set_destroy(ob)
+		filter.set_destroy(oa)
+		_, outcome, served, asked := harness_ask(&h, test_query("www.brand.example."), wire)
+		testing.expect(t, asked && served, "the upstream was not asked, or nothing came back")
+		testing.expectf(t, outcome == c.want, "%v: outcome %v, want %v", c, outcome, c.want)
+		blocking_harness_stop(&h)
+	}
+	free_all(context.temp_allocator)
+}

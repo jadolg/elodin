@@ -98,8 +98,15 @@ Regex_Rule :: struct {
 	// `regex_shortcut(pattern)`: a name not holding it is not matched.
 	shortcut: string,
 	// The query types it matches: what any rule naming the pattern does
-	// (dnstype.odin). The one `regex_held` maps the pattern to.
+	// (dnstype.odin). `types` of the one `regex_held` maps the pattern to.
 	types:    ^Type_Filter,
+}
+
+// What `regex_held` keeps of a pattern held.
+Held_Regex :: struct {
+	types: Type_Filter,
+	// It matches both `BROAD_PROBES`.
+	broad: bool,
 }
 
 /*
@@ -121,8 +128,10 @@ regex_add :: proc(s: ^Set, pattern: string, types := ANY_TYPE) -> (stored: bool)
 	}
 	merge_buf: [2 * MAX_RULE_TYPES]u16
 	if held, found := s.regex_held[pattern]; found {
-		merged := type_union(held^, types, merge_buf[:]) or_return
-		held^ = type_keep(s, merged) or_return
+		merged := type_union(held.types, types, merge_buf[:]) or_return
+		held.types = type_keep(s, merged) or_return
+		s.taken += 1
+		s.broad += int(held.broad)
 		return true
 	}
 	temp := regex_scratch_allocator(s) or_return
@@ -172,20 +181,46 @@ regex_add :: proc(s: ^Set, pattern: string, types := ANY_TYPE) -> (stored: bool)
 	kept_types := type_keep(s, types) or_return
 	re, rerr := regex_copy(trial, s.allocator)
 	shortcut, serr := strings.clone(regex_shortcut(pattern, temp), s.allocator)
-	held, herr := new(Type_Filter, s.allocator)
+	held, herr := new(Held_Regex, s.allocator)
 	kept_pattern, perr := strings.clone(pattern, s.allocator)
 	if rerr != nil || serr != nil || herr != nil || perr != nil {
 		s.out_of_memory = true
 		return false
 	}
-	held^ = kept_types
-	kept := Regex_Rule{kept_pattern, re, cost, shortcut, held}
+	held^ = {kept_types, matches_probes(trial, shortcut, temp)}
+	kept := Regex_Rule{kept_pattern, re, cost, shortcut, &held.types}
 	if _, err := append(&s.regexes, kept); err != nil || map_insert(&s.regex_held, kept.pattern, held) == nil {
 		s.out_of_memory = true
 		return false
 	}
 	s.regex_bytes += kept.cost
 	s.count += 1
+	s.taken += 1
+	s.broad += int(held.broad)
+	return true
+}
+
+/*
+Names under two reserved top-level domains (RFC 6761 section 6.2 and 6.4) that
+share no byte but the dot: a pattern matching both matches near every name.
+*/
+BROAD_PROBES :: [2]string{"x.invalid", "0.test"}
+
+// Whether `re`, with `shortcut`, matches both `BROAD_PROBES` as
+// `regex_lookup` would match them; `temp` holds what matching needs.
+@(private)
+matches_probes :: proc(re: regex.Regular_Expression, shortcut: string, temp: mem.Allocator) -> bool {
+	url_buf: [len(URL_PREFIX) + MAX_REGEX_NAME]u8
+	copy(url_buf[:], URL_PREFIX)
+	for probe in BROAD_PROBES {
+		url := string(url_buf[:len(URL_PREFIX) + copy(url_buf[len(URL_PREFIX):], probe)])
+		if !strings.contains(url, shortcut) {
+			return false
+		}
+		if _, matched := regex.match_and_allocate_capture(re, probe, temp, temp); !matched {
+			return false
+		}
+	}
 	return true
 }
 

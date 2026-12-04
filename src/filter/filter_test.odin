@@ -3,6 +3,7 @@ package filter
 import "core:sync"
 import "core:testing"
 import "core:thread"
+import "elodin:dns"
 
 // Parses `text` into a fresh pair of sets.
 @(private)
@@ -197,4 +198,142 @@ test_swap_waits_for_matches_on_other_threads :: proc(t: ^testing.T) {
 		thread.destroy(r)
 	}
 	testing.expect_value(t, sync.atomic_load(&sh.wrong), 0)
+}
+
+// An engine with `lists` as the lists' rules and `own` as the operator's.
+@(private = "file")
+tiered_engine :: proc(lists, own: string) -> ^Engine {
+	block, allow := build(lists, .Adblock)
+	block.own, allow.own = build(own, .Adblock)
+	e := engine_make()
+	engine_swap(e, block, allow)
+	return e
+}
+
+@(test)
+test_the_operators_rules_are_a_tier_no_list_allow_rule_lifts :: proc(t: ^testing.T) {
+	e := tiered_engine("||listed.test^\n@@||own.test^\n@@||listed.test^\n@@/typed/\n", "||own.test^\n||typed.test^$dnstype=A\n@@||lifted.test^\n||lifted.test^\n")
+	defer engine_destroy(e)
+	Case :: struct {
+		name:     string,
+		qtype:    dns.Type,
+		own_only: bool,
+		want:     Decision,
+	}
+	cases := []Case {
+		// A list's allow lifts a list's block, not the operator's.
+		{"listed.test.", .A, false, .Allowed},
+		{"own.test.", .A, false, .Blocked},
+		{"www.own.test.", .A, false, .Blocked},
+		{"typed.test.", .A, false, .Blocked},
+		// Past the operator's `$dnstype`, the lists' allow regex answers.
+		{"typed.test.", .AAAA, false, .Allowed},
+		// The operator's allow lifts the operator's block.
+		{"lifted.test.", .A, false, .Allowed},
+		// `own_only` asks the operator's rules alone.
+		{"listed.test.", .A, true, .None},
+		{"own.test.", .A, true, .Blocked},
+		{"lifted.test.", .A, true, .Allowed},
+	}
+	for c in cases {
+		got := engine_match(e, c.name, c.qtype, own_only = c.own_only)
+		testing.expectf(t, got == c.want, "%s %v (own only %v): %v, want %v", c.name, c.qtype, c.own_only, got, c.want)
+	}
+	typed_only: bool
+	testing.expect_value(t, engine_match(e, "typed.test.", .A, &typed_only), Decision.Blocked)
+	testing.expect(t, typed_only, "the operator's $dnstype block left the name no types")
+	testing.expect_value(t, engine_stats(e), Stats{block_rules = 4, allow_rules = 4})
+}
+
+@(test)
+test_an_operators_dnstype_allow_leaves_a_name_a_list_blocks_its_other_types :: proc(t: ^testing.T) {
+	// RFC 8020 section 2: NXDOMAIN says no type exists, and `A` does here.
+	e := tiered_engine("||x.test^\n", "@@||x.test^$dnstype=A\n")
+	defer engine_destroy(e)
+	typed_only: bool
+	testing.expect_value(t, engine_match(e, "x.test.", .AAAA, &typed_only), Decision.Blocked)
+	testing.expect(t, typed_only, "the operator's $dnstype allow was not counted")
+	testing.expect_value(t, engine_match(e, "x.test.", .A), Decision.Allowed)
+}
+
+@(test)
+test_an_operators_dnstype_block_on_a_name_a_list_blocks_whole_keeps_it_no_type :: proc(t: ^testing.T) {
+	Case :: struct {
+		lists, own:  string,
+		typed_only: bool,
+	}
+	cases := []Case {
+		// The lists block every other type: the name keeps none.
+		{"||x.test^\n", "||x.test^$dnstype=A\n", false},
+		// The premise: alone, the operator's block leaves the other types.
+		{"", "||x.test^$dnstype=A\n", true},
+		// A list's own `$dnstype` block leaves the rest.
+		{"||x.test^$dnstype=AAAA\n", "||x.test^$dnstype=A\n", true},
+		// The operator's `$dnstype` allow exempts a type from the lists.
+		{"||x.test^\n", "||x.test^$dnstype=A\n@@||x.test^$dnstype=TXT\n", true},
+	}
+	for c in cases {
+		e := tiered_engine(c.lists, c.own)
+		typed_only: bool
+		got := engine_match(e, "x.test.", .A, &typed_only)
+		testing.expectf(t, got == .Blocked && typed_only == c.typed_only, "lists %q, own %q: %v, typed only %v", c.lists, c.own, got, typed_only)
+		engine_destroy(e)
+	}
+}
+
+@(test)
+test_engine_walk_exempts_an_answer_from_the_rules_the_questions_allow_lifts :: proc(t: ^testing.T) {
+	Case :: struct {
+		lists, own, name: string,
+		want:             Walk,
+	}
+	cases := []Case {
+		{"@@||q.test^\n", "||t.test^\n", "q.test.", .Own},
+		{"@@||q.test^\n", "@@||other.test^\n", "q.test.", .Nothing},
+		{"@@||q.test^\n", "", "q.test.", .Nothing},
+		{"", "@@||q.test^\n||t.test^\n", "q.test.", .Nothing},
+		{"||t.test^\n", "||t.test^\n", "q.test.", .All},
+	}
+	for c in cases {
+		e := tiered_engine(c.lists, c.own)
+		got := engine_walk(e, c.name, .A)
+		testing.expectf(t, got == c.want, "lists %q, own %q: %v, want %v", c.lists, c.own, got, c.want)
+		engine_destroy(e)
+	}
+}
+
+@(test)
+test_a_rule_covering_a_whole_top_level_domain_or_every_name_is_counted_broad :: proc(t: ^testing.T) {
+	Case :: struct {
+		rule:  string,
+		broad: bool,
+	}
+	cases := []Case {
+		{"||com^", true},
+		{"*.com", true},
+		{"||*.com^", true},
+		{"/./", true},
+		{"/^[a-z0-9.]+$/", true},
+		{"|com", false},
+		{"||ok.example^", false},
+		{"/ads/", false},
+		{"/\\.test$/", false},
+		{"/^x/", false},
+		// What a `$badfilter` took back first is not counted.
+		{"@@*.com$badfilter\n@@||com^", false},
+	}
+	for c in cases {
+		block, allow := set_make(), set_make()
+		added := parse_list(block, allow, c.rule, .Adblock)
+		// Allow rules land in `allow`; the rest in `block`.
+		set := allow if allow.taken > 0 else block
+		testing.expectf(t, added == 1 && set.taken == 1, "%q: taken %d, parsed %d", c.rule, set.taken, added)
+		testing.expectf(t, (set.broad == 1) == c.broad, "%q: broad %d, want %v", c.rule, set.broad, c.broad)
+		// A pattern held already is counted again, as `parse_list` counts it.
+		if parse_list(block, allow, c.rule, .Adblock) == 1 {
+			testing.expectf(t, set.taken == 2 && set.broad == 2 * int(c.broad), "%q again: taken %d, broad %d", c.rule, set.taken, set.broad)
+		}
+		set_destroy(block)
+		set_destroy(allow)
+	}
 }

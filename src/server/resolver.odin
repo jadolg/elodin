@@ -3122,7 +3122,7 @@ finish_answer :: proc(st: ^Query_State) {
 	failure says so in the query log rather than passing something through
 	unchecked.
 	*/
-	if walking && !walkable && filter.engine_match(st.s.filters, st.q.name, st.q.type) != .Allowed {
+	if walking && !walkable && filter.engine_walk(st.s.filters, st.q.name, st.q.type) != .Nothing {
 		/*
 		No stale fallback, deliberately.
 

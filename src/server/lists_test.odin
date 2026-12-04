@@ -71,9 +71,156 @@ test_a_list_badfilter_does_not_cancel_the_operators_own_rules :: proc(t: ^testin
 	defer filter.set_destroy(block)
 	defer filter.set_destroy(allow)
 
-	testing.expect(t, filter.set_cover(block, "www.pl.ua", .A) != .None, "the operator's block survives a list's badfilter")
-	testing.expect(t, filter.set_cover(allow, "ok.example", .A) != .None, "and so does the operator's allow")
+	testing.expect(t, filter.set_cover(block.own, "www.pl.ua", .A) != .None, "the operator's block survives a list's badfilter")
+	testing.expect(t, filter.set_cover(allow.own, "ok.example", .A) != .None, "and so does the operator's allow")
 	testing.expect(t, filter.set_cover(block, "listed.example", .A) == .None, "and the operator's badfilter cancels a list's rule")
+}
+
+/*
+An engine with the sets `build_filter_sets` makes of `cfg` and one adblock
+list, or allowlist, at `path` holding `text`; nil, the test failed, when they
+cannot be made.
+*/
+@(private = "file")
+operator_and_list_engine :: proc(t: ^testing.T, cfg: ^config.Config, path, text: string, allowlist := false) -> ^filter.Engine {
+	if !testing.expect(t, os.write_entire_file(path, text) == nil, "cannot write the list") {
+		return nil
+	}
+	list := make([]config.Block_List, 1, context.temp_allocator)
+	list[0] = {name = "thirdparty", file = path, format = .Adblock, enabled = true}
+	if allowlist {
+		cfg.blocking.allow_lists = list
+	} else {
+		cfg.blocking.lists = list
+	}
+	block, allow, whole := build_filter_sets(cfg, false)
+	if !testing.expect(t, whole, "the sets were not built whole") {
+		filter.set_destroy(block)
+		filter.set_destroy(allow)
+		return nil
+	}
+	engine := filter.engine_make()
+	filter.engine_swap(engine, block, allow)
+	return engine
+}
+
+@(test)
+test_a_lists_allow_rule_does_not_lift_the_operators_own_rules :: proc(t: ^testing.T) {
+	/*
+	A subscribed list is a third party's. Its allow rules lift what the lists
+	block, not `blocking.rules`: one `@@/./` would otherwise turn blocking off
+	whatever the operator wrote. Only `blocking.allow` lifts an operator's rule.
+	An allowlist and a list's `@@` line, a name and a regex, alike.
+	*/
+	path := fmt.tprintf("/tmp/elodin-server-lists-test-operator-%d.txt", os.get_pid())
+	defer os.remove(path)
+	Case :: struct {
+		text:      string,
+		allowlist: bool,
+	}
+	cases := []Case {
+		{"@@||malware.test^\n@@||regex-blocked.test^\n@@||ok.test^\n@@||lifted.test^\n", false},
+		{"@@/./\n", false},
+		{"malware.test\nregex-blocked.test\nok.test\nlifted.test\n", true},
+		{"/./\n", true},
+	}
+	for c in cases {
+		cfg := config.default_config()
+		cfg.blocking.rules = []string{"||malware.test^", "/^regex-blocked\\./", "||ok.test^"}
+		cfg.blocking.allow_rules = []string{"||ok.test^"}
+		engine := operator_and_list_engine(t, &cfg, path, c.text, allowlist = c.allowlist)
+		if engine == nil {
+			return
+		}
+		defer filter.engine_destroy(engine)
+		// The premise: the list's allow rule is in effect.
+		testing.expectf(t, filter.engine_match(engine, "lifted.test.", .A) == .Allowed, "%q: the list's allow rule is not in effect", c.text)
+		testing.expectf(t, filter.engine_match(engine, "malware.test.", .A) == .Blocked, "%q: the list lifted the operator's block", c.text)
+		testing.expectf(t, filter.engine_match(engine, "www.malware.test.", .A) == .Blocked, "%q: the list lifted the operator's block below it", c.text)
+		testing.expectf(t, filter.engine_match(engine, "regex-blocked.test.", .A) == .Blocked, "%q: the list lifted the operator's regex", c.text)
+		testing.expectf(t, filter.engine_match(engine, "ok.test.", .A) == .Allowed, "%q: the operator's allow did not lift the operator's block", c.text)
+	}
+}
+
+@(test)
+test_a_list_cannot_use_up_what_the_operators_rules_need :: proc(t: ^testing.T) {
+	/*
+	The operator's rules are held apart from the lists', with their own regex
+	budget and `$dnstype` room, so a list that spends the lists' regex budget,
+	or fills a name with `$dnstype` rules, does not leave an operator's rule
+	refused (#802).
+	*/
+	path := fmt.tprintf("/tmp/elodin-server-lists-test-budget-%d.txt", os.get_pid())
+	defer os.remove(path)
+	b := strings.builder_make(context.temp_allocator)
+	for i in 0 ..< filter.MAX_REGEX_TOTAL / 8 {
+		fmt.sbprintf(&b, "/^budget-%d\\.test$/\n", i)
+	}
+	strings.write_string(&b, "||typed.test^$dnstype=")
+	for i in 0 ..< filter.MAX_RULE_TYPES {
+		fmt.sbprintf(&b, "%sTYPE%d", "|" if i > 0 else "", 1000 + i)
+	}
+	strings.write_string(&b, "\n")
+	cfg := config.default_config()
+	cfg.blocking.rules = []string{"/^operator-regex\\./", "||typed.test^$dnstype=AAAA"}
+	engine := operator_and_list_engine(t, &cfg, path, strings.to_string(b))
+	if engine == nil {
+		return
+	}
+	defer filter.engine_destroy(engine)
+	// The premise: the list's rules are in effect, and it ran out of budget.
+	testing.expect_value(t, filter.engine_match(engine, "budget-0.test.", .A), filter.Decision.Blocked)
+	testing.expect_value(t, filter.engine_match(engine, fmt.tprintf("budget-%d.test.", filter.MAX_REGEX_TOTAL / 8 - 1), .A), filter.Decision.None)
+	testing.expect_value(t, filter.engine_match(engine, "typed.test.", dns.Type(1000)), filter.Decision.Blocked)
+	testing.expect_value(t, filter.engine_match(engine, "operator-regex.test.", .A), filter.Decision.Blocked)
+	testing.expect_value(t, filter.engine_match(engine, "typed.test.", .AAAA), filter.Decision.Blocked)
+}
+
+@(test)
+test_a_lists_allow_rule_on_the_question_does_not_lift_the_operators_rule_on_a_cname :: proc(t: ^testing.T) {
+	/*
+	An allow rule on the question exempts the whole answer from the CNAME walk
+	(`cloaked_chain_target`). A list's exempts it from the lists' rules, not from
+	the operator's: a list's `@@||alias.test^` does not let `alias.test` serve
+	the address of a `tracker.test` the operator blocked. The operator's own
+	allow on the question still exempts the whole answer.
+	*/
+	path := fmt.tprintf("/tmp/elodin-server-lists-test-cname-%d.txt", os.get_pid())
+	defer os.remove(path)
+	cfg := config.default_config()
+	cfg.blocking.enabled = true
+	cfg.blocking.rules = []string{"||tracker.test^"}
+	cfg.blocking.allow_rules = []string{"||own-alias.test^"}
+	engine := operator_and_list_engine(t, &cfg, path, "@@||alias.test^\n||listed.test^\n")
+	if engine == nil {
+		return
+	}
+	defer filter.engine_destroy(engine)
+	s := Server{cfg = &cfg, filters = engine}
+
+	chain :: proc(from, to: string) -> []dns.Record {
+		records := make([]dns.Record, 2, context.temp_allocator)
+		records[0], records[1] = cname_record(from, to), a_record(to, {203, 0, 113, 7})
+		return records
+	}
+	Case :: struct {
+		from, to: string,
+		want:     Cloak_Verdict,
+	}
+	cases := []Case {
+		// The premise: walked, each chain is a block.
+		{"x.test.", "tracker.test.", .Listed},
+		{"x.test.", "listed.test.", .Listed},
+		{"alias.test.", "tracker.test.", .Listed},
+		// A list's allow on the question exempts the answer from the lists.
+		{"alias.test.", "listed.test.", .Clear},
+		// The operator's, from every rule.
+		{"own-alias.test.", "tracker.test.", .Clear},
+	}
+	for c in cases {
+		_, verdict := cloaked_chain_target(&s, chain(c.from, c.to), c.from, .A)
+		testing.expectf(t, verdict == c.want, "%s -> %s: %v, want %v", c.from, c.to, verdict, c.want)
+	}
 }
 
 @(test)
@@ -1063,7 +1210,7 @@ test_an_operator_allow_rule_without_memory_drops_the_build :: proc(t: ^testing.T
 		return
 	}
 	// The premise: with memory, the allow rule takes.
-	testing.expect(t, filter.set_cover(allow, "ok.example", .A) != .None, "the allow rule did not take")
+	testing.expect(t, filter.set_cover(allow.own, "ok.example", .A) != .None, "the allow rule did not take")
 	filter.set_destroy(block)
 	filter.set_destroy(allow)
 
@@ -1225,8 +1372,8 @@ test_operator_rules_stop_at_the_first_without_memory :: proc(t: ^testing.T) {
 		whole: bool
 		{
 			context.allocator = testkit.fail_nth(&f)
-			block, allow = filter.set_make(), filter.set_make()
-			if block != nil && allow != nil {
+			block, allow = make_filter_sets()
+			if block != nil {
 				whole = add_operator_rules(&cfg, block, allow)
 			}
 		}
@@ -1234,10 +1381,10 @@ test_operator_rules_stop_at_the_first_without_memory :: proc(t: ^testing.T) {
 		defer filter.set_destroy(allow)
 		if f.seen < fail_at {
 			testing.expect(t, whole, "a run with every allocation granted is not whole")
-			testing.expect_value(t, block.count, N)
+			testing.expect_value(t, block.own.count, N)
 			break
 		}
-		if block == nil || allow == nil {
+		if block == nil {
 			continue
 		}
 		refused += 1
@@ -1245,7 +1392,7 @@ test_operator_rules_stop_at_the_first_without_memory :: proc(t: ^testing.T) {
 		// What was added is the rules before the refused one, and none after.
 		first := N
 		for i in 0 ..< N {
-			if filter.set_cover(block, fmt.tprintf("operator-%d.example", i), .A) == .None {
+			if filter.set_cover(block.own, fmt.tprintf("operator-%d.example", i), .A) == .None {
 				first = i
 				break
 			}
@@ -1255,7 +1402,7 @@ test_operator_rules_stop_at_the_first_without_memory :: proc(t: ^testing.T) {
 		}
 		for i in first + 1 ..< N {
 			name := fmt.tprintf("operator-%d.example", i)
-			testing.expectf(t, filter.set_cover(block, name, .A) == .None, "run %d: %s was added after the refusal at %d", fail_at, name, first)
+			testing.expectf(t, filter.set_cover(block.own, name, .A) == .None, "run %d: %s was added after the refusal at %d", fail_at, name, first)
 		}
 	}
 	testing.expect(t, refused > 0, "no refusal reached the operator's rules")
