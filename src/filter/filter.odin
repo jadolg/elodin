@@ -518,6 +518,14 @@ engine_match :: proc(e: ^Engine, name: string, qtype: dns.Type, typed_only: ^boo
 match_key :: proc(e: ^Engine, key: string, qtype: dns.Type, typed_only: ^bool, own_only: bool) -> Decision {
 	own_allow := own(e.allow)
 	decision := tier_match(own(e.block), own_allow, nil, key, qtype, typed_only)
+	if decision == .Blocked && typed_only != nil && typed_only^ && !own_only {
+		// The operator's block is for some types, but the lists may block the
+		// rest with nothing to exempt one, and then the name keeps none.
+		lists_typed: bool
+		if tier_match(e.block, e.allow, own_allow, key, qtype, &lists_typed) == .Blocked && !lists_typed {
+			typed_only^ = false
+		}
+	}
 	if decision != .None || own_only {
 		return decision
 	}

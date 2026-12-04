@@ -257,6 +257,31 @@ test_an_operators_dnstype_allow_leaves_a_name_a_list_blocks_its_other_types :: p
 }
 
 @(test)
+test_an_operators_dnstype_block_on_a_name_a_list_blocks_whole_keeps_it_no_type :: proc(t: ^testing.T) {
+	Case :: struct {
+		lists, own:  string,
+		typed_only: bool,
+	}
+	cases := []Case {
+		// The lists block every other type: the name keeps none.
+		{"||x.test^\n", "||x.test^$dnstype=A\n", false},
+		// The premise: alone, the operator's block leaves the other types.
+		{"", "||x.test^$dnstype=A\n", true},
+		// A list's own `$dnstype` block leaves the rest.
+		{"||x.test^$dnstype=AAAA\n", "||x.test^$dnstype=A\n", true},
+		// The operator's `$dnstype` allow exempts a type from the lists.
+		{"||x.test^\n", "||x.test^$dnstype=A\n@@||x.test^$dnstype=TXT\n", true},
+	}
+	for c in cases {
+		e := tiered_engine(c.lists, c.own)
+		typed_only: bool
+		got := engine_match(e, "x.test.", .A, &typed_only)
+		testing.expectf(t, got == .Blocked && typed_only == c.typed_only, "lists %q, own %q: %v, typed only %v", c.lists, c.own, got, typed_only)
+		engine_destroy(e)
+	}
+}
+
+@(test)
 test_engine_walk_exempts_an_answer_from_the_rules_the_questions_allow_lifts :: proc(t: ^testing.T) {
 	Case :: struct {
 		lists, own, name: string,
