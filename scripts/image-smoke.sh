@@ -121,7 +121,7 @@ fi
 
 # Every list downloaded over HTTPS, and was written into the volume as the
 # image's account.
-logs=$(docker logs "$name" 2>&1)
+logs=$(docker logs "$name" 2>&1) || fail "docker logs failed: $logs"
 if grep -q 'download failed' <<<"$logs"; then
 	fail "a blocklist download failed: $(grep -m1 'download failed' <<<"$logs")"
 fi

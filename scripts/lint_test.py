@@ -28,6 +28,12 @@ LINES = [
     (lint.SHELL, "scripts/x.sh", "cmd | grep --quiet x", "pipe-grep-q"),
     (lint.SHELL, "scripts/x.sh", "if grep -q '^elodin_' <<<\"$metrics\"; then", None),
     (lint.SHELL, "scripts/x.sh", "cmd | grep -c x", None),
+    (lint.SHELL, "scripts/x.sh", "cmd | grep -E -q x", "pipe-grep-q"),
+    (lint.SHELL, "scripts/x.sh", "cmd | grep -m1 x", "pipe-grep-q"),
+    (lint.SHELL, "scripts/x.sh", "cmd |& grep -q x", "pipe-grep-q"),
+    (lint.SHELL, "scripts/x.sh", "cmd | egrep -q x", "pipe-grep-q"),
+    (lint.SHELL, "scripts/x.sh", "  # never: cmd | grep -q x", None),
+    (lint.SHELL, "scripts/x.sh", "cmd | grep -E x | wc -l", None),
     (lint.SHELL, "scripts/x.sh", "if grep -q a <<<\"$h\" || grep -q b <<<\"$d\"; then", None),
     (lint.TREE, TEST, 'if err == .Timeout || err == .Would_Block {', "timed-out"),
     (lint.TREE, PROD, 'return e == .Would_Block || e == .Timeout', "timed-out"),
@@ -332,6 +338,19 @@ for source, want in WORKFLOWS:
     got = [h.split(": ")[1] for h in hits]
     if got != want:
         failures.append(f"workflow on {source!r}: got {got}, want {want}")
+
+# (script text, whether it sets pipefail)
+PIPEFAILS = [
+    ("set -euo pipefail\n", True),
+    ("#!/bin/bash\nset -o pipefail\n", True),
+    ("  set -eu -o pipefail\n", True),
+    ("# no pipefail here\n", False),
+    ("set +o pipefail\n", False),
+    ("set -eu # pipefail is not wanted\n", False),
+]
+for source, want in PIPEFAILS:
+    if bool(lint.PIPEFAIL.search(source)) != want:
+        failures.append(f"pipefail in {source!r}: want {want}")
 
 for f in failures:
     print(f, file=sys.stderr)
