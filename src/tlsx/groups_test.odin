@@ -3,6 +3,7 @@ package tlsx
 import "core:c"
 import "core:fmt"
 import "core:net"
+import "core:strings"
 import "core:sys/posix"
 import "core:testing"
 import "core:thread"
@@ -30,6 +31,11 @@ group_handshake :: proc(t: ^testing.T, sctx, cctx: ^Context) -> (group: string, 
 		return "", .None, false
 	}
 	defer net.close(listener)
+	// Bounds the accept, so a dial that fails below does not leave the join
+	// waiting on it for ever.
+	if lerr := net.set_option(listener, .Receive_Timeout, 10 * time.Second); !testing.expectf(t, lerr == nil, "listener timeout: %v", lerr) {
+		return "", .None, false
+	}
 
 	actx := new(Accept_Ctx)
 	defer free(actx)
@@ -162,8 +168,10 @@ test_only_cheap_key_exchange_groups_are_agreed :: proc(t: ^testing.T) {
 
 /*
 Every list in `GROUP_LISTS` this OpenSSL parses refuses a client offering only
-ffdhe3072 and agrees secp256r1, so a host that falls back to a later one is
-held as tightly as this one.
+ffdhe3072 and agrees each group it names with a client offering that group
+alone, so a host that falls back to a later list is held as tightly as this one,
+and a list OpenSSL reads as fewer groups than it names (OpenSSL 3.3 skipping a
+`?` name with a `/` in it) fails rather than shrinks.
 */
 @(test)
 test_every_group_list_refuses_finite_field_groups :: proc(t: ^testing.T) {
@@ -185,11 +193,15 @@ test_every_group_list_refuses_finite_field_groups :: proc(t: ^testing.T) {
 			continue
 		}
 		parsed += 1
-		for row in ([]struct {
-				offered: cstring,
-				group:   string,
-			}{{offered = "ffdhe3072", group = ""}, {offered = "secp256r1", group = "secp256r1"}}) {
-			client := context_offering(t, row.offered, "", "")
+		// The refused group, then each the list names, which is agreed.
+		offers := make([dynamic]string, context.temp_allocator)
+		append(&offers, "ffdhe3072")
+		names := string(list)
+		for name in strings.split_multi_iterate(&names, {":", "/"}) {
+			append(&offers, name)
+		}
+		for offered, i in offers {
+			client := context_offering(t, strings.clone_to_cstring(offered, context.temp_allocator), "", "")
 			if client == nil {
 				return
 			}
@@ -198,8 +210,11 @@ test_every_group_list_refuses_finite_field_groups :: proc(t: ^testing.T) {
 			if !ran {
 				return
 			}
-			want := Error.None if row.group != "" else Error.Handshake_Failed
-			testing.expectf(t, err == want && group == row.group, "%s offering %s: agreed %q, %v", list, row.offered, group, err)
+			if i == 0 {
+				testing.expectf(t, err == .Handshake_Failed, "%s offering %s: agreed %q, %v", list, offered, group, err)
+			} else {
+				testing.expectf(t, err == .None && strings.equal_fold(group, offered), "%s offering %s: agreed %q, %v", list, offered, group, err)
+			}
 		}
 	}
 	// Every OpenSSL 3 parses the last, plain list.

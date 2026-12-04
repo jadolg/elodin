@@ -297,7 +297,7 @@ ssl_ctx_set_max_proto_version :: proc(ctx: ^SSL_CTX, version: c.long) -> bool {
 }
 
 // `SSL_CTX_set1_groups_list`: false, with the context's groups unchanged, when
-// OpenSSL cannot parse `list` or lacks a group it names without a `?`.
+// OpenSSL cannot parse `list` or lacks a group it names.
 ssl_ctx_set1_groups_list :: proc(ctx: ^SSL_CTX, list: cstring) -> bool {
 	return SSL_CTX_ctrl(ctx, SSL_CTRL_SET_GROUPS_LIST, 0, rawptr(list)) == 1
 }

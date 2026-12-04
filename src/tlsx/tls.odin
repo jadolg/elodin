@@ -529,11 +529,12 @@ times what X25519 does (#800). A client offering none of these is refused
 with handshake_failure (RFC 8446 section 4.1.1); one offering one of them
 without a key share for it gets a HelloRetryRequest (section 4.1.4).
 
-The first is OpenSSL 3.5's own default with its expensive tuples dropped: `?`
-skips a group the providers lack, and `/` ends a tuple, the server taking the
-first tuple the client shares a group with and, within it, a group the client
-sent a key share for. OpenSSL before 3.5 parses no `/` and takes the second, or
-the third when its providers lack X25519 (FIPS).
+The first is OpenSSL 3.5's own default with its expensive tuples dropped: `/`
+ends a tuple, the server taking the first tuple the client shares a group with
+and, within it, a group the client sent a key share for. OpenSSL before 3.5
+parses no `/` and takes the second, or the third when its providers lack X25519
+(FIPS). No list skips a group with `?`: OpenSSL 3.3 reads `?` but not `/`,
+and would take the first list as secp256r1 alone rather than refuse it.
 
 A host policy's `Groups` (openssl.cnf) is replaced, not narrowed: OpenSSL has
 no call that reads a context's list back.
@@ -544,7 +545,7 @@ upstream or list host serving a P-384 key, and what it costs to reach one is
 the operator's choice, not a client's.
 */
 @(private)
-GROUP_LISTS :: [?]cstring{"?X25519MLKEM768/?X25519:?secp256r1", "X25519:secp256r1", "secp256r1"}
+GROUP_LISTS :: [?]cstring{"X25519MLKEM768/X25519:secp256r1", "X25519:secp256r1", "secp256r1"}
 
 // Gives `ptr` the first of `GROUP_LISTS` OpenSSL accepts; false when it takes
 // none.
