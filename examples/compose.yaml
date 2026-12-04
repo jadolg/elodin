@@ -31,9 +31,9 @@ services:
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
-    # A SIGTERM stops the listeners and lets queries in flight finish; an idle
-    # client connection is only noticed when its read times out, up to
-    # `server.client_timeout` (10 s by default). Docker's own default is the
+    # A SIGTERM stops the listeners and lets queries in flight finish; client
+    # connections close once what they have read is answered, which can take up
+    # to `server.client_timeout` (10 s by default). Docker's own default is the
     # same 10 s, so give it a little longer before SIGKILL.
     stop_grace_period: 15s
     # Docker's default of 1,024 descriptors is short of what this configuration

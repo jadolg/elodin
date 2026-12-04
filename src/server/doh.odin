@@ -884,9 +884,19 @@ serve_doh :: proc(s: ^Server, conn: Conn, client: string) {
 	defer delete(r.buf)
 
 	last_question := loop.tick_now()
+	answered := false
 	// A client pipelining requests the cache answers never lets this fiber park;
 	// its reads and writes step aside between them (`loop.take_turn`).
 	for {
+		// Shutting down: no further request is read, and one the client already
+		// sent behind the last answer is drained so the close does not take that
+		// answer back (`http_linger`).
+		if conn_stopping(conn) {
+			if answered {
+				http_linger(conn, STREAM_LINGER_IDLE)
+			}
+			return
+		}
 		// Nothing to free: the round before this one reset the arena on its way out.
 		if doh_question_overdue(s, last_question, loop.tick_now()) {
 			return
@@ -911,6 +921,7 @@ serve_doh :: proc(s: ^Server, conn: Conn, client: string) {
 		closing := req.closing
 		asked := false
 		handled := serve_doh_request(s, conn, req, path, client, &asked)
+		answered = true
 		// After the answer, since `req.body` is a view into the reader's buffer,
 		// and before the next round, so that what the reader carries into it is
 		// the next request and nothing before it.
@@ -1458,7 +1469,7 @@ send_http_ok :: proc(
 		strings.write_string(&b, server)
 	}
 	strings.write_string(&b, "\r\nConnection: ")
-	strings.write_string(&b, "keep-alive" if keep_alive else "close")
+	strings.write_string(&b, http_connection_field(conn, keep_alive))
 	strings.write_string(&b, "\r\n\r\n")
 	fields := transmute([]u8)strings.to_string(b)
 	if off_scratch {
@@ -1483,6 +1494,16 @@ send_http_ok :: proc(
 // `head` is its fields alone (RFC 9112 6.3): text after them would be read as
 // the start of the next reply on the connection. It carries no Content-Length
 // either, which RFC 9110 8.6 allows only when it is what GET would have sent.
+/*
+The `Connection` field of a response: "close" on a connection the server is
+shutting down, which closes once the response is written: RFC 9112 section 9.6
+defines "close" as the sender's signal that it closes after this response.
+*/
+@(private)
+http_connection_field :: proc(conn: Conn, keep_alive: bool) -> string {
+	return "keep-alive" if keep_alive && !conn_stopping(conn) else "close"
+}
+
 // Every refusal carries a Date, which RFC 9110 6.6.1 requires on a 4xx from a
 // server with a clock, and allows on a 5xx.
 @(private)
@@ -1508,7 +1529,7 @@ send_http_error :: proc(
 	strings.write_string(&b, "\r\nDate: ")
 	strings.write_string(&b, now_http_date(context.temp_allocator))
 	strings.write_string(&b, "\r\nConnection: ")
-	strings.write_string(&b, "keep-alive" if keep_alive else "close")
+	strings.write_string(&b, http_connection_field(conn, keep_alive))
 	if allow != "" {
 		strings.write_string(&b, "\r\nAllow: ")
 		strings.write_string(&b, allow)

@@ -295,6 +295,12 @@ Conn :: struct {
 	// as last seen, before which `send_deferred` has nothing to reset.
 	deferred:            int,
 	deferred_due:        time.Tick,
+	/*
+	The owner's flag for a shutdown, read atomically, or nil for none. Set, the
+	reader reads no further frame - it asks before each one, and after a read
+	that failed - and drains the connection (`drain`).
+	*/
+	stop:                ^bool,
 }
 
 // A connection on `io` for `serve` to run, or nil where `allocator` has no room
@@ -401,7 +407,8 @@ serve :: proc(c: ^Conn) {
 		loop.unlock(&c.mu)
 	}
 
-	if !read_preface(c) {
+	// Nothing read, so nothing to answer or to name in a GOAWAY.
+	if stopping(c) || !read_preface(c) {
 		return
 	}
 	if !send_initial_settings(c) {
@@ -409,10 +416,16 @@ serve :: proc(c: ^Conn) {
 	}
 
 	for first := true; ; first = false {
+		if stopping(c) {
+			drain(c)
+			return
+		}
 		h, payload, refuse, ok := read_frame(c.io, c.continuation_on)
 		if !ok {
 			if code, bad := refuse.?; bad {
 				goaway(c, code)
+			} else if stopping(c) {
+				drain(c)
 			}
 			return
 		}
@@ -434,6 +447,52 @@ serve :: proc(c: ^Conn) {
 			return
 		}
 		free_all(context.temp_allocator)
+	}
+}
+
+@(private)
+stopping :: proc(c: ^Conn) -> bool {
+	return c.stop != nil && sync.atomic_load(c.stop)
+}
+
+/*
+End the connection for a shutdown, as RFC 9113 section 6.8 has a server do:
+GOAWAY(NO_ERROR) naming the last stream a handler was given, then the streams
+handlers hold are answered before `serve` closes, for up to `write_timeout`. No
+frame is read meanwhile, so an answer left on a stream for the peer's window
+(`send_deferred`) goes unsent. A stream read but never given to a handler - its
+body or header block still to come - is reset as REFUSED_STREAM (section 8.7),
+so the peer may send it again elsewhere.
+*/
+@(private)
+drain :: proc(c: ^Conn) {
+	refused := make([dynamic]^Stream, context.temp_allocator)
+	loop.lock(&c.mu)
+	frame, claimed := goaway_claim_locked(c, .No_Error, acted_only = true)
+	// Only this fiber gives a stream to a handler or retires one never given,
+	// so these stay as they are once the lock goes.
+	for _, s in c.streams {
+		if !s.dispatched && s.state != .Closed {
+			append(&refused, s)
+		}
+	}
+	loop.unlock(&c.mu)
+	if claimed {
+		goaway_write(c, frame[:])
+	}
+	for s in refused {
+		if !refuse_stream(c, s) {
+			break
+		}
+	}
+	start := loop.tick_now()
+	loop.lock(&c.mu)
+	defer loop.unlock(&c.mu)
+	for c.refs > 1 {
+		left := c.write_timeout - loop.tick_since(start)
+		if left <= 0 || !loop.cond_wait_with_timeout(&c.cond, &c.mu, left) {
+			return
+		}
 	}
 }
 
@@ -1699,17 +1758,25 @@ Its last stream id is read in the same hold, so a caller that decided under the
 lock to send it names no stream the reader opened after that decision.
 */
 @(private)
-goaway_claim_locked :: proc(c: ^Conn, code: Error_Code) -> (frame: [FRAME_HEADER_SIZE + GOAWAY_FIXED_SIZE]u8, claimed: bool) {
+goaway_claim_locked :: proc(
+	c: ^Conn,
+	code: Error_Code,
+	acted_only := false,
+) -> (
+	frame: [FRAME_HEADER_SIZE + GOAWAY_FIXED_SIZE]u8,
+	claimed: bool,
+) {
 	if c.goaway_sent {
 		return
 	}
 	sync.atomic_store(&c.goaway_sent, true)
 	/*
-	INTERNAL_ERROR is this end with no room to go on. A stream that was only
-	read, or parked for its body, was not acted on, and the last stream id
-	leaves it out so the client may retry it (RFC 9113 6.8).
+	INTERNAL_ERROR is this end with no room to go on, and `acted_only` one that
+	reads no further: a stream that was only read, or parked for its body, was
+	not acted on, and the last stream id leaves it out so the client may retry
+	it (RFC 9113 6.8).
 	*/
-	c.goaway_last = c.last_dispatched if code == .Internal_Error else c.last_stream_id
+	c.goaway_last = c.last_dispatched if code == .Internal_Error || acted_only else c.last_stream_id
 	c.goaway_writing = true
 	return goaway_frame(c.goaway_last, code), true
 }

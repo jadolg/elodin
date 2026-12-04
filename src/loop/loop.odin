@@ -101,13 +101,16 @@ Post_Kind :: enum u8 {
 	Wake,
 	Cancel,
 	Cancel_All,
+	Interrupt,
 }
 
 @(private)
 Post :: struct {
 	kind:  Post_Kind,
+	// The descriptor for `.Interrupt`.
+	fd:    linux.Fd,
 	fiber: ^Fiber,
-	// The park token for `.Wake`, the incarnation for `.Cancel`.
+	// The park token for `.Wake`, the incarnation for `.Cancel` and `.Interrupt`.
 	value: u64,
 }
 
@@ -439,6 +442,49 @@ cancel_local :: proc(l: ^Loop, f: ^Fiber, incarnation: u64) {
 	}
 }
 
+/*
+End the wait the fiber `h` names is making to read `fd`, if it is still that
+fiber and is making one now: the wait returns `.Interrupted`, and the read
+fails as one that timed out does. From any thread.
+
+Nothing else: unlike `cancel` it marks nothing on the fiber, so a fiber that is
+not waiting to read `fd` when the interrupt lands - running, or waiting on
+anything else - is not touched, and every wait after it is an ordinary one.
+A caller that must not miss the fiber sets a flag the fiber reads before each
+read, first: the post is acted on between the fiber's turns, so a fiber that
+read the flag unset is waiting in that read when it lands - or has given its
+turn up inside it (`take_turn`) and finishes it as an ordinary read.
+*/
+interrupt :: proc(h: Handle, fd: linux.Fd) {
+	if h.fiber == nil {
+		return
+	}
+	l := h.fiber.loop
+	if tl_loop == l {
+		interrupt_local(l, h.fiber, h.incarnation, fd)
+		return
+	}
+	post(l, Post{kind = .Interrupt, fiber = h.fiber, value = h.incarnation, fd = fd})
+}
+
+@(private)
+interrupt_local :: proc(l: ^Loop, f: ^Fiber, incarnation: u64, fd: linux.Fd) {
+	// The state before the incarnation, as in `cancel_local`.
+	if sync.atomic_load(&f.state) != .Parked || sync.atomic_load(&f.incarnation) != incarnation {
+		return
+	}
+	w := l.fds[fd]
+	if w == nil {
+		return
+	}
+	for waiter in w.waiters {
+		if waiter.fiber == f && waiter.token == f.token && .In in waiter.events {
+			wake_local(f, f.token, .Interrupted)
+			return
+		}
+	}
+}
+
 @(private)
 post :: proc(l: ^Loop, p: Post) {
 	sync.mutex_lock(&l.mu)
@@ -480,6 +526,8 @@ drain_posts :: proc(l: ^Loop) {
 			wake_local(p.fiber, p.value, .Ready)
 		case .Cancel:
 			cancel_local(l, p.fiber, p.value)
+		case .Interrupt:
+			interrupt_local(l, p.fiber, p.value, p.fd)
 		case .Cancel_All:
 			l.cancelled_all = true
 			for f := l.live; f != nil; f = f.next {

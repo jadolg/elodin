@@ -89,7 +89,7 @@ under a descriptor shortage `accept` returns at once, so a loop with no wait
 would see `stop` within microseconds of it being set, where this one may be most
 of a second into a wait. `conn_manager_shutdown` joins without a deadline, so an
 elodin stopped while out of descriptors takes up to a second longer per listener
-to go. Against a shutdown that already waits on client connections for up to
+to go. Against a shutdown that may wait on a client connection for up to
 `server.client_timeout`, that is not the slow part.
 */
 ACCEPT_FIRST_WAIT :: time.Millisecond

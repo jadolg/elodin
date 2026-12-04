@@ -148,12 +148,12 @@ h2_write :: proc(user: rawptr, buf: []u8) -> bool {
 }
 
 @(private)
-serve_doh2 :: proc(s: ^Server, conn: ^tlsx.Conn, client: string, peer: net.Endpoint) {
+serve_doh2 :: proc(s: ^Server, conn: Conn, client: string) {
 	ctx := H2_Context {
 		server        = s,
-		conn          = conn,
+		conn          = conn.tls,
 		client        = client,
-		peer          = peer,
+		peer          = conn.peer,
 		path          = startup_config(s).listeners.doh.path,
 		last_question = loop.tick_now(),
 	}
@@ -172,17 +172,20 @@ serve_doh2 :: proc(s: ^Server, conn: ^tlsx.Conn, client: string, peer: net.Endpo
 	// waits for anything else, so a client that stops reading cannot hold a
 	// query in flight past its welcome.
 	hc.write_timeout = client_timeout(s)
+	// At shutdown the reader says GOAWAY and answers what it has handed on; see `h2.drain`.
+	hc.stop = conn.stop
 
 	h2.serve(hc)
 	// `ctx` and the TLS connection live in this frame, so every handler must be
 	// finished with them before it returns.
 	h2.conn_wait_idle(hc)
 	h2.conn_unref(hc)
-	// A refused connection ends with the frames the peer sent after its request
-	// unread, and the close would take the 403 and the GOAWAY back with them:
-	// drained first, as over HTTP/1.1 - see `http_linger`.
-	if ctx.refused {
-		http_linger(Conn{tls = conn, peer = peer}, STREAM_LINGER_IDLE)
+	// A refused connection, or one closed for a shutdown, ends with the frames
+	// the peer sent after its last request unread, and the close would take the
+	// answers and the GOAWAY back with them: drained first, as over HTTP/1.1 -
+	// see `http_linger`.
+	if ctx.refused || conn_stopping(conn) {
+		http_linger(conn, STREAM_LINGER_IDLE)
 	}
 }
 

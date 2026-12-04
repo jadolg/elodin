@@ -116,7 +116,7 @@ socket_wait :: proc(
 	case .Cancelled, .Failed:
 		// Either may return without parking; one that parked has its count reset.
 		take_turn()
-	case .Timeout:
+	case .Timeout, .Interrupted:
 	}
 	return false
 }

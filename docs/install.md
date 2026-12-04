@@ -231,8 +231,8 @@ docker run --rm -v "$PWD/elodin.yaml:/etc/elodin/elodin.yaml:ro" ghcr.io/jadolg/
 Certificates for DoT or DoH and `file:` lists are mounted the same way; the
 account has to be able to read them. `docker kill -s HUP elodin` reloads as
 `SIGHUP` does [below](#signals). Allow `docker stop` more than
-`server.client_timeout` (`-t 15`), or an idle connection's wait is cut short by
-SIGKILL.
+`server.client_timeout` (`-t 15`), the longest a stop can take, or SIGKILL may
+cut it short.
 
 **Ports.** The image runs as uid 65532 from the start, and binds port 53 without
 any capability because Docker lets an unprivileged process bind low ports in a
@@ -429,10 +429,16 @@ any architecture other than x86_64 and arm64.
 
 ## Signals
 
-`SIGTERM` and `SIGINT` stop the listeners and let the queries in flight finish. An idle
-client connection is only noticed when its read times out, so stopping can take
-up to `server.client_timeout` (ten seconds by default). A second signal
-terminates immediately. Blocklists are downloaded and the rule sets built on a
+`SIGTERM` and `SIGINT` stop the listeners and let the queries in flight finish.
+No client connection reads another query after the signal. A TCP or DoT
+connection closes once the queries it has read are answered. A DoH connection
+over HTTP/2 sends `GOAWAY` (`NO_ERROR`) naming the last stream it answers, and
+resets a stream whose request had not arrived whole as `REFUSED_STREAM`. One
+over HTTP/1.1 answers the request in progress with `Connection: close`. Clients
+send what was left unanswered again. Stopping usually takes well under a
+second, and at most `server.client_timeout` (ten seconds by default), for a
+client caught halfway through sending a query or slow to read its answer. A
+second signal terminates immediately. Blocklists are downloaded and the rule sets built on a
 thread of their own, so a signal is acted on at once whatever a download is
 waiting for; a stop does not wait for a rebuild in progress (`blocklists: not
 waiting for the rebuild in progress`), and one during the downloads or the

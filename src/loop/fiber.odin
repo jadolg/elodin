@@ -89,6 +89,8 @@ Wake_Reason :: enum u8 {
 	Ready,
 	Timeout,
 	Cancelled,
+	// `interrupt` ended a wait to read its descriptor.
+	Interrupted,
 }
 
 /*

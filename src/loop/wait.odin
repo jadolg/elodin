@@ -16,6 +16,8 @@ Wait_Result :: enum u8 {
 	Ready,
 	Timeout,
 	Cancelled,
+	// `interrupt` ended a wait to read the descriptor.
+	Interrupted,
 	// The descriptor cannot be waited on at all - not open, or not a kind epoll
 	// takes.
 	Failed,
@@ -84,6 +86,8 @@ wait_fd :: proc(fd: linux.Fd, events: Events, deadline: Tick) -> Wait_Result {
 		return .Ready
 	case .Cancelled:
 		return .Cancelled
+	case .Interrupted:
+		return .Interrupted
 	case .Timeout, .None:
 	}
 	return .Timeout

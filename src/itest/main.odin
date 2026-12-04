@@ -225,6 +225,7 @@ main :: proc() {
 	section(&r, "command line")
 	run_cli_cases(&r)
 	run_shutdown_cases(&r)
+	run_drain_cases(&r)
 
 	section(&r, "sandbox")
 	run_sandbox_cases(&r)

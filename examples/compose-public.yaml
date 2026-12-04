@@ -233,8 +233,8 @@ services:
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
-    # Longer than `server.client_timeout`, so an idle connection's wait is not
-    # cut short by SIGKILL.
+    # Longer than `server.client_timeout`, the longest a stop can take, so
+    # SIGKILL does not cut it short.
     stop_grace_period: 15s
     # 2,048 connections and the queries in flight need more than Docker's
     # default of 1,024 descriptors.

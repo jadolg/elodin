@@ -1,6 +1,8 @@
 package server
 
+import "core:net"
 import "core:sync"
+import "core:sys/linux"
 import "core:time"
 import "elodin:loop"
 
@@ -68,8 +70,11 @@ Conn_Entry :: struct {
 	cm:        ^Conn_Manager,
 	fn:        proc(data: rawptr),
 	data:      rawptr,
-	// For cancelling a listener loop at shutdown; zero off a loop.
+	// For cancelling a listener loop, or interrupting a connection's read, at
+	// shutdown; zero off a loop.
 	handle:    loop.Handle,
+	// The client connection's socket, whose read `conn_manager_shutdown` interrupts.
+	socket:    net.TCP_Socket,
 	permanent: bool,
 	// Which client's share this fiber is occupying. Zero for the permanent
 	// loops, which are nobody's client.
@@ -117,7 +122,8 @@ Anything but `.Started` means the caller should refuse the connection. `prefix`
 is the client the connection belongs to, which is what its share of the table is
 counted against; the zero value is a connection that is nobody's, and is not
 counted against a share. Pass `counted = false` for the server's own listener
-loops, which run for the process's lifetime and are not client connections.
+loops, which run for the process's lifetime and are not client connections, and
+`socket` for a client connection, whose read shutdown interrupts.
 
 A nil loop is the calling fiber's own, or a thread of its own off a loop - which
 is the tests, driving the table from threads.
@@ -129,6 +135,7 @@ conn_spawn :: proc(
 	prefix := Client_Prefix{},
 	counted := true,
 	on: ^loop.Loop = nil,
+	socket := net.TCP_Socket(-1),
 ) -> Spawn_Result {
 	sync.mutex_lock(&cm.mu)
 	defer sync.mutex_unlock(&cm.mu)
@@ -160,6 +167,7 @@ conn_spawn :: proc(
 		data      = data,
 		permanent = !counted,
 		prefix    = prefix,
+		socket    = socket,
 	}
 	/*
 	Listed before it can run, under the lock it takes to leave, so a fiber that
@@ -265,8 +273,11 @@ conn_manager_stop_permanent :: proc(cm: ^Conn_Manager) {
 
 /*
 Wait for every connection fiber to finish, and refuse any spawn after it.
-Callers set `stop` and stop the listener loops first; a client connection ends
-when its client closes it or at `server.client_timeout`.
+Callers set `stop` and stop the listener loops first. A client connection
+reads no request after `stop` (`conn_stopping`), and a read already waiting is
+interrupted here, so a connection ends once what it has read is answered. A
+reader the interrupt finds between two reads of one message waits for the rest
+of it, for as long as `server.client_timeout` allows.
 
 The table shrinks as connections end, whichever order they finish in, so
 `active_connections` counts down the connections still open - which is what
@@ -275,6 +286,11 @@ The table shrinks as connections end, whichever order they finish in, so
 conn_manager_shutdown :: proc(cm: ^Conn_Manager) {
 	sync.mutex_lock(&cm.mu)
 	cm.stopped = true
+	for entry in cm.entries {
+		if !entry.permanent {
+			loop.interrupt(entry.handle, linux.Fd(entry.socket))
+		}
+	}
 	sync.mutex_unlock(&cm.mu)
 
 	for {

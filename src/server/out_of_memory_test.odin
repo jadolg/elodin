@@ -713,7 +713,7 @@ test_a_doh2_connection_without_room_is_not_served :: proc(t: ^testing.T) {
 	{
 		context.allocator = testkit.fail_nth(&f)
 		// No TLS connection: one touched before the refusal would trap.
-		serve_doh2(&s, nil, "dry", {})
+		serve_doh2(&s, Conn{}, "dry")
 	}
 	testing.expect_value(t, f.seen, 1)
 }

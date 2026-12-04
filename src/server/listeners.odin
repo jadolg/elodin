@@ -300,8 +300,9 @@ Stop the metrics endpoint, once the slow part of shutdown is over.
 Separate from `stop_listeners` and called right after it rather than as part of
 the same sweep, so a scrape lands throughout `conn_manager_shutdown` instead of
 finding the port already closed. That join is where shutdown actually spends
-its time: it waits on every client connection with no overall deadline, and a
-DoT or DoH one can hold out for `server.client_timeout`. An operator
+its time: it waits, with no overall deadline, for every client connection to
+answer what it has read, and one caught halfway through a message, or with a
+client slow to read, can hold out for `server.client_timeout`. An operator
 watching `elodin_connections_active` fall to zero during that stretch is
 watching the shutdown succeed; one watching a gap where the endpoint used to be
 cannot tell a slow stop from a stuck one.
@@ -1948,6 +1949,7 @@ accept_loop :: proc(data: rawptr) {
 			stream_job,
 			client_prefix(client.address),
 			on = next_loop(ctx.server),
+			socket = client_socket,
 		); spawned != .Started {
 			/*
 			Counted first, and logged only once.
@@ -2016,19 +2018,19 @@ stream_job :: proc(data: rawptr) {
 	switch job.ctx.proto {
 	case .TCP:
 		defer net.close(job.socket)
-		serve_dns_stream(s, {socket = job.socket, peer = job.client}, .TCP, client)
+		serve_dns_stream(s, {socket = job.socket, peer = job.client, stop = &job.ctx.listeners.stop}, .TCP, client)
 	case .DoT, .DoH:
 		tls := stream_tls_accept(job, timeout, client)
 		if tls == nil {
 			return
 		}
 		defer tlsx.close(tls)
-		conn := Conn{socket = job.socket, tls = tls, peer = job.client}
+		conn := Conn{socket = job.socket, tls = tls, peer = job.client, stop = &job.ctx.listeners.stop}
 		switch {
 		case job.ctx.proto == .DoT:
 			serve_dns_stream(s, conn, .DoT, client)
 		case tlsx.alpn_protocol(tls) == "h2":
-			serve_doh2(s, tls, client, job.client)
+			serve_doh2(s, conn, client)
 		case:
 			serve_doh(s, conn, client)
 		}
@@ -2067,7 +2069,9 @@ Serve DNS messages on a stream, framed with the two-byte length prefix.
 This fiber reads; each query is answered on a fiber of its own, so a client that
 pipelines has its answers back as each is ready, in whatever order that is (RFC
 7766 sections 6.2.1.1 and 7) - see `Stream_Session`. Returns once every query it read
-has been answered.
+has been answered. At shutdown it reads no further message and closes once those
+are answered, which RFC 7766 section 6.2.3 leaves a server free to do; a client
+retries what it had not had answered (section 6.2.4 of the same).
 */
 @(private)
 serve_dns_stream :: proc(s: ^Server, conn: Conn, proto: Protocol, client: string) {
@@ -2083,6 +2087,10 @@ serve_dns_stream :: proc(s: ^Server, conn: Conn, proto: Protocol, client: string
 	// A client pipelining queries the cache answers never lets this fiber park;
 	// its reads and writes step aside between them (`loop.take_turn`).
 	for {
+		if conn_stopping(conn) {
+			stream_wind_down(&session)
+			return
+		}
 		/*
 		One deadline for the length prefix and the body behind it, started fresh
 		per message and not restarted by the bytes that arrive inside one - see
@@ -2105,6 +2113,10 @@ serve_dns_stream :: proc(s: ^Server, conn: Conn, proto: Protocol, client: string
 			never started - and one that timed out rather than ended early, as
 			the end of the stream or a cancel does.
 			*/
+			if conn_stopping(conn) {
+				stream_wind_down(&session)
+				return
+			}
 			idled := between && budget.idle > 0 && budget.deadline == (time.Tick{}) && loop.tick_since(waited) >= budget.idle
 			if idled && stream_awaited(&session, budget.idle) {
 				continue
@@ -2173,15 +2185,25 @@ serve_dns_stream :: proc(s: ^Server, conn: Conn, proto: Protocol, client: string
 		}
 		if !stream_admits(s, conn.peer) {
 			report_rate_limited(client, proto, true)
-			stream_settle(&session)
-			if stream_answered(&session) {
-				stream_linger(conn)
-			}
+			stream_wind_down(&session)
 			return
 		}
 
 		stream_dispatch(&session, query)
 		free_all(context.temp_allocator)
+	}
+}
+
+/*
+End a connection this server is closing: every query already read is answered,
+and what the client sent after them is drained (`stream_linger`) when an answer
+went out that the close could otherwise take back.
+*/
+@(private)
+stream_wind_down :: proc(session: ^Stream_Session) {
+	stream_settle(session)
+	if stream_answered(session) {
+		stream_linger(session.conn)
 	}
 }
 
@@ -2303,6 +2325,18 @@ Conn :: struct {
 	cannot change.
 	*/
 	peer:   net.Endpoint,
+	/*
+	The listeners' `stop`, nil for a connection no listener accepted. Set, the
+	connection reads no further request: its reader asks before each one, and
+	`conn_manager_shutdown` interrupts a read already waiting.
+	*/
+	stop:   ^bool,
+}
+
+// Whether the server is shutting down, so this connection takes no new request.
+@(private)
+conn_stopping :: proc(c: Conn) -> bool {
+	return c.stop != nil && sync.atomic_load(c.stop)
 }
 
 /*
