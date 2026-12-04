@@ -139,7 +139,7 @@ run_superseded :: proc(t: ^testing.T, c: Superseded_Case, detached: bool) {
 		engine = filter.engine_make()
 		block := filter.set_make()
 		filter.set_add(block, c.block, {.Apex, .Subdomains})
-		filter.engine_swap(engine, block, filter.set_make())
+		swap_rules(engine, block, filter.set_make())
 	}
 	defer if engine != nil {
 		filter.engine_destroy(engine)

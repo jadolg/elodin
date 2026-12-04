@@ -585,7 +585,7 @@ test_a_refused_answer_is_not_cached_with_the_upstream_ad_bit :: proc(t: ^testing
 	}
 	testing.expect(
 		t,
-		cache.wire_of(entry)[3] & 0x20 == 0,
+		!flags_of(t, cache.wire_of(entry)).ad,
 		"the stored answer kept the upstream's AD bit, which a later reload would serve under our name",
 	)
 	free_all(context.temp_allocator)
@@ -733,11 +733,13 @@ test_a_refusal_on_a_partial_decode_is_released_by_a_reload :: proc(t: ^testing.T
 	// The operator writes the documented escape hatch and reloads.
 	block2 := filter.set_make()
 	allow2 := filter.set_make()
-	filter.set_add(block2, "tracker.evil.example", {.Apex, .Subdomains})
-	filter.set_add(allow2, "www.brand.example", {.Apex, .Subdomains})
-	ob, oa := filter.engine_swap(h.srv.filters, block2, allow2)
-	filter.set_destroy(ob)
-	filter.set_destroy(oa)
+	if !testing.expect(t, filter.set_add(block2, "tracker.evil.example", {.Apex, .Subdomains}), "the block rule did not take") ||
+	   !testing.expect(t, filter.set_add(allow2, "www.brand.example", {.Apex, .Subdomains}), "the allow rule did not take") {
+		filter.set_destroy(block2)
+		filter.set_destroy(allow2)
+		return
+	}
+	swap_rules(h.srv.filters, block2, allow2)
 
 	_, second, served, asked := harness_ask(&h, test_query("www.brand.example."), wire, client = "127.0.0.2:5555")
 	// Asked, or an outcome other than Blocked is a timeout and releases nothing.
@@ -888,9 +890,7 @@ test_an_entry_that_turns_unreadable_on_a_later_walk_is_dropped :: proc(t: ^testi
 	testing.expect_value(t, cache.stats(h.answers).inserts, 1)
 
 	// The operator drops the allow rule and reloads.
-	ob, oa := filter.engine_swap(h.srv.filters, filter.set_make(), filter.set_make())
-	filter.set_destroy(ob)
-	filter.set_destroy(oa)
+	swap_rules(h.srv.filters, filter.set_make(), filter.set_make())
 
 	// The re-walk now reaches the malformed record: refused, and the entry goes.
 	query := test_query("www.brand.example.")
@@ -1099,9 +1099,7 @@ test_a_lists_allow_on_the_question_serves_no_unreadable_answer_past_the_operator
 		add(t, allow, c.list_allow)
 		add(t, allow.own, c.own_allow)
 		add(t, block.own, c.own_block)
-		ob, oa := filter.engine_swap(h.srv.filters, block, allow)
-		filter.set_destroy(ob)
-		filter.set_destroy(oa)
+		swap_rules(h.srv.filters, block, allow)
 		_, outcome, served, asked := harness_ask(&h, test_query("www.brand.example."), wire)
 		testing.expect(t, asked && served, "the upstream was not asked, or nothing came back")
 		testing.expectf(t, outcome == c.want, "%v: outcome %v, want %v", c, outcome, c.want)

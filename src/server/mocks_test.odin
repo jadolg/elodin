@@ -913,7 +913,7 @@ test_filters :: proc(
 	block, allow := filter.set_make(), filter.set_make()
 	added := filter.parse_list(block, allow, text, format)
 	engine = filter.engine_make()
-	filter.engine_swap(engine, block, allow)
+	swap_rules(engine, block, allow)
 	return engine, testing.expectf(t, added > 0, "the list %q added no rule", text, loc = loc)
 }
 
@@ -928,16 +928,33 @@ make_engine :: proc(t: ^testing.T, block, allow: []string, rules: []string = nil
 	block_set := filter.set_make()
 	allow_set := filter.set_make()
 	for d in block {
-		filter.set_add(block_set, d, {.Apex, .Subdomains})
+		testing.expectf(t, filter.set_add(block_set, d, {.Apex, .Subdomains}), "block %q did not take", d)
 	}
 	for d in allow {
-		filter.set_add(allow_set, d, {.Apex, .Subdomains})
+		testing.expectf(t, filter.set_add(allow_set, d, {.Apex, .Subdomains}), "allow %q did not take", d)
 	}
 	for r in rules {
 		testing.expectf(t, filter.parse_rule(block_set, allow_set, r) > 0, "rule %q did not parse", r)
 	}
-	filter.engine_swap(engine, block_set, allow_set)
+	swap_rules(engine, block_set, allow_set)
 	return engine
+}
+
+// The header flags of `wire`, failing `t` when it is too short to carry them.
+@(private)
+flags_of :: proc(t: ^testing.T, wire: []u8, loc := #caller_location) -> dns.Flags {
+	flags, ok := dns.peek_flags(wire)
+	testing.expect(t, ok, "the message is too short to carry header flags", loc = loc)
+	return flags
+}
+
+// Swap `block` and `allow` into `engine` as a reload does, and free the sets
+// they replace.
+@(private)
+swap_rules :: proc(engine: ^filter.Engine, block, allow: ^filter.Set) {
+	old_block, old_allow := filter.engine_swap(engine, block, allow)
+	filter.set_destroy(old_block)
+	filter.set_destroy(old_allow)
 }
 
 /*
@@ -1336,6 +1353,23 @@ secret_keeper :: proc(key: [COOKIE_SECRET_LEN]u8) -> Cookie_Keeper {
 	return k
 }
 
+/*
+A request carrying the client cookie `client_cookie_hex` from `ip`. Panics where
+`ip` does not bind a cookie: a zero request is refused anyway, so a mistyped
+address would let a test of a refusal pass without reaching it.
+*/
+@(private)
+cookie_request :: proc(client_cookie_hex: string, ip: string) -> (req: Cookie_Request) {
+	copy(req.client[:], testkit.unhex(client_cookie_hex))
+	n, ok := cookie_client_ip(ip, req.ip[:])
+	if !ok {
+		panic("the address does not bind a cookie")
+	}
+	req.ip_len = n
+	req.verdict = .Unproven
+	return req
+}
+
 // RFC 9018 appendix A's server secret, as configured and as the key it decodes
 // to, and its client cookie and client.
 @(private)
@@ -1499,4 +1533,55 @@ name_budget_bomb :: proc(records := 0, trailing_authority := false, type := dns.
 		append(&msg, 0xff, 0xff)
 	}
 	return msg[:]
+}
+
+// Delegates everything, and scribbles over a block before letting go of it.
+// A correct reader never notices; one holding a view into a released block
+// reads 0xDD.
+@(private)
+Poisoning_Allocator :: struct {
+	backing: mem.Allocator,
+}
+
+@(private = "file")
+poisoning_proc :: proc(
+	allocator_data: rawptr,
+	mode: mem.Allocator_Mode,
+	size, alignment: int,
+	old_memory: rawptr,
+	old_size: int,
+	location := #caller_location,
+) -> (
+	[]byte,
+	mem.Allocator_Error,
+) {
+	p := cast(^Poisoning_Allocator)allocator_data
+	b := p.backing
+
+	#partial switch mode {
+	case .Resize, .Resize_Non_Zeroed:
+		// Done by hand rather than passed through, so the old block can be
+		// scribbled on after its contents have been carried over.
+		fresh, err := b.procedure(b.data, .Alloc, size, alignment, nil, 0, location)
+		if err != nil {
+			return nil, err
+		}
+		if old_memory != nil && old_size > 0 {
+			copy(fresh, (cast([^]u8)old_memory)[:min(old_size, size)])
+			mem.set(old_memory, 0xDD, old_size)
+			_, _ = b.procedure(b.data, .Free, 0, 0, old_memory, old_size, location) // lint:allow the copy is made; a free that fails leaks, which the tracker reports
+		}
+		return fresh, nil
+
+	case .Free:
+		if old_memory != nil && old_size > 0 {
+			mem.set(old_memory, 0xDD, old_size)
+		}
+	}
+	return b.procedure(b.data, mode, size, alignment, old_memory, old_size, location)
+}
+
+@(private)
+poisoning_allocator :: proc(p: ^Poisoning_Allocator) -> mem.Allocator {
+	return mem.Allocator{procedure = poisoning_proc, data = p}
 }

@@ -29,57 +29,6 @@ does not reclaim the block until `free_all` - so the test swaps in an allocator
 that does not.
 */
 
-// Delegates everything, and scribbles over a block before letting go of it.
-// A correct reader never notices; one holding a view into a released block
-// reads 0xDD.
-@(private)
-Poisoning_Allocator :: struct {
-	backing: mem.Allocator,
-}
-
-@(private = "file")
-poisoning_proc :: proc(
-	allocator_data: rawptr,
-	mode: mem.Allocator_Mode,
-	size, alignment: int,
-	old_memory: rawptr,
-	old_size: int,
-	location := #caller_location,
-) -> (
-	[]byte,
-	mem.Allocator_Error,
-) {
-	p := cast(^Poisoning_Allocator)allocator_data
-	b := p.backing
-
-	#partial switch mode {
-	case .Resize, .Resize_Non_Zeroed:
-		// Done by hand rather than passed through, so the old block can be
-		// scribbled on after its contents have been carried over.
-		fresh, err := b.procedure(b.data, .Alloc, size, alignment, nil, 0, location)
-		if err != nil {
-			return nil, err
-		}
-		if old_memory != nil && old_size > 0 {
-			copy(fresh, (cast([^]u8)old_memory)[:min(old_size, size)])
-			mem.set(old_memory, 0xDD, old_size)
-			_, _ = b.procedure(b.data, .Free, 0, 0, old_memory, old_size, location)
-		}
-		return fresh, nil
-
-	case .Free:
-		if old_memory != nil && old_size > 0 {
-			mem.set(old_memory, 0xDD, old_size)
-		}
-	}
-	return b.procedure(b.data, mode, size, alignment, old_memory, old_size, location)
-}
-
-@(private)
-poisoning_allocator :: proc(p: ^Poisoning_Allocator) -> mem.Allocator {
-	return mem.Allocator{procedure = poisoning_proc, data = p}
-}
-
 @(private = "file")
 Sender :: struct {
 	endpoint: net.Endpoint,
@@ -1105,30 +1054,21 @@ expect_nothing_left_behind :: proc(t: ^testing.T, accepted: net.TCP_Socket) -> b
 // came; `shutdown_err` is reported beside a miss.
 @(private = "file")
 expect_400_through_a_reset :: proc(t: ^testing.T, client: net.TCP_Socket, shutdown_err: net.Shutdown_Error) {
-	reply := make([dynamic]u8, 0, 4096, context.temp_allocator)
-	for len(reply) < 4096 {
-		chunk: [512]u8
-		n, rerr := net.recv_tcp(client, chunk[:])
-		if rerr == .Not_Connected || rerr == .Connection_Closed {
-			break
-		}
-		if rerr != nil {
-			testing.expectf(t, false, "the answer did not survive the close: %v", rerr)
-			return
-		}
-		if n == 0 {
-			break
-		}
-		append(&reply, ..chunk[:n])
+	reply, rerr := read_until_close(client, 3 * time.Second)
+	// A reset after the 400 ends the read as a close does.
+	if rerr != nil && rerr != net.TCP_Recv_Error.Not_Connected && rerr != net.TCP_Recv_Error.Connection_Closed {
+		testing.expectf(t, false, "the answer did not survive the close: %v", rerr)
+		return
 	}
 	testing.expectf(
 		t,
-		strings.has_prefix(string(reply[:]), "HTTP/1.1 400 "),
+		strings.has_prefix(reply, "HTTP/1.1 400 "),
 		"the client read %q (shutdown reported %v), expected the 400 that was written",
-		string(reply[:min(len(reply), 40)]),
+		reply[:min(len(reply), 40)],
 		shutdown_err,
 	)
 }
+
 @(private = "file")
 Dripper :: struct {
 	endpoint: net.Endpoint,
@@ -1136,12 +1076,12 @@ Dripper :: struct {
 	stop:     bool,
 }
 
-// A byte every `DOH_DRIP_INTERVAL` until the request runs out or the test says to
-// stop. The stop flag is what keeps the case that passes from waiting out a
-// trickle written to be longer than any per-read wait.
 @(private = "file")
 DOH_DRIP_INTERVAL :: 150 * time.Millisecond
 
+// A byte every `DOH_DRIP_INTERVAL` until the request runs out or the test says to
+// stop. The stop flag is what keeps the case that passes from waiting out a
+// trickle written to be longer than any per-read wait.
 @(private = "file")
 drip_request :: proc(d: ^Dripper) {
 	socket, err := net.dial_tcp_from_endpoint(d.endpoint)

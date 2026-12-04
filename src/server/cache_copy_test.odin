@@ -85,9 +85,7 @@ test_a_stale_lend_reads_the_rules_in_force :: proc(t: ^testing.T) {
 	held, found := stored_answer(&s, key, before, context.temp_allocator)
 	testing.expect(t, found && held.stale && !held.recheck, "the lookup under the rules it was stored with asked for a re-walk")
 
-	old_block, old_allow := filter.engine_swap(engine, filter.set_make(), filter.set_make())
-	filter.set_destroy(old_block)
-	filter.set_destroy(old_allow)
+	swap_rules(engine, filter.set_make(), filter.set_make())
 	lent, lfound := lend_stale(&s, held, context.temp_allocator)
 	testing.expect(t, lfound && lent.recheck && lent.checked == rules_generation(&s), "the lend was not matched against the reloaded rules")
 	free_all(context.temp_allocator)

@@ -104,7 +104,7 @@ upstream_answer :: proc(records: int, extra: bool) -> []u8 {
 		code = u16(dns.EDNS_Option_Code.NSID),
 		data = nsid,
 	}
-	opt := dns.make_opt(config.DEFAULT_MAX_UDP_RESPONSE, false)
+	opt := opt_record()
 	opt.data = dns.Rdata_OPT{options = options}
 
 	additional := make([dynamic]dns.Record, 0, 2, context.temp_allocator)

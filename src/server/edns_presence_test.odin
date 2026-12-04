@@ -328,7 +328,7 @@ test_an_upstream_opt_this_server_cannot_account_for_is_refused :: proc(t: ^testi
 	doubled := reply
 	doubled.additional = make([]dns.Record, 2, context.temp_allocator)
 	doubled.additional[0] = dns.make_opt(4096, false)
-	doubled.additional[1] = dns.make_opt(1232, false)
+	doubled.additional[1] = opt_record()
 
 	owned := reply
 	owned.additional = make([]dns.Record, 1, context.temp_allocator)

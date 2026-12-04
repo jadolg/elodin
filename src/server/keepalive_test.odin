@@ -46,7 +46,7 @@ section 3.2.1 has a client omit it - the timeout is the server's to state.
 */
 @(private = "file")
 keepalive_query :: proc(name: string, ask: bool) -> []u8 {
-	opt := opt_with(.TCP_Keepalive, nil) if ask else dns.make_opt(1232, false)
+	opt := opt_with(.TCP_Keepalive, nil) if ask else opt_record()
 	return test_query(name, id = 0x2b2b, opt = opt)
 }
 

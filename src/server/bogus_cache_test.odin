@@ -62,6 +62,8 @@ Counting_Mock :: struct {
 	seen:        u64,
 	// How many times the client's question was answered with the reply, sent.
 	answered:    u64,
+	// Replies that could not be built or sent, which `fixture_stop` holds to none.
+	unsent:      u64,
 	stop:        bool,
 }
 
@@ -81,6 +83,8 @@ counting_mock_serve :: proc(m: ^Counting_Mock) {
 		if dns.same_question(buf[:n], m.reply[:m.length]) {
 			if send_reply_as(m.socket, m.reply[:m.length], buf[:n], remote) {
 				sync.atomic_add(&m.answered, 1)
+			} else {
+				sync.atomic_add(&m.unsent, 1)
 			}
 			continue
 		}
@@ -90,9 +94,12 @@ counting_mock_serve :: proc(m: ^Counting_Mock) {
 		// The question back with an empty answer section: a zone that published
 		// no keys, which is a chain that fails rather than one that could not be
 		// read.
-		buf[2] |= 0x80 // QR
-		buf[3] |= 0x80 // RA
-		_, _ = net.send_udp(m.socket, buf[:n], remote)
+		query, derr := dns.decode_message(buf[:n], context.temp_allocator)
+		empty, _, eerr := dns.encode_message(dns.make_response(query, .No_Error, context.temp_allocator), context.temp_allocator)
+		if derr != .None || eerr != .None || !send_reply_as(m.socket, empty, buf[:n], remote) {
+			sync.atomic_add(&m.unsent, 1)
+		}
+		free_all(context.temp_allocator)
 	}
 }
 
@@ -107,7 +114,7 @@ unsigned_answer :: proc() -> []u8 {
 @(private = "file")
 bogus_client_query :: proc(with_edns := false, rd := true) -> []u8 {
 	if with_edns {
-		return test_query(BOGUS_NAME, id = 0x7a7a, rd = rd, opt = dns.make_opt(1232, false))
+		return test_query(BOGUS_NAME, id = 0x7a7a, rd = rd, opt = opt_record())
 	}
 	return test_query(BOGUS_NAME, id = 0x7a7a, rd = rd)
 }
@@ -179,10 +186,11 @@ fixture_start :: proc(t: ^testing.T, f: ^Fixture, answer_keys: bool, serve_stale
 }
 
 @(private = "file")
-fixture_stop :: proc(f: ^Fixture) {
+fixture_stop :: proc(t: ^testing.T, f: ^Fixture) {
 	sync.atomic_store(&f.mock.stop, true)
 	thread.join(f.worker)
 	thread.destroy(f.worker)
+	testing.expect_value(t, f.mock.unsent, 0)
 	f.h.srv.validator = f.validator
 	harness_stop(&f.h)
 }
@@ -193,7 +201,7 @@ test_a_bogus_verdict_is_not_asked_of_the_upstream_twice :: proc(t: ^testing.T) {
 	if !fixture_start(t, &f, answer_keys = true) {
 		return
 	}
-	defer fixture_stop(&f)
+	defer fixture_stop(t, &f)
 
 	query := bogus_client_query()
 
@@ -326,7 +334,7 @@ test_a_verdict_that_could_not_be_reached_is_not_remembered :: proc(t: ^testing.T
 	if !fixture_start(t, &f, answer_keys = false) {
 		return
 	}
-	defer fixture_stop(&f)
+	defer fixture_stop(t, &f)
 
 	query := bogus_client_query()
 	first, outcome, served := handle_query(&f.h.srv, query, .UDP, "test", context.temp_allocator)
@@ -367,7 +375,7 @@ test_a_verdict_is_remembered_without_taking_the_answer_kept_for_an_outage :: pro
 	if !fixture_start(t, &f, answer_keys = true, serve_stale = true) {
 		return
 	}
-	defer fixture_stop(&f)
+	defer fixture_stop(t, &f)
 
 	if !store_expired_answer(t, &f) {
 		return

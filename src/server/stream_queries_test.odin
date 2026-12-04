@@ -1,7 +1,10 @@
 package server
 
 import "base:runtime"
+import "core:fmt"
 import "core:net"
+import "core:os"
+import "core:strings"
 import "core:sync"
 import "core:testing"
 import "core:thread"
@@ -474,6 +477,40 @@ refused_stream_answer :: proc(t: ^testing.T, charged: int, refuse := 0) -> (e: E
 }
 
 /*
+`answer_budget_reported` is the package's, and the tests run in parallel. A test
+that resets a transport's flag and reads it back after a refusal owns that
+transport's: a second test resetting the same one could land between the
+first's refusal and its read, or set it for a refusal the first never made.
+Held to one reset per transport across the package's tests.
+*/
+@(test)
+test_each_answer_budget_flag_has_one_test :: proc(t: ^testing.T) {
+	infos, err := os.read_directory_by_path(#directory, -1, context.temp_allocator)
+	if !testing.expectf(t, err == nil, "cannot list %s: %v", #directory, err) {
+		return
+	}
+	resets: [Protocol]int
+	for fi in infos {
+		if !strings.has_suffix(fi.name, "_test.odin") {
+			continue
+		}
+		data, rerr := os.read_entire_file(fi.fullpath, context.temp_allocator)
+		if !testing.expectf(t, rerr == nil, "cannot read %s: %v", fi.fullpath, rerr) {
+			return
+		}
+		for proto in Protocol {
+			resets[proto] += strings.count(string(data), fmt.tprintf("atomic_store(&answer_budget_reported[.%v]", proto))
+		}
+	}
+	for n, proto in resets {
+		testing.expectf(t, n <= 1, "%d tests reset answer_budget_reported[.%v]", n, proto)
+	}
+	// The two that do, found, so the count above is of something.
+	testing.expect(t, resets[.TCP] == 1 && resets[.DoH] == 1, "the TCP and DoH budget tests were not found")
+	free_all(context.temp_allocator)
+}
+
+/*
 A connection whose answers would go past `STREAM_MAX_ANSWER_BYTES` waiting on its
 client, on a server whose `answer_pool` is full, is closed, and
 the place of the answer that found both full given back. The answer already going out still
@@ -482,7 +519,7 @@ connection, not the answer under way.
 */
 @(test)
 test_stream_an_answer_past_the_connection_budget_and_the_pool_ends_it :: proc(t: ^testing.T) {
-	// No other test refuses a TCP answer for its budget.
+	// This test alone resets the flag; see `test_each_answer_budget_flag_has_one_test`.
 	sync.atomic_store(&answer_budget_reported[.TCP], false)
 	e := refused_stream_answer(t, charged = STREAM_MAX_ANSWER_BYTES)
 	testing.expect(t, e.broken, "a connection past its answer budget was kept")

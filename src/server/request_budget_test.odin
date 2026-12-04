@@ -28,9 +28,6 @@ here is that the request's own procedures charge the one counter.
 // `fit_response`, and `dnssec.MAX_LOOKUPS_PER_QUERY` chain lookups.
 @(private = "file")
 READINGS :: 2 + 1 + dnssec.MAX_LOOKUPS_PER_QUERY
-// `decode_answer`'s pairs, then `fit_response` once: the loop below spends an odd
-// count.
-#assert(READINGS % 2 == 1)
 
 /*
 A reply that spends a whole reading's budget out of a few kilobytes of wire.
@@ -117,6 +114,10 @@ test_the_readings_of_one_request_share_one_name_budget :: proc(t: ^testing.T) {
 	mem.arena_init(&arena, backing)
 	a := mem.arena_allocator(&arena)
 
+	// A runtime check, not `#assert`: test files are compiled into every build.
+	if !testing.expectf(t, READINGS % 2 == 1, "%d readings: the loop below spends `decode_answer`'s pairs, then `fit_response` once", READINGS) {
+		return
+	}
 	spent: int
 	// Each call reads the whole message, fails, and reads the answer section
 	// again: two of `READINGS`, and `fit_response` is the last one.

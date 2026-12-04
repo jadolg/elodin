@@ -19,7 +19,7 @@ makes a mistake in the gate's placement loud instead of a timeout.
 @(private = "file")
 rd_query :: proc(rd: bool, name := "example.com.", edns := false) -> []u8 {
 	if edns {
-		return test_query(name, id = 0x1234, rd = rd, opt = dns.make_opt(config.DEFAULT_MAX_UDP_RESPONSE, false))
+		return test_query(name, id = 0x1234, rd = rd, opt = opt_record())
 	}
 	return test_query(name, id = 0x1234, rd = rd)
 }

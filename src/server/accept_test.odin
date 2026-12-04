@@ -53,16 +53,6 @@ test_only_the_idle_and_transient_accept_errors_are_not_failures :: proc(t: ^test
 }
 
 /*
-The two failures the back-off is for, both rows of the table above: a descriptor
-shortage has to be waited out or the loop spins, and a pending network error -
-`EPROTO`, `EHOSTUNREACH` and the rest of the set `accept(2)` says to treat like
-`EAGAIN` - reaches `core:net` as `Unknown`, and must not cost a listener a second
-of deafness on its own. `ACCEPT_FAST_RETRIES` separates them, and one immediate
-retry is not enough for a network event that queues more than one.
-*/
-#assert(ACCEPT_FAST_RETRIES > 1)
-
-/*
 The two shapes, held side by side.
 
 `spawn_failure_words`' test reasoning: the printing cannot be wrong in a way that

@@ -76,7 +76,7 @@ big_answer :: proc() -> (wire: []u8, records: int) {
 	}
 
 	additional := make([]dns.Record, 1, context.temp_allocator)
-	additional[0] = dns.make_opt(1232, false)
+	additional[0] = opt_record()
 
 	m := dns.Message {
 		id         = 0x4242,

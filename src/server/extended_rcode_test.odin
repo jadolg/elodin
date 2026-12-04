@@ -2,6 +2,7 @@ package server
 
 import "core:testing"
 import "core:thread"
+import "elodin:config"
 import "elodin:dns"
 import "elodin:dnssec"
 
@@ -79,7 +80,7 @@ tlsa_reply :: proc(nibble: u8 = 0, ext: Maybe(u8) = nil, answer := false) -> []u
 	msg.flags.rcode = nibble & 0xf
 	if ext_byte, has := ext.?; has {
 		additional := make([]dns.Record, 1, context.temp_allocator)
-		additional[0] = dns.make_opt(1232, true, ext_byte)
+		additional[0] = dns.make_opt(config.DEFAULT_MAX_UDP_RESPONSE, true, ext_byte)
 		msg.additional = additional
 	}
 	if answer {
@@ -544,7 +545,7 @@ reason at all.
 @(private = "file")
 refusal_query :: proc() -> dns.Message {
 	additional := make([]dns.Record, 1, context.temp_allocator)
-	additional[0] = dns.make_opt(1232, false)
+	additional[0] = opt_record()
 	question := make([]dns.Question, 1, context.temp_allocator)
 	question[0] = {name = "nx.n3test.", type = .A, class = .IN}
 	return dns.Message {

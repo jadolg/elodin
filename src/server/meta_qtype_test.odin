@@ -18,7 +18,7 @@ Meta_Case :: struct {
 // here, with its rcode, and with its extended error when answered here.
 @(private = "file")
 expect_meta_answer :: proc(t: ^testing.T, h: ^Harness, c: Meta_Case) {
-	query := test_query("example.com.", type = c.type, opt = dns.make_opt(1232, false), class = c.class if c.class != dns.Class(0) else .IN)
+	query := test_query("example.com.", type = c.type, opt = opt_record(), class = c.class if c.class != dns.Class(0) else .IN)
 	out: []u8
 	outcome: Outcome
 	ok, asked: bool
