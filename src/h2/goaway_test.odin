@@ -290,7 +290,9 @@ test_a_goaway_with_an_error_code_ends_the_connection_at_once :: proc(t: ^testing
 /*
 A stream read before another fiber claimed this end's drain GOAWAY, and above
 the last stream id it names, is not given to a handler: the client was told it
-was not processed and will ask for it again (RFC 9113 6.8).
+was not processed and will ask for it again (RFC 9113 6.8). It is ignored rather
+than the end of the connection: `serve` stops at the GOAWAY in any case, and
+`drain` reads on past it for credit.
 */
 @(test)
 test_a_stream_past_this_ends_goaway_is_not_dispatched :: proc(t: ^testing.T) {
@@ -313,7 +315,7 @@ test_a_stream_past_this_ends_goaway_is_not_dispatched :: proc(t: ^testing.T) {
 	testing.expect(t, !reading, "the reader went on after this end's GOAWAY")
 	testing.expect_value(t, log.dispatched, 1)
 	reading = handle_headers(c, Frame_Header{length = len(block), type = .Headers, flags = FLAG_END_HEADERS | FLAG_END_STREAM, stream_id = 3}, block)
-	testing.expect(t, !reading, "the reader went on past this end's GOAWAY")
+	testing.expect(t, reading, "a stream past this end's GOAWAY ended the connection rather than being ignored")
 	testing.expect_value(t, log.dispatched, 1)
 	_, kept := c.streams[3]
 	testing.expect(t, !kept, "the refused stream was left in the table")
@@ -541,29 +543,49 @@ test_a_stopping_serve_reads_no_further_frame :: proc(t: ^testing.T) {
 	conn_done(t, c, &track, "serve stopped before a frame")
 }
 
-// A stop already set before the preface is read ends the connection with nothing written.
+/*
+A stop before the preface is read, or one that cuts its read short, takes up
+nothing, and the client is still told so before the close (RFC 9113 6.8):
+SETTINGS, the server's preface, then GOAWAY(NO_ERROR) naming no stream.
+*/
 @(test)
-test_a_stopping_serve_reads_no_preface :: proc(t: ^testing.T) {
-	track: mem.Tracking_Allocator
-	allocator := track_allocations(&track)
-
-	script := slice.clone(transmute([]u8)string(PREFACE))
-	defer delete(script)
-	d := Drain_Answer {
-		h = {in_data = script, written = make([dynamic]u8, 0, 256, allocator)},
-		stop = true,
+test_a_stopping_serve_tells_a_client_before_its_preface :: proc(t: ^testing.T) {
+	Row :: struct {
+		name:   string,
+		// How much of the preface the client sent, and whether the stop was set
+		// before `serve` began; unset, it is set as the read runs out.
+		sent:   int,
+		before: bool,
 	}
-	c := make_conn(IO{user = &d, read = serve_harness_read_drain, write = drain_answer_write}, drain_answer_handler, &d, allocator)
-	if !testing.expect(t, c != nil, "no connection") {
+	rows := [?]Row{{name = "stopped before", sent = len(PREFACE), before = true}, {name = "cut short", sent = len(PREFACE) / 2}}
+	for row in rows {
+		track: mem.Tracking_Allocator
+		allocator := track_allocations(&track)
+		preface := PREFACE
+		script := slice.clone(transmute([]u8)preface[:row.sent])
+		d := Drain_Answer {
+			h = {in_data = script, written = make([dynamic]u8, 0, 256, allocator)},
+			stop = row.before,
+		}
+		c := make_conn(IO{user = &d, read = serve_harness_read_drain, write = drain_answer_write}, drain_answer_handler, &d, allocator)
+		if !testing.expectf(t, c != nil, "%s: no connection", row.name) {
+			delete(d.h.written)
+			delete(script)
+			return
+		}
+		d.c = c
+		c.stop = &d.stop
+		serve(c)
+
+		testing.expectf(t, d.h.in_pos == (0 if row.before else row.sent), "%s: read %d bytes", row.name, d.h.in_pos)
+		pos := 0
+		first, _, framed := next_frame(d.h.written[:], &pos)
+		testing.expectf(t, framed && first.type == .Settings, "%s: SETTINGS was not the first frame written (framed %v, %v)", row.name, framed, first.type)
+		testing.expectf(t, d.h.saw_goaway, "%s: no GOAWAY", row.name)
+		testing.expectf(t, d.h.code == .No_Error, "%s: GOAWAY %v", row.name, d.h.code)
+		testing.expectf(t, d.h.last == 0, "%s: GOAWAY named stream %d", row.name, d.h.last)
 		delete(d.h.written)
-		return
+		delete(script)
+		conn_done(t, c, &track, row.name)
 	}
-	d.c = c
-	c.stop = &d.stop
-	serve(c)
-
-	testing.expect_value(t, d.h.in_pos, 0)
-	testing.expect_value(t, len(d.h.written), 0)
-	delete(d.h.written)
-	conn_done(t, c, &track, "serve stopped before the preface")
 }

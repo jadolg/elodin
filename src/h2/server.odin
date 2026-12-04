@@ -297,8 +297,8 @@ Conn :: struct {
 	deferred_due:        time.Tick,
 	/*
 	The owner's flag for a shutdown, read atomically, or nil for none. Set, the
-	reader reads no further frame - it asks before each one, and after a read
-	that failed - and drains the connection (`drain`).
+	reader takes up no further request - it asks before each frame, and after a
+	read that failed - and drains the connection (`drain`).
 	*/
 	stop:                ^bool,
 }
@@ -407,8 +407,13 @@ serve :: proc(c: ^Conn) {
 		loop.unlock(&c.mu)
 	}
 
-	// Nothing read, so nothing to answer or to name in a GOAWAY.
 	if stopping(c) || !read_preface(c) {
+		// Nothing read, so nothing to answer. At a stop the client is still told
+		// so, by SETTINGS and a GOAWAY naming no stream (RFC 9113 6.8: SHOULD
+		// before closing), and may send its requests again elsewhere.
+		if stopping(c) && send_initial_settings(c) {
+			drain(c)
+		}
 		return
 	}
 	if !send_initial_settings(c) {
@@ -459,10 +464,15 @@ stopping :: proc(c: ^Conn) -> bool {
 End the connection for a shutdown, as RFC 9113 section 6.8 has a server do:
 GOAWAY(NO_ERROR) naming the last stream a handler was given, then every
 handler answers before `serve` closes, as `conn_wait_idle` waits for them
-after it anyway. No frame is read meanwhile, so the rest of a body left on a
-stream for the peer's window (`send_deferred`) goes unsent. A stream read but
-never given to a handler - its body or header block still to come - is reset
-as REFUSED_STREAM (section 8.7), so the peer may send it again elsewhere.
+after it anyway. A stream read but never given to a handler - its body or
+header block still to come - is reset as REFUSED_STREAM (section 8.7), so the
+peer may send it again elsewhere.
+
+The streams the GOAWAY names may still complete (section 6.8), so while a body
+is left on a stream for the peer's window, frames are read for its credit and
+`send_deferred` writes it, holding it to its deadline. A stream the peer opens
+meanwhile is past the GOAWAY and ignored (`dispatch`). The shutdown's interrupt
+is for the read that brought the stop, so it ends none of these.
 */
 @(private)
 drain :: proc(c: ^Conn) {
@@ -487,6 +497,24 @@ drain :: proc(c: ^Conn) {
 		}
 	}
 	conn_wait_idle(c)
+	if !has_deferred(c) {
+		return
+	}
+	loop.interrupts_off()
+	for has_deferred(c) {
+		free_all(context.temp_allocator)
+		h, payload, _, ok := read_frame(c.io, c.continuation_on)
+		if !ok || !handle_frame(c, h, payload) || !send_deferred(c, credit = h.type == .Window_Update || h.type == .Settings) {
+			return
+		}
+	}
+}
+
+@(private)
+has_deferred :: proc(c: ^Conn) -> bool {
+	loop.lock(&c.mu)
+	defer loop.unlock(&c.mu)
+	return c.deferred > 0
 }
 
 @(private)
@@ -1632,10 +1660,12 @@ dispatch :: proc(c: ^Conn, s: ^Stream, req: ^Request) -> bool {
 		c.last_dispatched = max(c.last_dispatched, s.id)
 	}
 	loop.unlock(&c.mu)
+	// Ignored, and not the end of the connection: `serve` stops at the GOAWAY in
+	// any case, and `drain` reads on past it for credit.
 	if past {
 		request_destroy(c, req)
 		close_stream(c, s.id)
-		return false
+		return true
 	}
 	c.handler(c, req)
 	// A handler can end the connection too, through `shutdown`. `serve` asks the
@@ -1765,7 +1795,7 @@ goaway_claim_locked :: proc(
 	sync.atomic_store(&c.goaway_sent, true)
 	/*
 	INTERNAL_ERROR is this end with no room to go on, and `acted_only` one that
-	reads no further: a stream that was only read, or parked for its body, was
+	takes up no further request: a stream that was only read, or parked for its body, was
 	not acted on, and the last stream id leaves it out so the client may retry
 	it (RFC 9113 6.8).
 	*/

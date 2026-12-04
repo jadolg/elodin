@@ -57,6 +57,8 @@ Fiber :: struct {
 	// An `interrupt` kept for the fiber's next read of `interrupt_fd`. Loop only.
 	interrupted:  bool,
 	interrupt_fd: linux.Fd,
+	// Set by `interrupts_off`: `interrupt` ends nothing of this fiber's. Loop only.
+	no_interrupt: bool,
 	// Whether a park gives back the stack below it; see `set_idle`.
 	idle:         bool,
 	deadline:     Tick,

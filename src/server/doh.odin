@@ -1500,13 +1500,6 @@ send_http_ok :: proc(
 	return conn_write_all(conn, fields) && (head || conn_write_all(conn, body))
 }
 
-// `who` names the endpoint in the debug line. Both HTTP endpoints this server
-// has - DoH and the metrics one - refuse requests the same way, and a log line
-// that named only one of them would send an operator to the wrong port. `allow`
-// is the target's methods, which RFC 9110 15.5.6 requires on a 405. A reply to
-// `head` is its fields alone (RFC 9112 6.3): text after them would be read as
-// the start of the next reply on the connection. It carries no Content-Length
-// either, which RFC 9110 8.6 allows only when it is what GET would have sent.
 /*
 The `Connection` field of a response: "close" on a connection the server is
 shutting down, which closes once the response is written: RFC 9112 section 9.6
@@ -1517,6 +1510,13 @@ http_connection_field :: proc(conn: Conn, keep_alive: bool) -> string {
 	return "keep-alive" if keep_alive && !conn_stopping(conn) else "close"
 }
 
+// `who` names the endpoint in the debug line. Both HTTP endpoints this server
+// has - DoH and the metrics one - refuse requests the same way, and a log line
+// that named only one of them would send an operator to the wrong port. `allow`
+// is the target's methods, which RFC 9110 15.5.6 requires on a 405. A reply to
+// `head` is its fields alone (RFC 9112 6.3): text after them would be read as
+// the start of the next reply on the connection. It carries no Content-Length
+// either, which RFC 9110 8.6 allows only when it is what GET would have sent.
 // Every refusal carries a Date, which RFC 9110 6.6.1 requires on a 4xx from a
 // server with a clock, and allows on a 5xx.
 @(private)

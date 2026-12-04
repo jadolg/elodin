@@ -384,6 +384,7 @@ spawn :: proc(l: ^Loop, fn: proc(data: rawptr), data: rawptr) -> (h: Handle, ok:
 	f.data = data
 	f.cancelled = false
 	f.interrupted = false
+	f.no_interrupt = false
 	f.wake_reason = .None
 	f.idle = false
 	// A job starts from the zero values a fresh thread would, whatever the last
@@ -452,6 +453,7 @@ Nothing else: unlike `cancel` it ends no other wait - a write, a lock, a read of
 another descriptor - and the read after the one it ends is an ordinary one.
 Kept rather than dropped when the fiber is not reading `fd` as it lands, so a
 fiber not yet started, woken and not yet run, or busy elsewhere is not missed.
+None reaches a fiber that has called `interrupts_off`.
 */
 interrupt :: proc(h: Handle, fd: linux.Fd) {
 	if h.fiber == nil {
@@ -465,11 +467,25 @@ interrupt :: proc(h: Handle, fd: linux.Fd) {
 	post(l, Post{kind = .Interrupt, fiber = h.fiber, value = h.incarnation, fd = fd})
 }
 
+/*
+End the current fiber's interrupts: one kept for it is dropped, and `interrupt`
+ends none of its waits from here on. For a fiber that has acted on the stop an
+interrupt brings and reads on. Nothing off a fiber.
+*/
+interrupts_off :: proc() {
+	l := tl_loop
+	if l == nil || l.current == nil {
+		return
+	}
+	l.current.no_interrupt = true
+	l.current.interrupted = false
+}
+
 @(private)
 interrupt_local :: proc(l: ^Loop, f: ^Fiber, incarnation: u64, fd: linux.Fd) {
 	// The state before the incarnation, as in `cancel_local`.
 	state := sync.atomic_load(&f.state)
-	if state == .Free || state == .Done || sync.atomic_load(&f.incarnation) != incarnation {
+	if state == .Free || state == .Done || sync.atomic_load(&f.incarnation) != incarnation || f.no_interrupt {
 		return
 	}
 	if state == .Parked {

@@ -1401,6 +1401,59 @@ test_interrupt_spares_a_read_of_another_descriptor :: proc(t: ^testing.T) {
 }
 
 /*
+`interrupts_off` drops an interrupt kept for the fiber and leaves the next one to
+land, while it waits in a read, ending nothing: the read ends on readiness.
+*/
+@(test)
+test_interrupts_off_ends_no_read :: proc(t: ^testing.T) {
+	a, b, r, started := start_with_pair(t)
+	if !started {
+		return
+	}
+	defer finish_with_pair(a, b, r)
+	s := Interrupted_Read {
+		fd = a,
+	}
+	h, spawned := spawn(r.l, proc(data: rawptr) {
+		s := (^Interrupted_Read)(data)
+		sema_post(&s.parked)
+		// On a semaphore when the first interrupt lands, so it is kept.
+		if !sema_wait_with_timeout(&s.go_on, WAIT) {
+			s.first = .Failed
+			sync.sema_post(&s.done)
+			return
+		}
+		interrupts_off()
+		// Posted and parked in one turn, so the second interrupt finds it reading.
+		sema_post(&s.parked)
+		s.first = wait_fd(s.fd, {.In}, time.tick_add(time.tick_now(), WAIT))
+		sync.sema_post(&s.done)
+	}, &s)
+	if !testing.expect(t, spawned, "no fiber") {
+		return
+	}
+	testing.expect(t, sema_wait_with_timeout(&s.parked, WAIT), "the reader never started")
+	for step in 0 ..< 2 {
+		interrupt(h, a)
+		marker: Probe
+		// Drained after the interrupt, posts being drained in order.
+		_, marked := spawn(r.l, proc(data: rawptr) {
+			sync.sema_post(&(^Probe)(data).done)
+		}, &marker)
+		testing.expect(t, marked, "no marker fiber")
+		testing.expect(t, sync.sema_wait_with_timeout(&marker.done, WAIT), "the marker never ran")
+		if step == 0 {
+			sema_post(&s.go_on)
+			testing.expect(t, sema_wait_with_timeout(&s.parked, WAIT), "the reader never read")
+		}
+	}
+	_, werr := linux.write(b, transmute([]u8)string("ping"))
+	testing.expect_value(t, werr, linux.Errno.NONE)
+	testing.expect(t, sync.sema_wait_with_timeout(&s.done, WAIT), "the reader never finished")
+	testing.expect_value(t, s.first, Wait_Result.Ready)
+}
+
+/*
 A fiber whose start reaches the loop after `cancel_all` starts cancelled. A
 `spawn` from another thread checks `stopping` and posts its start under two
 holds of the lock, so at shutdown one can land behind the cancel; uncancelled, it
