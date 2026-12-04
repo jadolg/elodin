@@ -361,8 +361,8 @@ coin, and the direction the ACL is careful about.
 
 Keys rather than verdicts here: two distinct prefixes land in the same bucket
 about one time in `RRL_BUCKETS`, and `rate_check` cannot tell that from one
-prefix, so an inequality asserted through it would be a test that fails now and
-then for a reason that is not a bug. The key is what "same prefix" means.
+prefix, so an inequality asserted through it would pass or fail on where the
+hash happens to put them, not on the rule. The key is what "same prefix" means.
 */
 @(test)
 test_only_the_v4_mapped_prefix_is_unmapped :: proc(t: ^testing.T) {
@@ -2213,8 +2213,8 @@ refilled" and never take it, and a newcomer with a small figure would be handed 
 bucket filled past anything it is entitled to.
 
 Reaching it needs an actual collision, and the table is 16,384 buckets behind a
-hash keyed with process entropy - so the collision is searched for rather than
-constructed. Every /24 in `10.0.0.0/8` is walked to fill the table, then a /24
+keyed hash - so the collision is searched for rather than constructed, and the
+test does not hang on the layout one key gives. Every /24 in `10.0.0.0/8` is walked to fill the table, then a /24
 outside the override is tried until it lands on a bucket a `10.x` prefix already
 holds. With four times as many prefixes as buckets the first candidate normally
 does.
@@ -2277,8 +2277,8 @@ test_a_bucket_changing_hands_takes_the_new_prefixs_figures :: proc(t: ^testing.T
 	Asserted rather than glossed over, because it is the one direction of this
 	change that gives a prefix *more* than its own configuration says. It is not
 	reachable on purpose: the collision was hunted for above over 65,536 prefixes
-	against a table keyed with process entropy, which is exactly what an attacker
-	outside this process cannot do. See `Rate_Bucket.tier`.
+	with the table's key in hand, which an attacker outside a running server, whose
+	key is process entropy, does not have. See `Rate_Bucket.tier`.
 	*/
 	shared := drain(r, newcomer, 1000)
 	testing.expectf(

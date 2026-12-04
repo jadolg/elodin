@@ -444,7 +444,8 @@ Rate_Limiter :: struct {
 	Without it the mapping is a published function of the address: an attacker
 	who wanted a particular victim's answers dropped could send from whatever
 	prefix collides with theirs and spend the shared budget on purpose. With it
-	the table's layout is unknown outside this process.
+	the table's layout is unknown outside this process. A test build's is fixed
+	(see `make_rate_limiter`).
 	*/
 	hash_key:  [16]u8,
 	/*
@@ -571,7 +572,15 @@ make_rate_limiter :: proc(
 		r.tiers[i + 1] = make_rate_tier(o.responses_per_second, o.slip)
 	}
 
-	crypto.rand_bytes(r.hash_key[:])
+	// A test build keys every limiter alike, so which prefixes share a bucket is
+	// the same on every run. With process entropy two of a test's prefixes landed
+	// together about one run in `RRL_BUCKETS` per pair, and a test asserting that
+	// they were kept apart failed then for no fault.
+	when ODIN_TEST {
+		r.hash_key = {}
+	} else {
+		crypto.rand_bytes(r.hash_key[:])
+	}
 	return r
 }
 
