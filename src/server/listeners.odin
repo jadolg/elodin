@@ -458,6 +458,43 @@ new_with_bytes :: proc($T: typeid, bytes: []u8) -> (header: ^T, copied: []u8) {
 	return header, copied
 }
 
+/*
+Whether nobody else is already on the port `endpoint` names, saying so where
+somebody is.
+
+`SO_REUSEPORT` is what lets the readers share a port with each other, and it
+would let them share one with anybody else running as the same effective
+user - which, for the port this server binds before it drops privileges,
+means a second elodin. A stale process, a unit started twice, a
+configuration being tried out beside the running one: without this the
+kernel would take the second listener into the group and hand it half the
+datagrams, and the operator would have a resolver answering half its queries
+from a configuration nobody meant to be serving. With this probe the second
+server's bind is refused outright.
+
+Asked with a plain bind, which is refused by exactly the case the readers
+must not join and is refused by everything that would have refused them
+anyway - systemd-resolved on port 53 holds it without `SO_REUSEPORT`, and a
+reuse-port bind is turned away from that too. The probe is closed again
+before the readers bind; UDP has no lingering state to leave behind.
+
+Only for a port the file named. An ephemeral bind has no port to ask about
+until the first reader has one, and a probe would take a different one.
+*/
+@(private)
+udp_port_free :: proc(endpoint: net.Endpoint, cfg: config.Listener) -> bool {
+	if endpoint.port == 0 {
+		return true
+	}
+	probe, perr := netx.bound_udp_socket(endpoint.address, endpoint.port)
+	if perr != nil {
+		report_bind_failure("listeners.udp", cfg.address, cfg.port, perr)
+		return false
+	}
+	net.close(probe)
+	return true
+}
+
 @(private)
 start_udp :: proc(s: ^Server, l: ^Listeners) -> bool {
 	cfg := startup_config(s).listeners.udp
@@ -473,35 +510,8 @@ start_udp :: proc(s: ^Server, l: ^Listeners) -> bool {
 	readers := max(cfg.readers, 1)
 	buffer := cfg.receive_buffer if cfg.receive_buffer > 0 else config.DEFAULT_UDP_RECEIVE_BUFFER
 
-	/*
-	Nobody else is already on this port.
-
-	`SO_REUSEPORT` is what lets the readers share a port with each other, and it
-	would let them share one with anybody else running as the same effective
-	user - which, for the port this server binds before it drops privileges,
-	means a second elodin. A stale process, a unit started twice, a
-	configuration being tried out beside the running one: without this the
-	kernel would take the second listener into the group and hand it half the
-	datagrams, and the operator would have a resolver answering half its queries
-	from a configuration nobody meant to be serving. With this probe the second
-	server's bind is refused outright.
-
-	Asked with a plain bind, which is refused by exactly the case the readers
-	must not join and is refused by everything that would have refused them
-	anyway - systemd-resolved on port 53 holds it without `SO_REUSEPORT`, and a
-	reuse-port bind is turned away from that too. The probe is closed again
-	before the readers bind; UDP has no lingering state to leave behind.
-
-	Only for a port the file named. An ephemeral bind has no port to ask about
-	until the first reader has one, and a probe would take a different one.
-	*/
-	if endpoint.port != 0 {
-		probe, perr := netx.bound_udp_socket(endpoint.address, endpoint.port)
-		if perr != nil {
-			report_bind_failure("listeners.udp", cfg.address, cfg.port, perr)
-			return false
-		}
-		net.close(probe)
+	if !udp_port_free(endpoint, cfg) {
+		return false
 	}
 
 	/*

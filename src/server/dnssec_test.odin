@@ -126,7 +126,7 @@ test_strip_removes_dnssec_records :: proc(t: ^testing.T) {
 		return
 	}
 
-	stripped := strip_dnssec_records(wire, client_query(false), .A, nil, context.temp_allocator, dns.MAX_MESSAGE)
+	stripped := strip_dnssec_records(wire, client_query(false), .A, nil, context.temp_allocator)
 	msg, derr := dns.decode_message(stripped, context.temp_allocator)
 	if !testing.expect_value(t, derr, dns.Decode_Error.None) {
 		return
@@ -151,7 +151,7 @@ test_strip_keeps_records_that_were_asked_for :: proc(t: ^testing.T) {
 	if !encoded {
 		return
 	}
-	stripped := strip_dnssec_records(wire, client_query(false), .RRSIG, nil, context.temp_allocator, dns.MAX_MESSAGE)
+	stripped := strip_dnssec_records(wire, client_query(false), .RRSIG, nil, context.temp_allocator)
 
 	msg, derr := dns.decode_message(stripped, context.temp_allocator)
 	if !testing.expect_value(t, derr, dns.Decode_Error.None) {
@@ -173,7 +173,6 @@ test_strip_omits_opt_for_a_client_without_edns :: proc(t: ^testing.T) {
 		.A,
 		nil,
 		context.temp_allocator,
-		dns.MAX_MESSAGE,
 	)
 
 	msg, derr := dns.decode_message(stripped, context.temp_allocator)

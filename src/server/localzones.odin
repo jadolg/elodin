@@ -161,8 +161,7 @@ LOCALLY_SERVED_ZONES := [?]string {
 	"116.100.in-addr.arpa.", "117.100.in-addr.arpa.", "118.100.in-addr.arpa.", "119.100.in-addr.arpa.",
 	"120.100.in-addr.arpa.", "121.100.in-addr.arpa.", "122.100.in-addr.arpa.", "123.100.in-addr.arpa.",
 	"124.100.in-addr.arpa.", "125.100.in-addr.arpa.", "126.100.in-addr.arpa.", "127.100.in-addr.arpa.",
-	// RFC 8375's forward zone for a home network's own names.
-	"home.arpa.",
+	config.HOME_ARPA_ZONE,
 }
 
 /*
@@ -434,9 +433,9 @@ special_use_zone :: proc(
 			continue
 		}
 		switch z.zone {
-		case "localhost.":
+		case config.LOCALHOST_ZONE:
 			return z.zone, .Loopback
-		case "home.arpa.":
+		case config.HOME_ARPA_ZONE:
 			// The delegation's own DS, and only at the apex: a DS below it is a
 			// query about a name that exists nowhere but this network, and the
 			// answer to that one really is here.
@@ -454,7 +453,7 @@ special_use_zone :: proc(
 	// above and is not this one's to answer.
 	if live(s).cfg.special_use.private_reverse {
 		z, found := locally_served_zone(name)
-		if found && z != "home.arpa." {
+		if found && z != config.HOME_ARPA_ZONE {
 			at_apex := dns.name_equal_fold(name, z)
 			// A route's apex `DS` is its parent's to answer (`route_group`), and
 			// inside this zone the parent is this empty zone: NODATA here, where
@@ -614,7 +613,7 @@ special_use_deferred :: proc(s: ^Server, name: string) -> bool {
 	if live(s).cfg.special_use.enabled && live(s).cfg.special_use.onion {
 		return false
 	}
-	if !dns.name_at_or_below(name, "onion.") {
+	if !dns.name_at_or_below(name, config.ONION_ZONE) {
 		return false
 	}
 	// An anchor over the zone is the operator asking for the opposite, and it is

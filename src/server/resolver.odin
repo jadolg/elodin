@@ -1568,7 +1568,7 @@ answer_locally :: proc(st: ^Query_State) -> bool {
 		// A private reverse zone is not counted: every LAN PTR lands there, and
 		// folded in it would drown the `.onion` and `localhost.` signal the
 		// counter exists for. The query log still tells them apart.
-		private_reverse := dns.name_at_or_below(zone, "arpa.") && zone != "home.arpa."
+		private_reverse := dns.name_at_or_below(zone, "arpa.") && zone != config.HOME_ARPA_ZONE
 		if len(out) == 0 {
 			// Nothing built is a failure, as for a rewrite, whichever zone.
 			count_answer(&st.s.stats.failed)
@@ -2858,7 +2858,7 @@ validate_reply :: proc(st: ^Query_State) -> bool {
 		}
 		// At full size, as `present_response` strips: this copy is the one the
 		// cache keeps.
-		st.resp = strip_dnssec_records(st.resp, st.msg, st.q.type, st.spent, st.allocator, dns.MAX_MESSAGE)
+		st.resp = strip_dnssec_records(st.resp, st.msg, st.q.type, st.spent, st.allocator)
 	}
 	return false
 }

@@ -27,7 +27,7 @@ connection's write lock and may complete in any order.
 Past `server.max_pending` a request is answered 503 here instead of adding to the
 queries the server is already behind on: the reader cannot stop to answer it
 itself, since it reads the WINDOW_UPDATEs the requests' bodies wait on. See
-`h2_handler`.
+`h2_start`.
 
 A request's place in `max_pending` is held while its answer is worked out, not
 while it is written: a body waits on the client's flow-control window, and a
@@ -103,11 +103,10 @@ H2_Job :: struct {
 	req:       ^h2.Request,
 	// Counted in `H2_Context.pending`, and stamps `last_question` once answered.
 	asked:     bool,
-	// Filled by `h2_build`: the response, and whether there is one to send. Its
-	// `owned` is the heap block its parts were moved to, charged to
-	// `H2_Context.answer_bytes` until `h2_release_answer`; see `answer_off_scratch`.
+	// Filled by `h2_build`. Its `owned` is the heap block its parts were moved
+	// to, charged to `H2_Context.answer_bytes` until `h2_release_answer`; see
+	// `answer_off_scratch`.
 	resp:      h2.Response,
-	answered:  bool,
 	// The next in `H2_Context`'s queue.
 	next:      ^H2_Job,
 }
@@ -251,6 +250,15 @@ h2_handler :: proc(hc: ^h2.Conn, req: ^h2.Request) {
 		return
 	}
 
+	h2_start(ctx, hc, req, asked, max_pending)
+}
+
+/*
+Start `req`'s query on a fiber of its own, `asked` saying whether it counts as a
+question, or shed it once `max_pending` queries are in flight.
+*/
+@(private)
+h2_start :: proc(ctx: ^H2_Context, hc: ^h2.Conn, req: ^h2.Request, asked: bool, max_pending: int) {
 	job := new(H2_Job)
 	job.ctx = ctx
 	job.h2conn = hc
@@ -377,8 +385,7 @@ h2_job_free :: proc(job: ^H2_Job) {
 }
 
 /*
-Turn one request away: on the connection's reader fiber, or on the fiber of a
-request finished before it, for one that was queued.
+Turn one request away, on the connection's reader fiber.
 
 Answered rather than dropped: unlike a datagram, the stream is a client sitting
 on an open connection, and a status tells it to come back later instead of
@@ -420,7 +427,7 @@ h2_shed :: proc(
 	a shed off the DoH path leaves no trace anywhere at all.
 
 	Nothing is released after it: `h2.serve` resets the reader's arena between
-	frames, and `h2_job` its own between requests.
+	frames.
 	*/
 	if spawn_failed {
 		logx.debugf(
@@ -504,8 +511,7 @@ h2_job :: proc(data: rawptr) {
 }
 
 /*
-Work out the response to `job`'s request into `job.resp`; `job.answered` is
-false where there is none to send.
+Work out the response to `job`'s request into `job.resp`.
 
 With `counted`, the request holds a place in `max_pending`, given back once the
 answer is built and moved off the fiber's scratch into `job.resp.owned`
@@ -515,7 +521,7 @@ work the bound is for. An answer there is no room to move, or that
 is: a status and no body, so nothing waits on the window and nothing holds the
 place.
 
-Not `counted` on the no-loop path in `h2_handler` (a `Server` built as a
+Not `counted` on the no-loop path in `h2_start` (a `Server` built as a
 literal, in tests), which runs it inline on the connection's reader fiber, whose
 scratch holds the frame `h2.serve` is still working through — resetting it
 there would free the ground from under it.
@@ -526,11 +532,7 @@ h2_build :: proc(job: ^H2_Job, pool := dnssec.Walk_Pool.Shared, counted := false
 	defer if counted {
 		query_done(ctx.server)
 	}
-	resp, ok := build_h2_response(ctx, job.req, pool)
-	job.answered = ok
-	if !ok {
-		return
-	}
+	resp := build_h2_response(ctx, job.req, pool)
 	resp.head = job.req.method == "HEAD"
 	// `h2.respond` sends no body for HEAD, so none is kept or charged for one.
 	if resp.head {
@@ -570,11 +572,9 @@ work out.
 @(private)
 h2_write_answer :: proc(job: ^H2_Job) {
 	ctx := job.ctx
-	if job.answered {
-		loop.set_idle(true)
-		h2_respond(ctx, job.h2conn, job.req.stream_id, job.resp)
-		loop.set_idle(false)
-	}
+	loop.set_idle(true)
+	h2_respond(ctx, job.h2conn, job.req.stream_id, job.resp)
+	loop.set_idle(false)
 	if job.asked {
 		sync.atomic_store(&ctx.last_question._nsec, loop.tick_now()._nsec)
 		sync.atomic_sub(&ctx.pending, 1)
@@ -658,18 +658,15 @@ build_h2_response :: proc(
 	req: ^h2.Request,
 	// Which queries this one is among; see `handle_query`'s `pool`.
 	pool := dnssec.Walk_Pool.Shared,
-) -> (
-	resp: h2.Response,
-	ok: bool,
-) {
+) -> h2.Response {
 	path, query := h2_split_path(req.path)
 
 	mc_path := startup_config(ctx.server).listeners.doh.mobileconfig_path
 	if mc_path != "" && path == mc_path {
-		return h2_profile_response(ctx, req), true
+		return h2_profile_response(ctx, req)
 	}
 	if path != ctx.path {
-		return h2_error(404, "not found"), true
+		return h2_error(404, "not found")
 	}
 
 	// The status is built here rather than by the check, so that the refusal is
@@ -680,7 +677,7 @@ build_h2_response :: proc(
 		if why == DOH_NOT_A_QUERY {
 			sync.atomic_add(&ctx.server.stats.dropped, 1)
 		}
-		return h2_error(status, why, DOH_METHODS if status == 405 else ""), true
+		return h2_error(status, why, DOH_METHODS if status == 405 else "")
 	}
 
 	max_age: u32
@@ -694,7 +691,7 @@ build_h2_response :: proc(
 		max_age = &max_age,
 	)
 	if !handled || len(answer) == 0 {
-		return h2_error(500, "no response"), true
+		return h2_error(500, "no response")
 	}
 
 	return h2.Response {
@@ -702,8 +699,7 @@ build_h2_response :: proc(
 			content_type = DOH_CONTENT_TYPE,
 			cache_control = doh_cache_control(max_age),
 			body = answer,
-		},
-		true
+		}
 }
 
 /*

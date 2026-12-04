@@ -464,7 +464,7 @@ fails the case: a skip there would hide a socket that is simply broken.
 */
 @(test)
 test_a_real_v4_client_on_a_wildcard_bind_is_judged_by_its_v4_address :: proc(t: ^testing.T) {
-	if bindv6only() {
+	if netx.bindv6only() {
 		log.info("skipped: net.ipv6.bindv6only keeps IPv4 clients off a `::` socket here")
 		return
 	}

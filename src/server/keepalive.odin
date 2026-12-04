@@ -129,16 +129,34 @@ attach_keepalive :: proc(
 	if !statable {
 		return wire
 	}
-	value := [2]u8{u8(units >> 8), u8(units)}
-	/*
-	`ensure_edns_option` rather than `set_edns_option`, for the case
-	`attach_cookie` reaches it for: an answer from an upstream that dropped EDNS
-	has no OPT record to write into, and a client that asked with one expects one
-	back. `advertise` is what that minted record reports, worked out once by the
-	caller - on these transports it is the client's own figure, which is the only
-	number available where this server has no datagram ceiling to state.
-	*/
-	out, ok := dns.ensure_edns_option(wire, .TCP_Keepalive, value[:], advertise, allocator, spent)
+	return attach_u16_option(wire, .TCP_Keepalive, units, advertise, limit, spent, allocator)
+}
+
+/*
+`wire` with `code` holding the two-byte `value` in its OPT record, or `wire` as
+it is where the option cannot be written or would push it past `limit`.
+
+`ensure_edns_option` rather than `set_edns_option`, for the case `attach_cookie`
+reaches it for: an answer from an upstream that dropped EDNS has no OPT record
+to write into, and a client that asked with one expects one back. `advertise` is
+what that minted record reports, worked out once by the caller - on a stream
+transport it is the client's own figure, which is the only number available
+where this server has no datagram ceiling to state.
+*/
+@(private)
+attach_u16_option :: proc(
+	wire: []u8,
+	code: dns.EDNS_Option_Code,
+	value: u16,
+	advertise: u16,
+	limit: int,
+	// The request's reading counter, for the rebuild the option may need. See
+	// `dns.REQUEST_DECODE_BUDGET`.
+	spent: ^int,
+	allocator: mem.Allocator,
+) -> []u8 {
+	data := [2]u8{u8(value >> 8), u8(value)}
+	out, ok := dns.ensure_edns_option(wire, code, data[:], advertise, allocator, spent)
 	if !ok || len(out) > limit {
 		return wire
 	}

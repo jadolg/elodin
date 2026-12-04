@@ -9,10 +9,9 @@ import "elodin:logx"
 /*
 Names one answer may be looked up under.
 
-Sixteen, which is what the validator allows its own chain walk
-(`dnssec.MAX_CNAME_CHAIN`) and for the same reason: a real chain is one or two
-hops, and a longer one is a loop or an answer trying to make us work rather than
-be believed. Kept as a number of this package's own rather than read from the
+Chosen as the validator chose its own chain walk's (`dnssec.MAX_CNAME_CHAIN`),
+and for the same reason: a real chain is one or two hops, and a longer one is a
+loop or an answer trying to make us work rather than be believed. Kept as a number of this package's own rather than read from the
 validator's, because the two bound different work - that one bounds signature
 chasing, which costs upstream queries, and this one bounds list lookups over
 records already in hand - and sharing the constant would let a change made for
@@ -25,8 +24,8 @@ them a name to look up and each a branch of its own to walk, and a cap on the
 hops alone would let the width of the answer through while bounding only its
 length. What is left is one scan of the answer section per name walked - a
 string compare that fails on the first byte for all but the records sharing that
-owner - so the whole walk is bounded at seventeen passes over an answer whose
-size the decoder has already bounded.
+owner - so the whole walk is bounded at one pass over the answer per name, plus
+one, over an answer whose size the decoder has already bounded.
 */
 @(private)
 MAX_CHAIN_NAMES :: 16
@@ -38,7 +37,8 @@ The three are kept apart because they are three different things to an operator:
 one names a rule they wrote, one says the answer was too long to check, and one
 says a record in it could not be read. All three withhold the answer, and an
 operator whose site broke needs to know which - being sent to look for a
-seventeen-name chain that does not exist is worse than being told nothing.
+chain past `MAX_CHAIN_NAMES` that does not exist is worse than being told
+nothing.
 
 `Listed_Typed` is `Listed` by `$dnstype` rules alone, kept apart because it is
 answered NODATA where `Listed` is NXDOMAIN (`build_block_response`).
@@ -74,7 +74,7 @@ cloak_outcome :: proc(verdict: Cloak_Verdict) -> Outcome {
 Whether a verdict is one to remember against the stored answer.
 
 `Listed` and `Unwalkable` are stable facts about an answer somebody built - a
-name is on a list, a chain is seventeen long - and re-deriving them on every hit
+name is on a list, a chain is past `MAX_CHAIN_NAMES` - and re-deriving them on every hit
 is the cost that made a cloaked name the most expensive kind to serve. Those are
 worth keeping.
 
@@ -152,7 +152,7 @@ It exempts the answer from the rules it would lift asked about the question
 (`filter.engine_walk`): a list's from the lists', and the operator's from every
 one. A list's allow rule cannot lift `blocking.rules` by naming the alias in
 front of what they block (#802).
-It is also the escape hatch to reach for when a first-party name resolves
+The allow rule on the question is also the escape hatch to reach for when a first-party name resolves
 through a CDN somebody has listed - name the first-party lookup, not the CDN.
 
 A block found early still does not end the walk, because the walk is also
@@ -203,14 +203,7 @@ cloaked_chain_target :: proc(
 		return "", .Clear
 	}
 
-	redirects := false
-	for r in answer {
-		if r.type == .CNAME {
-			redirects = true
-			break
-		}
-	}
-	if !redirects {
+	if !has_cname(answer) {
 		return "", .Clear
 	}
 
@@ -258,14 +251,7 @@ cloaked_chain_target :: proc(
 			}
 			v, is_name := r.data.(dns.Rdata_Name)
 			if !is_name {
-				// A name already matched is the better thing to report: it is
-				// the same answer either way, and one of the two has a rule
-				// behind it that an operator can go and look at. Same
-				// preference as the budget's, below.
-				if target != "" {
-					return target, listed
-				}
-				return "", .Unreadable
+				return cut_short(target, listed, .Unreadable)
 			}
 			/*
 			Every CNAME at this owner is walked, not just the first. A name may
@@ -274,14 +260,7 @@ cloaked_chain_target :: proc(
 			which of them a client picks is the client's business rather than
 			something to guess at here.
 			*/
-			seen := false
-			for i in 0 ..< tail {
-				if dns.name_equal_fold(pending[i], v.name) {
-					seen = true
-					break
-				}
-			}
-			if seen {
+			if dns.name_listed(pending[:tail], v.name) {
 				continue
 			}
 			/*
@@ -293,9 +272,9 @@ cloaked_chain_target :: proc(
 			distinct names into it as it likes, and a budget that bounded only
 			the work would do nothing about what happens at the end of it: the
 			walk stops, the listed name sits one hop past where it stopped, and
-			the answer goes out. A plain eighteen-name chain would do it - no
-			repetition, no malformed record, nothing a client would not follow
-			to the end.
+			the answer goes out. A plain chain of `MAX_CHAIN_NAMES` + 2 names
+			would do it - no repetition, no malformed record, nothing a client
+			would not follow to the end.
 
 			So the budget bounds the work *and* the answer. An answer this
 			server could not finish checking is one it does not know about, and
@@ -305,40 +284,70 @@ cloaked_chain_target :: proc(
 			Returning here rather than matching what is left is deliberate. The
 			verdict is settled - the answer is going to be withheld either way -
 			so going on would only be work an attacker chose the size of, and
-			`seen` cannot record a name there is no room to store, which is what
-			would make that work unbounded.
+			`pending` cannot record a name there is no room to store, which is
+			what would make that work unbounded.
 
 			What this costs is an allowlist entry that would have matched past
-			the budget, on a chain of more than sixteen names. No zone publishes
-			one; the escape hatch for a name that somehow needs it is an allow
+			the budget, on a chain of more than `MAX_CHAIN_NAMES` names. No zone
+			publishes one; the escape hatch for a name that somehow needs it is an allow
 			rule on the question, which is matched above before any of this runs.
 			*/
 			if tail >= len(pending) {
-				if target != "" {
-					return target, listed
-				}
-				return "", .Unwalkable
+				return cut_short(target, listed, .Unwalkable)
 			}
 			pending[tail] = v.name
 			tail += 1
-
-			typed_only: bool
-			switch filter.engine_match(s.filters, v.name, qtype, &typed_only, own_only = walk == .Own) {
-			case .Blocked:
-				if target == "" {
-					target = v.name
-				}
-				if !typed_only {
-					listed = .Listed
-				}
-			case .Allowed, .None:
-				// Allowed says this name is not a block. It says nothing about
-				// the next one; see the note above on why that distinction is
-				// the whole of the check.
-			}
+			match_chain_target(s, v.name, qtype, walk, &target, &listed)
 		}
 	}
 	return target, listed if target != "" else .Clear
+}
+
+/*
+What a walk cut short for `why` reports. A name already matched is the better
+thing to report: it is the same answer either way, and one of the two has a rule
+behind it that an operator can go and look at.
+*/
+@(private)
+cut_short :: proc(target: string, listed, why: Cloak_Verdict) -> (string, Cloak_Verdict) {
+	if target != "" {
+		return target, listed
+	}
+	return "", why
+}
+
+// Whether `answer` holds a CNAME.
+@(private)
+has_cname :: proc(answer: []dns.Record) -> bool {
+	for r in answer {
+		if r.type == .CNAME {
+			return true
+		}
+	}
+	return false
+}
+
+/*
+Match `name`, a target the chain walk reached, under the rules `walk` says
+apply. A block sets `target` where no earlier name did, and `listed` to `Listed`
+where a rule blocks it for every type.
+*/
+@(private)
+match_chain_target :: proc(s: ^Server, name: string, qtype: dns.Type, walk: filter.Walk, target: ^string, listed: ^Cloak_Verdict) {
+	typed_only: bool
+	switch filter.engine_match(s.filters, name, qtype, &typed_only, own_only = walk == .Own) {
+	case .Blocked:
+		if target^ == "" {
+			target^ = name
+		}
+		if !typed_only {
+			listed^ = .Listed
+		}
+	case .Allowed, .None:
+		// Allowed says this name is not a block. It says nothing about the
+		// next one; see the note above `cloaked_chain_target` on why that
+		// distinction is the whole of the check.
+	}
 }
 
 /*
@@ -413,7 +422,7 @@ refuse_cloaked :: proc(
 	A record this server could not read is a failure, not a policy answer.
 
 	The other two refusals are things somebody built: a name on a list, and a
-	chain of seventeen that no zone publishes. `blocking.response` is the right
+	chain past `MAX_CHAIN_NAMES` that no zone publishes. `blocking.response` is the right
 	shape for those - the operator asked for NXDOMAIN or an address, and that is
 	what a refused lookup gets.
 

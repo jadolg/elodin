@@ -3,7 +3,6 @@ package server
 import "core:fmt"
 import "core:mem"
 import "core:net"
-import "core:os"
 import "core:slice"
 import "core:strings"
 import "core:sync"
@@ -124,9 +123,6 @@ ddr_designate :: proc(s: ^Server, listener: Protocol, ctx: ^tlsx.Context, reload
 	return false
 }
 
-@(private)
-RESOLVER_ARPA :: "resolver.arpa."
-
 // How long a client is asked to remember that there is nothing here. Short
 // enough that turning designation on later is noticed the same day, long enough
 // that a client probing on every lookup is not asking us again each time.
@@ -136,14 +132,12 @@ RESOLVER_ARPA_TTL :: u32(300)
 // Whether `name` is the DDR zone or a name inside it. Same label-boundary and
 // case-folding rules as the locally-served zones next door.
 //
-// Named a second time in `config.check_route_reachable`, which refuses an
-// `upstream.zones` route into this zone: it is answered here before anything is
-// forwarded and no key turns that off, so such a route could only ever sit in
-// the file looking configured. The config package cannot import this one, hence
-// the second copy of the name.
+// `config.check_route_reachable` refuses an `upstream.zones` route into this
+// zone: it is answered here before anything is forwarded and no key turns that
+// off, so such a route could only ever sit in the file looking configured.
 @(private)
 is_resolver_arpa :: proc(name: string) -> bool {
-	return dns.name_at_or_below(name, RESOLVER_ARPA)
+	return dns.name_at_or_below(name, config.RESOLVER_ARPA)
 }
 
 /*
@@ -169,9 +163,9 @@ build_resolver_arpa_response :: proc(
 	// section 3 answers "authoritatively (AA=1)", SOA and NS at the apex.
 	resp.flags.aa = true
 	apex_buf: [2]dns.Record
-	if dns.name_equal_fold(q.name, RESOLVER_ARPA) {
+	if dns.name_equal_fold(q.name, config.RESOLVER_ARPA) {
 		apex := slice.into_dynamic(apex_buf[:])
-		append_apex_records(&apex, RESOLVER_ARPA, q.type, RESOLVER_ARPA_TTL)
+		append_apex_records(&apex, config.RESOLVER_ARPA, q.type, RESOLVER_ARPA_TTL)
 		resp.answer = apex[:]
 	}
 	designated := false
@@ -188,7 +182,7 @@ build_resolver_arpa_response :: proc(
 	}
 	soa: [1]dns.Record
 	if len(resp.answer) == 0 {
-		soa[0] = local_zone_soa(RESOLVER_ARPA, RESOLVER_ARPA_TTL)
+		soa[0] = local_zone_soa(config.RESOLVER_ARPA, RESOLVER_ARPA_TTL)
 		resp.authority = soa[:]
 	} else if designated {
 		// Behind the client's OPT record rather than over it, so the encoder keeps
@@ -423,7 +417,7 @@ ddr_check :: proc(cfg: ^config.Config, allocator := context.allocator) -> (probl
 			),
 		)
 	}
-	v6only := bindv6only()
+	v6only := netx.bindv6only()
 	// Each listener is designated on its own, so each is judged on its own.
 	for l in listeners {
 		if !l.ln.enabled || ddr_reaches_listener(l.ln, local[:], v6only) {
@@ -488,11 +482,4 @@ ddr_bound_to :: proc(ln: config.Listener, a: net.Address, v6only: bool) -> bool 
 		return b == net.IP6_Any && (!is_v4 || !v6only) || bound == a
 	}
 	return false
-}
-
-// The kernel's default for IPV6_V6ONLY. Unreadable is the usual default, off.
-@(private)
-bindv6only :: proc() -> bool {
-	data, err := os.read_entire_file("/proc/sys/net/ipv6/bindv6only", context.temp_allocator)
-	return err == nil && len(data) > 0 && data[0] == '1'
 }

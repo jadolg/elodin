@@ -64,12 +64,12 @@ The size is a request this endpoint would have read in full anyway - the header
 limit plus the largest body it accepts - so draining one costs no more than
 serving one would have.
 
-The idle wait applies per read. `HTTP_LINGER_BODY_IDLE` is what every refusal's
-drain passes, because every refusal is one `read_http_request` handed back,
-decided on the request line, on the header block - a `Host`, a repeated
-`Content-Type`, a `Content-Length` over the limit - or partway through a chunked
-body, before the rest of the body has been read. What is unread there is not something the client has
-already put on the wire but a body still on its way, and over any distance the
+The idle wait applies per read. `HTTP_LINGER_BODY_IDLE` is what the drain after
+a refusal `read_http_request` hands back passes: one decided on the request
+line, on the header block - a `Host`, a repeated `Content-Type`, a
+`Content-Length` over the limit - or partway through a chunked body, before the
+rest of the body has been read. What is unread there is not something the client
+has already put on the wire but a body still on its way, and over any distance the
 next segment of it is a round trip away rather than in the queue: a wait of
 only the time a queued byte takes to arrive drains the first congestion window,
 gives up on a body that is still coming, and closes over the remainder, which is
@@ -81,12 +81,12 @@ is why it is a quarter of a second rather than a second, that being the bound
 
 Passed by the caller rather than defaulted, so that a path added later has to
 answer where its unread bytes are rather than inherit an answer. The close
-after a chunked request that was answered passes `STREAM_LINGER_IDLE`: the
-body was read whole, and what is unread is what the client had already
-pipelined behind it. The 429 in `serve_doh_request` is the one path that drains
-nothing: it keeps the connection, and where the
-client asked for `Connection: close` the request it refused was read in full, so
-neither case leaves the close anything to trip over.
+after a chunked request that was answered, and the allow-list 403, pass
+`STREAM_LINGER_IDLE`: the body was read whole, and what is unread is what the
+client had already pipelined behind it. `serve_doh_request`'s other refusals
+drain nothing: each follows a request read in full and keeps the connection
+unless the client asked for `Connection: close`, so neither case leaves the
+close anything to trip over.
 
 The deadline bounds the drain as a whole, which the idle wait alone does not. A
 client sending a byte inside every wait stays inside all of them for as long as it
@@ -972,6 +972,27 @@ doh_question_overdue :: proc(s: ^Server, last_question: time.Tick, now: time.Tic
 	return limit > 0 && time.tick_diff(last_question, now) - limit > limit
 }
 
+// Answer a request for the .mobileconfig profile, saying whether the connection
+// is kept.
+@(private)
+serve_doh_profile :: proc(s: ^Server, conn: Conn, req: Http_Request_In, head: bool) -> bool {
+	profile, status, why, ok := doh_profile(s, req.method, req.host, "missing or invalid Host header")
+	if !ok {
+		allow := MOBILECONFIG_METHODS if status == 405 else ""
+		return send_http_error(conn, "doh", status, why, req.keep_alive, allow, head = head)
+	}
+	return send_http_ok(
+		s,
+		conn,
+		DOH_MOBILECONFIG_CONTENT_TYPE,
+		profile,
+		req.keep_alive,
+		"Content-Disposition",
+		PROFILE_DISPOSITION,
+		off_scratch = true,
+	)
+}
+
 @(private)
 serve_doh_request :: proc(
 	s: ^Server,
@@ -989,29 +1010,15 @@ serve_doh_request :: proc(
 	// answer, as the accept loop would have.
 	head := req.method == "HEAD"
 	if !stream_source_allowed(s, conn.peer, .DoH) {
-		written := send_http_error(conn, "doh", 403, "forbidden", false, head = head)
+		send_http_error(conn, "doh", 403, "forbidden", false, head = head)
 		// What the client pipelined behind this request is unread, and the close
 		// would take the 403 back with it - see `http_linger`.
 		http_linger(conn, STREAM_LINGER_IDLE)
-		return written
+		return false
 	}
 	mc_path := startup_config(s).listeners.doh.mobileconfig_path
 	if mc_path != "" && req.path == mc_path {
-		profile, status, why, ok := doh_profile(s, req.method, req.host, "missing or invalid Host header")
-		if !ok {
-			allow := MOBILECONFIG_METHODS if status == 405 else ""
-			return send_http_error(conn, "doh", status, why, req.keep_alive, allow, head)
-		}
-		return send_http_ok(
-			s,
-			conn,
-			DOH_MOBILECONFIG_CONTENT_TYPE,
-			profile,
-			req.keep_alive,
-			"Content-Disposition",
-			PROFILE_DISPOSITION,
-			off_scratch = true,
-		)
+		return serve_doh_profile(s, conn, req, head = head)
 	}
 	if req.path != path {
 		return send_http_error(conn, "doh", 404, "not found", req.keep_alive, head = head)
@@ -1022,7 +1029,7 @@ serve_doh_request :: proc(
 		if why == DOH_NOT_A_QUERY {
 			sync.atomic_add(&s.stats.dropped, 1)
 		}
-		return send_http_error(conn, "doh", status, why, req.keep_alive, DOH_METHODS if status == 405 else "", head)
+		return send_http_error(conn, "doh", status, why, req.keep_alive, DOH_METHODS if status == 405 else "", head = head)
 	}
 
 	/*
@@ -1076,12 +1083,11 @@ serve_doh_request :: proc(
 		return send_http_error(conn, "doh", 429, "too many requests", req.keep_alive)
 	}
 
-	// HTTP/1.1, which answers on the connection's own fiber rather than on one
-	// of its own. Cache-Control mirrors the smallest TTL, or a
+	// HTTP/1.1 answers on the connection's own fiber, outside `max_pending`;
+	// see `handle_query`'s `pool`. Cache-Control mirrors the smallest TTL, or a
 	// denial's SOA figure, so intermediaries expire the answer at the same time
 	// the DNS data does - the bounded TTL, see `doh_max_age`.
 	max_age: u32
-	// Answered on the connection's fiber, outside `max_pending`; see `handle_query`'s `pool`.
 	response, _, ok := handle_query(s, query, .DoH, client, context.temp_allocator, pool = .Connection, max_age = &max_age)
 	if !ok || len(response) == 0 {
 		return send_http_error(conn, "doh", 500, "no response", req.keep_alive)

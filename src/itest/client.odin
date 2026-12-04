@@ -5,7 +5,6 @@ import "core:encoding/base64"
 import "core:fmt"
 import "core:mem"
 import "core:net"
-import "core:os"
 import "core:strings"
 import "core:sys/posix"
 import "core:time"
@@ -747,7 +746,7 @@ which asks over IPv4.
 */
 dual_stack_available :: proc() -> bool {
 	// The host setting that keeps IPv4 off `::`, read rather than waited out.
-	if v6only, rerr := os.read_entire_file("/proc/sys/net/ipv6/bindv6only", context.temp_allocator); rerr == nil && strings.trim_space(string(v6only)) == "1" {
+	if netx.bindv6only() {
 		return false
 	}
 	server, err := netx.bound_udp_socket(net.IP6_Address{}, 0)
