@@ -510,7 +510,7 @@ authenticated_and_opt :: proc(
 	return out[:], true
 }
 
-// Like `first_of_rrset`'s test, but the class is part of the question here: a record of
+// Like `Grouped_Section.leads`, but the class is part of the question here: a record of
 // some other class carries neither the name nor the type it appears to, and an
 // RRset is only ever checked in the class it was checked in.
 @(private)
