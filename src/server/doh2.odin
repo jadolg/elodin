@@ -71,8 +71,10 @@ H2_Context :: struct {
 	/*
 	When this connection last asked a question or had one answered - or opened,
 	before it has - for `doh_question_overdue`. Stamped once more when the answer
-	is written, as over HTTP/1.1: the time a question takes is not time the
-	connection asked nothing. The requests' fibers write it too, hence atomic.
+	is handed to its stream, as over HTTP/1.1 when it is written: the time a
+	question takes is not time the connection asked nothing. A body the client's
+	window has no room for is written after, within `client_timeout`, which is
+	short of the overdue bound. The requests' fibers write it too, hence atomic.
 	*/
 	last_question: time.Tick,
 	// Questions started on fibers of their own and not yet answered. A connection

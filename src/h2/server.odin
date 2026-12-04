@@ -288,8 +288,8 @@ Conn :: struct {
 	// Streams in `streams` marked Closed, which the peer no longer counts; see
 	// MAX_HELD_STREAMS and set_state.
 	closed_held:         int,
-	// Takes back a `Response.owned`. Called with `mu` held, so it takes no lock
-	// of the connection's and does not block.
+	// Takes back a `Response.owned`. May be called with `mu` held, so it takes no
+	// lock of the connection's and does not block.
 	release:             proc(c: ^Conn, owned: []u8),
 	// Streams with a body in `Stream.out`, and the earliest of their deadlines
 	// as last seen, before which `send_deferred` has nothing to reset.
