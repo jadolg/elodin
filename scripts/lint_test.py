@@ -109,6 +109,31 @@ QUOTED = [
     (TEST, 'logx.warnf("%q", s)\n', False),
     ("src/itest/x.odin", 'fmt.eprintfln("%q", s)\n', False),
     ("scripts/re2diff/elodin/main.odin", 'fmt.eprintfln("%q", s)\n', False),
+    # A `//` inside a literal before the call starts no comment.
+    (PROD, 'logx.warnf("see https://x %s", fmt.tprintf("%q", s))\n', True),
+    # An apostrophe in a comment inside the call starts no rune literal.
+    (PROD, "logx.warnf( // the server's name\n\t\"x %q\", name)\n", True),
+    (PROD, "logx.warnf( // the server's name\n\t\"x %q\", quote.Quoted(name))\n", False),
+    # A call written in a literal or a comment is no call.
+    (PROD, 's := "f(%q, x)"\n', False),
+    (PROD, '/* logx.warnf("%q", s) */\n', False),
+    # A raw format.
+    (PROD, 'logx.warnf(`list %q`, s)\n', True),
+    (PROD, 'logx.warnf(`list %q`, quote.Quoted(s))\n', False),
+    # Flags, width and precision: unwrapped, and wrapped, which the formatter refuses.
+    (PROD, 'logx.warnf("list %10q", s)\n', True),
+    (PROD, 'logx.warnf("list %-20q", quote.Quoted(s))\n', True),
+    (PROD, 'logx.warnf("list %#q", quote.Quoted(s))\n', True),
+    (PROD, 'logx.warnf("list %.3q", quote.Quoted(s))\n', True),
+    # A `*` takes a value of its own before its verb's.
+    (PROD, 'f("%*d %q", w, n, quote.Quoted(s))\n', False),
+    (PROD, 'f("%*d %q", w, n, s)\n', True),
+    (PROD, 'f("%.*f %q", p, x, quote.Quoted(s))\n', False),
+    # An argument index cannot be paired.
+    (PROD, 'f("%[1]q", quote.Quoted(s))\n', True),
+    # Wrapped, under another verb.
+    (PROD, 'f("[%s]", quote.Quoted(s))\n', True),
+    (PROD, 'f("[%v] %q", quote.Quoted(s), quote.Quoted(t))\n', True),
 ]
 for path, source, want in QUOTED:
     hits = []

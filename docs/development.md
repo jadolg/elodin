@@ -113,7 +113,8 @@ whose every check passed.
 finding. Some rules hold for the whole tree (`strings.equal_fold` and
 `strings.to_lower` outside tests, `strings.trim_space` in HTTP code, `strconv`'s
 integer parsers on config and wire input, a format in `testing.expect`, a
-`%q` outside the tests whose value is not given as `quote.Quoted(...)`, an
+`%q` outside the tests whose value is not given as a plain `%q` of
+`quote.Quoted(...)`, an
 import of `elodin:testkit` outside tests, a receive timeout tested by hand
 rather than through `netx.timed_out`, `net.make_bound_udp_socket` outside `src/netx`
 (it hands back a socket it could not bind, still open; `netx.bound_udp_socket`

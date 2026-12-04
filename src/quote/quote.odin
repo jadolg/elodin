@@ -9,10 +9,11 @@ formats with `%q` as only ASCII:
 
 	logx.warnf("blocking rule %q adds nothing", quote.Quoted(rule))
 
-`%q` is the only verb it takes, so a wrapped value formatted any other way shows
-up as `%!s(...)` rather than unquoted. The formatter writes straight to the
-output, so a line rendered with no memory to spare - the lines about memory -
-still comes out whole.
+A plain `%q` is all it takes: any other verb, and a width, precision or flag,
+writes `%!s(quote.Quoted)` and the like in its place, without the text, so a
+misuse shows in a test and never writes the text as it is. The formatter writes
+straight to the output, so a line rendered with no memory to spare - the lines
+about memory - still comes out whole.
 */
 package quote
 
@@ -37,8 +38,11 @@ register :: proc "contextless" () {
 
 @(private)
 format :: proc(fi: ^fmt.Info, arg: any, verb: rune) -> bool {
-	if verb != 'q' {
-		return false
+	if verb != 'q' || fi.width_set || fi.prec_set || fi.minus || fi.plus || fi.space || fi.zero || fi.hash {
+		io.write_string(fi.writer, "%!", &fi.n)
+		io.write_rune(fi.writer, verb, &fi.n)
+		io.write_string(fi.writer, "(quote.Quoted)", &fi.n)
+		return true
 	}
 	io.write_quoted_string(fi.writer, string((^Quoted)(arg.data)^), '"', &fi.n, {.ascii_compatible})
 	return true

@@ -2,7 +2,6 @@ package quote
 
 import "base:runtime"
 import "core:fmt"
-import "core:strings"
 import "core:testing"
 
 @(test)
@@ -31,12 +30,24 @@ test_quoted_is_ascii :: proc(t: ^testing.T) {
 	free_all(context.temp_allocator)
 }
 
-// Any other verb is refused rather than writing the text unquoted.
+// Any other verb, and a width, precision or flag, is refused without the text.
 @(test)
-test_quoted_takes_only_q :: proc(t: ^testing.T) {
-	for verb in ([]string{"%s", "%v", "%x"}) {
-		got := fmt.tprintf(verb, Quoted("rules"))
-		testing.expectf(t, strings.has_prefix(got, "%!"), "%s wrote %s", verb, got)
+test_quoted_takes_only_a_plain_q :: proc(t: ^testing.T) {
+	text := Quoted("\u0440\x1b[31m")
+	cases := []struct {
+		format, wanted: string,
+	} {
+		{"[%s]", "[%!s(quote.Quoted)]"},
+		{"[%v]", "[%!v(quote.Quoted)]"},
+		{"[%x]", "[%!x(quote.Quoted)]"},
+		{"[%10q]", "[%!q(quote.Quoted)]"},
+		{"[%-10q]", "[%!q(quote.Quoted)]"},
+		{"[%.2q]", "[%!q(quote.Quoted)]"},
+		{"[%#q]", "[%!q(quote.Quoted)]"},
+		{"[%+q]", "[%!q(quote.Quoted)]"},
+	}
+	for c in cases {
+		testing.expect_value(t, fmt.tprintf(c.format, text), c.wanted)
 	}
 	free_all(context.temp_allocator)
 }

@@ -302,12 +302,54 @@ def expect_formats(path, source, hits):
             hits.append(f"{path}:{n}: expect-format: testing.expect does not format its message; use testing.expectf\n    {line.strip()}")
 
 
-# A `fmt` verb: flags, width and precision, then the verb's letter.
-VERB = re.compile(r"%[-+# 0]*(?:\d+|\*)?(?:\.(?:\d+|\*))?([a-zA-Z%])")
-# A format written as one string literal, or several joined with `+`.
-FORMAT = re.compile(r'"(?:[^"\\]|\\.)*"(?:\s*\+\s*"(?:[^"\\]|\\.)*")*', re.S)
+# A `fmt` verb: flags, an argument index, width and precision, then the verb's letter.
+VERB = re.compile(r"%([-+# 0]*)(\[\d+\])?(\d+|\*)?(?:\.(\d+|\*))?([a-zA-Z%])")
+# One string literal, raw or not.
+LITERAL = r'(?:"(?:[^"\\]|\\.)*"|`[^`]*`)'
+# A format written as one literal, or several joined with `+`.
+FORMAT = re.compile(LITERAL + r"(?:\s*\+\s*" + LITERAL + r")*", re.S)
 # An argument passed by name, such as `allocator = a`.
 NAMED = re.compile(r"[A-Za-z_]\w*\s*=(?!=)")
+QUOTED = "quote.Quoted("
+
+
+def comments_blanked(source):
+    """`source` with its comments blanked and its literals kept, line breaks and offsets kept."""
+    out = list(source)
+    i = 0
+    while i < len(source):
+        end = token_end(source, i)
+        if end is None:
+            i += 1
+            continue
+        if source[i] == "/":
+            for k in range(i, min(end, len(out))):
+                if out[k] != "\n":
+                    out[k] = " "
+        i = end
+    return "".join(out)
+
+
+def format_misses(verbs, values):
+    """What is wrong with how `verbs` take `values` where one of them is `%q`, as messages."""
+    misses = []
+    for flags, index, width, prec, verb in verbs:
+        if index:
+            return [f"%{flags}{index}{width}{'.' + prec if prec else ''}{verb} names its argument; give the values in order, so each %q can be checked"]
+        # A `*` width or precision takes a value of its own first.
+        for _ in range((width == "*") + (prec == "*")):
+            values = values[1:]
+        value, values = (values[0], values[1:]) if values else (None, [])
+        if value is None:
+            break
+        wrapped = value.startswith(QUOTED)
+        if verb == "q" and not wrapped:
+            misses.append(f"%q writes a rune past ASCII as itself; give {value} as quote.Quoted({value})")
+        elif verb == "q" and (flags or width or prec):
+            misses.append(f"quote.Quoted takes a plain %q; %{flags}{width}{'.' + prec if prec else ''}q writes %!q(quote.Quoted)")
+        elif verb != "q" and wrapped:
+            misses.append(f"quote.Quoted takes %q; %{verb} writes %!{verb}(quote.Quoted)")
+    return misses
 
 
 def quoted_formats(path, source, hits):
@@ -315,26 +357,27 @@ def quoted_formats(path, source, hits):
 
     `fmt`'s `%q` writes a printable rune past ASCII as itself, so a name spelled in
     look-alike letters reads as the name it imitates; `quote.Quoted` escapes them.
+    Calls are found in the code alone and read with their literals, comments blanked.
     """
     if not path.startswith("src/") or is_test(path) or path.startswith("src/quote/"):
         return
-    for m in re.finditer(r"\b[A-Za-z_][\w.]*\(", source):
-        line_start = source.rfind("\n", 0, m.start()) + 1
-        if "//" in source[line_start:m.start()]:
-            continue
-        given = call_args(source, m.end())
+    code = "\n".join(code_only(source))
+    text = comments_blanked(source)
+    lines = source.splitlines()
+    for m in re.finditer(r"\b[A-Za-z_][\w.]*\(", code):
+        given = call_args(text, m.end())
         for k, arg in enumerate(given):
-            if "%q" not in arg or not FORMAT.fullmatch(arg):
+            if not FORMAT.fullmatch(arg):
                 continue
-            verbs = [v for v in VERB.findall(arg) if v != "%"]
-            values = [a for a in given[k + 1:] if not NAMED.match(a)]
-            n = source.count("\n", 0, m.start()) + 1
-            line = source.splitlines()[n - 1]
-            if ALLOW.search(line):
+            verbs = [v for v in VERB.findall(arg) if v[4] != "%"]
+            if not any(v[4] == "q" for v in verbs) and not any(a.startswith(QUOTED) for a in given[k + 1:]):
                 break
-            for verb, value in zip(verbs, values):
-                if verb == "q" and not value.startswith("quote.Quoted("):
-                    hits.append(f"{path}:{n}: quoted-format: %q writes a rune past ASCII as itself; give {value} as quote.Quoted({value})\n    {line.strip()}")
+            n = source.count("\n", 0, m.start()) + 1
+            if ALLOW.search(lines[n - 1]):
+                break
+            values = [a for a in given[k + 1:] if not NAMED.match(a)]
+            for miss in format_misses(verbs, values):
+                hits.append(f"{path}:{n}: quoted-format: {miss}\n    {lines[n - 1].strip()}")
             break
 
 
