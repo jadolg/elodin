@@ -11,11 +11,12 @@ Names one answer may be looked up under.
 
 Chosen as the validator chose its own chain walk's (`dnssec.MAX_CNAME_CHAIN`),
 and for the same reason: a real chain is one or two hops, and a longer one is a
-loop or an answer trying to make us work rather than be believed. Kept as a number of this package's own rather than read from the
-validator's, because the two bound different work - that one bounds signature
-chasing, which costs upstream queries, and this one bounds list lookups over
-records already in hand - and sharing the constant would let a change made for
-one of those silently retune the other.
+loop or an answer trying to make us work rather than be believed. Kept as a
+number of this package's own rather than read from the validator's, because the
+two bound different work - that one bounds signature chasing, which costs
+upstream queries, and this one bounds list lookups over records already in
+hand - and sharing the constant would let a change made for one of those
+silently retune the other.
 
 Counted in names matched rather than in hops followed, which for any answer a
 zone would publish is the same number. It is not the same number for an answer
@@ -152,8 +153,9 @@ It exempts the answer from the rules it would lift asked about the question
 (`filter.engine_walk`): a list's from the lists', and the operator's from every
 one. A list's allow rule cannot lift `blocking.rules` by naming the alias in
 front of what they block (#802).
-The allow rule on the question is also the escape hatch to reach for when a first-party name resolves
-through a CDN somebody has listed - name the first-party lookup, not the CDN.
+The allow rule on the question is also the escape hatch to reach for when a
+first-party name resolves through a CDN somebody has listed - name the
+first-party lookup, not the CDN.
 
 A block found early still does not end the walk, because the walk is also
 looking for the budget's end.

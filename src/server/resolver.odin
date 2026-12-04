@@ -3226,7 +3226,7 @@ finish_answer :: proc(st: ^Query_State) {
 			/*
 			`Unreadable` is not stored. The other two verdicts are stable
 			properties of an answer somebody built - a name is on a list, a chain
-			is seventeen long - and they are worth remembering, which is the
+			is past `MAX_CHAIN_NAMES` - and they are worth remembering, which is the
 			whole argument for storing a refusal at all: without it the cheapest
 			name to refuse becomes the most expensive one to serve.
 
