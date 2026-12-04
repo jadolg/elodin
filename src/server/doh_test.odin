@@ -1501,3 +1501,28 @@ test_doh_reader_stops_a_header_that_never_ends_within_one_read :: proc(t: ^testi
 	testing.expectf(t, len(r.buf) > MAX_HEADER_BYTES, "only %d bytes were read", len(r.buf))
 	testing.expectf(t, len(r.buf) <= MAX_HEADER_BYTES + HTTP_BUF_SIZE, "%d bytes read for a %d-byte header limit", len(r.buf), MAX_HEADER_BYTES)
 }
+
+// Unpadded as RFC 8484 section 6 has it, in each length a last quantum can take,
+// and padded as some clients send it.
+@(test)
+test_doh_dns_param_decodes_unpadded_and_padded :: proc(t: ^testing.T) {
+	cases := []struct {
+		encoded: string,
+		ok:      bool,
+		wanted:  []u8,
+	} {
+		{"AAAB", true, {0, 0, 1}},
+		{"AAAB_w", true, {0, 0, 1, 0xff}},
+		{"AAAB__8", true, {0, 0, 1, 0xff, 0xff}},
+		{"AAAB__8=", true, {0, 0, 1, 0xff, 0xff}},
+		{"AAAB_w==", true, {0, 0, 1, 0xff}},
+		{"AAABA", false, nil},
+		{"AA+B", false, nil},
+	}
+	for c in cases {
+		got, ok := decode_dns_param(c.encoded)
+		testing.expectf(t, ok == c.ok, "%s: ok %v, want %v", c.encoded, ok, c.ok)
+		testing.expectf(t, mem.compare(got, c.wanted) == 0, "%s: %v, want %v", c.encoded, got, c.wanted)
+	}
+	free_all(context.temp_allocator)
+}

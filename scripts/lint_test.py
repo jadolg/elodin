@@ -114,8 +114,9 @@ QUOTED = [
     # An apostrophe in a comment inside the call starts no rune literal.
     (PROD, "logx.warnf( // the server's name\n\t\"x %q\", name)\n", True),
     (PROD, "logx.warnf( // the server's name\n\t\"x %q\", quote.Quoted(name))\n", False),
-    # A call written in a literal or a comment is no call.
-    (PROD, 's := "f(%q, x)"\n', False),
+    # A call written in a comment is no call; one in a literal is a %q no call formats.
+    (PROD, 's := "f(%q, x)"\n', True),
+    (PROD, 's := "f(%s, x)"\n', False),
     (PROD, '/* logx.warnf("%q", s) */\n', False),
     # A raw format.
     (PROD, 'logx.warnf(`list %q`, s)\n', True),
@@ -134,6 +135,19 @@ QUOTED = [
     # Wrapped, under another verb.
     (PROD, 'f("[%s]", quote.Quoted(s))\n', True),
     (PROD, 'f("[%v] %q", quote.Quoted(s), quote.Quoted(t))\n', True),
+    # The format is the first literal holding a verb: `eventf`'s comes after its name.
+    (PROD, 'logx.eventf(.Warn, "list", "name=%q", rule)\n', True),
+    (PROD, 'logx.eventf(.Warn, "list", "name=%q", quote.Quoted(rule))\n', False),
+    # A %q in a format the lint cannot read: a constant, or a literal joined to one.
+    (PROD, 'MSG :: "rule %q adds nothing"\nlogx.warnf(MSG, quote.Quoted(rule))\n', True),
+    (PROD, 'logx.warnf("rule %q " + HINT, quote.Quoted(rule))\n', True),
+    (PROD, 'MSG :: "rule %q adds nothing" // lint:allow an enum name\n', False),
+    # lint:allow on any line of the call.
+    (PROD, 'logx.warnf(\n\t"x %q", // lint:allow an enum name\n\tname,\n)\n', False),
+    (PROD, 'logx.warnf(\n\t"x %q",\n\tname,\n) // lint:allow an enum name\n', False),
+    # Offsets hold past CRLF line ends and a form feed.
+    (PROD, 'x := 1\r\ny := 2\f\r\nlogx.warnf("a %s b %q", x, y)\r\n', True),
+    (PROD, 'x := 1\r\ny := 2\f\r\nlogx.warnf("a %s b %q", x, quote.Quoted(y))\r\n', False),
 ]
 for path, source, want in QUOTED:
     hits = []

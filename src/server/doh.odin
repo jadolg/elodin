@@ -1222,21 +1222,13 @@ doh_cache_control :: proc(max_age: u32) -> string {
 /*
 Decode the `dns` GET parameter.
 
-RFC 8484 specifies base64url with the padding removed, which the decoder still
-wants, so it is put back before decoding.
+RFC 8484 section 6 has it base64url with the padding removed, which the decoder
+takes as it is. It is lenient, as elodin was before it: padding is accepted too,
+and the trailing bits are not checked, so a client that pads is still answered.
 */
 @(private)
 decode_dns_param :: proc(encoded: string) -> (data: []u8, ok: bool) {
-	padded := encoded
-	if rem := len(encoded) % 4; rem != 0 {
-		b := strings.builder_make(context.temp_allocator)
-		strings.write_string(&b, encoded)
-		for _ in 0 ..< 4 - rem {
-			strings.write_byte(&b, '=')
-		}
-		padded = strings.to_string(b)
-	}
-	decoded, err := base64.decode(padded, base64.DEC_URL_TABLE, context.temp_allocator)
+	decoded, err := base64.decode(encoded, base64.DEC_URL_TABLE, context.temp_allocator)
 	if err != nil {
 		return nil, false
 	}
