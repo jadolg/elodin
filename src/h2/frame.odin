@@ -1,5 +1,6 @@
 package h2
 
+import "base:runtime"
 import "elodin:dns"
 import "elodin:loop"
 
@@ -488,13 +489,12 @@ append_whole :: proc(out: ^[dynamic]u8, bytes: []u8) -> bool {
 
 /*
 DATA and HEADERS, the frames this end writes that carry a payload of any size,
-are built in `context.temp_allocator`, whole, or nil where there is no room,
-never a short frame. A caller resets the stream it was for rather than
-write nil.
+are built whole in `allocator`, or nil where there is no room, never a short
+frame. A caller resets the stream it was for rather than write nil.
 */
 @(private)
-build_frame :: proc(type: Frame_Type, flags: u8, stream_id: u32, payload: []u8) -> []u8 {
-	out, ok := dns.alloc_slice([]u8, FRAME_HEADER_SIZE + len(payload), context.temp_allocator)
+build_frame :: proc(type: Frame_Type, flags: u8, stream_id: u32, payload: []u8, allocator := context.temp_allocator) -> []u8 {
+	out, ok := dns.alloc_slice([]u8, FRAME_HEADER_SIZE + len(payload), allocator)
 	if !ok {
 		return nil
 	}
@@ -504,13 +504,39 @@ build_frame :: proc(type: Frame_Type, flags: u8, stream_id: u32, payload: []u8) 
 }
 
 @(private)
-data_frame :: proc(stream_id: u32, chunk: []u8, end_stream: bool) -> []u8 {
-	return build_frame(.Data, u8(FLAG_END_STREAM) if end_stream else 0, stream_id, chunk)
+data_frame :: proc(stream_id: u32, chunk: []u8, end_stream: bool, allocator: runtime.Allocator) -> []u8 {
+	return build_frame(.Data, u8(FLAG_END_STREAM) if end_stream else 0, stream_id, chunk, allocator = allocator)
+}
+
+// What `io_write_data_locked` made of a DATA frame.
+@(private)
+Data_Write :: enum u8 {
+	Written,
+	// No room to build the frame: nothing was written.
+	No_Room,
+	Failed,
+}
+
+/*
+Write `chunk` as a DATA frame on `stream_id`, as `io_write_locked` writes under
+`mu`. The frame is built on the heap and freed once written: a body goes out a
+frame at a time, and frames left on the caller's scratch would keep it, and the
+pages the answer was built in, while a peer that stops reading holds the write
+(#801).
+*/
+@(private)
+io_write_data_locked :: proc(io: IO, mu: ^loop.Mutex, closed: ^bool, stream_id: u32, chunk: []u8, end_stream: bool) -> Data_Write {
+	frame := data_frame(stream_id, chunk, end_stream = end_stream, allocator = context.allocator)
+	if frame == nil {
+		return .No_Room
+	}
+	defer delete(frame)
+	return .Written if io_write_locked(io, mu, closed, frame) else .Failed
 }
 
 @(private)
-headers_frame :: proc(stream_id: u32, block: []u8, end_stream: bool) -> []u8 {
-	return build_frame(.Headers, FLAG_END_HEADERS | (u8(FLAG_END_STREAM) if end_stream else 0), stream_id, block)
+headers_frame :: proc(stream_id: u32, block: []u8, end_stream: bool, allocator := context.temp_allocator) -> []u8 {
+	return build_frame(.Headers, FLAG_END_HEADERS | (u8(FLAG_END_STREAM) if end_stream else 0), stream_id, block, allocator = allocator)
 }
 
 /*

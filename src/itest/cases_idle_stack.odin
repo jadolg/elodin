@@ -9,6 +9,7 @@ import "core:sys/posix"
 import "core:time"
 import "elodin:dns"
 import "elodin:netx"
+import "elodin:testkit"
 
 /*
 A held connection between queries keeps only the stack its parked frames are on
@@ -190,6 +191,255 @@ run_idle_stack_cases :: proc(r: ^Runner) {
 			)
 		}
 	}
+}
+
+/*
+A stream connection whose client stops reading while an answer is written to it
+holds the answer, and not the scratch and stack it took to work out (#801).
+
+Each connection asks once for `STUCK_NAME`, an answer of about 60 KB the server
+has cached, over a socket that advertises a window of a few KB and never reads
+(`testkit.stall_dial`), so the write stalls inside the answer. The fiber writing
+it waits as idle (`loop.set_idle`), so its stack goes back as an idle
+connection's does, and the answer waits off the fiber's scratch, so the scratch
+goes back with it. Read from smaps as the idle case reads it: the stacks
+resident past the bound, and what the held connections add outside the stacks,
+per connection, against the answer and `STUCK_REST_BYTES` beside it - the
+scratch an answer was built in holds it twice over, once as built and once as
+copied to write.
+*/
+@(private = "file")
+STUCK_NAME :: "big.stuck-write.test."
+
+// TXT records of about 260 bytes: an answer of about 60 KB, many times what the
+// stalled connection's window and the server's send buffer take of it.
+@(private = "file")
+STUCK_RECORDS :: 230
+
+/*
+What a TCP connection stuck writing may hold outside its stack beyond the
+answer: the fiber and its entries, which read about 500 bytes. A scratch still
+holding the answer adds it twice over, about 140 KB.
+*/
+@(private = "file")
+STUCK_REST_BYTES :: 24 * 1024
+
+/*
+The same for a TLS connection, which holds OpenSSL's objects and the record
+being written beside it, and over HTTP/2 the connection's state: 45 KB read
+over DoT, 50 KB over DoH/1.1 and 65 KB over HTTP/2. A scratch kept through the
+write reads 115 KB over HTTP/2 and 185 KB and more over the others.
+*/
+@(private = "file")
+STUCK_TLS_REST_BYTES :: 88 * 1024
+
+// Past `WAIT_HANG`, so the writes are still waiting when a poll gives up.
+@(private = "file")
+STUCK_CLIENT_TIMEOUT :: "10m"
+
+run_stuck_write_cases :: proc(r: ^Runner) {
+	NAME :: "conns: a stream connection stuck writing an answer holds the answer, not the scratch and stack that built it"
+	if built_with_asan(r, NAME, "the binary is built with AddressSanitizer, whose fiber stacks are four times the size and whose frames carry redzones") {
+		return
+	}
+	upstream_port := next_port(r)
+	mock := mock_make("stuck-write", upstream_port)
+	big := big_txt_answer(STUCK_NAME, STUCK_RECORDS, context.allocator)
+	defer delete(big)
+	// Truncated over UDP, so the server takes it over TCP whole.
+	mock_truncate_udp(mock, STUCK_NAME, u16(dns.Type.TXT), big)
+	if !mock_start_or_skip(r, mock, NAME) {
+		return
+	}
+	defer mock_stop(mock)
+	start_case(r, NAME)
+	defer end_case(r)
+	query := build_query(STUCK_NAME, u16(dns.Type.TXT))
+	// A server of its own for each, since memory one transport's connections
+	// gave back stays resident for the next one's to take up unseen.
+	for transport in Idle_Transport {
+		if !stuck_write_holds_the_answer(r, transport, upstream_port, query) {
+			return
+		}
+	}
+}
+
+// `run_stuck_write_cases` on one transport; false where the case cannot go on.
+@(private = "file")
+stuck_write_holds_the_answer :: proc(r: ^Runner, transport: Idle_Transport, upstream_port: int, query: []u8) -> bool {
+	udp_port := next_port(r)
+	tcp_port := next_port(r)
+	dot_port := next_port(r)
+	doh_port := next_port(r)
+	metrics_port := next_port(r)
+	config := base_config(
+		udp_port,
+		upstream_at(upstream_port),
+		log = "{ level: warn }",
+		timeout = "5s",
+		tcp = tcp_at(tcp_port),
+		cache = "{ enabled: true }",
+		listeners_extra = fmt.tprintf("%s\n%s", dot_listener(r, dot_port), doh_listener(r, doh_port)),
+		extra = fmt.tprintf(
+			"server:\n  client_timeout: %s\n  max_connections: %d\n  max_connections_per_prefix: %d\n  rate_limit: {{ enabled: false }}\nmetrics: {{ enabled: true, address: \"127.0.0.1\", port: %d }}",
+			STUCK_CLIENT_TIMEOUT,
+			IDLE_HELD * 2,
+			IDLE_HELD * 2,
+			metrics_port,
+		),
+		readers = 1,
+	)
+	srv, started := start_server(
+		r,
+		Server_Options {
+			config = config,
+			udp_port = udp_port,
+			tcp_port = tcp_port,
+			dot_port = dot_port,
+			doh_port = doh_port,
+		},
+	)
+	if !started {
+		return false
+	}
+	defer stop_server(&srv)
+	pid := srv.process.pid
+	bound_kib := max(IDLE_STACK_KIB, 2 * int(posix.sysconf(._PAGESIZE)) / 1024)
+
+	warm := query_tcp(tcp_port, query, context.temp_allocator)
+	answer := len(warm.wire)
+	if !check(r, warm.ok && dns.peek_rcode(warm.wire) == .No_Error, "the large answer was not cached over tcp") ||
+	   !check(r, answer > 4 * testkit.STALL_MSS, "the large answer is %d bytes, too small to stall a write", answer) {
+		return false
+	}
+	_, _, rest_before, before_ok := fiber_stacks(pid, bound_kib)
+	if !check(r, before_ok, "cannot read the server's smaps") {
+		return false
+	}
+	asked_before := metric_value(metrics_page(&srv, metrics_port), "elodin_queries_total")
+	if !check(r, asked_before >= 0, "elodin_queries_total is not in the scrape") {
+		return false
+	}
+	conns := make([dynamic]Stuck_Conn, 0, IDLE_HELD, context.temp_allocator)
+	defer for &s in conns {
+		close_tls(&s.c)
+		net.close(s.c.socket)
+	}
+	for _ in 0 ..< IDLE_HELD {
+		s, asked := stuck_hold_one(transport, tcp_port, dot_port, doh_port, query)
+		// A dial that failed has no socket, and closing its zero one closes fd 0.
+		if s.c.socket != 0 {
+			append(&conns, s)
+		}
+		if !check(r, asked, "%v connection %d could not ask", transport, len(conns)) {
+			return false
+		}
+	}
+	// Every answer built, so no reading below is of a server still building some.
+	took, total := wait_metric_at_least(&srv, metrics_port, "elodin_queries_total", asked_before + IDLE_HELD)
+	if !check(r, took, "%v: elodin_queries_total read %d, short of %d queries on top of %d", transport, total, IDLE_HELD, asked_before) {
+		return false
+	}
+	allowed := STUCK_REST_BYTES if transport == .TCP else STUCK_TLS_REST_BYTES
+	/*
+	As the idle case reads: until the answers are built and held, and the
+	stacks and the scratches have gone back `loop.IDLE_TRIM_AFTER` into the
+	wait. `STUCK_CLIENT_TIMEOUT` outlasts the wait, so a reading that never
+	comes inside the bounds is reported as it was, not after the writes gave up.
+	*/
+	held, over, rest, hok := fiber_stacks(pid, bound_kib)
+	per := (rest - rest_before) * 1024 / IDLE_HELD
+	hang := wait_on(&srv)
+	for hok && (per < answer / 2 || over > IDLE_WARM || per > answer + allowed) && !stop_waiting(hang) {
+		time.sleep(100 * time.Millisecond) // lint:allow a poll `stop_waiting` bounds: nothing signals a stack or a scratch handed back
+		held, over, rest, hok = fiber_stacks(pid, bound_kib)
+		per = (rest - rest_before) * 1024 / IDLE_HELD
+	}
+	if !check(r, hok, "cannot read the server's smaps") {
+		return false
+	}
+	// The premise: the answers are still being written, so the server holds
+	// them; written, they would be gone and nothing here would be measured.
+	if !check(r, per >= answer / 2, "%v: each connection holds %d bytes, short of its %d-byte answer, so the writes did not stall", transport, per, answer) {
+		return true
+	}
+	check(r, held >= IDLE_HELD, "%v: %d fiber stacks holding %d connections", transport, held, IDLE_HELD)
+	check(r, over <= IDLE_WARM, "%v: %d of %d fiber stacks hold more than %d KiB with %d connections stuck writing", transport, over, held, bound_kib, IDLE_HELD)
+	check(
+		r,
+		per <= answer + allowed,
+		"%v: each connection stuck writing a %d-byte answer holds %d bytes outside its stack (%d KiB before, %d KiB held), over %d",
+		transport,
+		answer,
+		per,
+		rest_before,
+		rest,
+		answer + allowed,
+	)
+	// And every answer still arrives whole once its client reads.
+	whole := 0
+	for &s in conns {
+		whole += 1 if stuck_read_answer(&s, transport) == answer else 0
+	}
+	check(r, whole == IDLE_HELD, "%v: %d of %d answers arrived whole once read", transport, whole, IDLE_HELD)
+	return true
+}
+
+// A connection `stuck_hold_one` opened; `h` is its HTTP/2 client over `c`.
+@(private = "file")
+Stuck_Conn :: struct {
+	c: Test_Conn,
+	h: ^H2_Client,
+}
+
+/*
+One connection of `transport` that asks `query` and never reads; false where it
+could not be opened or asked. Its writes and reads are bounded, so a case whose
+answers never come fails rather than hangs.
+*/
+@(private = "file")
+stuck_hold_one :: proc(transport: Idle_Transport, tcp_port, dot_port, doh_port: int, query: []u8) -> (s: Stuck_Conn, ok: bool) {
+	port := tcp_port if transport == .TCP else dot_port if transport == .DoT else doh_port
+	socket := testkit.stall_dial(port) or_return
+	s.c = Test_Conn{socket = socket}
+	if net.set_option(socket, .Receive_Timeout, CLIENT_TIMEOUT) != nil || net.set_option(socket, .Send_Timeout, CLIENT_TIMEOUT) != nil {
+		return s, false
+	}
+	switch transport {
+	case .TCP:
+		return s, conn_write(&s.c, frame_all({query}))
+	case .DoT:
+		s.c = tls_over(socket) or_return
+		return s, conn_write(&s.c, frame_all({query}))
+	case .DoH_HTTP1:
+		s.c = tls_over(socket, []string{"http/1.1"}) or_return
+		return s, conn_write(&s.c, build_http_request("POST", "/dns-query", "application/dns-message", query))
+	case .DoH_H2:
+		s.c = tls_over(socket, []string{"h2"}) or_return
+		s.h = h2_over(s.c) or_return
+		return s, h2_send_get(s.h, 1, "/dns-query", query)
+	}
+	return
+}
+
+// The length of the answer read off `s`, or -1 where none arrived.
+@(private = "file")
+stuck_read_answer :: proc(s: ^Stuck_Conn, transport: Idle_Transport) -> int {
+	switch transport {
+	case .TCP, .DoT:
+		got := stream_read_answer(&s.c, context.temp_allocator)
+		return len(got.wire) if got.ok else -1
+	case .DoH_HTTP1:
+		res := read_http_response(&s.c, context.temp_allocator)
+		return len(res.body) if res.ok && res.status == 200 else -1
+	case .DoH_H2:
+		if !h2_collect(s.h, {1}) {
+			return -1
+		}
+		res, found := s.h.results[1]
+		return len(res.body) if found && res.status == 200 else -1
+	}
+	return -1
 }
 
 // One connection of `transport`, asked `query` once and left open.

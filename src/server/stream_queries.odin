@@ -187,15 +187,18 @@ stream_query_job :: proc(data: rawptr) {
 }
 
 /*
-Answer one query on `session`; see `stream_write_answer`.
+Answer one query on `session`, writing it behind its length prefix once it is
+moved off the fiber's scratch (`answer_off_scratch`): what waits on a client
+that does not read is the answer, charged to `STREAM_MAX_ANSWER_BYTES`, and not
+the scratch and stack it took to work out (#801). An answer there is no room to
+frame or move, or that would take the connection past `STREAM_MAX_ANSWER_BYTES`,
+ends the connection (`stream_end`) instead.
 
 With `counted`, the query holds a place in `max_pending`, given back once the
-answer is built and moved off the fiber's scratch (`answer_off_scratch`): what is
-left is waiting on the client, which is not work the bound is for. An answer
-there is no room to frame or move, or that would take the connection past
-`STREAM_MAX_ANSWER_BYTES`, gives the place back and ends the connection
-(`stream_end`) instead: kept, it would hold the place for as long as the client
-did not read.
+answer is moved or refused: what is left is waiting on the client, which is not
+work the bound is for.
+
+Frees the calling fiber's scratch.
 */
 @(private)
 stream_answer :: proc(session: ^Stream_Session, message: []u8, pool: dnssec.Walk_Pool, counted := false) {
@@ -207,14 +210,10 @@ stream_answer :: proc(session: ^Stream_Session, message: []u8, pool: dnssec.Walk
 		context.temp_allocator,
 		pool = pool,
 	)
-	if !counted {
-		if ok && len(response) > 0 {
-			stream_write_answer(session, response)
-		}
-		return
-	}
 	if !ok || len(response) == 0 {
-		query_done(session.server)
+		if counted {
+			query_done(session.server)
+		}
 		return
 	}
 	// Framed before it is moved, so the copy that waits is the one charged.
@@ -225,7 +224,9 @@ stream_answer :: proc(session: ^Stream_Session, message: []u8, pool: dnssec.Walk
 		owned, moved = answer_off_scratch(&session.answer_bytes, &framed)
 	}
 	defer delete(owned)
-	query_done(session.server)
+	if counted {
+		query_done(session.server)
+	}
 	if moved != .Moved {
 		size := len(response) + size_of(u16)
 		free_all(context.temp_allocator)
@@ -240,22 +241,6 @@ stream_answer :: proc(session: ^Stream_Session, message: []u8, pool: dnssec.Walk
 	stream_write(session, framed)
 	loop.set_idle(false)
 	sync.atomic_sub(&session.answer_bytes, len(owned))
-}
-
-/*
-Write `response` behind its length prefix, whole; see `stream_write`.
-
-An answer the scratch has no room to frame goes out as its prefix and then its
-body, still under the lock and so still whole on the wire.
-*/
-@(private)
-stream_write_answer :: proc(session: ^Stream_Session, response: []u8) {
-	if framed, built := stream_frame(response, context.temp_allocator); built {
-		stream_write(session, framed)
-	} else {
-		prefix := [2]u8{u8(len(response) >> 8), u8(len(response))}
-		stream_write(session, prefix[:], response)
-	}
 }
 
 /*

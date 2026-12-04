@@ -138,7 +138,7 @@ Anything but `.Moved` changes nothing: `.No_Room` with no room for the block,
 `.Over_Budget` where the copy would take `waiting` past
 `STREAM_MAX_ANSWER_BYTES`.
 
-Only on a fiber of the query's own, whose scratch nothing else is using.
+Only where nothing on the calling fiber's scratch but `parts` is needed after.
 */
 answer_off_scratch :: proc(waiting: ^int, parts: ..^[]u8) -> (owned: []u8, result: Off_Scratch) {
 	total := 0

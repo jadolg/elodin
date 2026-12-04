@@ -1,7 +1,6 @@
 package server
 
 import "base:runtime"
-import "core:mem"
 import "core:net"
 import "core:sync"
 import "core:testing"
@@ -29,19 +28,17 @@ STALL_ANSWER :: 32 * 1024
 @(private = "file")
 STALL_TIMEOUT :: 5 * time.Second
 
+// `bytes` written to the connection as an answer is (`stream_write`).
 @(private = "file")
 Write_Job :: struct {
-	session:  ^Stream_Session,
-	response: []u8,
-	// Whether the scratch has no room to frame the answer.
-	dry:      bool,
+	session: ^Stream_Session,
+	bytes:   []u8,
 }
 
 @(private = "file")
 write_job :: proc(data: rawptr) {
 	job := cast(^Write_Job)data
-	context.temp_allocator = mem.nil_allocator() if job.dry else context.temp_allocator
-	stream_write_answer(job.session, job.response)
+	stream_write(job.session, job.bytes)
 }
 
 @(private = "file")
@@ -139,8 +136,8 @@ stall_pair_destroy :: proc(p: ^Stall_Pair) {
 	tlsx.context_destroy(p.client_ctx)
 }
 
-@(private = "file")
-answers_arrive_whole :: proc(t: ^testing.T, dry: bool) {
+@(test)
+test_stream_answers_written_at_once_arrive_whole :: proc(t: ^testing.T) {
 	pair: Stall_Pair
 	defer stall_pair_destroy(&pair)
 	if !stall_pair(t, &pair) {
@@ -154,13 +151,15 @@ answers_arrive_whole :: proc(t: ^testing.T, dry: bool) {
 		conn = Conn{socket = pair.writer.socket, tls = pair.writer},
 	}
 	jobs: [STALL_WRITERS]Write_Job
-	responses: [STALL_WRITERS][STALL_ANSWER]u8
+	responses: [STALL_WRITERS][size_of(u16) + STALL_ANSWER]u8
 	started := 0
 	for &job, i in jobs {
-		for &b in responses[i] {
+		responses[i][0] = u8(STALL_ANSWER >> 8)
+		responses[i][1] = u8(STALL_ANSWER & 0xff)
+		for &b in responses[i][size_of(u16):] {
 			b = u8('a' + i)
 		}
-		job = Write_Job{&session, responses[i][:], dry}
+		job = Write_Job{&session, responses[i][:]}
 		if _, ok := loop.spawn(tl.loops[0], write_job, &job); ok {
 			started += 1
 		}
@@ -200,18 +199,6 @@ answers_arrive_whole :: proc(t: ^testing.T, dry: bool) {
 	testing.expect(t, !sync.atomic_load(&session.broken), "a write failed")
 }
 
-@(test)
-test_stream_answers_written_at_once_arrive_whole :: proc(t: ^testing.T) {
-	answers_arrive_whole(t, dry = false)
-}
-
-// The prefix and the body written apart, where the scratch has no room to frame
-// the two together, are still one answer on the wire.
-@(test)
-test_stream_answers_with_no_room_to_frame_arrive_whole :: proc(t: ^testing.T) {
-	answers_arrive_whole(t, dry = true)
-}
-
 /*
 Once a write on the connection has failed nothing more is written to it, and an
 answer written on a connection that has not is.
@@ -227,9 +214,9 @@ test_a_broken_stream_is_not_written_to :: proc(t: ^testing.T) {
 		conn   = Conn{socket = pair.writer.socket, tls = pair.writer},
 		broken = true,
 	}
-	skipped := [?]u8{'s', 's', 's', 's'}
-	written := [?]u8{'w', 'w', 'w', 'w'}
-	jobs := [2]Write_Job{{&session, skipped[:], false}, {&session, written[:], false}}
+	skipped := [?]u8{0, 4, 's', 's', 's', 's'}
+	written := [?]u8{0, 4, 'w', 'w', 'w', 'w'}
+	jobs := [2]Write_Job{{&session, skipped[:]}, {&session, written[:]}}
 	for &job in jobs {
 		tl: Test_Loop
 		if !testing.expect(t, start_test_loop(&tl), "no loop") {
@@ -243,7 +230,7 @@ test_a_broken_stream_is_not_written_to :: proc(t: ^testing.T) {
 		testing.expect(t, stream_answered(&session) != sync.atomic_load(&session.broken), "answered and broken agree")
 		session.broken = false
 	}
-	got: [2 + len(written)]u8
+	got: [len(written)]u8
 	if !testing.expect(t, tlsx.read_full(pair.reader, got[:]) == .None, "the answer on the healthy connection did not arrive") {
 		return
 	}
@@ -270,7 +257,7 @@ test_a_failed_write_ends_the_reads :: proc(t: ^testing.T) {
 	}
 	// Never read, so the write stalls past its timeout.
 	response: [STALL_ANSWER]u8
-	job := Write_Job{&session, response[:], false}
+	job := Write_Job{&session, response[:]}
 	tl: Test_Loop
 	if !testing.expect(t, start_test_loop(&tl), "no loop") {
 		return
@@ -347,8 +334,8 @@ test_stream_a_stalled_reader_holds_no_place :: proc(t: ^testing.T) {
 	}
 	// Spawned first, so on a loop that runs its fibers in order it holds the
 	// write lock, parked on the peer, before any query is read.
-	blocker: [STALL_ANSWER]u8
-	blocking := Write_Job{&session, blocker[:], false}
+	blocker: [size_of(u16) + STALL_ANSWER]u8
+	blocking := Write_Job{&session, blocker[:]}
 	// A bare DNS header: answered FORMERR with nothing behind the resolver.
 	header: [12]u8
 	reader := Stall_Dispatch{&session, header[:]}
@@ -380,9 +367,10 @@ test_stream_a_stalled_reader_holds_no_place :: proc(t: ^testing.T) {
 	testing.expectf(t, in_flight == STREAM_MAX_IN_FLIGHT, "%d of %d queries in flight, the reader waiting on a place", in_flight, STREAM_MAX_IN_FLIGHT)
 	testing.expectf(t, pending == 0, "%d of max_pending held by answers waiting on the client", pending)
 	// What waits is the answer framed for the wire, and all of it is charged:
-	// each counted query's FORMERR header behind its two-byte length.
+	// each query's FORMERR header behind its two-byte length, the one in the
+	// connection's own place included (#801).
 	framed := dns.HEADER_SIZE + size_of(u16)
-	testing.expect_value(t, sync.atomic_load(&session.answer_bytes), (STREAM_MAX_IN_FLIGHT - 1) * framed)
+	testing.expect_value(t, sync.atomic_load(&session.answer_bytes), STREAM_MAX_IN_FLIGHT * framed)
 
 	// The peer goes, which fails the stalled write and every one behind it.
 	tlsx.close(pair.reader)
@@ -418,9 +406,9 @@ Ended :: struct {
 Two queries on a connection with `charged` bytes of answers already waiting,
 on a loop whose fibers cannot allocate `refuse` bytes; zero refuses nothing.
 
-An answer far past the stalled buffers holds the write, so the first query waits
-in the connection's own place - which is neither charged nor moved - and the
-second is counted, and is the one refused.
+An answer far past the stalled buffers holds the write, so both answers would
+wait: the first query's in the connection's own place and the second's counted,
+and each is refused.
 */
 @(private = "file")
 refused_stream_answer :: proc(t: ^testing.T, charged: int, refuse := 0) -> (e: Ended) {
@@ -455,8 +443,8 @@ refused_stream_answer :: proc(t: ^testing.T, charged: int, refuse := 0) -> (e: E
 		client       = "127.0.0.1",
 		answer_bytes = charged,
 	}
-	blocker: [STALL_ANSWER]u8
-	blocking := Write_Job{&session, blocker[:], false}
+	blocker: [size_of(u16) + STALL_ANSWER]u8
+	blocking := Write_Job{&session, blocker[:]}
 	header: [12]u8
 	reader := Two_Queries{&session, header[:]}
 	_, blocked := loop.spawn(tl.loops[0], write_job, &blocking)
@@ -475,7 +463,7 @@ refused_stream_answer :: proc(t: ^testing.T, charged: int, refuse := 0) -> (e: E
 	e.pending = queries_pending(&s)
 	e.charged = sync.atomic_load(&session.answer_bytes)
 	// Read once the server has had its say, which frees the write under way.
-	got := make([]u8, 2 + STALL_ANSWER, context.temp_allocator)
+	got := make([]u8, size_of(u16) + STALL_ANSWER, context.temp_allocator)
 	e.whole = tlsx.read_full(pair.reader, got) == .None
 	tlsx.close(pair.reader)
 	pair.reader = nil

@@ -2642,8 +2642,8 @@ Gated_Request :: struct {
 
 @(private = "file")
 run_gated_request :: proc(r: ^Gated_Request) {
-	r.gate.backing = context.temp_allocator
-	context.temp_allocator = mem.Allocator{procedure = gate_proc, data = r.gate}
+	r.gate.backing = context.allocator
+	context.allocator = mem.Allocator{procedure = gate_proc, data = r.gate}
 	run_request(&r.r)
 }
 
@@ -2664,10 +2664,10 @@ test_credit_a_body_had_no_room_to_send_wakes_the_next :: proc(t: ^testing.T) {
 	// Room on the connection for one three-byte body.
 	c.send_window = 3
 
-	// The first request's third temp allocation is its DATA frame: the header
-	// block and the HEADERS frame come before it.
+	// The DATA frame is the first request's first allocation on the heap; its
+	// header block and HEADERS frame are on the scratch.
 	gate := Gate {
-		block_at = 3,
+		block_at = 1,
 	}
 	first := Gated_Request {
 		r = {c = c, body = []u8{1, 2, 3}},
@@ -2723,8 +2723,9 @@ test_a_response_that_beat_an_unbuilt_body_is_kept :: proc(t: ^testing.T) {
 	allocator := track_allocations(&track)
 	log: Frame_Log
 	c := logged_client(&log, allocator)
+	// The DATA frame, as in the case above.
 	gate := Gate {
-		block_at = 3,
+		block_at = 1,
 	}
 	upload := Gated_Request {
 		r = {c = c, body = []u8{1, 2, 3}},

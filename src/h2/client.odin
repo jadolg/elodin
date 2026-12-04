@@ -1386,8 +1386,9 @@ client_send_body :: proc(c: ^Client, s: ^Client_Stream, body: []u8, deadline: ti
 		}
 		loop.unlock(&c.mu)
 
-		frame := data_frame(s.id, body[sent:sent + chunk], end_stream = sent + chunk >= len(body))
-		if frame == nil {
+		switch io_write_data_locked(c.io, &c.mu, &c.closed, s.id, body[sent:sent + chunk], end_stream = sent + chunk >= len(body)) {
+		case .Written:
+		case .No_Room:
 			// No room for the rest of the body: reset rather than leave the
 			// peer waiting on it, and marked first, as the timeout above is.
 			// The credit was not spent (RFC 9113 6.9.1), and goes back to
@@ -1407,8 +1408,7 @@ client_send_body :: proc(c: ^Client, s: ^Client_Stream, body: []u8, deadline: ti
 			loop.unlock(&c.mu)
 			client_rst_stream(c, s.id, .Internal_Error)
 			return false
-		}
-		if !client_write_all(c, frame) {
+		case .Failed:
 			return false
 		}
 		sent += chunk

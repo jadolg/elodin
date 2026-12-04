@@ -609,7 +609,9 @@ from a server with a clock.
 @(private)
 h2_respond :: proc(ctx: ^H2_Context, hc: ^h2.Conn, stream_id: u32, resp: h2.Response) {
 	resp := resp
-	resp.date = now_http_date(context.temp_allocator)
+	// On the heap, as `h2.respond` keeps what it writes.
+	resp.date = now_http_date(context.allocator)
+	defer delete(resp.date)
 	if server_field(ctx.server) != "" {
 		resp.server = H2_SERVER_FIELD
 	}
