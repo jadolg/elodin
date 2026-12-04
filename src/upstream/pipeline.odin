@@ -1315,6 +1315,14 @@ pipe_read_one :: proc(c: ^Pipe_Conn, budget: time.Duration) -> Error {
 	return .None
 }
 
+// Whether `msg` answers a `PIPE_GAUGE` sent as `id`.
+@(private)
+pipe_answers_gauge :: proc(id: u16, msg: []u8) -> bool {
+	gauge := PIPE_GAUGE
+	dns.set_id_in_place(gauge[:], id)
+	return response_matches(gauge[:], msg)
+}
+
 @(private)
 pipe_deliver :: proc(c: ^Pipe_Conn, msg: []u8) {
 	// `pipe_read_one` turned away a reply shorter than a header.
@@ -1328,17 +1336,17 @@ pipe_deliver :: proc(c: ^Pipe_Conn, msg: []u8) {
 	c.replies += 1
 	c.silent = 0
 
-	if b := &c.backlog; b.gauge_out && id == b.gauge_id {
-		// Arriving is all a gauge has to do: what the server said to `.` is
-		// nobody's answer, and a stream has no off-path sender to forge it.
+	if b := &c.backlog; b.gauge_out && id == b.gauge_id && pipe_answers_gauge(id, msg) {
+		// Answering is all a gauge has to do: what the server said to `.` is
+		// nobody's answer. Anything else under its ID - the late answer to a
+		// query that had the ID before, or no answer at all - is nobody's
+		// message below, and the gauge stays out for its own.
 		b.gauge_out = false
 		waited := loop.tick_since(b.gauge_sent)
 		// Sampled, but no floor: `.` is answered from the server's cache,
 		// quicker than the clients' names the floor is the quickest of.
 		pipe_note_wait(c, waited, false)
-		if dns.peek_is_response(msg) {
-			b.gauge_waited, b.gauge_back, b.gauge_unanswered = waited, loop.tick_now(), {}
-		}
+		b.gauge_waited, b.gauge_back, b.gauge_unanswered = waited, loop.tick_now(), {}
 		delete(msg, c.allocator)
 		return
 	}
@@ -1351,9 +1359,7 @@ pipe_deliver :: proc(c: ^Pipe_Conn, msg: []u8) {
 		// still coming. It waited longer than its caller had, and the
 		// connection's whole timeout stands for that; a gauge's given up on
 		// (`pipe_gauge_give_up`) was nobody's query, and is no sample.
-		gauge := PIPE_GAUGE
-		dns.set_id_in_place(gauge[:], id)
-		if !response_matches(gauge[:], msg) {
+		if !pipe_answers_gauge(id, msg) {
 			pipe_note_wait(c, c.timeout, false)
 		}
 		delete(msg, c.allocator)

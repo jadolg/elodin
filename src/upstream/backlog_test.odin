@@ -247,8 +247,10 @@ test_a_gauge_reply_is_the_gauges :: proc(t: ^testing.T) {
 		asked = loop.tick_now(),
 	}
 	c.waiters[5] = &w
-	reply := make([]u8, dns.HEADER_SIZE)
-	reply[1], reply[2] = 5, 0x80
+	reply, made := gauge_reply(5)
+	if !testing.expect(t, made, "no reply could be made") {
+		return
+	}
 	pipe_deliver(c, reply)
 	testing.expect(t, !w.done, "the gauge's reply was handed to a query")
 	testing.expect(t, !c.backlog.gauge_out, "the gauge's reply did not bring it back")
@@ -260,18 +262,31 @@ test_a_gauge_reply_is_the_gauges :: proc(t: ^testing.T) {
 	testing.expect(t, loop.tick_since(c.backlog.gauge_back) < time.Hour, "the gauge was not noted as back")
 	testing.expect(t, c.backlog.gauge_unanswered == {}, "a gauge back was still counted as unanswered")
 
-	// A message under its ID that is no response takes the gauge off the
-	// connection, and is no verdict on it.
+	/*
+	Anything else under its ID is not the gauge's: the late answer to a query
+	that had the ID before, or no response at all. The gauge stays out for its
+	own, and the message is nobody's, sampled as the whole timeout.
+	*/
 	back := c.backlog.gauge_back
 	c.backlog.gauge_out, c.backlog.gauge_id = true, 6
 	c.backlog.gauge_sent = time.tick_add(loop.tick_now(), -time.Minute)
 	c.backlog.gauge_unanswered = c.backlog.gauge_sent
+	stale, stale_made := gauge_reply(6)
+	if !testing.expect(t, stale_made, "no reply could be made") {
+		return
+	}
+	// The question's type, after the header and the root's one byte.
+	stale[dns.HEADER_SIZE + 2] = u8(dns.Type.A)
 	query := make([]u8, dns.HEADER_SIZE)
 	query[1] = 6
-	pipe_deliver(c, query)
-	testing.expect(t, !c.backlog.gauge_out, "a message under the gauge's ID left it out")
-	testing.expect(t, c.backlog.gauge_back == back && c.backlog.gauge_waited == got, "a message that is no response was a verdict on the gauge")
-	testing.expect(t, c.backlog.gauge_unanswered == c.backlog.gauge_sent, "a message that is no response answered the gauge")
+	for msg, i in ([][]u8{stale, query}) {
+		pipe_deliver(c, msg)
+		testing.expectf(t, c.backlog.gauge_out, "message %d under the gauge's ID took it off the connection", i)
+		testing.expectf(t, c.backlog.gauge_back == back && c.backlog.gauge_waited == got, "message %d under the gauge's ID was a verdict on it", i)
+		testing.expectf(t, c.backlog.gauge_unanswered == c.backlog.gauge_sent, "message %d under the gauge's ID answered it", i)
+		newest = c.backlog.waited[(c.backlog.next + PIPE_BACKLOG_SAMPLES - 1) % PIPE_BACKLOG_SAMPLES]
+		testing.expectf(t, newest == c.timeout, "message %d under the gauge's ID was sampled as %v", i, newest)
+	}
 }
 
 /*

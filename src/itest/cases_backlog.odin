@@ -235,10 +235,11 @@ The attacker's slow names one every `ATTACK_PACE`, the victim's quick ones one
 every `VICTIM_PACE` from `VICTIM_START`, from one socket told apart by ID.
 `answered` is -1 when the client socket cannot be opened, bounded or sent from.
 
-The victim waits for the first gauge's verdict as well. Once `mock` has seen the
-gauge, a fresh quick name is asked, one at a time, until one is answered: the
-mock answers it after the gauge on the one stream, so elodin has read the
-gauge's reply by then. Where no gauge is sent, the victim never starts.
+The victim waits for the first gauge's verdict as well. From the first slow
+reply on, fresh quick names are asked one at a time, so a gauge can go with one
+even once the attack is over. The first answered that was asked after `mock`
+saw the gauge says elodin has read the gauge's reply: the mock answered that
+first, on the one stream. Where no gauge is sent, the victim never starts.
 */
 @(private = "file")
 attack_and_victim :: proc(udp_port: int, mock: ^Mock) -> (answered, slow, failed: int) {
@@ -253,7 +254,7 @@ attack_and_victim :: proc(udp_port: int, mock: ^Mock) -> (answered, slow, failed
 	endpoint := net.Endpoint{address = net.IP4_Loopback, port = udp_port}
 
 	attacks, victims, syncs := 0, 0, 0
-	gauged, synced, sync_out := false, false, false
+	gauged, synced, sync_out, sync_gauged := false, false, false, false
 	start := time.tick_now()
 	sync_asked: time.Tick
 	buf := make([]u8, dns.MAX_MESSAGE, context.temp_allocator)
@@ -274,13 +275,13 @@ attack_and_victim :: proc(udp_port: int, mock: ^Mock) -> (answered, slow, failed
 			sync.mutex_unlock(&mock.mu)
 		}
 		// Paced as the attack is: a refusal comes back at once.
-		if gauged && !synced && !sync_out && time.tick_since(sync_asked) >= ATTACK_PACE {
+		if slow > 0 && !synced && !sync_out && time.tick_since(sync_asked) >= ATTACK_PACE {
 			query := build_query(fmt.tprintf("s%d.quick.test.", syncs), u16(dns.Type.A), id = u16(SYNC_ID + syncs))
 			if _, serr := net.send_udp(socket, query, endpoint); serr != nil {
 				return -1, 0, 0
 			}
 			syncs += 1
-			sync_out, sync_asked = true, time.tick_now()
+			sync_out, sync_asked, sync_gauged = true, time.tick_now(), gauged
 		}
 		if synced && victims < VICTIMS && since >= VICTIM_START + time.Duration(victims) * VICTIM_PACE {
 			query := build_query(fmt.tprintf("v%d.quick.test.", victims), u16(dns.Type.A), id = u16(VICTIM_ID + victims))
@@ -304,9 +305,10 @@ attack_and_victim :: proc(udp_port: int, mock: ^Mock) -> (answered, slow, failed
 		case id < ATTACKS && ok:
 			slow += 1
 		case id == SYNC_ID + syncs - 1:
-			// Refused while the gate is still judged on the replies: ask another.
+			// Refused while the gate is still judged on the replies, or asked
+			// before the gauge: ask another.
 			sync_out = false
-			synced = ok
+			synced = ok && sync_gauged
 		}
 	}
 	return

@@ -138,7 +138,9 @@ Mock :: struct {
 	Set to answer a `Delayed` rule over TCP and TLS out of order, as RFC 7766
 	section 7 lets a server: the reply waits on its connection while the
 	queries behind it are answered. Unset, a connection answers one query at a
-	time, so a delay holds up everything behind it.
+	time, so a delay holds up everything behind it. `idle_close` still counts
+	from the last query: a connection holding a reply is not closed, but closes
+	as soon as its last held reply has gone if that is past the deadline.
 	*/
 	tcp_out_of_order: bool,
 	// Threads the mock could not start, each handled on the thread that asked.
