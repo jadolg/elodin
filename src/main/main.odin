@@ -848,7 +848,7 @@ connection_memory_warning :: proc(cfg: ^config.Config) -> (text: string, say: bo
 run :: proc(cfg: ^config.Config, opts: Options, service: privdrop.Identity) {
 	// Before the first thread: no_new_privs and Landlock reach only the threads
 	// started after them.
-	landlock_abi := confine_process(cfg, opts.config_path)
+	landlock_abi, mdwe := confine_process(cfg, opts.config_path)
 	/*
 	The event loops, one thread each, as many as `listeners.udp.readers` says:
 	the usable CPUs, at most eight, unless the file names a figure. Everything
@@ -944,7 +944,7 @@ run :: proc(cfg: ^config.Config, opts: Options, service: privdrop.Identity) {
 	defer shut_down(&s, &listeners, loops, loop_threads)
 
 	drop_privileges(cfg, service, opts.config_path)
-	filter_process(cfg, landlock_abi)
+	filter_process(cfg, landlock_abi, mdwe)
 	// The first bytes from the network at startup, read only now that the
 	// process is as narrow as it gets (#755): the bootstrap lookups, then the
 	// lists, before any query can be answered without them.

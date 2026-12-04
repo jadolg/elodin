@@ -111,14 +111,18 @@ CREATE_RULESET_VERSION :: 1
 RULE_PATH_BENEATH :: 1
 @(private)
 PR_SET_NO_NEW_PRIVS :: 38
+@(private)
+PR_SET_MDWE :: 65
+@(private)
+PR_MDWE_REFUSE_EXEC_GAIN :: 1
 
 /*
 Apply the plan's `PR_SET_NO_NEW_PRIVS` and Landlock layers to this thread and
-every thread it starts after.
+every thread it starts after, and `PR_SET_MDWE` to the whole process.
 
 `ok` is false only when `PR_SET_NO_NEW_PRIVS` failed, which leaves nothing
-applied. A Landlock that is missing or fails is said in the report and is not
-an error: the process is then as confined as it was without this package. The
+applied. A Landlock or MDWE that is missing or fails is said in the report and
+is not an error: the process is then as confined as it was without it. The
 filesystem is never half-restricted - a ruleset is put in force whole, after
 every rule was added, or not at all.
 
@@ -132,6 +136,9 @@ confine :: proc(plan: Plan, allocator := context.allocator) -> (report: Report, 
 	if linux.prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != .NONE {
 		return report, false
 	}
+	// Older kernels have no MDWE (EINVAL); under strict the filter refuses
+	// the same and more.
+	report.mdwe = linux.prctl(PR_SET_MDWE, PR_MDWE_REFUSE_EXEC_GAIN, 0, 0, 0) == .NONE
 
 	abi := linux.syscall(linux.SYS_landlock_create_ruleset, uintptr(0), uintptr(0), uintptr(CREATE_RULESET_VERSION))
 	if abi <= 0 {

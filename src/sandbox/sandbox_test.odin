@@ -810,3 +810,157 @@ test_the_filter_refuses_a_signal_sent_through_a_socket :: proc(t: ^testing.T) {
 		testing.expectf(t, shut.status == 0b1110 && shut.victim_died == .SIGKILL, "filtered: status %b, victim died of %v", shut.status, shut.victim_died)
 	}
 }
+
+// A length the kernel rounds up to whatever its page is.
+@(private = "file")
+PAGE :: 4096
+
+// The run's own memory may be made executable: neither layer is on it already,
+// as under a unit with `MemoryDenyWriteExecute`.
+@(private = "file")
+memory_can_become_executable :: proc() -> bool {
+	page, err := linux.mmap(0, PAGE, {.READ, .WRITE}, {.PRIVATE, .ANONYMOUS})
+	if err != .NONE {
+		return false
+	}
+	defer linux.munmap(page, PAGE)
+	return linux.mprotect(page, PAGE, {.READ, .EXEC}) == .NONE
+}
+
+/*
+Under the filter no memory becomes executable (#790): `mmap` and `mprotect`
+naming PROT_EXEC are EPERM, for pages that are anonymous or a file's, written
+or not. Readable and writable memory, which every allocation and the loader's
+read-only relocations take, is allowed.
+*/
+@(test)
+test_the_filter_refuses_executable_memory :: proc(t: ^testing.T) {
+	body :: proc(_: []string) -> u8 {
+		if !memory_can_become_executable() {
+			return SKIP_STATUS
+		}
+		page, err := linux.mmap(0, PAGE, {.READ, .WRITE}, {.PRIVATE, .ANONYMOUS})
+		if err != .NONE {
+			return 1
+		}
+		exe, open_err := linux.open("/proc/self/exe", {.CLOEXEC})
+		if open_err != .NONE {
+			return 1
+		}
+		defer linux.close(exe)
+		if !install_filter() {
+			return 1
+		}
+		failed: u8
+		if linux.mprotect(page, PAGE, {.READ, .EXEC}) != .EPERM || linux.mprotect(page, PAGE, {.READ, .WRITE, .EXEC}) != .EPERM {
+			failed |= 1 << 1
+		}
+		_, rwx := linux.mmap(0, PAGE, {.READ, .WRITE, .EXEC}, {.PRIVATE, .ANONYMOUS})
+		_, rx := linux.mmap(0, PAGE, {.READ, .EXEC}, {.PRIVATE, .ANONYMOUS})
+		_, file := linux.mmap(0, PAGE, {.READ, .EXEC}, {.PRIVATE}, exe)
+		if rwx != .EPERM || rx != .EPERM || file != .EPERM {
+			failed |= 1 << 2
+		}
+		if linux.mprotect(page, PAGE, {.READ}) != .NONE || linux.mprotect(page, PAGE, {.READ, .WRITE}) != .NONE {
+			failed |= 1 << 3
+		}
+		if mapped, map_err := linux.mmap(0, PAGE, {.READ, .WRITE}, {.PRIVATE, .ANONYMOUS}); map_err != .NONE {
+			failed |= 1 << 4
+		} else {
+			linux.munmap(mapped, PAGE)
+		}
+		return failed
+	}
+	out, ok := run_child(t, body)
+	if !ok {
+		return
+	}
+	if out.exited && out.status == SKIP_STATUS {
+		if testing.expect(t, !memory_can_become_executable(), "the child could not make memory executable where this process can") {
+			fmt.eprintln("sandbox: this run cannot make memory executable at all, so the filter's refusal is not tested")
+		}
+		return
+	}
+	expect_passed(t, out)
+}
+
+@(private = "file")
+PR_GET_MDWE :: 66
+
+/*
+Basic and strict have the kernel refuse memory that is written and then run
+(`PR_SET_MDWE`, Linux 6.3), as the filter does under strict but on every
+kernel call: a new mapping both writable and executable, or one made
+executable that was not, is EACCES. A file mapped executable from the start -
+loading a library - is not. Off sets nothing. And where Landlock is in force,
+`/proc/self/mem`, which writes into any page whatever its protection, cannot be
+opened for writing.
+*/
+@(test)
+test_confine_refuses_memory_written_then_run_unless_off :: proc(t: ^testing.T) {
+	checks :: proc(mode: Mode) -> u8 {
+		if !memory_can_become_executable() {
+			return SKIP_STATUS
+		}
+		self_mem, mem_err := linux.open("/proc/self/mem", {.RDWR, .CLOEXEC})
+		if mem_err != .NONE {
+			return 1
+		}
+		linux.close(self_mem)
+		// Opened first: under strict, Landlock refuses reading the binary.
+		exe, open_err := linux.open("/proc/self/exe", {.CLOEXEC})
+		if open_err != .NONE {
+			return 1
+		}
+		defer linux.close(exe)
+		report, ok := confine({mode = mode})
+		if !ok {
+			return 1
+		}
+		if mode == .Off {
+			return u8(report.mdwe || !memory_can_become_executable()) << 1
+		}
+		if !report.mdwe {
+			return SKIP_STATUS
+		}
+		failed: u8
+		page, err := linux.mmap(0, PAGE, {.READ, .WRITE}, {.PRIVATE, .ANONYMOUS})
+		if err != .NONE || linux.mprotect(page, PAGE, {.READ, .EXEC}) != .EACCES {
+			failed |= 1 << 2
+		}
+		_, rwx := linux.mmap(0, PAGE, {.READ, .WRITE, .EXEC}, {.PRIVATE, .ANONYMOUS})
+		failed |= u8(rwx != .EACCES) << 3
+		if mapped, map_err := linux.mmap(0, PAGE, {.READ, .EXEC}, {.PRIVATE}, exe); map_err != .NONE {
+			failed |= 1 << 4
+		} else {
+			linux.munmap(mapped, PAGE)
+		}
+		if report.landlock == .Applied {
+			_, write_err := linux.open("/proc/self/mem", {.RDWR, .CLOEXEC})
+			failed |= u8(write_err != .EACCES) << 5
+		}
+		return failed
+	}
+	bodies := [Mode]Child {
+		.Off    = proc(_: []string) -> u8 {return checks(.Off)},
+		.Basic  = proc(_: []string) -> u8 {return checks(.Basic)},
+		.Strict = proc(_: []string) -> u8 {return checks(.Strict)},
+	}
+	for body, mode in bodies {
+		out, ok := run_child(t, body)
+		if !ok {
+			continue
+		}
+		if out.exited && out.status == SKIP_STATUS {
+			// Only where this process cannot make memory executable either, or
+			// its kernel has no MDWE to ask for.
+			mdwe := linux.syscall(linux.SYS_prctl, uintptr(PR_GET_MDWE), uintptr(0), uintptr(0), uintptr(0), uintptr(0))
+			if !testing.expectf(t, !memory_can_become_executable() || mdwe < 0, "%v: skipped where this process can make memory executable and the kernel has MDWE", mode) {
+				continue
+			}
+			fmt.eprintfln("sandbox: %v: no MDWE here, or memory cannot be made executable at all, so W^X is not tested", mode)
+			continue
+		}
+		testing.expectf(t, out.exited && out.status == 0, "%v: killed by %v, failed checks %b", mode, out.signal, out.status)
+	}
+}

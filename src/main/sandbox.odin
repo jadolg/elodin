@@ -14,8 +14,9 @@ import "elodin:server"
 import "elodin:tlsx"
 
 /*
-Put `server.sandbox`'s first two layers on the process (#417), and return the
-Landlock ABI in force, 0 for none, for the line `filter_process` writes.
+Put `server.sandbox`'s layers but the filter on the process (#417), and return
+the Landlock ABI in force, 0 for none, and whether MDWE is, for the line
+`filter_process` writes.
 
 Called before the first thread starts: `PR_SET_NO_NEW_PRIVS` and Landlock hold
 for the calling thread and the threads it starts, and an event loop started
@@ -31,7 +32,7 @@ A process that cannot set `PR_SET_NO_NEW_PRIVS` ends: the operator asked for a
 sandbox, and the layers after it depend on it. A missing Landlock is a warning.
 */
 @(private)
-confine_process :: proc(cfg: ^config.Config, config_path: string) -> (landlock_abi: int) {
+confine_process :: proc(cfg: ^config.Config, config_path: string) -> (landlock_abi: int, mdwe: bool) {
 	if cfg.server.sandbox == .Off {
 		return
 	}
@@ -45,6 +46,7 @@ confine_process :: proc(cfg: ^config.Config, config_path: string) -> (landlock_a
 		logx.errorf("server.sandbox: cannot set no_new_privs; not starting without it")
 		os.exit(1)
 	}
+	mdwe = report.mdwe
 	unconfined := "reading and writing files are" if cfg.server.sandbox == .Strict else "writing files is"
 	switch report.landlock {
 	case .Off:
@@ -142,12 +144,12 @@ system_resolved_list_host :: proc(cfg: ^config.Config) -> (host: string, found: 
 
 /*
 Install `server.sandbox: strict`'s syscall allowlist, after the drop, and say
-what the process now runs under, with the Landlock ABI `confine_process` put in
-force. A strict sandbox that cannot be had ends the process, as a failed drop
+what the process now runs under, with the Landlock ABI and MDWE
+`confine_process` put in force. A strict sandbox that cannot be had ends the process, as a failed drop
 does.
 */
 @(private)
-filter_process :: proc(cfg: ^config.Config, landlock_abi: int) {
+filter_process :: proc(cfg: ^config.Config, landlock_abi: int, mdwe: bool) {
 	if cfg.server.sandbox == .Off {
 		return
 	}
@@ -163,9 +165,10 @@ filter_process :: proc(cfg: ^config.Config, landlock_abi: int) {
 	logx.eventf(
 		.Info,
 		"sandbox",
-		"mode=%s no_new_privs=true landlock_abi=%d seccomp=%v",
+		"mode=%s no_new_privs=true landlock_abi=%d mdwe=%v seccomp=%v",
 		names[cfg.server.sandbox],
 		landlock_abi,
+		mdwe,
 		seccomp,
 	)
 }
