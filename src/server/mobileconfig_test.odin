@@ -410,8 +410,7 @@ test_the_h2_profile_is_a_download :: proc(t: ^testing.T) {
 		path      = cfg.listeners.doh.mobileconfig_path,
 		authority = "elodin.local",
 	}
-	resp, ok := build_h2_response(&hc, &req)
-	testing.expect(t, ok, "the profile request was not answered")
+	resp := build_h2_response(&hc, &req)
 	testing.expect_value(t, resp.status, 200)
 	testing.expect_value(t, resp.content_disposition, PROFILE_DISPOSITION)
 	free_all(context.temp_allocator)

@@ -57,7 +57,9 @@ List_Load :: enum u8 {
 	// Downloaded, read from its file, or served from a cached copy still
 	// inside the refresh window.
 	Current,
-	// The download failed and a cached copy older than the window stood in.
+	// The download failed and a cached copy older than the window stood in, or
+	// a later build of the rebuild read the list again: what it read cannot be
+	// told from an older copy (`load_lists`).
 	Stale,
 	// Neither the source nor a cached copy could be read: it adds nothing.
 	Unavailable,
@@ -123,6 +125,16 @@ make_filter_sets :: proc() -> (block, allow: ^filter.Set) {
 	return nil, nil
 }
 
+// The list in slot `i` of a rebuild's `loads`: `blocking.lists`, then
+// `blocking.allow_lists`, which are `allow`.
+@(private)
+list_at :: proc(cfg: ^config.Config, i: int) -> (list: config.Block_List, allow: bool) {
+	if lists := len(cfg.blocking.lists); i >= lists {
+		return cfg.blocking.allow_lists[i - lists], true
+	}
+	return cfg.blocking.lists[i], false
+}
+
 // What the builds of one rebuild have done with a list so far.
 List_Pass :: struct {
 	// There was no memory for it: it is not loaded again in this rebuild.
@@ -131,6 +143,52 @@ List_Pass :: struct {
 	// `found`. A later one reads its copy rather than download again.
 	read:     bool,
 	found:    List_Load,
+}
+
+// The set a list's block rules land in: an allowlist's entries always land in
+// the allow set, whatever syntax the file happens to use.
+@(private)
+list_target :: proc(block, allow: ^filter.Set, as_allowlist: bool) -> ^filter.Set {
+	return allow if as_allowlist else block
+}
+
+/*
+Parse `list`'s cached copy into the sets in place of a download that holds no
+rules, which is not cached and has added nothing to them. `text` is the download
+on the way in and the copy on the way out, for the caller to free; `not_ascii` is
+the download's count of names skipped. `.Empty` where there is no copy: the
+download arrived and holds nothing, so the list is empty, not lost, and does not
+hold the other lists back as `reload_filters_from` holds them for a list it
+cannot reach. It stays not current, and so retried.
+*/
+@(private)
+parse_copy_instead :: proc(
+	cfg: ^config.Config,
+	list: config.Block_List,
+	block, allow: ^filter.Set,
+	as_allowlist: bool,
+	text: ^string,
+	not_ascii: int,
+) -> (
+	load: List_Load,
+	added, copy_not_ascii: int,
+) {
+	logx.warnf("list %s: the download holds no rules, so it is not cached", list.name)
+	// A download of nothing but international names is one to name.
+	warn_not_ascii(list.name, not_ascii)
+	delete(text^)
+	text^, load = cached_copy(cfg, list, .Stale)
+	#partial switch load {
+	case .No_Memory:
+		return
+	case .Unavailable:
+		return .Empty, 0, 0
+	}
+	added, _, copy_not_ascii = parse_list_text(list_target(block, allow, as_allowlist), allow, text^, list.format)
+	if !filter.set_whole(block) || !filter.set_whole(allow) {
+		return .No_Memory, 0, 0
+	}
+	return
 }
 
 /*
@@ -144,16 +202,15 @@ could not save (a `cache_dir` that cannot be written), is downloaded again.
 */
 @(private)
 load_lists :: proc(cfg: ^config.Config, block, allow: ^filter.Set, allow_network: bool, loads: []List_Load, passes: []List_Pass) -> bool {
-	lists := len(cfg.blocking.lists)
-	for i in 0 ..< lists + len(cfg.blocking.allow_lists) {
+	for i in 0 ..< len(cfg.blocking.lists) + len(cfg.blocking.allow_lists) {
 		read := passes != nil && passes[i].read
 		if passes != nil && passes[i].left_out {
 			continue
 		}
-		list := cfg.blocking.lists[i] if i < lists else cfg.blocking.allow_lists[i - lists]
+		list, as_allow := list_at(cfg, i)
 		// One that ran out the first time has not been said of yet.
 		again := read && passes[i].found != .No_Memory
-		load := load_one_list(cfg, list, block, allow, allow_network && !read, i >= lists, again = again)
+		load := load_one_list(cfg, list, block, allow, allow_network && !read, as_allow, again = again)
 		switch {
 		case !read:
 			if passes != nil {
@@ -164,7 +221,7 @@ load_lists :: proc(cfg: ^config.Config, block, allow: ^filter.Set, allow_network
 		case load == .Unavailable && passes[i].found == .Empty:
 			load = .Empty
 		case load == .Unavailable && allow_network && passes[i].found == .Current:
-			load = load_one_list(cfg, list, block, allow, true, i >= lists)
+			load = load_one_list(cfg, list, block, allow, true, as_allow)
 		}
 		if loads != nil {
 			loads[i] = load
@@ -253,12 +310,7 @@ move_query_named_caches :: proc(cfg: ^config.Config) {
 	temp := dns.Dry_Watch{context.temp_allocator, &dry}
 	context.temp_allocator = dns.dry_watch_allocator(&temp)
 	lists := [][]config.Block_List{cfg.blocking.lists, cfg.blocking.allow_lists}
-	current := make(map[string]bool, context.temp_allocator)
-	for set in lists {
-		for list in set {
-			current[config.list_cache_file(list)] = true
-		}
-	}
+	current := cache_files_in_use(lists)
 	// Whether a copy that may be due to move was held back for want of memory.
 	held: bool
 	moves: for set in lists {
@@ -311,6 +363,18 @@ move_query_named_caches :: proc(cfg: ^config.Config) {
 	if held {
 		logx.warnf("blocking: there is no memory to name the cached copies; those named by a url's query move at the next load")
 	}
+}
+
+// The cache file names `lists` go by now, in the temp allocator.
+@(private)
+cache_files_in_use :: proc(lists: [][]config.Block_List) -> map[string]bool {
+	current := make(map[string]bool, context.temp_allocator)
+	for set in lists {
+		for list in set {
+			current[config.list_cache_file(list)] = true
+		}
+	}
+	return current
 }
 
 // What a pair of sets, and their `own` sets, hold. Said of the sets being
@@ -384,51 +448,25 @@ load_one_list :: proc(
 	}
 	defer delete(text)
 
-	// An allowlist's entries always land in the allow set, whatever syntax the
-	// file happens to use.
-	target_block, target_allow := block, allow
-	if as_allowlist {
-		target_block = allow
-	}
 	allowed, broad := allow.taken, allow.broad
-
-	added, held_rules, not_ascii := parse_list_text(target_block, target_allow, text, list.format)
+	added, held_rules, not_ascii := parse_list_text(list_target(block, allow, as_allowlist), allow, text, list.format)
 	// What the text holds is not known, so a download neither replaces the
 	// copy nor is said to hold no rules.
 	if !filter.set_whole(block) || !filter.set_whole(allow) {
 		return .No_Memory
 	}
-	if downloaded {
-		/*
-		A download replaces the cached copy only once it has been parsed and
-		found to hold rules (#317), so an empty file mid-publish or an error
-		page served as a 200 never becomes the copy every later fallback reads.
-		Pi-hole falls back to its cached copy on an empty download likewise. A
-		download that holds no rules has added nothing to the sets either, so
-		the cached copy is parsed in its place.
-		*/
-		if held_rules {
-			save_cached_copy(cfg, list, text)
-		} else {
-			logx.warnf("list %s: the download holds no rules, so it is not cached", list.name)
-			// A download of nothing but international names is one to name.
-			warn_not_ascii(list.name, not_ascii)
-			delete(text)
-			text, load = cached_copy(cfg, list, .Stale)
-			if load == .No_Memory {
-				return load
-			}
-			if load == .Unavailable {
-				// The download arrived and holds nothing, and there is no copy
-				// to stand in: the list is empty, not lost, so it does not hold
-				// the other lists back as `reload_filters_from` holds them for a
-				// list it cannot reach. It stays not current, and so retried.
-				return .Empty
-			}
-			added, _, not_ascii = parse_list_text(target_block, target_allow, text, list.format)
-			if !filter.set_whole(block) || !filter.set_whole(allow) {
-				return .No_Memory
-			}
+	/*
+	A download replaces the cached copy only once it has been parsed and found
+	to hold rules (#317), so an empty file mid-publish or an error page served
+	as a 200 never becomes the copy every later fallback reads. Pi-hole falls
+	back to its cached copy on an empty download likewise.
+	*/
+	if downloaded && held_rules {
+		save_cached_copy(cfg, list, text)
+	} else if downloaded {
+		load, added, not_ascii = parse_copy_instead(cfg, list, block, allow, as_allowlist, &text, not_ascii)
+		if load == .No_Memory || load == .Empty {
+			return load
 		}
 	}
 	if !again {
@@ -1092,8 +1130,10 @@ A list there is no memory to read or hold is taken the same way, whatever its
 kind (#765): one that loaded before holds the refresh back, and one that never
 did is left out and the others built again without it (`build_what_fits`), so
 no list is ever in effect cut short. With no memory for the operator's rules or
-the sets themselves, the rebuild is dropped; with none to record which lists
-loaded, too, unless no rule is in effect.
+the sets themselves, a list that never loaded is left out first, the last one
+loaded (`leave_out_newest`), and with none left to leave out the rebuild is
+dropped; with no memory to record which lists loaded, it is dropped too, unless
+no rule is in effect.
 
 `current` is false when some list is unavailable or stood in for by a stale copy,
 or the sets could not be built whole for want of memory, so the caller retries
@@ -1101,8 +1141,7 @@ sooner than the interval; see `retry_after`.
 */
 reload_filters_from :: proc(s: ^Server, cfg: ^config.Config, allow_network: bool) -> (current: bool) {
 	s.rules_no_memory = false
-	lists := len(cfg.blocking.lists)
-	loads, lerr := make([]List_Load, lists + len(cfg.blocking.allow_lists))
+	loads, lerr := make([]List_Load, len(cfg.blocking.lists) + len(cfg.blocking.allow_lists))
 	defer delete(loads)
 	passes, perr := make([]List_Pass, len(loads))
 	defer delete(passes)
@@ -1129,24 +1168,13 @@ reload_filters_from :: proc(s: ^Server, cfg: ^config.Config, allow_network: bool
 			current = false
 		}
 	}
-	for load, i in loads {
-		if load == .Current || load == .No_Memory {
-			continue
-		}
-		list := cfg.blocking.lists[i] if i < lists else cfg.blocking.allow_lists[i - lists]
-		// A retry is for a download. A missing `file:` list is the operator's
-		// to put back, and retrying it would rebuild every set hourly for good.
-		if list.file != "" {
-			continue
-		}
-		current = false
-		if load == .Unavailable && s.lists_loaded[list_key(list, i >= lists)] {
-			logx.warnf("list %s: loaded before and unavailable now; keeping the rules already in effect", list.name)
-			filter.set_destroy(block)
-			filter.set_destroy(allow)
-			return false
-		}
+	settled, keep := lists_hold_back(s, cfg, loads)
+	if keep {
+		filter.set_destroy(block)
+		filter.set_destroy(allow)
+		return false
 	}
+	current &&= settled
 	if !record_loaded(s, cfg, loads) {
 		s.rules_no_memory = true
 		current = false
@@ -1185,6 +1213,34 @@ reload_filters_from :: proc(s: ^Server, cfg: ^config.Config, allow_network: bool
 }
 
 /*
+Whether the lists a build could not bring up to date leave it `settled`, and
+whether one of them is to `keep` the rules in effect: a list that loaded before
+and is unavailable now. A `file:` list holds neither back, and a list left out
+for want of memory is the caller's to count.
+*/
+@(private)
+lists_hold_back :: proc(s: ^Server, cfg: ^config.Config, loads: []List_Load) -> (settled, keep: bool) {
+	settled = true
+	for load, i in loads {
+		if load == .Current || load == .No_Memory {
+			continue
+		}
+		list, as_allow := list_at(cfg, i)
+		// A retry is for a download. A missing `file:` list is the operator's
+		// to put back, and retrying it would rebuild every set hourly for good.
+		if list.file != "" {
+			continue
+		}
+		settled = false
+		if load == .Unavailable && s.lists_loaded[list_key(list, as_allow)] {
+			logx.warnf("list %s: loaded before and unavailable now; keeping the rules already in effect", list.name)
+			return false, true
+		}
+	}
+	return
+}
+
+/*
 Build the sets, leaving out each list there is no memory for that never loaded
 (`lists_loaded`) and building the others again without it, as AdGuard Home goes
 on with the filters that load. Where one that loaded before ran out, or the
@@ -1206,7 +1262,6 @@ build_what_fits :: proc(
 	block, allow: ^filter.Set,
 	whole: bool,
 ) {
-	lists := len(cfg.blocking.lists)
 	for {
 		block, allow, whole = build_filter_sets(cfg, allow_network, loads, passes)
 		if whole || block == nil {
@@ -1214,11 +1269,12 @@ build_what_fits :: proc(
 		}
 		i := ran_out_of_memory(loads, passes)
 		list: config.Block_List
+		as_allow: bool
 		if i >= 0 {
-			list = cfg.blocking.lists[i] if i < lists else cfg.blocking.allow_lists[i - lists]
+			list, as_allow = list_at(cfg, i)
 		}
 		switch {
-		case i >= 0 && !s.lists_loaded[list_key(list, i >= lists)]:
+		case i >= 0 && !s.lists_loaded[list_key(list, as_allow)]:
 			logx.warnf("list %s: there is no memory to hold it; building the other lists without it", list.name)
 			passes[i].left_out = true
 		case leave_out_newest(s, cfg, loads, passes):
@@ -1245,11 +1301,10 @@ false when there is none.
 */
 @(private)
 leave_out_newest :: proc(s: ^Server, cfg: ^config.Config, loads: []List_Load, passes: []List_Pass) -> bool {
-	lists := len(cfg.blocking.lists)
 	#reverse for load, i in loads {
-		list := cfg.blocking.lists[i] if i < lists else cfg.blocking.allow_lists[i - lists]
+		list, as_allow := list_at(cfg, i)
 		// Only one that put rules in the sets takes memory from the others.
-		if (load != .Current && load != .Stale) || passes[i].left_out || !list.enabled || s.lists_loaded[list_key(list, i >= lists)] {
+		if (load != .Current && load != .Stale) || passes[i].left_out || !list.enabled || s.lists_loaded[list_key(list, as_allow)] {
 			continue
 		}
 		logx.warnf("list %s: left out, to make room for the lists already in effect and the operator's rules", list.name)
@@ -1267,14 +1322,13 @@ no memory to.
 */
 @(private)
 record_loaded :: proc(s: ^Server, cfg: ^config.Config, loads: []List_Load) -> bool {
-	lists := len(cfg.blocking.lists)
 	loaded: map[u64]bool
 	for load, i in loads {
-		list := cfg.blocking.lists[i] if i < lists else cfg.blocking.allow_lists[i - lists]
+		list, as_allow := list_at(cfg, i)
 		// An empty or disabled list contributed nothing, so it has nothing to
 		// keep later. Only a load is recorded: two entries for one source share
 		// a key, and the one that loaded is the one whose rules are in effect.
-		if list.enabled && (load == .Current || load == .Stale) && map_insert(&loaded, list_key(list, i >= lists), true) == nil {
+		if list.enabled && (load == .Current || load == .Stale) && map_insert(&loaded, list_key(list, as_allow), true) == nil {
 			delete(loaded)
 			return false
 		}

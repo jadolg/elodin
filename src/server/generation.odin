@@ -25,7 +25,7 @@ configuration however many reloads land while it runs. Reading `s.cfg` once
 before a swap and once after would act on half of each: a rewrite found by index
 in one table and read out of the other, say.
 
-A `Server` built as a literal - which is every test - has no generations; it
+A `Server` built as a literal - which is most tests - has no generations; it
 holds one of these directly and `live` hands that back.
 */
 Live :: struct {

@@ -2,6 +2,7 @@ package server
 
 import "core:crypto"
 import "core:crypto/siphash"
+import "core:encoding/endian"
 import "core:mem"
 import "core:net"
 import "core:sync"
@@ -41,6 +42,11 @@ COOKIE_CLIENT_LEN :: 8
 COOKIE_SERVER_LEN :: 16
 COOKIE_REPLY_LEN :: COOKIE_CLIENT_LEN + COOKIE_SERVER_LEN
 COOKIE_VERSION :: 1
+// Where the server cookie's timestamp sits, past its version and reserved
+// bytes, and the client and server cookie up to its hash, which the hash covers
+// (RFC 9018 section 4).
+COOKIE_TIME_AT :: COOKIE_CLIENT_LEN + 4
+COOKIE_HEAD_LEN :: COOKIE_TIME_AT + 4
 
 // Shortest and longest a COOKIE option may legally be (RFC 7873 section 5.2.2).
 COOKIE_MIN_LEN :: 16
@@ -469,16 +475,13 @@ make_cookie :: proc(k: ^Cookie_Keeper, req: Cookie_Request, now: u32) -> (out: [
 	// not addressable. Not a defensive copy, and not one to tidy away.
 	binding := req
 	copy(out[:COOKIE_CLIENT_LEN], binding.client[:])
-	out[8] = COOKIE_VERSION
-	// out[9..11] are the reserved bytes, and this version sends them zeroed.
-	out[12] = u8(now >> 24)
-	out[13] = u8(now >> 16)
-	out[14] = u8(now >> 8)
-	out[15] = u8(now)
+	out[COOKIE_CLIENT_LEN] = COOKIE_VERSION
+	// The reserved bytes after the version go zeroed, as this version sends them.
+	endian.unchecked_put_u32be(out[COOKIE_TIME_AT:], now)
 
 	sec := latest_secrets(k.secrets)
-	hash := cookie_hash(issuing_secret(sec, now, loop.moment_now()).key, out[:16], binding.ip[:binding.ip_len])
-	copy(out[16:], hash[:])
+	hash := cookie_hash(issuing_secret(sec, now, loop.moment_now()).key, out[:COOKIE_HEAD_LEN], binding.ip[:binding.ip_len])
+	copy(out[COOKIE_HEAD_LEN:], hash[:])
 	return out
 }
 
@@ -521,10 +524,10 @@ verify_cookie :: proc(k: ^Cookie_Keeper, raw: []u8, req: Cookie_Request, now: u3
 	if len(raw) != COOKIE_REPLY_LEN {
 		return false
 	}
-	if raw[8] != COOKIE_VERSION {
+	if raw[COOKIE_CLIENT_LEN] != COOKIE_VERSION {
 		return false
 	}
-	ts := u32(raw[12]) << 24 | u32(raw[13]) << 16 | u32(raw[14]) << 8 | u32(raw[15])
+	ts := endian.unchecked_get_u32be(raw[COOKIE_TIME_AT:])
 	// Serial arithmetic, so the window still works either side of 2106.
 	age := i32(now - ts)
 	if age > COOKIE_MAX_AGE || age < -COOKIE_MAX_SKEW {
@@ -583,8 +586,8 @@ cookie_signed_under :: proc(sec: ^Cookie_Secrets, raw: []u8, ip: []u8, now: u32)
 // Whether a 24-byte cookie's hash is the one `secret` gives it for `ip`.
 @(private)
 cookie_signed_by :: proc(secret: [COOKIE_SECRET_LEN]u8, raw: []u8, ip: []u8) -> bool {
-	hash := cookie_hash(secret, raw[:16], ip)
-	return crypto.compare_constant_time(hash[:], raw[16:]) == 1
+	hash := cookie_hash(secret, raw[:COOKIE_HEAD_LEN], ip)
+	return crypto.compare_constant_time(hash[:], raw[COOKIE_HEAD_LEN:]) == 1
 }
 
 /*

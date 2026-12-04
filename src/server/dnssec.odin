@@ -635,7 +635,7 @@ present_response :: proc(
 		buffer would then be all any later client could be given. Shrinking to
 		fit is `fit_response`'s job, once per client.
 		*/
-		out = strip_dnssec_records(out, query, qtype, spent, allocator, dns.MAX_MESSAGE)
+		out = strip_dnssec_records(out, query, qtype, spent, allocator)
 	}
 	/*
 	AD records the verdict, not the audience. This message may end up in the
@@ -751,7 +751,6 @@ strip_dnssec_records :: proc(
 	qtype: dns.Type,
 	spent: ^int,
 	allocator: mem.Allocator,
-	limit: int,
 ) -> []u8 {
 	msg, err := dns.decode_message(wire, allocator, spent)
 	if err != .None {
@@ -784,7 +783,7 @@ strip_dnssec_records :: proc(
 	}
 	msg.additional = additional
 
-	out, _, enc := dns.encode_message(msg, allocator, limit)
+	out, _, enc := dns.encode_message(msg, allocator)
 	if enc != .None {
 		return wire
 	}
@@ -849,7 +848,7 @@ detail names, or on the name's parent where there is no detail - which is the
 zone for most names, and the same slot for every name a flood invents one label
 under it. Best effort, not a guarantee: two zones can share a slot, an apex
 question keys on its parent, and a flood that spreads over many parents can hold
-all sixteen - what it cannot do is write more than sixteen lines a window.
+all of them - what it cannot do is write more than `ZONE_GATES` lines a window.
 */
 @(private)
 ZONE_GATES :: 16
@@ -1087,12 +1086,7 @@ attach_answer_ede :: proc(
 	if code == 0 || (outcome != .Forwarded && outcome != .Cached) || !dns.edns_present(query) {
 		return wire
 	}
-	value := [2]u8{u8(code >> 8), u8(code)}
-	out, ok := dns.ensure_edns_option(wire, .Ext_Error, value[:], advertise, allocator, spent)
-	if !ok || len(out) > limit {
-		return wire
-	}
-	return out
+	return attach_u16_option(wire, .Ext_Error, code, advertise, limit, spent, allocator)
 }
 
 @(private)

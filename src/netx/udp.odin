@@ -1,6 +1,13 @@
 package netx
 
 import "core:net"
+import "core:os"
+
+// The kernel's default for IPV6_V6ONLY. Unreadable is the usual default, off.
+bindv6only :: proc() -> bool {
+	data, err := os.read_entire_file("/proc/sys/net/ipv6/bindv6only", context.temp_allocator)
+	return err == nil && len(data) > 0 && data[0] == '1'
+}
 
 /*
 A UDP socket bound to `address` and `port`, or an error and nothing left open.

@@ -181,15 +181,6 @@ Whether this can be on by default is decided by these exemptions existing, and
 the argument for the default it has is in `Rebind_Config`.
 */
 
-/*
-The name RFC 6761 section 6.3 reserves, with everything under it.
-
-`dns.name_at_or_below` gives both halves of what section 6.3 describes - the name
-itself and any name ending in `.localhost.` - from one entry.
-*/
-@(private)
-LOCALHOST_ZONE :: "localhost."
-
 // SvcParamKeys 4 and 6, RFC 9460 sections 7.3 and 7.4. Everything else in the
 // parameter list is a port, an ALPN or a public key, none of which name a host.
 @(private)
@@ -299,7 +290,7 @@ rebind_refusal :: proc(
 	// beside each address: `localhost.` earns the same latitude the setting
 	// grants, and one verdict per query is what keeps the two from drifting into
 	// meaning different things about the same address.
-	loopback_ok := live(s).cfg.rebind.allow_loopback || dns.name_at_or_below(q.name, LOCALHOST_ZONE)
+	loopback_ok := live(s).cfg.rebind.allow_loopback || dns.name_at_or_below(q.name, config.LOCALHOST_ZONE)
 
 	addr, v6, found := first_private_answer(msg, loopback_ok)
 	if !found {

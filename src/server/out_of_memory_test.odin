@@ -318,7 +318,7 @@ test_a_loopback_answer_that_runs_dry_is_never_nodata :: proc(t: ^testing.T) {
 	for n := 1; ; n += 1 {
 		f := testkit.Fail_Nth{fail_at = n, fail_for = 1}
 		one := mem.Allocator{procedure = testkit.fail_nth_proc, data = &f}
-		out := answer_special_use(query, q, LOCALHOST_ZONE, .Loopback, one, config.DEFAULT_MAX_UDP_RESPONSE)
+		out := answer_special_use(query, q, config.LOCALHOST_ZONE, .Loopback, one, config.DEFAULT_MAX_UDP_RESPONSE)
 		if f.seen < n {
 			break
 		}
@@ -363,14 +363,14 @@ test_a_dnssec_strip_that_runs_dry_is_whole_or_untouched :: proc(t: ^testing.T) {
 	if !testing.expect_value(t, err, dns.Encode_Error.None) {
 		return
 	}
-	whole := strip_dnssec_records(wire, query, .A, nil, context.temp_allocator, config.DEFAULT_MAX_UDP_RESPONSE)
+	whole := strip_dnssec_records(wire, query, .A, nil, context.temp_allocator)
 	if !testing.expect(t, string(whole) != string(wire), "the strip took nothing out, so the sweep proves nothing") {
 		return
 	}
 	for run in ([]int{1, 2, 3}) do for n := 1; ; n += 1 {
 		f := testkit.Fail_Nth{fail_at = n, fail_for = run}
 		dry := mem.Allocator{procedure = testkit.fail_nth_proc, data = &f}
-		out := strip_dnssec_records(wire, query, .A, nil, dry, config.DEFAULT_MAX_UDP_RESPONSE)
+		out := strip_dnssec_records(wire, query, .A, nil, dry)
 		if f.seen < n {
 			break
 		}

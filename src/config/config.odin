@@ -1179,6 +1179,22 @@ Special_Zone :: struct {
 }
 
 /*
+The name RFC 6761 section 6.3 reserves, with everything under it.
+`dns.name_at_or_below` gives both halves of what section 6.3 describes - the
+name itself and any name ending in `.localhost.` - from one entry.
+*/
+LOCALHOST_ZONE :: "localhost."
+// RFC 8375's forward zone for a home network's own names.
+HOME_ARPA_ZONE :: "home.arpa."
+// RFC 7686's zone for Tor's onion services.
+ONION_ZONE :: "onion."
+/*
+The DDR zone (RFC 9462 section 4), which the server answers itself before
+anything is forwarded, so no route can reach it and no `ddr.name` may be in it.
+*/
+RESOLVER_ARPA :: "resolver.arpa."
+
+/*
 The zones `server.special_use_zone` answers, and that
 `check_route_reachable` refuses a route under, read from the one list.
 
@@ -1191,12 +1207,12 @@ to a router, not a route that never fires.
 */
 special_use_zones :: proc(c: Special_Use_Config) -> [6]Special_Zone {
 	return {
-		{"localhost.", true, "special_use.enabled answers localhost. here (RFC 6761)"},
+		{LOCALHOST_ZONE, true, "special_use.enabled answers localhost. here (RFC 6761)"},
 		{"invalid.", true, "special_use.enabled answers invalid. here (RFC 6761)"},
-		{"onion.", c.onion, "special_use.onion answers onion. here"},
+		{ONION_ZONE, c.onion, "special_use.onion answers onion. here"},
 		{"local.", c.local, "special_use.local answers local. here"},
 		{"test.", c.test, "special_use.test answers test. here"},
-		{"home.arpa.", c.home_arpa, "special_use.home_arpa answers home.arpa. here"},
+		{HOME_ARPA_ZONE, c.home_arpa, "special_use.home_arpa answers home.arpa. here"},
 	}
 }
 

@@ -1390,7 +1390,7 @@ check_route_reachable :: proc(l: ^Loader, cfg: ^Config, route: Zone_Route) {
 	but that it will never fire.
 	*/
 	for domain in route.domains {
-		if dns.name_at_or_below(domain, "resolver.arpa.") {
+		if dns.name_at_or_below(domain, RESOLVER_ARPA) {
 			errorf(
 				l,
 				"upstream.zones: the route for %s would never be used: this server answers resolver.arpa. itself, for DDR (RFC 9462), before a query is forwarded",
@@ -2060,7 +2060,7 @@ check_ddr :: proc(l: ^Loader, cfg: ^Config) {
 		return
 	}
 	bare := strings.trim_suffix(name, ".")
-	if bare == "" || dns.name_at_or_below(name, "resolver.arpa.") {
+	if bare == "" || dns.name_at_or_below(name, RESOLVER_ARPA) {
 		errorf(l, "ddr.name: %q cannot be designated: RFC 9462 section 4 forbids the root and resolver.arpa as the target", quote.Quoted(name))
 		return
 	}

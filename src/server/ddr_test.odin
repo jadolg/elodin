@@ -169,7 +169,7 @@ test_resolver_arpa_is_an_rfc_6303_zone :: proc(t: ^testing.T) {
 		if a.answer == dns.Type(0) {
 			testing.expectf(t, len(m.answer) == 0, "%s %v: %d answers, want NODATA", a.name, a.type, len(m.answer))
 			if testing.expectf(t, len(m.authority) == 1, "%s %v: no SOA in authority", a.name, a.type) {
-				expect_local_zone_soa(t, m.authority[0], RESOLVER_ARPA)
+				expect_local_zone_soa(t, m.authority[0], config.RESOLVER_ARPA)
 			}
 			continue
 		}
@@ -178,9 +178,9 @@ test_resolver_arpa_is_an_rfc_6303_zone :: proc(t: ^testing.T) {
 		}
 		testing.expectf(t, m.answer[0].type == a.answer, "%s %v: answered %v", a.name, a.type, m.answer[0].type)
 		testing.expectf(t, len(m.authority) == 0, "%s %v: an SOA in authority beside the answer", a.name, a.type)
-		expect_local_zone_soa(t, m.answer[0], RESOLVER_ARPA)
+		expect_local_zone_soa(t, m.answer[0], config.RESOLVER_ARPA)
 		if ns, is_ns := m.answer[0].data.(dns.Rdata_Name); is_ns {
-			testing.expectf(t, dns.name_equal_fold(ns.name, RESOLVER_ARPA), "the NS names %q, want the zone", ns.name)
+			testing.expectf(t, dns.name_equal_fold(ns.name, config.RESOLVER_ARPA), "the NS names %q, want the zone", ns.name)
 		}
 	}
 	free_all(context.temp_allocator)

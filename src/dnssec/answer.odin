@@ -73,22 +73,12 @@ hint_targets :: proc(
 		if target == "" || target == "." {
 			continue
 		}
-		if name_listed(out[:], target) {
+		if dns.name_listed(out[:], target) {
 			continue
 		}
 		append(&out, target)
 	}
 	return out[:]
-}
-
-@(private)
-name_listed :: proc(names: []string, name: string) -> bool {
-	for n in names {
-		if dns.name_equal_fold(n, name) {
-			return true
-		}
-	}
-	return false
 }
 
 /*
@@ -170,7 +160,7 @@ validated_hints :: proc(
 		if rec.class != class || (rec.type != .A && rec.type != .AAAA) {
 			continue
 		}
-		if !name_listed(targets, rec.name) || !first_of_class(additional, i) {
+		if !dns.name_listed(targets, rec.name) || !first_of_class(additional, i) {
 			continue
 		}
 

@@ -280,6 +280,16 @@ name_equal_fold :: proc(a, b: string) -> bool {
 	return true
 }
 
+// Whether `names` holds `name`, compared as `name_equal_fold` compares.
+name_listed :: proc(names: []string, name: string) -> bool {
+	for n in names {
+		if name_equal_fold(n, name) {
+			return true
+		}
+	}
+	return false
+}
+
 /*
 Whether `name` sits strictly below `zone`, the zone's own name excluded.
 
