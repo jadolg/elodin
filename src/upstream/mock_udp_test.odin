@@ -204,6 +204,26 @@ hold_until_stop :: proc(stop: ^bool) {
 }
 
 /*
+The next connection on `listener`, or false once `stop` is set or `accept`
+fails other than by the listener's receive timeout. That timeout bounds each
+`accept` only so that `stop` is seen: a connect slower than it, which a loaded
+machine makes, is waited for rather than taken for no connection at all.
+*/
+@(private)
+accept_until_stop :: proc(listener: net.TCP_Socket, stop: ^bool) -> (net.TCP_Socket, bool) {
+	for !sync.atomic_load(stop) {
+		client, _, err := net.accept_tcp(listener)
+		if err == nil {
+			return client, true
+		}
+		if !netx.timed_out(err) {
+			return {}, false
+		}
+	}
+	return {}, false
+}
+
+/*
 Whether `ready(data)` holds within `within`, polled every millisecond: for a
 state another thread reaches, a pool worker or a reader, that signals nothing a
 test can wait on.

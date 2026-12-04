@@ -36,22 +36,6 @@ Pipe_Mock :: struct {
 	stop:     bool,
 }
 
-/*
-The next connection on `listener`, or false once `stop` is set. The listener's
-receive timeout bounds each `accept` only so that `stop` is seen: a connect
-slower than that, which a loaded machine makes, is waited for rather than taken
-for no connection at all.
-*/
-@(private = "file")
-accept_until_stop :: proc(listener: net.TCP_Socket, stop: ^bool) -> (net.TCP_Socket, bool) {
-	for !sync.atomic_load(stop) {
-		if client, _, err := net.accept_tcp(listener); err == nil {
-			return client, true
-		}
-	}
-	return {}, false
-}
-
 @(private = "file")
 pipe_mock_loop :: proc(m: ^Pipe_Mock) {
 	client, accepted := accept_until_stop(m.listener, &m.stop)
