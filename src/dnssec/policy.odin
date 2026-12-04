@@ -54,10 +54,10 @@ bits, 1536 bits, or 2048 bits and wider, so against a zone whose key is any
 other size below 2048 the probe verifies its 2048-bit vector, reports RSA
 runnable, and the zone's own key is then declined, below 1024 bits at
 `EVP_DigestVerifyInit` and above it at `EVP_DigestVerify`. Inside a zone the
-chain has established, that comes back Bogus rather than insecure. It is the safe direction of the two and the
-only one available: a refusal arriving at an RRset inside a secure zone cannot
-be told apart from a stripped signature, which is why section 5.11 asks for
-Bogus there.
+chain has established, that comes back Bogus rather than insecure. It is the
+safe direction of the two and the only one available: a refusal arriving at an
+RRset inside a secure zone cannot be told apart from a stripped signature,
+which is why section 5.11 asks for Bogus there.
 
 A second, smaller RSA vector would not move that case to the delegation where
 it belongs. This table holds one bit per algorithm and knows nothing of key
