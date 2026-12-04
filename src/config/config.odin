@@ -683,7 +683,9 @@ Server_Config :: struct {
 	built, which is when it holds what this bounds: its fiber's stack and
 	scratch, and the buffers its answers are read into. An answer waiting for
 	its client to read it is held against its connection instead, as the
-	server's `STREAM_MAX_IN_FLIGHT` and `STREAM_MAX_ANSWER_BYTES` say. Past this
+	server's `STREAM_MAX_IN_FLIGHT` and `STREAM_MAX_ANSWER_BYTES` say, and past
+	the connection's share against a pool of one answer at its largest for each
+	place here (`answer_pool_size`). Past this
 	point the server is behind, and taking more only adds latency to answers
 	whose clients have already given up. DNS clients retry, so shedding is the
 	better failure: it keeps latency bounded for the queries that are still

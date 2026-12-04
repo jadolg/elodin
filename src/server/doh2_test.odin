@@ -1078,15 +1078,17 @@ Refused :: struct {
 	body:    bool,
 	pending: int,
 	charged: int,
+	// What the server's `answer_pool` held once the reply was out.
+	pooled:  int,
 }
 
 /*
 One request for another path on a connection with `charged` bytes of answers
-already waiting, on a loop whose fibers cannot allocate `refuse` bytes; zero
-refuses nothing.
+already waiting, on a server whose `answer_pool` is full with `pool_full`, on a
+loop whose fibers cannot allocate `refuse` bytes; zero refuses nothing.
 */
 @(private = "file")
-refused_answer :: proc(t: ^testing.T, charged: int, refuse := 0) -> (r: Refused) {
+refused_answer :: proc(t: ^testing.T, charged: int, pool_full := false, refuse := 0) -> (r: Refused) {
 	cfg := doh2_config(STREAM_MAX_IN_FLIGHT)
 	refusing := Refusing_Allocator {
 		size = refuse,
@@ -1103,6 +1105,13 @@ refused_answer :: proc(t: ^testing.T, charged: int, refuse := 0) -> (r: Refused)
 	s := Server {
 		cfg   = &cfg,
 		loops = tl.loops[:],
+	}
+	pool := answer_pool_size(&s)
+	if !testing.expect(t, pool > 0, "the server has no answer pool") {
+		return
+	}
+	if pool_full {
+		s.answer_pool = pool
 	}
 	input := one_get_request("/not-the-endpoint")
 	defer delete(input)
@@ -1122,24 +1131,42 @@ refused_answer :: proc(t: ^testing.T, charged: int, refuse := 0) -> (r: Refused)
 		body = wrote_a_body(script.output[:]),
 		pending = queries_pending(&s),
 		charged = ctx.answer_bytes,
+		pooled = s.answer_pool,
 	}
 }
 
 /*
 An answer that would take its connection past `STREAM_MAX_ANSWER_BYTES` waiting
-on the client is answered 503 instead, with no body to wait on the window, and
-its place given back: the connection has that much unread already.
+on the client, on a server whose `answer_pool` is full, is answered 503 instead,
+with no body to wait on the window, and its place given back.
 */
 @(test)
-test_doh2_an_answer_past_the_connection_budget_is_503 :: proc(t: ^testing.T) {
+test_doh2_an_answer_past_the_connection_budget_and_the_pool_is_503 :: proc(t: ^testing.T) {
 	// No other test refuses a DoH answer for its budget.
 	sync.atomic_store(&answer_budget_reported[.DoH], false)
-	got := refused_answer(t, charged = STREAM_MAX_ANSWER_BYTES)
+	got := refused_answer(t, charged = STREAM_MAX_ANSWER_BYTES, pool_full = true)
 	testing.expect_value(t, got.status, "503")
 	testing.expect(t, !got.body, "the refusal carried a body, which waits on the window")
 	testing.expect_value(t, got.pending, 0)
 	testing.expect_value(t, got.charged, STREAM_MAX_ANSWER_BYTES)
 	testing.expect(t, sync.atomic_load(&answer_budget_reported[.DoH]), "the refusal was not reported")
+	free_all(context.temp_allocator)
+}
+
+/*
+An answer past its connection's `STREAM_MAX_ANSWER_BYTES` on a server whose
+`answer_pool` has room is answered (#816): a client reading more slowly than its
+answers are built is no attack. Once written, its charge goes back, the pool's
+with the connection's.
+*/
+@(test)
+test_doh2_an_answer_past_the_connection_budget_waits_in_the_pool :: proc(t: ^testing.T) {
+	got := refused_answer(t, charged = STREAM_MAX_ANSWER_BYTES)
+	testing.expect_value(t, got.status, "404")
+	testing.expect(t, got.body, "the answer went without its body")
+	testing.expect_value(t, got.pending, 0)
+	testing.expect_value(t, got.charged, STREAM_MAX_ANSWER_BYTES)
+	testing.expect_value(t, got.pooled, 0)
 	free_all(context.temp_allocator)
 }
 

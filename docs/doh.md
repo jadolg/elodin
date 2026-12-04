@@ -24,7 +24,8 @@ listeners:
   a browser's A and AAAA lookups run at the same time. An answer waiting on the
   client's flow-control window holds no place in `max_pending` and no fiber,
   only its bytes, which the connection writes as the window opens; a connection
-  with 128 KiB of answers waiting gets `503` for the next. A client that stops
+  with 128 KiB of answers waiting gets `503` for the next only when the pool
+  the server holds for answers past that is taken too. A client that stops
   reading the socket holds at most 16 answers' fibers, the rest waiting built.
   See
   [queries in flight](sizing.md#queries-in-flight).

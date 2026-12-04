@@ -115,11 +115,19 @@ queues the answers past 16, built, in the order they were built), and 128 KiB of
 answers waiting on the client, behind its window or behind the answers ahead of
 them. An HTTP/2 answer waiting on the client's flow-control window leaves its
 fiber and waits as bytes, so those 16 fibers are held only by a client that
-stops reading the socket. Past that an HTTP/2 answer is replaced by a `503` and a TCP or DoT
-connection is closed; the first time on each transport says so at `warn`:
+stops reading the socket.
+
+Answers past a connection's 128 KiB wait in a pool the whole server shares: the
+largest answer, about 64 KiB, for each place in `max_pending`. That is 4 MiB at
+the smallest derived `max_pending`, as Unbound's `stream-wait-size`, and 64 MiB
+at the 1024 used where memory could not be measured. A client that
+reads more slowly than its large answers are built is answered from it. Only
+when the pool is full, by any connection's answers or its own, is an HTTP/2
+answer past the 128 KiB replaced by a `503` and a TCP or DoT connection closed; the first time on each
+transport says so at `warn`:
 
 ```
-doh: answering 503 to 192.0.2.7 instead of a 4210-byte answer: 128000 bytes of answers already wait for it to read them, and one connection may have 131106 waiting; further ones are logged at debug level
+doh: answering 503 to 192.0.2.7 instead of a 4210-byte answer: 128000 bytes of answers already wait for it to read them; one connection may have 131106 waiting, and the 4195392 bytes the server holds for answers past that are taken; further ones are logged at debug level
 ```
 
 Each TCP or DoT connection keeps one query in flight outside `max_pending`, and
@@ -131,7 +139,9 @@ scratch it uses (a few kilobytes for a cache hit, about 20 KB for a miss that
 walks a DNSSEC chain) and up to 256 KiB of decoded answers, which is the most a
 request may decode without a heavy slot (below). An ordinary query holds a small
 fraction of that; the figure is what an attacker steering answers can push every
-query to, at an eighth of memory.
+query to, at an eighth of memory. The pool for answers waiting on clients past
+their connections' share comes on top, about 64 KiB for each place, a fifth as
+much again ([queries in flight](#queries-in-flight)).
 
 `elodin_queries_inflight` against `elodin_queries_inflight_max` shows how close
 the server is; a figure sitting at the maximum while `elodin_queries_dropped_total`
@@ -215,7 +225,8 @@ waited a quarter of a second for its next query hands the rest of its stack and
 its scratch back - and a DoT or DoH/2 one about 39 KB, most of it OpenSSL's
 session. A client that stops reading holds more: its 16 answers waiting, each on
 a fiber that hands the rest of its stack and its scratch back after a quarter of
-a second, and their bytes, up to 128 KiB. Measured on a release build, a
+a second, and their bytes, up to 128 KiB of its own and the rest from the
+pool. Measured on a release build, a
 connection stuck that way holds about 145 KB over TCP, 200 KB over DoT, 120 KB
 over DoH/1.1 and 290 KB over DoH/2, asked for answers that fill the 128 KiB. An
 idle TLS

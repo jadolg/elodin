@@ -122,7 +122,8 @@ Off_Scratch :: enum {
 	Moved,
 	// No room on the heap for the copy.
 	No_Room,
-	// The connection has `STREAM_MAX_ANSWER_BYTES` waiting on its client already.
+	// Neither the connection's `STREAM_MAX_ANSWER_BYTES` nor the server's
+	// `answer_pool_size` has room for it.
 	Over_Budget,
 }
 
@@ -131,26 +132,25 @@ Copy `parts` into one block of the heap, point each at its copy, and free the
 calling fiber's scratch, for an answer that is built and has only to wait on its
 client: what the wait holds is then the answer, not every byte it took to work it
 out (#792). The copy is charged to `waiting`, the answer bytes the connection has
-waiting on its client, which the caller takes `len(owned)` back off once the
-answer is written, and frees `owned`.
+waiting on its client (`answer_charge`); once the answer is written the caller
+gives the charge back (`answer_discharge`) and frees `owned`.
 
 Anything but `.Moved` changes nothing: `.No_Room` with no room for the block,
-`.Over_Budget` where the copy would take `waiting` past
-`STREAM_MAX_ANSWER_BYTES`.
+`.Over_Budget` where `answer_charge` refuses it.
 
 Only where nothing on the calling fiber's scratch but `parts` is needed after.
 */
-answer_off_scratch :: proc(waiting: ^int, parts: ..^[]u8) -> (owned: []u8, result: Off_Scratch) {
+answer_off_scratch :: proc(s: ^Server, waiting: ^int, parts: ..^[]u8) -> (owned: []u8, result: Off_Scratch) {
 	total := 0
 	for part in parts {
 		total += len(part^)
 	}
-	if !take_place(waiting, STREAM_MAX_ANSWER_BYTES, n = total) {
+	if !answer_charge(s, waiting, total) {
 		return nil, .Over_Budget
 	}
 	built: bool
 	if owned, built = dns.alloc_slice([]u8, total, context.allocator); !built {
-		sync.atomic_sub(waiting, total)
+		answer_discharge(s, waiting, total)
 		return nil, .No_Room
 	}
 	at := 0
@@ -163,19 +163,87 @@ answer_off_scratch :: proc(waiting: ^int, parts: ..^[]u8) -> (owned: []u8, resul
 	return owned, .Moved
 }
 
-// Whether an answer over `STREAM_MAX_ANSWER_BYTES` has been reported, by transport.
+/*
+The bytes of answers waiting on their clients the server holds past every
+connection's own `STREAM_MAX_ANSWER_BYTES`: one answer at its largest,
+`MAX_ANSWER_COPY`, for each place in `server.max_pending`, the room such an
+answer had there while it held its place (#792). At the smallest derived
+`max_pending` that is 4 MiB, the default of Unbound's `stream-wait-size`,
+which bounds the same answers server-wide. None where `max_pending` is zero.
+*/
+answer_pool_size :: proc(s: ^Server) -> int {
+	places: int
+	{
+		pin_scope(s)
+		places = live(s).cfg.server.max_pending
+	}
+	if places > max(int) / MAX_ANSWER_COPY {
+		return max(int)
+	}
+	return max(places, 0) * MAX_ANSWER_COPY
+}
+
+// What of `held` bytes waiting on one connection lies past its own
+// `STREAM_MAX_ANSWER_BYTES`, and so in the server's pool.
+@(private)
+answer_overflow :: #force_inline proc(held: int) -> int {
+	return max(held - STREAM_MAX_ANSWER_BYTES, 0)
+}
+
+/*
+Charge `n` bytes of answer to a connection that has `waiting` bytes waiting on
+its client: what fits in `STREAM_MAX_ANSWER_BYTES` is the connection's, and
+what does not is taken from the server's `answer_pool`, up to
+`answer_pool_size`. False, with nothing charged, where the pool has no room for
+it: RFC 7766 section 6.2.4 lets a server end a connection "defending against an
+attack or system failure", and a client that reads, however slowly, is closed
+only when the pool is full, its own answers past its share counted in it.
+
+Each charge moves the pool by what it moves the connection's overflow, and
+`answer_discharge` does the same, so the pool is always at least the sum of
+every connection's overflow, and never past its size.
+*/
+@(private)
+answer_charge :: proc(s: ^Server, waiting: ^int, n: int) -> bool {
+	for {
+		held := sync.atomic_load(waiting)
+		over := answer_overflow(held + n) - answer_overflow(held)
+		if over > 0 {
+			// `take_place` reads a limit of zero as none.
+			limit := answer_pool_size(s)
+			if limit <= 0 || !take_place(&s.answer_pool, limit, n = over) {
+				return false
+			}
+		}
+		if _, taken := sync.atomic_compare_exchange_weak(waiting, held, held + n); taken {
+			return true
+		}
+		sync.atomic_sub(&s.answer_pool, over)
+	}
+}
+
+// Give back an `answer_charge` of `n` bytes, the connection's and the pool's.
+answer_discharge :: proc(s: ^Server, waiting: ^int, n: int) {
+	held := sync.atomic_sub(waiting, n)
+	if over := answer_overflow(held) - answer_overflow(held - n); over > 0 {
+		sync.atomic_sub(&s.answer_pool, over)
+	}
+}
+
+// Whether an answer `answer_charge` refused has been reported, by transport.
 @(private)
 answer_budget_reported: [Protocol]bool
 
 /*
 Say that an answer of `size` bytes was refused because its connection already
-had `waiting` bytes of answers waiting, and the two would pass
-`STREAM_MAX_ANSWER_BYTES`: the first time per transport at `warn`, since
-nothing else shows it, and at `debug` after that, since the client decides how
-often.
+had `waiting` bytes of answers waiting, the two would pass
+`STREAM_MAX_ANSWER_BYTES`, and the server's `answer_pool` had no room for the
+rest: the first time per transport at `warn`,
+since nothing else shows it, and at `debug` after that, since the client
+decides how often.
 */
 @(private)
-report_answer_budget :: proc(proto: Protocol, client: string, waiting, size: int) {
+report_answer_budget :: proc(s: ^Server, proto: Protocol, client: string, waiting, size: int) {
 	say, first := report_once(&answer_budget_reported[proto], logx.enabled(.Debug))
 	if !say {
 		return
@@ -183,17 +251,18 @@ report_answer_budget :: proc(proto: Protocol, client: string, waiting, size: int
 	refusal := "answering 503" if proto == .DoH else "closing the connection"
 	if first {
 		logx.warnf(
-			"%s: %s to %s instead of a %d-byte answer: %d bytes of answers already wait for it to read them, and one connection may have %d waiting; further ones are logged at debug level",
+			"%s: %s to %s instead of a %d-byte answer: %d bytes of answers already wait for it to read them; one connection may have %d waiting, and the %d bytes the server holds for answers past that are taken; further ones are logged at debug level",
 			proto_name(proto),
 			refusal,
 			client,
 			size,
 			waiting,
 			STREAM_MAX_ANSWER_BYTES,
+			answer_pool_size(s),
 		)
 	} else {
 		logx.debugf(
-			"%s: %s to %s instead of a %d-byte answer: %d bytes of answers already wait for it to read them",
+			"%s: %s to %s instead of a %d-byte answer: %d bytes of answers already wait for it to read them, and the server's pool is taken",
 			proto_name(proto),
 			refusal,
 			client,

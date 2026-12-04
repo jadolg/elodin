@@ -1459,8 +1459,9 @@ send_http_ok :: proc(
 		moving := body
 		// One response on the connection at a time, so nothing waits beside it.
 		waiting := 0
-		if owned, moved := answer_off_scratch(&waiting, &fields, &moving); moved == .Moved {
+		if owned, moved := answer_off_scratch(s, &waiting, &fields, &moving); moved == .Moved {
 			defer delete(owned)
+			defer answer_discharge(s, &waiting, len(owned))
 			loop.set_idle(true)
 			defer loop.set_idle(false)
 			return conn_write_all(conn, fields) && (head || conn_write_all(conn, moving))

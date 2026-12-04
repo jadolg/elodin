@@ -34,8 +34,9 @@ while it is written: a body waits on the client's flow-control window, and a
 client that never opens it would hold the place for the write timeout (#792).
 Nor does that wait hold a fiber: a body the window has no room for is left on
 its stream for the connection's reader to write as the window opens (#806).
-What a client can hold is its own connection's: the bytes of its answers,
-`STREAM_MAX_ANSWER_BYTES`, and at most `STREAM_MAX_IN_FLIGHT` answers being
+What a client can hold is the bytes of its answers, `STREAM_MAX_ANSWER_BYTES`
+of its own connection's and past that what the server's `answer_pool` has room
+for (`answer_charge`), and at most `STREAM_MAX_IN_FLIGHT` answers being
 written at once, each on its fiber while the socket takes its frames, the rest
 built and waiting their turn in the order they were built, holding no fiber.
 */
@@ -316,7 +317,7 @@ until its frames are on the socket - a body the client's window has no room for
 is left on the stream instead (`h2.Response.owned`) - and a client that stops
 reading the socket would otherwise hold one for every stream it opened; the
 bound is what it can hold instead. A queued answer holds no fiber: its bytes are
-charged to `STREAM_MAX_ANSWER_BYTES`, its stream and request to
+charged by `answer_charge`, its stream and request to
 `h2.MAX_HELD_STREAMS` and `h2.MAX_CONN_REQUEST`.
 */
 @(private)
@@ -509,8 +510,8 @@ false where there is none to send.
 With `counted`, the request holds a place in `max_pending`, given back once the
 answer is built and moved off the fiber's scratch into `job.resp.owned`
 (`answer_off_scratch`): what is left to do is wait on the client, which is not
-work the bound is for. An answer there is no room to move, or that would take
-the connection past `STREAM_MAX_ANSWER_BYTES`, is replaced by a 503, as a shed
+work the bound is for. An answer there is no room to move, or that
+`answer_charge` refuses, is replaced by a 503, as a shed
 is: a status and no body, so nothing waits on the window and nothing holds the
 place.
 
@@ -540,7 +541,7 @@ h2_build :: proc(job: ^H2_Job, pool := dnssec.Walk_Pool.Shared, counted := false
 		return
 	}
 	// The body and the `cache-control` are what of `resp` may be on the scratch.
-	owned, moved := answer_off_scratch(&ctx.answer_bytes, &job.resp.body, cast(^[]u8)&job.resp.cache_control)
+	owned, moved := answer_off_scratch(ctx.server, &ctx.answer_bytes, &job.resp.body, cast(^[]u8)&job.resp.cache_control)
 	if moved == .Moved {
 		job.resp.owned = owned
 		return
@@ -548,7 +549,7 @@ h2_build :: proc(job: ^H2_Job, pool := dnssec.Walk_Pool.Shared, counted := false
 	size := len(resp.body) + len(resp.cache_control)
 	free_all(context.temp_allocator)
 	if moved == .Over_Budget {
-		report_answer_budget(.DoH, ctx.client, waiting = sync.atomic_load(&ctx.answer_bytes), size = size)
+		report_answer_budget(ctx.server, .DoH, ctx.client, waiting = sync.atomic_load(&ctx.answer_bytes), size = size)
 	}
 	job.resp = h2.Response{status = 503}
 }
@@ -592,11 +593,11 @@ h2_make_conn :: proc(io: h2.IO, ctx: ^H2_Context) -> ^h2.Conn {
 }
 
 // `h2.Conn.release`: an answer's block, written or given up on, and its charge
-// to `STREAM_MAX_ANSWER_BYTES` go back.
+// (`answer_charge`) go back.
 @(private)
 h2_release_answer :: proc(hc: ^h2.Conn, owned: []u8) {
 	ctx := cast(^H2_Context)hc.user
-	sync.atomic_sub(&ctx.answer_bytes, len(owned))
+	answer_discharge(ctx.server, &ctx.answer_bytes, len(owned))
 	delete(owned)
 }
 
