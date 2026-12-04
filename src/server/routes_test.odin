@@ -1266,6 +1266,9 @@ test_a_parked_parent_group_is_skipped_for_an_apex_ds :: proc(t: ^testing.T) {
 	if !testing.expect(t, !group_reachable(f.group), "the fixture did not park the parent's group") {
 		return
 	}
+	// The short timeout is for parking; the route's answer comes from a mock
+	// thread, which a loaded machine may not run within it.
+	f.routed.timeout = test_config().upstream.timeout
 
 	s := Server {
 		cfg     = &cfg,
@@ -1366,6 +1369,10 @@ test_a_parked_parent_is_still_asked_when_the_route_is_parked_too :: proc(t: ^tes
 	*/
 	testing.expect(t, !group_reachable(f.group), "the fixture did not park the parent's group")
 	testing.expect(t, !group_reachable(f.routed), "the fixture did not park the route's group")
+	// The short timeout is for parking; the parent's answer comes from a mock
+	// thread, which a loaded machine may not run within it.
+	f.group.timeout = test_config().upstream.timeout
+	f.routed.timeout = f.group.timeout
 
 	parent := Canned_Mock {
 		socket = f.def_socket,
