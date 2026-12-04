@@ -138,6 +138,9 @@ VICTIM_PACE :: 100 * time.Millisecond
 VICTIMS :: int(ATTACKS * ATTACK_PACE / VICTIM_PACE)
 @(private = "file")
 VICTIM_START :: SLOW_NAME + 250 * time.Millisecond
+// The upstream's `timeout` in the case's config.
+@(private = "file")
+SLOW_NAME_TIMEOUT :: 3 * time.Second
 /*
 `server.max_pending`: twice the slow names the attack has in flight at once, so
 the quarter kept back from upstream waits (`upstream_wait_ceiling`) leaves room
@@ -190,7 +193,7 @@ slow_name_gate_case :: proc(r: ^Runner, tls: bool) {
 	config := base_config(
 		udp_port,
 		fmt.tprintf("[{{ name: piped, type: %s, address: 127.0.0.1, port: %d%s }}]", transport, upstream_port, tls_extra),
-		timeout = "3s",
+		timeout = "3s", // SLOW_NAME_TIMEOUT
 		extra = fmt.tprintf(
 			"server:\n  max_pending: %d\nmetrics: {{ enabled: true, address: 127.0.0.1, port: %d }}",
 			SLOW_IN_FLIGHT_ROOM,
@@ -243,8 +246,10 @@ PIPE_WINDOW :: 8
 
 /*
 The attacker's slow names one every `ATTACK_PACE`, the victim's quick ones one
-every `VICTIM_PACE` from `VICTIM_START`, from one socket told apart by ID.
-`answered` is -1 when the client socket cannot be opened, bounded or sent from.
+every `VICTIM_PACE` from `VICTIM_START` or the gauge's verdict if that is
+later, from one socket told apart by ID, until every victim's name has its
+answer or the last could have. `answered` is -1 when the client socket cannot
+be opened, bounded or sent from.
 
 The victim waits for the first gauge's verdict as well. From the first slow
 reply on, fresh quick names are asked one at a time, so a gauge can go with one
@@ -267,12 +272,19 @@ attack_and_victim :: proc(udp_port: int, mock: ^Mock) -> (answered, slow, failed
 	attacks, victims, syncs := 0, 0, 0
 	gauged, synced, sync_out, sync_gauged := false, false, false, false
 	start := time.tick_now()
-	sync_asked: time.Tick
+	sync_asked, victims_from: time.Tick
 	buf := make([]u8, dns.MAX_MESSAGE, context.temp_allocator)
-	// Every reply is in by the last query plus the timeout; the slack is the
-	// server's own.
-	for time.tick_since(start) < VICTIM_START + time.Duration(VICTIMS) * VICTIM_PACE + 3 * time.Second {
+	for {
 		since := time.tick_since(start)
+		// Every reply is in by its query plus the timeout; the slack is the
+		// server's own. With no verdict, the attack's are the last.
+		if synced {
+			if answered + failed == VICTIMS || time.tick_since(victims_from) >= time.Duration(VICTIMS) * VICTIM_PACE + SLOW_NAME_TIMEOUT {
+				break
+			}
+		} else if since >= time.Duration(ATTACKS) * ATTACK_PACE + SLOW_NAME + SLOW_NAME_TIMEOUT {
+			break
+		}
 		if attacks < ATTACKS && since >= time.Duration(attacks) * ATTACK_PACE {
 			query := build_query(fmt.tprintf("a%d.slow.test.", attacks), u16(dns.Type.A), id = u16(attacks))
 			if _, serr := net.send_udp(socket, query, endpoint); serr != nil {
@@ -294,7 +306,7 @@ attack_and_victim :: proc(udp_port: int, mock: ^Mock) -> (answered, slow, failed
 			syncs += 1
 			sync_out, sync_asked, sync_gauged = true, time.tick_now(), gauged
 		}
-		if synced && victims < VICTIMS && since >= VICTIM_START + time.Duration(victims) * VICTIM_PACE {
+		if synced && victims < VICTIMS && time.tick_since(victims_from) >= time.Duration(victims) * VICTIM_PACE {
 			query := build_query(fmt.tprintf("v%d.quick.test.", victims), u16(dns.Type.A), id = u16(VICTIM_ID + victims))
 			if _, serr := net.send_udp(socket, query, endpoint); serr != nil {
 				return -1, 0, 0
@@ -320,6 +332,9 @@ attack_and_victim :: proc(udp_port: int, mock: ^Mock) -> (answered, slow, failed
 			// before the gauge: ask another.
 			sync_out = false
 			synced = ok && sync_gauged
+			if synced {
+				victims_from = time.tick_add(start, max(VICTIM_START, time.tick_since(start)))
+			}
 		}
 	}
 	return

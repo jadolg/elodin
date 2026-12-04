@@ -199,8 +199,14 @@ PIPE_GAUGE_EVERY :: time.Second
 Pipe_Backlog :: struct {
 	waited:   [PIPE_BACKLOG_SAMPLES]time.Duration,
 	next:     int,
-	// When the newest was taken.
+	// When the newest was taken, and when its query was asked.
 	at:       time.Tick,
+	asked:    time.Tick,
+	/*
+	The latest any query was asked whose caller gave up on it: a reply that
+	comes for nobody answers one of those, so its query was asked no later.
+	*/
+	given_up_asked: time.Tick,
 	/*
 	The shortest wait of any reply this connection has handed to its caller:
 	the round trip and the server's quickest answer, with nobody queued in
@@ -512,9 +518,7 @@ pipe_gauge_quick :: proc(c: ^Pipe_Conn, left: time.Duration) -> bool {
 	if b.gauge_out && loop.tick_since(b.gauge_sent) - b.floor >= left / 2 {
 		return false
 	}
-	newest := (b.next + PIPE_BACKLOG_SAMPLES - 1) % PIPE_BACKLOG_SAMPLES
-	asked := time.tick_add(b.at, -b.waited[newest])
-	return b.gauge_went != {} && time.tick_diff(asked, b.gauge_went) >= 0 && b.gauge_waited - b.floor < left / 2
+	return b.gauge_went != {} && time.tick_diff(b.asked, b.gauge_went) >= 0 && b.gauge_waited - b.floor < left / 2
 }
 
 /*
@@ -594,24 +598,33 @@ pipe_admit :: proc(c: ^Pipe_Conn, w: ^Pipe_Waiter, id: u16, left: time.Duration)
 }
 
 /*
-Note how long the reply just read waited, `answered` when its caller was still
-there to take it. Called with `c.mu`. Only an answered one can lower the floor:
-one nobody waits for is sampled as the whole timeout, not as what it took.
+Note how long the reply just read waited and when its query was `asked`,
+`answered` when its caller was still there to take it. Called with `c.mu`. Only
+an answered one can lower the floor: one nobody waits for is sampled as the
+whole timeout, not as what it took.
 
 A window whose newest reply is older than the timeout describes a queue long
 gone, so it is emptied first: one slow name after a quiet spell is not eight.
 */
 @(private)
-pipe_note_wait :: proc(c: ^Pipe_Conn, waited: time.Duration, answered: bool) {
+pipe_note_wait :: proc(c: ^Pipe_Conn, waited: time.Duration, asked: time.Tick, answered: bool) {
 	b := &c.backlog
 	if loop.tick_since(b.at) >= c.timeout {
 		b.waited = {}
 	}
 	b.waited[b.next] = waited
 	b.next = (b.next + 1) % PIPE_BACKLOG_SAMPLES
-	b.at = loop.tick_now()
+	b.at, b.asked = loop.tick_now(), asked
 	if answered && (b.floor == 0 || waited < b.floor) {
 		b.floor = waited
+	}
+}
+
+// `w`'s caller gives up on its query, whose reply is nobody's from now. Called with `c.mu`.
+@(private)
+pipe_note_gave_up :: proc(c: ^Pipe_Conn, w: ^Pipe_Waiter) {
+	if b := &c.backlog; time.tick_diff(b.given_up_asked, w.asked) > 0 {
+		b.given_up_asked = w.asked
 	}
 }
 
@@ -1115,6 +1128,7 @@ pipe_wait :: proc(c: ^Pipe_Conn, w: ^Pipe_Waiter, id: u16) -> Error {
 		remaining := time.tick_diff(loop.tick_now(), w.deadline)
 		if remaining <= 0 {
 			delete_key(&c.waiters, id)
+			pipe_note_gave_up(c, w)
 			c.last = loop.moment_now()
 			/*
 			Nobody is left on this connection and nothing came back on it for
@@ -1187,6 +1201,7 @@ pipe_wait :: proc(c: ^Pipe_Conn, w: ^Pipe_Waiter, id: u16) -> Error {
 		*/
 		if loop.cancelled() {
 			delete_key(&c.waiters, id)
+			pipe_note_gave_up(c, w)
 			return .Timeout
 		}
 
@@ -1337,7 +1352,7 @@ pipe_deliver :: proc(c: ^Pipe_Conn, msg: []u8) {
 			waited := loop.tick_since(b.gauge_sent)
 			// Sampled, but no floor: `.` is answered from the server's cache,
 			// quicker than the clients' names the floor is the quickest of.
-			pipe_note_wait(c, waited, false)
+			pipe_note_wait(c, waited, b.gauge_sent, false)
 			b.gauge_waited, b.gauge_went = waited, b.gauge_sent
 			delete(msg, c.allocator)
 			return
@@ -1360,10 +1375,11 @@ pipe_deliver :: proc(c: ^Pipe_Conn, msg: []u8) {
 		// up, or one nobody asked. Dropped rather than treated as a failure -
 		// the connection is still in frame and everyone else's replies are
 		// still coming. It waited longer than its caller had, and the
-		// connection's whole timeout stands for that; a gauge's given up on
+		// connection's whole timeout stands for that, for a query asked no
+		// later than the latest given up on; a gauge's given up on
 		// (`pipe_gauge_give_up`) was nobody's query, and is no sample.
 		if !pipe_answers_gauge(id, msg) {
-			pipe_note_wait(c, c.timeout, false)
+			pipe_note_wait(c, c.timeout, c.backlog.given_up_asked, false)
 		}
 		delete(msg, c.allocator)
 		return
@@ -1372,7 +1388,7 @@ pipe_deliver :: proc(c: ^Pipe_Conn, msg: []u8) {
 	// One that does not answer its query is sampled but sets no floor: a
 	// server answering the wrong question quickly says nothing about how fast
 	// it answers the right one.
-	pipe_note_wait(c, loop.tick_since(w.asked), matches)
+	pipe_note_wait(c, loop.tick_since(w.asked), w.asked, matches)
 	delete_key(&c.waiters, id)
 	if !matches {
 		// The refusal of a reply that did not answer the query it was sent: on a
