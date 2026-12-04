@@ -180,6 +180,64 @@ test_a_left_body_goes_out_as_serve_reads_credit :: proc(t: ^testing.T) {
 	}
 }
 
+/*
+A drain that ends with a left body ends the connection there: once `serve` has
+written the last body, and the GOAWAY with it, it reads nothing more of the
+peer's (RFC 9113 6.8), as it reads nothing past a GOAWAY a frame drew.
+*/
+@(test)
+test_a_drain_ended_by_a_left_body_reads_no_further :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	allocator := track_allocations(&track)
+	released: Released
+	shut := [6]u8{0, u8(Setting.Initial_Window_Size), 0, 0, 0, 0}
+	increment := [4]u8{0, 0, 1, 0}
+	goaway_payload := [8]u8{0, 0, 0, 1, 0, 0, 0, 0}
+	ping := [8]u8{}
+	trailing := frame_bytes(.Ping, 0, 0, ping[:])
+	// Off the temp allocator, which `serve` resets between frames.
+	input := concat(
+		transmute([]u8)string(PREFACE),
+		frame_bytes(.Settings, 0, 0, shut[:]),
+		frame_bytes(.Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 1, request_block()),
+		frame_bytes(.Goaway, 0, 0, goaway_payload[:]),
+		frame_bytes(.Window_Update, 0, 1, increment[:]),
+		trailing,
+		allocator = context.allocator,
+	)
+	defer delete(input)
+	harness := Serve_Harness {
+		in_data = input,
+	}
+	c := make_conn(IO{user = &harness, read = serve_harness_read, write = serve_harness_write}, answer_owned, &released, allocator)
+	c.release = count_release
+	c.write_timeout = REGRESSION_WAIT
+
+	serve(c)
+
+	// The premise: the body went out through the drain, and the GOAWAY after it.
+	bytes, ended := 0, false
+	pos := 0
+	for fh in next_frame(harness.written[:], &pos) {
+		if fh.type == .Data && fh.stream_id == 1 {
+			bytes += fh.length
+			ended = fh.flags & FLAG_END_STREAM != 0
+		}
+	}
+	testing.expectf(t, bytes == ANSWER_SIZE && ended, "%d bytes of DATA, ended %v", bytes, ended)
+	testing.expect(t, harness.saw_goaway, "no GOAWAY once the last stream was answered")
+	testing.expect_value(t, harness.code, Error_Code.No_Error)
+	testing.expectf(
+		t,
+		harness.in_pos == len(input) - len(trailing),
+		"read %d bytes of %d: the frame after the drain ended was read",
+		harness.in_pos,
+		len(input),
+	)
+	delete(harness.written)
+	conn_done(t, c, &track, "drain ended by a left body")
+}
+
 // `parts` end to end.
 @(private = "file")
 concat :: proc(parts: ..[]u8, allocator := context.temp_allocator) -> []u8 {

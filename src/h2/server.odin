@@ -428,8 +428,9 @@ serve :: proc(c: ^Conn) {
 		if sync.atomic_load(&c.goaway_sent) || !handle_frame(c, h, payload) || sync.atomic_load(&c.goaway_sent) {
 			return
 		}
-		// Only these two grant credit (RFC 9113 6.9); any frame may come after a deadline.
-		if !send_deferred(c, credit = h.type == .Window_Update || h.type == .Settings) {
+		// Only these two grant credit (RFC 9113 6.9); any frame may come after a
+		// deadline. The last left body written can end a drain, as a frame can.
+		if !send_deferred(c, credit = h.type == .Window_Update || h.type == .Settings) || sync.atomic_load(&c.goaway_sent) {
 			return
 		}
 		free_all(context.temp_allocator)
@@ -1746,6 +1747,7 @@ with `resp.owned`, leaves the rest of the body on the stream instead, which the
 reader then writes and closes (`send_deferred`).
 */
 respond :: proc(c: ^Conn, stream_id: u32, resp: Response) -> bool {
+	assert(resp.owned == nil || c.release != nil, "h2.respond: Response.owned on a connection with no release")
 	resp := resp
 	owned := resp.owned
 	defer if owned != nil {
