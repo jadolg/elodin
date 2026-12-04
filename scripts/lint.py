@@ -302,6 +302,42 @@ def expect_formats(path, source, hits):
             hits.append(f"{path}:{n}: expect-format: testing.expect does not format its message; use testing.expectf\n    {line.strip()}")
 
 
+# A `fmt` verb: flags, width and precision, then the verb's letter.
+VERB = re.compile(r"%[-+# 0]*(?:\d+|\*)?(?:\.(?:\d+|\*))?([a-zA-Z%])")
+# A format written as one string literal, or several joined with `+`.
+FORMAT = re.compile(r'"(?:[^"\\]|\\.)*"(?:\s*\+\s*"(?:[^"\\]|\\.)*")*', re.S)
+# An argument passed by name, such as `allocator = a`.
+NAMED = re.compile(r"[A-Za-z_]\w*\s*=(?!=)")
+
+
+def quoted_formats(path, source, hits):
+    """Calls outside the tests whose format holds `%q`, with a value it quotes not given as `quote.Quoted(...)`.
+
+    `fmt`'s `%q` writes a printable rune past ASCII as itself, so a name spelled in
+    look-alike letters reads as the name it imitates; `quote.Quoted` escapes them.
+    """
+    if not path.startswith("src/") or is_test(path) or path.startswith("src/quote/"):
+        return
+    for m in re.finditer(r"\b[A-Za-z_][\w.]*\(", source):
+        line_start = source.rfind("\n", 0, m.start()) + 1
+        if "//" in source[line_start:m.start()]:
+            continue
+        given = call_args(source, m.end())
+        for k, arg in enumerate(given):
+            if "%q" not in arg or not FORMAT.fullmatch(arg):
+                continue
+            verbs = [v for v in VERB.findall(arg) if v != "%"]
+            values = [a for a in given[k + 1:] if not NAMED.match(a)]
+            n = source.count("\n", 0, m.start()) + 1
+            line = source.splitlines()[n - 1]
+            if ALLOW.search(line):
+                break
+            for verb, value in zip(verbs, values):
+                if verb == "q" and not value.startswith("quote.Quoted("):
+                    hits.append(f"{path}:{n}: quoted-format: %q writes a rune past ASCII as itself; give {value} as quote.Quoted({value})\n    {line.strip()}")
+            break
+
+
 # A procedure declaration, `#force_inline` and other directives allowed.
 PROC = re.compile(r"^([a-z_][a-z0-9_]*)\s*::\s*(?:#\w+\s+)*proc\b")
 # What the runtime or the linker calls, with no Odin caller.
@@ -398,6 +434,7 @@ def main():
         for n, text in enumerate(source.splitlines(), 1):
             check(TREE, path, n, text, hits)
         expect_formats(path, source, hits)
+        quoted_formats(path, source, hits)
     test_only_procs(sources, hits)
     for path in workflow_files():
         with open(os.path.join(ROOT, path), encoding="utf-8") as f:

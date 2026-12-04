@@ -10,6 +10,7 @@ import "elodin:h2"
 import "elodin:logx"
 import "elodin:loop"
 import "elodin:netx"
+import "elodin:quote"
 import "elodin:tlsx"
 
 /*
@@ -958,7 +959,7 @@ open_stream :: proc(
 		detail := tlsx.describe_error(terr, context.temp_allocator)
 		net.close(socket)
 		if terr == .Closed && retry_due(timeout, deadline, loop.tick_now(), attempt) {
-			logx.debugf("TLS handshake with %q failed: %s, retrying once", hostname, detail)
+			logx.debugf("TLS handshake with %q failed: %s, retrying once", quote.Quoted(hostname), detail)
 			continue
 		}
 		ferr := handshake_failure(terr)
@@ -967,11 +968,11 @@ open_stream :: proc(
 		// `Error` has nowhere to carry it, so an operator who never sees this
 		// line has `TLS_Failed` and nothing else to go on.
 		if loud, held := handshake_failure_due(u, ferr); loud {
-			logx.warnf_held(held, "upstream %s: TLS handshake with %q failed: %s", u.spec.name, hostname, detail)
+			logx.warnf_held(held, "upstream %s: TLS handshake with %q failed: %s", u.spec.name, quote.Quoted(hostname), detail)
 		} else if u != nil {
-			logx.debugf("upstream %s: TLS handshake with %q failed: %s", u.spec.name, hostname, detail)
+			logx.debugf("upstream %s: TLS handshake with %q failed: %s", u.spec.name, quote.Quoted(hostname), detail)
 		} else {
-			logx.debugf("TLS handshake with %q failed: %s", hostname, detail)
+			logx.debugf("TLS handshake with %q failed: %s", quote.Quoted(hostname), detail)
 		}
 		return {}, ferr
 	}

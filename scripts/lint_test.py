@@ -88,6 +88,34 @@ for source, want in SOURCES:
     if bool(hits) != want:
         failures.append(f"expect-format on {source!r}: got {bool(hits)}, want {want}")
 
+# (path, source, quoted-format expected)
+QUOTED = [
+    (PROD, 'logx.warnf("rule %q adds nothing", rule)\n', True),
+    (PROD, 'logx.warnf("rule %q adds nothing", quote.Quoted(rule))\n', False),
+    (PROD, 'errorf(l, "%s: %q is not %d", path, quote.Quoted(s), n)\n', False),
+    (PROD, 'errorf(l, "%s: %q is not %d", path, s, n)\n', True),
+    # The second of two.
+    (PROD, 'f("%q and %q", quote.Quoted(a), b)\n', True),
+    # A literal percent is no verb, and a named argument no value.
+    (PROD, 'fmt.aprintf("100%% of %q", quote.Quoted(p), allocator = a)\n', False),
+    (PROD, 'fmt.aprintf("100%% of %q", p, allocator = a)\n', True),
+    # Across lines, and a format joined from literals.
+    (PROD, 'logx.warnf(\n\t"a %s " +\n\t"b %q",\n\tx,\n\ty,\n)\n', True),
+    # Nested: the inner call is the one formatting.
+    (PROD, 'g(l, s, fmt.tprintf("%s: %q", p, quote.Quoted(s)))\n', False),
+    (PROD, 'g(l, s, fmt.tprintf("%s: %q", p, s))\n', True),
+    (PROD, '// logx.warnf("%q", s)\n', False),
+    (PROD, 'logx.warnf("%q", s) // lint:allow an enum name\n', False),
+    (TEST, 'logx.warnf("%q", s)\n', False),
+    ("src/itest/x.odin", 'fmt.eprintfln("%q", s)\n', False),
+    ("scripts/re2diff/elodin/main.odin", 'fmt.eprintfln("%q", s)\n', False),
+]
+for path, source, want in QUOTED:
+    hits = []
+    lint.quoted_formats(path, source, hits)
+    if bool(hits) != want:
+        failures.append(f"quoted-format on {source!r}: got {hits}, want {want}")
+
 # (source, line checked, size-literal expected)
 CODE = [
     ("buf: [512]u8\n", 1, True),

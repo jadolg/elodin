@@ -11,6 +11,7 @@ import "elodin:dns"
 import "elodin:h2"
 import "elodin:logx"
 import "elodin:loop"
+import "elodin:quote"
 import "elodin:tlsx"
 
 Error :: enum u8 {
@@ -443,15 +444,15 @@ resolve_endpoint :: proc(
 				// At warn the first time in a run, so a bootstrap that stays
 				// down is not a line every `BOOTSTRAP_MIN_TTL` for good.
 				if _, first_failure := sync.atomic_compare_exchange_strong(&u.refresh_failing, false, true); first_failure {
-					logx.warnf("upstream %s: cannot resolve %q again via bootstrap resolvers (%v); keeping the address held", u.spec.name, u.spec.address, err)
+					logx.warnf("upstream %s: cannot resolve %q again via bootstrap resolvers (%v); keeping the address held", u.spec.name, quote.Quoted(u.spec.address), err)
 				} else {
-					logx.debugf("upstream %s: still cannot resolve %q again (%v)", u.spec.name, u.spec.address, err)
+					logx.debugf("upstream %s: still cannot resolve %q again (%v)", u.spec.name, quote.Quoted(u.spec.address), err)
 				}
 			}
 			return .None
 		}
 		if err == .Not_Resolved {
-			logx.warnf("upstream %s: cannot resolve %q via bootstrap resolvers", u.spec.name, u.spec.address)
+			logx.warnf("upstream %s: cannot resolve %q via bootstrap resolvers", u.spec.name, quote.Quoted(u.spec.address))
 		}
 		return err
 	}

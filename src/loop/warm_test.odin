@@ -32,11 +32,12 @@ burst_job :: proc(data: rawptr) {
 // Run `n` fibers at once on `l` and wait for all of them to finish.
 @(private = "file")
 burst :: proc(t: ^testing.T, l: ^Loop, n: int) -> bool {
-	b: Burst
-	// Waited out below; through `rawptr` so the escape analysis takes that.
-	bp := rawptr(&b)
+	// On the heap, and freed only once every fiber is gone: a failure below
+	// returns with fibers that still wait on `b.gate` and post `b.done`, so it
+	// leaves `b` behind rather than let them write to a stack frame since reused.
+	b := new(Burst)
 	for _ in 0 ..< n {
-		if _, ok := spawn(l, burst_job, bp); !testing.expect(t, ok) {
+		if _, ok := spawn(l, burst_job, b); !testing.expect(t, ok) {
 			return false
 		}
 	}
@@ -51,7 +52,11 @@ burst :: proc(t: ^testing.T, l: ^Loop, n: int) -> bool {
 			return false
 		}
 	}
-	return testing.expect(t, fibers_gone(l), "finished fibers were never put back")
+	if !testing.expect(t, fibers_gone(l), "finished fibers were never put back") {
+		return false
+	}
+	free(b)
+	return true
 }
 
 @(private = "file")

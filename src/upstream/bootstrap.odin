@@ -9,6 +9,7 @@ import "elodin:dns"
 import "elodin:logx"
 import "elodin:loop"
 import "elodin:netx"
+import "elodin:quote"
 
 /*
 Hostname resolution that does not go through the system resolver.
@@ -296,7 +297,7 @@ bootstrap_query :: proc(
 ) {
 	endpoint, parsed := netx.parse_endpoint(server)
 	if !parsed {
-		logx.warnf("bootstrap resolver %q is not an IP address", server)
+		logx.warnf("bootstrap resolver %q is not an IP address", quote.Quoted(server))
 		return nil, 0, false, .Not_Resolved
 	}
 	if endpoint.port == 0 {

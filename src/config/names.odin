@@ -2,6 +2,7 @@ package config
 
 import "core:strings"
 import "elodin:dns"
+import "elodin:quote"
 
 /*
 The name a server or list goes by when the file gives it none: its url up to the
@@ -73,7 +74,7 @@ check_default_upstream_names :: proc(l: ^Loader, cfg: ^Config) {
 			// a server on another host, so the path alone does not tell.
 			one_url := prev.kind == .HTTPS && s.kind == .HTTPS && url_sent(prev.url) == url_sent(s.url)
 			if !one_url && (cut_a_query(prev) || cut_a_query(s)) {
-				errorf(l, "upstream: two different servers both go by %q, a url cut at its query or fragment; give one a 'name:' (in the map form of a server)", s.name)
+				errorf(l, "upstream: two different servers both go by %q, a url cut at its query or fragment; give one a 'name:' (in the map form of a server)", quote.Quoted(s.name))
 				break
 			}
 		}
@@ -125,7 +126,7 @@ check_list_cache_names :: proc(l: ^Loader, cfg: ^Config) {
 				return
 			}
 			if found && url_sent(prev.url) != url_sent(bl.url) {
-				errorf(l, "blocking: the lists named %q and %q would share the cache file %s; give one a different 'name:'", prev.name, bl.name, file)
+				errorf(l, "blocking: the lists named %q and %q would share the cache file %s; give one a different 'name:'", quote.Quoted(prev.name), quote.Quoted(bl.name), file)
 			}
 		}
 	}

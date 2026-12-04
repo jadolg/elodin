@@ -11,6 +11,7 @@ import "elodin:config"
 import "elodin:dns"
 import "elodin:logx"
 import "elodin:netx"
+import "elodin:quote"
 import "elodin:tlsx"
 
 /*
@@ -367,7 +368,7 @@ ddr_check :: proc(cfg: ^config.Config, allocator := context.allocator) -> (probl
 		}
 		covered, read := tlsx.cert_file_covers_host(l.ln.cert_file, host)
 		if !read {
-			append(&bad, fmt.aprintf("listeners.%s.cert_file: %q holds no certificate that can be read", l.key, l.ln.cert_file, allocator = allocator))
+			append(&bad, fmt.aprintf("listeners.%s.cert_file: %q holds no certificate that can be read", l.key, quote.Quoted(l.ln.cert_file), allocator = allocator))
 		} else if !covered {
 			append(
 				&warn,
