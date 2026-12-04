@@ -174,15 +174,25 @@ first_status :: proc(out: []u8) -> string {
 
 @(private = "file")
 Gate :: struct {
-	open:   loop.Sema,
-	server: ^Server,
+	open:    sync.Sema,
+	// Posted once the gate holds its loop.
+	holding: sync.Sema,
+	server:  ^Server,
 }
 
-// Holds one of `max_pending` until opened, as a query waiting on an upstream would.
+// How long `serve_one` waits for the gate to hold its loop.
+@(private = "file")
+GATE_HOLDS :: 5 * time.Second
+
+/*
+Holds one of `max_pending` until opened, as a query waiting on an upstream would,
+and its loop's thread with it: nothing else started on the loop runs before then.
+*/
 @(private = "file")
 gate_job :: proc(data: rawptr) {
 	g := cast(^Gate)data
-	loop.sema_wait(&g.open)
+	sync.sema_post(&g.holding)
+	sync.sema_wait(&g.open)
 	query_done(g.server)
 }
 
@@ -218,7 +228,8 @@ Serve one GET for `path` over a whole HTTP/2 connection and report what came of
 it.
 
 `occupy` holds one query in flight that will not finish until the gate opens,
-so `max_pending` of 1 is reached before the request arrives.
+so `max_pending` of 1 is reached before the request arrives, and holds the loop:
+a request started on its own fiber is answered only after the gate opens.
 
 `limiter` is nil unless the case is about the response budget, which is what every
 other transport's absent one means too.
@@ -263,7 +274,15 @@ serve_one :: proc(
 	gate := Gate{}
 	if occupy {
 		gate.server = &s
-		testing.expect(t, submit_query(&s, gate_job, &gate, 0) == .Accepted, "the gate was not started", loc = loc)
+		if !testing.expect(t, submit_query(&s, gate_job, &gate, 0) == .Accepted, "the gate was not started", loc = loc) {
+			stop_test_loop(&tl)
+			return {}
+		}
+		if !testing.expect(t, sync.sema_wait_with_timeout(&gate.holding, GATE_HOLDS), "the gate did not hold its loop", loc = loc) {
+			sync.sema_post(&gate.open)
+			stop_test_loop(&tl)
+			return {}
+		}
 	}
 
 	input := one_get_request(path, requests)
@@ -281,7 +300,7 @@ serve_one :: proc(
 	}
 
 	opened := time.tick_now()
-	loop.sema_post(&gate.open)
+	sync.sema_post(&gate.open)
 	h2.conn_wait_idle(hc)
 	h2.conn_unref(hc)
 	stop_test_loop(&tl)
