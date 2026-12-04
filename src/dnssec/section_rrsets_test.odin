@@ -1,5 +1,6 @@
 package dnssec
 
+import "core:fmt"
 import "core:mem"
 import "core:testing"
 import "elodin:dns"
@@ -195,5 +196,30 @@ test_group_section :: proc(t: ^testing.T) {
 		testing.expectf(t, g.leads[i] == leads[i], "record %d (%s %v %v) leads: %v", i, rec.name, rec.type, rec.class, g.leads[i])
 		first := first_of_class(g, i)
 		testing.expectf(t, first == of_class[i], "record %d (%s %v %v) first of its class: %v", i, rec.name, rec.type, rec.class, first)
+	}
+}
+
+/*
+Section order within an RRset holds however long the section is: the records
+and signatures of one RRset, interleaved with others' and spelled in mixed case,
+come back in the order the section holds them.
+*/
+@(test)
+test_group_section_keeps_section_order :: proc(t: ^testing.T) {
+	RECORDS :: 60
+	section := make([]dns.Record, 3 * RECORDS, context.temp_allocator)
+	for i in 0 ..< RECORDS {
+		owner := "www.example." if i % 2 == 0 else "WWW.EXAMPLE."
+		section[3 * i] = grouped_sig(owner, .A, u8(i))
+		section[3 * i + 1] = grouped_a(fmt.tprintf("n%d.example.", i), .IN, u8(i))
+		section[3 * i + 2] = grouped_a(owner, .IN, u8(i))
+	}
+	records, sigs := rrset_with_sigs(group_section(section, context.temp_allocator), "www.example.", .A, .IN)
+	if !testing.expect_value(t, len(records), RECORDS) || !testing.expect_value(t, len(sigs), RECORDS) {
+		return
+	}
+	for i in 0 ..< RECORDS {
+		testing.expectf(t, records[i].data.(dns.Rdata_A).addr[3] == u8(i), "record %d is the section's record %d", i, records[i].data.(dns.Rdata_A).addr[3])
+		testing.expectf(t, sigs[i].key_tag == u16(i), "signature %d is the section's signature %d", i, sigs[i].key_tag)
 	}
 }
