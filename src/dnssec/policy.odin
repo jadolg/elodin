@@ -49,11 +49,12 @@ assume it.
 
 What this does not cover is a policy that turns an algorithm down for something
 about a particular key rather than for the algorithm itself. The concrete one
-is a minimum RSA modulus - OpenSSL's FIPS provider has such a floor - against a
-zone whose key is smaller than it: the probe verifies its 2048-bit vector,
-reports RSA runnable, and the zone's own key is then declined at
-`EVP_DigestVerifyInit`. Inside a zone the chain has established, that comes
-back Bogus rather than insecure. It is the safe direction of the two and the
+is an RSA key size: Red Hat's OpenSSL FIPS provider verifies only keys of 1024
+bits, 1536 bits, or 2048 bits and wider, so against a zone whose key is any
+other size below 2048 the probe verifies its 2048-bit vector, reports RSA
+runnable, and the zone's own key is then declined, below 1024 bits at
+`EVP_DigestVerifyInit` and above it at `EVP_DigestVerify`. Inside a zone the
+chain has established, that comes back Bogus rather than insecure. It is the safe direction of the two and the
 only one available: a refusal arriving at an RRset inside a secure zone cannot
 be told apart from a stripped signature, which is why section 5.11 asks for
 Bogus there.
@@ -61,7 +62,7 @@ Bogus there.
 A second, smaller RSA vector would not move that case to the delegation where
 it belongs. This table holds one bit per algorithm and knows nothing of key
 sizes, so requiring both vectors to verify would refuse RSA outright on such a
-host - taking every 2048-bit zone with it to spare the narrower ones. Answering
+host - taking every 2048-bit zone with it to spare the other sizes. Answering
 it properly means asking about the key in hand rather than about the algorithm,
 at the DS, which is a larger change than a vector.
 */
