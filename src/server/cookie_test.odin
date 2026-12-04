@@ -15,26 +15,14 @@ keeper :: proc(secret_hex: string) -> Cookie_Keeper {
 	return secret_keeper(key)
 }
 
-@(private = "file")
-request :: proc(client_cookie_hex: string, ip: string) -> (req: Cookie_Request) {
-	copy(req.client[:], testkit.unhex(client_cookie_hex))
-	n, ok := cookie_client_ip(ip, req.ip[:])
-	if !ok {
-		return {}
-	}
-	req.ip_len = n
-	req.verdict = .Unproven
-	return req
-}
-
 /*
 RFC 9018 appendix A.1: a client that has not been here before gets a server
 cookie built from its client cookie, the time and its address.
 */
 @(test)
 test_cookie_rfc9018_a1 :: proc(t: ^testing.T) {
-	k := keeper(RFC9018_SECRET)
-	req := request(RFC9018_CLIENT_COOKIE, RFC9018_CLIENT)
+	k := secret_keeper(RFC9018_SECRET_KEY)
+	req := cookie_request(RFC9018_CLIENT_COOKIE, RFC9018_CLIENT)
 	got := make_cookie(&k, req, 1559731985)
 	want := testkit.unhex("2464c4abcf10c957010000005cf79f111f8130c3eee29480")
 	testing.expect(t, mem.compare(got[:], want) == 0, "the server cookie does not match RFC 9018 A.1")
@@ -44,8 +32,8 @@ test_cookie_rfc9018_a1 :: proc(t: ^testing.T) {
 // A.2: the cookie handed out in A.1 comes back forty minutes later and is ours.
 @(test)
 test_cookie_rfc9018_a2 :: proc(t: ^testing.T) {
-	k := keeper(RFC9018_SECRET)
-	req := request(RFC9018_CLIENT_COOKIE, RFC9018_CLIENT)
+	k := secret_keeper(RFC9018_SECRET_KEY)
+	req := cookie_request(RFC9018_CLIENT_COOKIE, RFC9018_CLIENT)
 
 	sent := testkit.unhex("2464c4abcf10c957010000005cf79f111f8130c3eee29480")
 	testing.expect(t, verify_cookie(&k, sent, req, 1559734385), "a cookie we issued was rejected")
@@ -62,8 +50,8 @@ arrived, or a cookie some other member of an anycast set issued stops verifying.
 */
 @(test)
 test_cookie_rfc9018_a3_reserved_bytes :: proc(t: ^testing.T) {
-	k := keeper(RFC9018_SECRET)
-	req := request("fc93fc62807ddb86", "203.0.113.203:9999")
+	k := secret_keeper(RFC9018_SECRET_KEY)
+	req := cookie_request("fc93fc62807ddb86", "203.0.113.203:9999")
 
 	sent := testkit.unhex("fc93fc62807ddb8601abcdef5cf78f71a314227b6679ebf5")
 	// Checked just after the cookie was minted, so only the hash is under test;
@@ -81,7 +69,7 @@ test_cookie_rfc9018_a3_reserved_bytes :: proc(t: ^testing.T) {
 @(test)
 test_cookie_rfc9018_a4_ipv6 :: proc(t: ^testing.T) {
 	k := keeper("445536bcd2513298075a5d379663c962")
-	req := request("22681ab97d52c298", "[2001:db8:220:1:59de:d0f4:8769:82b8]:9999")
+	req := cookie_request("22681ab97d52c298", "[2001:db8:220:1:59de:d0f4:8769:82b8]:9999")
 	testing.expect_value(t, req.ip_len, 16)
 
 	got := make_cookie(&k, req, 1559741961)
@@ -96,10 +84,10 @@ test_cookie_rfc9018_a4_ipv6 :: proc(t: ^testing.T) {
 
 @(test)
 test_cookie_rejects_another_address :: proc(t: ^testing.T) {
-	k := keeper(RFC9018_SECRET)
-	issued := make_cookie(&k, request(RFC9018_CLIENT_COOKIE, RFC9018_CLIENT), 1559731985)
+	k := secret_keeper(RFC9018_SECRET_KEY)
+	issued := make_cookie(&k, cookie_request(RFC9018_CLIENT_COOKIE, RFC9018_CLIENT), 1559731985)
 
-	elsewhere := request(RFC9018_CLIENT_COOKIE, "203.0.113.203:9999")
+	elsewhere := cookie_request(RFC9018_CLIENT_COOKIE, "203.0.113.203:9999")
 	testing.expect(
 		t,
 		!verify_cookie(&k, issued[:], elsewhere, 1559731985),
@@ -110,8 +98,8 @@ test_cookie_rejects_another_address :: proc(t: ^testing.T) {
 
 @(test)
 test_cookie_time_window :: proc(t: ^testing.T) {
-	k := keeper(RFC9018_SECRET)
-	req := request(RFC9018_CLIENT_COOKIE, RFC9018_CLIENT)
+	k := secret_keeper(RFC9018_SECRET_KEY)
+	req := cookie_request(RFC9018_CLIENT_COOKIE, RFC9018_CLIENT)
 	issued := make_cookie(&k, req, 1_000_000)
 
 	testing.expect(t, verify_cookie(&k, issued[:], req, 1_000_000 + COOKIE_MAX_AGE), "a cookie inside the window failed")
@@ -135,22 +123,22 @@ test_cookie_time_window :: proc(t: ^testing.T) {
 
 @(test)
 test_cookie_rejects_odd_lengths :: proc(t: ^testing.T) {
-	k := keeper(RFC9018_SECRET)
-	req := request(RFC9018_CLIENT_COOKIE, RFC9018_CLIENT)
+	k := secret_keeper(RFC9018_SECRET_KEY)
+	req := cookie_request(RFC9018_CLIENT_COOKIE, RFC9018_CLIENT)
 	issued := make_cookie(&k, req, 1_000_000)
 
 	// RFC 9018 section 4.4 requires exactly 24 bytes before a version 1 cookie
 	// may be verified at all, so the hash input stays an injective function of
 	// its parts.
-	testing.expect(t, !verify_cookie(&k, issued[:23], req, 1_000_000), "a short cookie verified")
+	testing.expect(t, !verify_cookie(&k, issued[:COOKIE_REPLY_LEN - 1], req, 1_000_000), "a short cookie verified")
 
-	padded := make([]u8, 25, context.temp_allocator)
+	padded := make([]u8, COOKIE_REPLY_LEN + 1, context.temp_allocator)
 	copy(padded, issued[:])
 	testing.expect(t, !verify_cookie(&k, padded, req, 1_000_000), "an over-long cookie verified")
 
-	wrong_version := make([]u8, 24, context.temp_allocator)
+	wrong_version := make([]u8, COOKIE_REPLY_LEN, context.temp_allocator)
 	copy(wrong_version, issued[:])
-	wrong_version[8] = 2
+	wrong_version[COOKIE_CLIENT_LEN] = COOKIE_VERSION + 1
 	testing.expect(t, !verify_cookie(&k, wrong_version, req, 1_000_000), "an unknown cookie version verified")
 	free_all(context.temp_allocator)
 }
@@ -163,7 +151,7 @@ query_with_cookie :: proc(cookie: []u8) -> dns.Message {
 		type  = .A,
 		class = .IN,
 	}
-	opt := dns.make_opt(1232, false) if cookie == nil else opt_with(.Cookie, cookie)
+	opt := opt_record() if cookie == nil else opt_with(.Cookie, cookie)
 	additional := make([]dns.Record, 1, context.temp_allocator)
 	additional[0] = opt
 	return dns.Message{id = 1, question = questions, additional = additional}
@@ -171,7 +159,7 @@ query_with_cookie :: proc(cookie: []u8) -> dns.Message {
 
 @(test)
 test_cookie_inspection :: proc(t: ^testing.T) {
-	k := keeper(RFC9018_SECRET)
+	k := secret_keeper(RFC9018_SECRET_KEY)
 	client := RFC9018_CLIENT
 
 	no_cookie := inspect_cookie(&k, query_with_cookie(nil), client)
@@ -189,13 +177,13 @@ test_cookie_inspection :: proc(t: ^testing.T) {
 		testing.expectf(t, req.verdict == .Malformed, "a %d-byte cookie was accepted", bad)
 	}
 
-	issued := make_cookie(&k, request(RFC9018_CLIENT_COOKIE, client), cookie_now())
+	issued := make_cookie(&k, cookie_request(RFC9018_CLIENT_COOKIE, client), cookie_now())
 	good := inspect_cookie(&k, query_with_cookie(issued[:]), client)
 	testing.expect_value(t, good.verdict, Cookie_Verdict.Valid)
 
-	forged := make([]u8, 24, context.temp_allocator)
+	forged := make([]u8, COOKIE_REPLY_LEN, context.temp_allocator)
 	copy(forged, issued[:])
-	forged[23] ~= 0xff
+	forged[COOKIE_REPLY_LEN - 1] ~= 0xff
 	testing.expect_value(t, inspect_cookie(&k, query_with_cookie(forged), client).verdict, Cookie_Verdict.Unproven)
 
 	free_all(context.temp_allocator)
@@ -231,7 +219,7 @@ roundtrip :: proc(t: ^testing.T, c: Roundtrip) -> (out: []u8, ok: bool) {
 	answer := make([]dns.Record, 1, context.temp_allocator)
 	answer[0] = a_record("example.com.", {192, 0, 2, 1}, ttl = 300)
 	stored_opt := make([]dns.Record, 1, context.temp_allocator)
-	stored_opt[0] = dns.make_opt(1232, false)
+	stored_opt[0] = opt_record()
 	stored := dns.Message {
 		id         = 0x4242,
 		question   = question,
@@ -291,11 +279,11 @@ test_cookie_roundtrip_issues_one :: proc(t: ^testing.T) {
 		return
 	}
 	testing.expect_value(t, len(got), COOKIE_REPLY_LEN)
-	testing.expect(t, mem.compare(got[:8], sent) == 0, "the client cookie was not echoed")
+	testing.expect(t, mem.compare(got[:COOKIE_CLIENT_LEN], sent) == 0, "the client cookie was not echoed")
 
 	// And it is one this server would accept back.
-	k := keeper(RFC9018_SECRET)
-	testing.expect(t, verify_cookie(&k, got, request(RFC9018_CLIENT_COOKIE, client), cookie_now()), "the issued cookie does not verify")
+	k := secret_keeper(RFC9018_SECRET_KEY)
+	testing.expect(t, verify_cookie(&k, got, cookie_request(RFC9018_CLIENT_COOKIE, client), cookie_now()), "the issued cookie does not verify")
 
 	free_all(context.temp_allocator)
 }
@@ -363,8 +351,8 @@ test_cookie_require_turns_away_unproven_udp :: proc(t: ^testing.T) {
 	if !testing.expect(t, found, "BADCOOKIE without a cookie leaves the client stuck") {
 		return
 	}
-	k := keeper(RFC9018_SECRET)
-	req := request(RFC9018_CLIENT_COOKIE, client)
+	k := secret_keeper(RFC9018_SECRET_KEY)
+	req := cookie_request(RFC9018_CLIENT_COOKIE, client)
 	testing.expect(t, verify_cookie(&k, got, req, cookie_now()), "the cookie handed out with BADCOOKIE does not verify")
 
 	// Coming back with it gets an answer.
@@ -455,7 +443,7 @@ be checked.
 */
 @(test)
 test_cookie_unbindable_address_is_kept_apart :: proc(t: ^testing.T) {
-	k := keeper(RFC9018_SECRET)
+	k := secret_keeper(RFC9018_SECRET_KEY)
 	sent := testkit.unhex(RFC9018_CLIENT_COOKIE)
 
 	// An unclosed bracket is in here so a bracketed form is: `[::1]` binds as
@@ -565,9 +553,9 @@ consistency's sake, this is the test that should be read before it is deleted.
 */
 @(test)
 test_a_cookie_is_bound_to_the_address_as_reported :: proc(t: ^testing.T) {
-	k := keeper(RFC9018_SECRET)
+	k := secret_keeper(RFC9018_SECRET_KEY)
 
-	client := request(RFC9018_CLIENT_COOKIE, "[::ffff:198.51.100.100]:9999")
+	client := cookie_request(RFC9018_CLIENT_COOKIE, "[::ffff:198.51.100.100]:9999")
 	// Sixteen, so the mapping really did survive the parse: a four-byte input
 	// here would mean this test was about an IPv4 client and proved nothing.
 	testing.expect_value(t, client.ip_len, 16)
@@ -575,7 +563,7 @@ test_a_cookie_is_bound_to_the_address_as_reported :: proc(t: ^testing.T) {
 	issued := make_cookie(&k, client, 1559731985)
 	testing.expect(t, verify_cookie(&k, issued[:], client, 1559731985), "a mapped client's own cookie was rejected")
 
-	unmapped := request(RFC9018_CLIENT_COOKIE, RFC9018_CLIENT)
+	unmapped := cookie_request(RFC9018_CLIENT_COOKIE, RFC9018_CLIENT)
 	testing.expect_value(t, unmapped.ip_len, 4)
 	testing.expect(
 		t,
@@ -607,8 +595,8 @@ expect_primed :: proc(t: ^testing.T, out: []u8, rcode: dns.Rcode, client: string
 		return
 	}
 	testing.expect_value(t, len(got), COOKIE_REPLY_LEN, loc)
-	k := keeper(RFC9018_SECRET)
-	testing.expect(t, verify_cookie(&k, got, request(RFC9018_CLIENT_COOKIE, client), cookie_now()), "the primed cookie does not verify", loc = loc)
+	k := secret_keeper(RFC9018_SECRET_KEY)
+	testing.expect(t, verify_cookie(&k, got, cookie_request(RFC9018_CLIENT_COOKIE, client), cookie_now()), "the primed cookie does not verify", loc = loc)
 }
 
 @(test)
@@ -636,8 +624,8 @@ test_cookie_priming_query :: proc(t: ^testing.T) {
 	}
 
 	// Confirming a server cookie already held.
-	k := keeper(RFC9018_SECRET)
-	issued := make_cookie(&k, request(RFC9018_CLIENT_COOKIE, client), cookie_now())
+	k := secret_keeper(RFC9018_SECRET_KEY)
+	issued := make_cookie(&k, cookie_request(RFC9018_CLIENT_COOKIE, client), cookie_now())
 	valid, valid_ok := roundtrip(t, Roundtrip{cookie = issued[:], client = client, proto = .UDP, questions = 0})
 	if testing.expect(t, valid_ok, "no response to a valid cookie") {
 		expect_primed(t, valid, .No_Error, client)
@@ -645,7 +633,7 @@ test_cookie_priming_query :: proc(t: ^testing.T) {
 
 	forged := make([]u8, COOKIE_REPLY_LEN, context.temp_allocator)
 	copy(forged, issued[:])
-	forged[23] ~= 0xff
+	forged[COOKIE_REPLY_LEN - 1] ~= 0xff
 	bad, bad_ok := roundtrip(t, Roundtrip{cookie = forged, client = client, proto = .UDP, questions = 0})
 	if testing.expect(t, bad_ok, "no response to a forged cookie") {
 		expect_primed(t, bad, .Bad_Cookie, client)
@@ -687,9 +675,9 @@ the next rollover is a lifetime away, less the jitter.
 @(test)
 test_a_drawn_secret_rolls_over :: proc(t: ^testing.T) {
 	ROLL :: u32(1_000_000)
-	k := keeper(RFC9018_SECRET)
+	k := secret_keeper(RFC9018_SECRET_KEY)
 	k.secrets.next_roll = loop.moment_add(loop.moment_now(), time.Hour)
-	req := request(RFC9018_CLIENT_COOKIE, RFC9018_CLIENT)
+	req := cookie_request(RFC9018_CLIENT_COOKIE, RFC9018_CLIENT)
 
 	// Due an hour from now on the boot clock: the wall clock reading a day
 	// later, as after a step, does not bring it forward.
@@ -701,9 +689,9 @@ test_a_drawn_secret_rolls_over :: proc(t: ^testing.T) {
 	k.secrets.next_roll = loop.moment_add(loop.moment_now(), -time.Second)
 	after := make_cookie(&k, req, ROLL)
 	testing.expect_value(t, k.secrets.epoch, 1)
-	unrolled := keeper(RFC9018_SECRET)
+	unrolled := secret_keeper(RFC9018_SECRET_KEY)
 	under_old := make_cookie(&unrolled, req, ROLL)
-	testing.expect(t, mem.compare(after[16:], under_old[16:]) != 0, "the cookie after the rollover is under the old secret")
+	testing.expect(t, mem.compare(after[COOKIE_HEAD_LEN:], under_old[COOKIE_HEAD_LEN:]) != 0, "the cookie after the rollover is under the old secret")
 
 	lifetime := time.Duration(dns.COOKIE_SECRET_LIFETIME) * time.Second
 	shortest := lifetime * (100 - dns.COOKIE_SECRET_JITTER) / 100
@@ -720,7 +708,7 @@ test_a_drawn_secret_rolls_over :: proc(t: ^testing.T) {
 	testing.expect(t, !verify_cookie(&k, before[:], req, ROLL - COOKIE_MAX_SKEW - 1), "the grace stretched over a clock stepped back")
 
 	// A configured secret has no rollover scheduled, and is never replaced.
-	configured := keeper(RFC9018_SECRET)
+	configured := secret_keeper(RFC9018_SECRET_KEY)
 	far := make_cookie(&configured, req, ROLL * 4000)
 	testing.expect_value(t, configured.secrets.epoch, 0)
 	far_unrolled := make_cookie(&unrolled, req, ROLL * 4000)
@@ -734,18 +722,18 @@ issued under: RFC 9018 section 5's stages 1 and 2 of a shared secret's change.
 */
 @(test)
 test_a_previous_secret_is_accepted_and_not_issued :: proc(t: ^testing.T) {
-	req := request(RFC9018_CLIENT_COOKIE, RFC9018_CLIENT)
+	req := cookie_request(RFC9018_CLIENT_COOKIE, RFC9018_CLIENT)
 	other := keeper("000102030405060708090a0b0c0d0e0f")
 	from_other := make_cookie(&other, req, 1_000_000)
 
-	k := keeper(RFC9018_SECRET)
+	k := secret_keeper(RFC9018_SECRET_KEY)
 	testing.expect(t, !verify_cookie(&k, from_other[:], req, 1_000_000), "the premise: a cookie under another secret verified")
 	copy(k.accepted[:], testkit.unhex("000102030405060708090a0b0c0d0e0f"))
 	k.has_accepted = true
 	testing.expect(t, verify_cookie(&k, from_other[:], req, 1_000_000), "a cookie under the previous secret was refused")
 
 	issued := make_cookie(&k, req, 1_000_000)
-	plain := keeper(RFC9018_SECRET)
+	plain := secret_keeper(RFC9018_SECRET_KEY)
 	want := make_cookie(&plain, req, 1_000_000)
 	testing.expect(t, mem.compare(issued[:], want[:]) == 0, "a cookie was issued under the previous secret")
 	free_all(context.temp_allocator)

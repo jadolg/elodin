@@ -74,7 +74,7 @@ test_a_validation_that_runs_dry_is_undecided :: proc(t: ^testing.T) {
 			f := testkit.Fail_Nth{backing = context.temp_allocator, fail_at = n, fail_for = run}
 			result: Result
 			{
-				failing := mem.Allocator{procedure = testkit.fail_nth_proc, data = &f}
+				failing := testkit.fail_nth(&f)
 				context.temp_allocator = failing
 				result = validate(v, c.qname, c.qtype, wire, fixture_now(), failing)
 			}
@@ -180,7 +180,7 @@ test_a_prune_that_runs_dry_is_not_a_prune :: proc(t: ^testing.T) {
 			f := testkit.Fail_Nth{backing = context.temp_allocator, fail_at = n, fail_for = run}
 			ok: bool
 			{
-				failing := mem.Allocator{procedure = testkit.fail_nth_proc, data = &f}
+				failing := testkit.fail_nth(&f)
 				context.temp_allocator = failing
 				_, ok = strip_unauthenticated(wire, result, failing)
 			}
@@ -268,7 +268,7 @@ test_a_key_set_the_heap_refuses_is_not_cached_short :: proc(t: ^testing.T) {
 		}
 		heap := v.allocator
 		f := testkit.Fail_Nth{backing = heap, fail_at = n, fail_for = run}
-		v.allocator = mem.Allocator{procedure = testkit.fail_nth_proc, data = &f}
+		v.allocator = testkit.fail_nth(&f)
 		cache_put(v, nil, "com.", .Secure, keys[:], MAX_ZONE_TTL, loop.moment_now())
 		v.allocator = heap
 		entry, found := v.zones["com."]
@@ -416,7 +416,7 @@ test_a_lookup_that_runs_dry_on_a_loop_is_this_servers :: proc(t: ^testing.T) {
 			f := testkit.Fail_Nth{backing = scratch, fail_at = n, fail_for = 1}
 			result: Result
 			{
-				failing := mem.Allocator{procedure = testkit.fail_nth_proc, data = &f}
+				failing := testkit.fail_nth(&f)
 				context.temp_allocator = failing
 				result = validate(v, "www.example.com.", .A, wire, fixture_now(), failing)
 			}
@@ -461,7 +461,7 @@ test_a_zone_that_cannot_be_named_evicts_nothing :: proc(t: ^testing.T) {
 	for n := 1; ; n += 1 {
 		heap := v.allocator
 		f := testkit.Fail_Nth{backing = heap, fail_at = n, fail_for = 1}
-		v.allocator = mem.Allocator{procedure = testkit.fail_nth_proc, data = &f}
+		v.allocator = testkit.fail_nth(&f)
 		cache_put(v, nil, "new.example.", .Insecure, nil, MAX_ZONE_TTL, now)
 		v.allocator = heap
 		_, stored, _ := cache_get(v, "new.example.", now, context.temp_allocator) // lint:allow only whether the entry is held is under test
@@ -516,7 +516,7 @@ test_a_zone_the_heap_cannot_cache_still_ends_its_memo :: proc(t: ^testing.T) {
 	}
 	heap := v.allocator
 	f := testkit.Fail_Nth{backing = heap, fail_at = 1, fail_for = 1}
-	v.allocator = mem.Allocator{procedure = testkit.fail_nth_proc, data = &f}
+	v.allocator = testkit.fail_nth(&f)
 	cache_put(v, nil, "sub.example.", .Insecure, nil, MAX_ZONE_TTL, now)
 	v.allocator = heap
 	_, cached, still := cache_get(v, "sub.example.", now, context.temp_allocator)

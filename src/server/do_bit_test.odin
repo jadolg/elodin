@@ -17,7 +17,7 @@ the response" (same section).
 @(private = "file")
 query_with :: proc(name: string, cd, edns, dnssec_ok: bool) -> []u8 {
 	question := [1]dns.Question{{name = name, type = .A, class = .IN}}
-	opt := [1]dns.Record{dns.make_opt(1232, dnssec_ok)}
+	opt := [1]dns.Record{opt_record(do_bit = dnssec_ok)}
 	m := dns.Message {
 		id       = 0x7030,
 		question = question[:],
@@ -121,9 +121,8 @@ keeps them is.
 @(test)
 test_a_stripped_answer_is_held_to_its_signatures :: proc(t: ^testing.T) {
 	name := "www.example.com."
-	sig := rrsig_over(.A)
 	// Ten minutes left on a record that claims a day.
-	dns.write_ttl_at(sig.data, 8, u32(time.time_to_unix(time.now())) + 600) // lint:allow wall-clock: an RRSIG's expiration is an instant on it
+	sig := rrsig_over(.A, expiration = u32(time.time_to_unix(time.now())) + 600) // lint:allow wall-clock: an RRSIG's expiration is an instant on it
 	reply := test_reply(name, .A, a_record(name, {192, 0, 2, 7}, 86400), dns.Record{name = name, type = .RRSIG, class = .IN, ttl = 86400, data = sig})
 	h: Harness
 	if !harness_start(t, &h, validating = true) {

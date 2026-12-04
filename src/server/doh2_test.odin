@@ -22,17 +22,17 @@ still running on its request's fiber, which is not what a real one does.
 */
 @(private = "file")
 Script :: struct {
-	input:  []u8,
-	read:   int,
-	await:  string,
-	mu:      sync.Mutex,
-	output:  [dynamic]u8,
+	input:      []u8,
+	read:       int,
+	await:      string,
+	mu:         sync.Mutex,
+	output:     [dynamic]u8,
 	// Signalled by every write, under `mu`.
-	written: sync.Cond,
+	written:    sync.Cond,
 	// Called on the reader each time every frame of `input` has been handled;
 	// what it returns is read next, and once it returns nothing it is not called
 	// again and the wait for `await` begins. Nil for none.
-	spent:   proc(script: ^Script, data: rawptr) -> (more: []u8),
+	spent:      proc(script: ^Script, data: rawptr) -> (more: []u8),
 	spent_data: rawptr,
 }
 
@@ -92,7 +92,7 @@ one_get_request :: proc(path: string, requests := 1, initial_window: Maybe(u32) 
 	out := make([dynamic]u8, 0, 256, context.allocator)
 	append(&out, ..transmute([]u8)string(h2.PREFACE))
 	if window, set := initial_window.?; set {
-		h2.write_frame_header(&out, 6, .Settings, 0, 0)
+		h2.write_frame_header(&out, h2.SETTING_SIZE, .Settings, 0, 0)
 		append(&out, 0, u8(h2.Setting.Initial_Window_Size))
 		h2.append_u32(&out, window)
 	} else {
@@ -249,53 +249,38 @@ serve_one :: proc(
 	requests := 1,
 	loc := #caller_location,
 ) -> Result {
-	/*
-	A started job is allocated on the connection's reader and released on the
-	request's own fiber, and in the server both run under the default heap
-	allocator. The test runner hands a test a per-test tracking allocator
-	instead, which would make that pairing a free through an allocator that
-	never made the block. Set before the loop starts, which takes its context
-	from here.
-	*/
-	context.allocator = runtime.heap_allocator()
-	tl: Test_Loop
-	if !testing.expect(t, start_test_loop(&tl), "no loop", loc = loc) {
+	r: H2_Run
+	if !h2_run_start(t, &r, cfg, loc = loc) {
 		return {}
 	}
 	if refuse_starts {
-		loop.stop(tl.loops[0])
+		loop.stop(r.tl.loops[0])
 	}
-	s := Server {
-		cfg          = cfg,
-		loops        = tl.loops[:],
-		limiter      = limiter,
-	}
+	r.s.limiter = limiter
 
 	gate := Gate{}
 	if occupy {
-		gate.server = &s
+		gate.server = &r.s
 		// Opened and its loop stopped before this returns; through `rawptr` so the escape analysis takes that.
-		if !testing.expect(t, submit_query(&s, gate_job, rawptr(&gate), 0) == .Accepted, "the gate was not started", loc = loc) {
-			stop_test_loop(&tl)
+		if !testing.expect(t, submit_query(&r.s, gate_job, rawptr(&gate), 0) == .Accepted, "the gate was not started", loc = loc) {
+			h2_run_stop(&r)
 			return {}
 		}
 		if !testing.expect(t, sync.sema_wait_with_timeout(&gate.holding, GATE_HOLDS), "the gate did not hold its loop", loc = loc) {
 			sync.sema_post(&gate.open)
-			stop_test_loop(&tl)
+			h2_run_stop(&r)
 			return {}
 		}
 	}
 
-	input := one_get_request(path, requests)
-	defer delete(input)
-
-	script: Script
-	ctx: H2_Context
-	hc := serve_script(&script, &ctx, &s, input[:], await, peer)
+	// The connection is served on this thread, as `h2_run_serve` serves it.
+	context.allocator = runtime.heap_allocator()
+	r.input = one_get_request(path, requests)
+	hc := serve_script(&r.script, &r.ctx, &r.s, r.input[:], await, peer)
 
 	// Read before the gate opens: until then the gate's place is counted in it,
 	// and is taken back off below.
-	queued := queries_pending(&s)
+	queued := queries_pending(&r.s)
 	if occupy {
 		queued -= 1
 	}
@@ -304,9 +289,9 @@ serve_one :: proc(
 	sync.sema_post(&gate.open)
 	h2.conn_wait_idle(hc)
 	h2.conn_unref(hc)
-	stop_test_loop(&tl)
-
-	return result_of(&s, &ctx, script.output, queued, opened)
+	// Read once the loop is stopped, so nothing on it is still counting.
+	h2_run_stop(&r)
+	return result_of(&r.s, &r.ctx, r.script.output, queued, opened)
 }
 
 // What `serve_one` reports of `s` and `ctx` once the connection is idle, the
@@ -365,6 +350,75 @@ serve_script :: proc(
 	hc := h2_make_conn(io, ctx)
 	h2.serve(hc)
 	return hc
+}
+
+/*
+A test loop, a server on it, and one scripted connection to that server.
+
+A started job is allocated on the connection's reader and released on the
+request's own fiber, and in the server both run under the default heap
+allocator. The test runner hands a test a per-test tracking allocator instead,
+which would make that pairing a free through an allocator that never made the
+block, so `h2_run_start` and `h2_run_serve` both allocate from the heap. The
+caller keeps it where it declared it: `script.spent_data` and the probes point
+into it, and owns `script.output`.
+*/
+@(private = "file")
+H2_Run :: struct {
+	tl:     Test_Loop,
+	s:      Server,
+	script: Script,
+	ctx:    H2_Context,
+	input:  [dynamic]u8,
+}
+
+// Start `r`'s loop, its fibers allocating from `fibers` or the heap, and a server for `cfg`
+// on it. On false nothing is left to clean up; otherwise `h2_run_stop` ends it.
+@(private = "file")
+h2_run_start :: proc(
+	t: ^testing.T,
+	r: ^H2_Run,
+	cfg: ^config.Config,
+	fibers: Maybe(runtime.Allocator) = nil,
+	loc := #caller_location,
+) -> bool {
+	// The loop takes its fibers' context from here.
+	context.allocator = fibers.? or_else runtime.heap_allocator()
+	if !testing.expect(t, start_test_loop(&r.tl), "no loop", loc = loc) {
+		return false
+	}
+	r.s = Server {
+		cfg   = cfg,
+		loops = r.tl.loops[:],
+	}
+	return true
+}
+
+/*
+`requests` requests for `path` over one connection to `r.s` from `H2_PEER`,
+read until `await`, the connection waited idle and let go. `r.script`'s hook and
+`r.ctx`'s waiting answer bytes and busy writers are the caller's, set before.
+*/
+@(private = "file")
+h2_run_serve :: proc(
+	r: ^H2_Run,
+	path: string,
+	requests := 1,
+	initial_window: Maybe(u32) = nil,
+	method := "GET",
+	await := "",
+) {
+	context.allocator = runtime.heap_allocator()
+	r.input = one_get_request(path, requests, initial_window = initial_window, method = method)
+	hc := serve_script(&r.script, &r.ctx, &r.s, r.input[:], await, H2_PEER)
+	h2.conn_wait_idle(hc)
+	h2.conn_unref(hc)
+}
+
+@(private = "file")
+h2_run_stop :: proc(r: ^H2_Run) {
+	stop_test_loop(&r.tl)
+	delete(r.input)
 }
 
 // The default configuration serving DoH at /dns-query, with nothing behind the
@@ -450,8 +504,8 @@ test_doh2_a_held_connection_outside_the_allow_list_gets_403 :: proc(t: ^testing.
 	// RFC 9113 6.8: a GOAWAY before closing, and NO_ERROR, since the peer did nothing wrong.
 	goaways, goaway := frames_of(got.output[:], .Goaway)
 	testing.expect_value(t, goaways, 1)
-	if testing.expect(t, len(goaway) == 8, "GOAWAY payload is not 8 bytes") {
-		code := u32(goaway[4]) << 24 | u32(goaway[5]) << 16 | u32(goaway[6]) << 8 | u32(goaway[7])
+	if testing.expectf(t, len(goaway) == h2.GOAWAY_FIXED_SIZE, "GOAWAY payload is %d bytes, not %d", len(goaway), h2.GOAWAY_FIXED_SIZE) {
+		code := h2.read_u32(goaway[4:])
 		testing.expect_value(t, code, u32(h2.Error_Code.No_Error))
 	}
 	free_all(context.temp_allocator)
@@ -811,18 +865,7 @@ stall_probe :: proc(script: ^Script, data: rawptr) -> []u8 {
 	deadline := time.tick_add(time.tick_now(), 2 * time.Second)
 	sync.mutex_lock(&script.mu)
 	defer sync.mutex_unlock(&script.mu)
-	for {
-		p.headers, _ = frames_of(script.output[:], .Headers) // lint:allow the first payload, not an error
-		if p.headers >= p.want_headers {
-			p.met = true
-			break
-		}
-		left := time.tick_diff(time.tick_now(), deadline)
-		if left <= 0 || !sync.cond_wait_with_timeout(&script.written, &script.mu, left) {
-			break
-		}
-	}
-	p.shed = statuses_of(script.output[:], "503")
+	wait_for_headers(script, p, deadline)
 	// The answers behind the writers are built on fibers of their own, which
 	// nothing here can wait on.
 	for time.tick_diff(time.tick_now(), deadline) > 0 {
@@ -861,48 +904,36 @@ test_doh2_a_stalled_window_holds_no_place :: proc(t: ^testing.T) {
 	// progress, and twice as many requests as either bound.
 	REQUESTS :: 2 * STREAM_MAX_IN_FLIGHT
 	cfg := doh2_config(REQUESTS)
-	context.allocator = runtime.heap_allocator()
-	tl: Test_Loop
-	if !testing.expect(t, start_test_loop(&tl), "no loop") {
+	r: H2_Run
+	if !h2_run_start(t, &r, &cfg) {
 		return
 	}
-	defer stop_test_loop(&tl)
-	s := Server {
-		cfg   = &cfg,
-		loops = tl.loops[:],
-	}
-	input := one_get_request("/not-the-endpoint", REQUESTS, initial_window = 0)
-	defer delete(input)
-
-	script: Script
-	ctx: H2_Context
+	defer h2_run_stop(&r)
 	probe := Stall_Probe {
-		server       = &s,
-		ctx          = &ctx,
+		server       = &r.s,
+		ctx          = &r.ctx,
 		want_headers = REQUESTS,
 	}
-	script.spent = stall_probe
-	script.spent_data = &probe
-	hc := serve_script(&script, &ctx, &s, input[:], "", H2_PEER)
-	h2.conn_wait_idle(hc)
-	h2.conn_unref(hc)
-	defer delete(script.output)
+	r.script.spent = stall_probe
+	r.script.spent_data = &probe
+	h2_run_serve(&r, "/not-the-endpoint", REQUESTS, initial_window = 0)
+	defer delete(r.script.output)
 
 	if !testing.expectf(t, probe.met, "only %d responses started", probe.headers) {
 		return
 	}
 	// The premise: the bodies wait on the window.
-	testing.expect(t, !wrote_a_body(script.output[:]), "a body went out through a window of 0")
+	testing.expect(t, !wrote_a_body(r.script.output[:]), "a body went out through a window of 0")
 	testing.expectf(t, probe.pending == 0, "%d of max_pending held by responses waiting on the client's window", probe.pending)
 	testing.expectf(t, probe.shed == 0, "%d requests were shed while the server held nothing but parked responses", probe.shed)
 	testing.expectf(t, probe.settled, "%d answers being written and %d queued on one connection", probe.writing, probe.queued)
 	// Every answer was moved off its scratch and charged to the connection.
 	testing.expect_value(t, probe.charged, REQUESTS * len(NOT_FOUND_BODY))
 	// Every answer is written or let go once the connection ends.
-	testing.expect_value(t, ctx.pending, 0)
-	testing.expect_value(t, ctx.writing, 0)
-	testing.expect_value(t, ctx.answer_bytes, 0)
-	testing.expect(t, ctx.queue_head == nil && ctx.queue_tail == nil, "answers left queued on a finished connection")
+	testing.expect_value(t, r.ctx.pending, 0)
+	testing.expect_value(t, r.ctx.writing, 0)
+	testing.expect_value(t, r.ctx.answer_bytes, 0)
+	testing.expect(t, r.ctx.queue_head == nil && r.ctx.queue_tail == nil, "answers left queued on a finished connection")
 }
 
 /*
@@ -914,47 +945,45 @@ answer, are all answered and none shed.
 test_doh2_queued_answers_are_written :: proc(t: ^testing.T) {
 	REQUESTS :: 2 * STREAM_MAX_IN_FLIGHT
 	cfg := doh2_config(REQUESTS)
-	context.allocator = runtime.heap_allocator()
-	tl: Test_Loop
-	if !testing.expect(t, start_test_loop(&tl), "no loop") {
+	r: H2_Run
+	if !h2_run_start(t, &r, &cfg) {
 		return
 	}
-	defer stop_test_loop(&tl)
-	s := Server {
-		cfg   = &cfg,
-		loops = tl.loops[:],
-	}
-	input := one_get_request("/not-the-endpoint", REQUESTS)
-	defer delete(input)
-
-	script: Script
-	ctx: H2_Context
+	defer h2_run_stop(&r)
 	probe := Stall_Probe {
-		server = &s,
-		ctx    = &ctx,
+		server       = &r.s,
+		ctx          = &r.ctx,
+		want_headers = REQUESTS,
 	}
-	script.spent = all_answered_probe
-	script.spent_data = &probe
-	hc := serve_script(&script, &ctx, &s, input[:], "", H2_PEER)
-	h2.conn_wait_idle(hc)
-	h2.conn_unref(hc)
-	defer delete(script.output)
+	r.script.spent = all_answered_probe
+	r.script.spent_data = &probe
+	h2_run_serve(&r, "/not-the-endpoint", REQUESTS)
+	defer delete(r.script.output)
 
 	testing.expectf(t, probe.met, "%d of %d requests answered", probe.headers, REQUESTS)
-	testing.expect_value(t, statuses_of(script.output[:], "404"), REQUESTS)
+	testing.expect_value(t, statuses_of(r.script.output[:], "404"), REQUESTS)
 	testing.expect_value(t, probe.shed, 0)
 }
 
-// Waits, on the reader with every request dispatched, for an answer to each.
+// Waits, on the reader with every request dispatched, for `want_headers`
+// responses to have started.
 @(private = "file")
 all_answered_probe :: proc(script: ^Script, data: rawptr) -> []u8 {
 	p := cast(^Stall_Probe)data
-	deadline := time.tick_add(time.tick_now(), 2 * time.Second)
+	assert(p.want_headers > 0, "a probe waiting for no headers is met before anything is written")
 	sync.mutex_lock(&script.mu)
 	defer sync.mutex_unlock(&script.mu)
+	wait_for_headers(script, p, time.tick_add(time.tick_now(), 2 * time.Second))
+	return nil
+}
+
+// Waits, with `script.mu` held, until `p.want_headers` responses have started
+// or `deadline` passes, and counts the 503s among them.
+@(private = "file")
+wait_for_headers :: proc(script: ^Script, p: ^Stall_Probe, deadline: time.Tick) {
 	for {
 		p.headers, _ = frames_of(script.output[:], .Headers) // lint:allow the first payload, not an error
-		if p.headers >= 2 * STREAM_MAX_IN_FLIGHT {
+		if p.headers >= p.want_headers {
 			p.met = true
 			break
 		}
@@ -964,7 +993,6 @@ all_answered_probe :: proc(script: ^Script, data: rawptr) -> []u8 {
 		}
 	}
 	p.shed = statuses_of(script.output[:], "503")
-	return nil
 }
 
 // Resets the second half of the streams once every answer is queued behind
@@ -994,7 +1022,7 @@ reset_probe :: proc(script: ^Script, data: rawptr) -> []u8 {
 		}
 		sync.mutex_unlock(&p.stall.ctx.jobs_mu)
 		for i in STREAM_MAX_IN_FLIGHT ..< 2 * STREAM_MAX_IN_FLIGHT {
-			h2.write_frame_header(&p.frames, 4, .Rst_Stream, 0, u32(2 * i + 1))
+			h2.write_frame_header(&p.frames, h2.RST_STREAM_SIZE, .Rst_Stream, 0, u32(2 * i + 1))
 			h2.append_u32(&p.frames, u32(h2.Error_Code.Cancel))
 		}
 		return p.frames[:]
@@ -1030,33 +1058,20 @@ holds, as a client that stops reading the socket holds them.
 test_doh2_a_reset_queued_answer_gives_its_stream_back :: proc(t: ^testing.T) {
 	REQUESTS :: 2 * STREAM_MAX_IN_FLIGHT
 	cfg := doh2_config(REQUESTS)
-	context.allocator = runtime.heap_allocator()
-	tl: Test_Loop
-	if !testing.expect(t, start_test_loop(&tl), "no loop") {
+	r: H2_Run
+	if !h2_run_start(t, &r, &cfg) {
 		return
 	}
-	defer stop_test_loop(&tl)
-	s := Server {
-		cfg   = &cfg,
-		loops = tl.loops[:],
-	}
-	input := one_get_request("/not-the-endpoint", REQUESTS, initial_window = 0)
-	defer delete(input)
-
-	script: Script
-	ctx := H2_Context {
-		writing = STREAM_MAX_IN_FLIGHT,
-	}
+	defer h2_run_stop(&r)
+	r.ctx.writing = STREAM_MAX_IN_FLIGHT
 	probe := Reset_Probe {
-		stall = {server = &s, ctx = &ctx, want_writing = STREAM_MAX_IN_FLIGHT, want_queued = REQUESTS},
+		stall = {server = &r.s, ctx = &r.ctx, want_writing = STREAM_MAX_IN_FLIGHT, want_queued = REQUESTS},
 	}
 	defer delete(probe.frames)
-	script.spent = reset_probe
-	script.spent_data = &probe
-	hc := serve_script(&script, &ctx, &s, input[:], "", H2_PEER)
-	h2.conn_wait_idle(hc)
-	h2.conn_unref(hc)
-	defer delete(script.output)
+	r.script.spent = reset_probe
+	r.script.spent_data = &probe
+	h2_run_serve(&r, "/not-the-endpoint", REQUESTS, initial_window = 0)
+	defer delete(r.script.output)
 
 	// The premise: every answer was queued, then the queue was walked with the
 	// connection open.
@@ -1066,7 +1081,7 @@ test_doh2_a_reset_queued_answer_gives_its_stream_back :: proc(t: ^testing.T) {
 	testing.expect(t, probe.walked, "the queue was never walked")
 	// The answers left on their streams for a window that never opens, and
 	// nothing the peer reset.
-	testing.expect_value(t, statuses_of(script.output[:], "404"), REQUESTS - STREAM_MAX_IN_FLIGHT)
+	testing.expect_value(t, statuses_of(r.script.output[:], "404"), REQUESTS - STREAM_MAX_IN_FLIGHT)
 	testing.expect_value(t, probe.held, REQUESTS - STREAM_MAX_IN_FLIGHT)
 	testing.expect_value(t, probe.stall.charged, (REQUESTS - STREAM_MAX_IN_FLIGHT) * len(NOT_FOUND_BODY))
 }
@@ -1093,45 +1108,29 @@ refused_answer :: proc(t: ^testing.T, charged: int, pool_full := false, refuse :
 	refusing := Refusing_Allocator {
 		size = refuse,
 	}
-	// The loop's fibers take its context; this thread allocates as before.
-	context.allocator = refusing_allocator(&refusing)
-	tl: Test_Loop
-	started := start_test_loop(&tl)
-	context.allocator = runtime.heap_allocator()
-	if !testing.expect(t, started, "no loop") {
+	run: H2_Run
+	if !h2_run_start(t, &run, &cfg, fibers = refusing_allocator(&refusing)) {
 		return
 	}
-	defer stop_test_loop(&tl)
-	s := Server {
-		cfg   = &cfg,
-		loops = tl.loops[:],
-	}
-	pool := answer_pool_size(&s)
+	defer h2_run_stop(&run)
+	pool := answer_pool_size(&run.s)
 	if !testing.expect(t, pool > 0, "the server has no answer pool") {
 		return
 	}
 	if pool_full {
-		s.answer_pool = pool
+		run.s.answer_pool = pool
 	}
-	input := one_get_request("/not-the-endpoint")
-	defer delete(input)
-
-	script: Script
-	ctx := H2_Context {
-		answer_bytes = charged,
-	}
+	run.ctx.answer_bytes = charged
 	// The peer stays until a reply is out: a 404 is a table index on the wire,
 	// but every reply's `date` ends in GMT.
-	hc := serve_script(&script, &ctx, &s, input[:], "GMT", H2_PEER)
-	h2.conn_wait_idle(hc)
-	h2.conn_unref(hc)
-	defer delete(script.output)
+	h2_run_serve(&run, "/not-the-endpoint", await = "GMT")
+	defer delete(run.script.output)
 	return Refused {
-		status = strings.clone(first_status(script.output[:]), context.temp_allocator),
-		body = wrote_a_body(script.output[:]),
-		pending = queries_pending(&s),
-		charged = ctx.answer_bytes,
-		pooled = s.answer_pool,
+		status = strings.clone(first_status(run.script.output[:]), context.temp_allocator),
+		body = wrote_a_body(run.script.output[:]),
+		pending = queries_pending(&run.s),
+		charged = run.ctx.answer_bytes,
+		pooled = run.s.answer_pool,
 	}
 }
 
@@ -1142,7 +1141,7 @@ with no body to wait on the window, and its place given back.
 */
 @(test)
 test_doh2_an_answer_past_the_connection_budget_and_the_pool_is_503 :: proc(t: ^testing.T) {
-	// No other test refuses a DoH answer for its budget.
+	// This test alone resets the flag; see `test_each_answer_budget_flag_has_one_test`.
 	sync.atomic_store(&answer_budget_reported[.DoH], false)
 	got := refused_answer(t, charged = STREAM_MAX_ANSWER_BYTES, pool_full = true)
 	testing.expect_value(t, got.status, "503")
@@ -1194,31 +1193,18 @@ status the GET would have had.
 @(test)
 test_doh2_a_head_answer_charges_no_body :: proc(t: ^testing.T) {
 	cfg := doh2_config(STREAM_MAX_IN_FLIGHT)
-	context.allocator = runtime.heap_allocator()
-	tl: Test_Loop
-	if !testing.expect(t, start_test_loop(&tl), "no loop") {
+	r: H2_Run
+	if !h2_run_start(t, &r, &cfg) {
 		return
 	}
-	defer stop_test_loop(&tl)
-	s := Server {
-		cfg   = &cfg,
-		loops = tl.loops[:],
-	}
-	input := one_get_request("/not-the-endpoint", method = "HEAD")
-	defer delete(input)
-
-	script: Script
-	ctx := H2_Context {
-		answer_bytes = STREAM_MAX_ANSWER_BYTES,
-	}
+	defer h2_run_stop(&r)
+	r.ctx.answer_bytes = STREAM_MAX_ANSWER_BYTES
 	// The peer stays until the reply is out: a 404 is a table index on the
 	// wire, but every reply's `date` ends in GMT.
-	hc := serve_script(&script, &ctx, &s, input[:], "GMT", H2_PEER)
-	h2.conn_wait_idle(hc)
-	h2.conn_unref(hc)
-	defer delete(script.output)
+	h2_run_serve(&r, "/not-the-endpoint", method = "HEAD", await = "GMT")
+	defer delete(r.script.output)
 
-	testing.expect_value(t, first_status(script.output[:]), "404")
-	testing.expect(t, !wrote_a_body(script.output[:]), "a reply to HEAD carried a body")
-	testing.expect_value(t, ctx.answer_bytes, STREAM_MAX_ANSWER_BYTES)
+	testing.expect_value(t, first_status(r.script.output[:]), "404")
+	testing.expect(t, !wrote_a_body(r.script.output[:]), "a reply to HEAD carried a body")
+	testing.expect_value(t, r.ctx.answer_bytes, STREAM_MAX_ANSWER_BYTES)
 }

@@ -231,7 +231,7 @@ test_a_query_carrying_an_opt_outside_the_additional_section_is_refused :: proc(t
 	answer := make([]dns.Record, 1, context.temp_allocator)
 	answer[0] = dns.make_opt(65000, false)
 	additional := make([]dns.Record, 1, context.temp_allocator)
-	additional[0] = dns.make_opt(1232, false)
+	additional[0] = opt_record()
 	msg := dns.Message {
 		id         = CLIENT_ID,
 		question   = question,

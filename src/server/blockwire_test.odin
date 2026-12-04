@@ -17,7 +17,7 @@ block_query :: proc(name: string, qtype: dns.Type, opt: int, rd, cd: bool) -> dn
 	m.question[0] = {name = name, type = qtype, class = .IN}
 	if opt > 0 {
 		m.additional = make([]dns.Record, 1, context.temp_allocator)
-		m.additional[0] = dns.make_opt(1232 if opt == 1 else 1400, opt == 1)
+		m.additional[0] = dns.make_opt(config.DEFAULT_MAX_UDP_RESPONSE if opt == 1 else 1400, opt == 1)
 	}
 	return m
 }

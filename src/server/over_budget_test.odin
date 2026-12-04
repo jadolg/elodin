@@ -2,7 +2,6 @@ package server
 
 import "core:testing"
 import "elodin:cache"
-import "elodin:config"
 import "elodin:dns"
 import "elodin:filter"
 
@@ -57,7 +56,7 @@ bomb_query :: proc(t: ^testing.T, bomb: []u8, type: dns.Type) -> (query: []u8, m
 	if !testing.expectf(t, nerr == .None, "the bomb's question does not decode: %v", nerr) {
 		return
 	}
-	query = test_query(name, type = type, opt = dns.make_opt(config.DEFAULT_MAX_UDP_RESPONSE, false))
+	query = test_query(name, type = type, opt = opt_record())
 	derr: dns.Decode_Error
 	msg, derr = dns.decode_message(query, context.temp_allocator)
 	if !testing.expectf(t, derr == .None, "the client's query does not decode: %v", derr) {

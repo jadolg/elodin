@@ -23,7 +23,7 @@ oom_query :: proc(t: ^testing.T) -> (wire: []u8, msg: dns.Message, ok: bool) {
 		id         = 0x620,
 		flags      = {rd = true},
 		question   = []dns.Question{{name = "Example.COM.", type = .A, class = .IN}},
-		additional = []dns.Record{dns.make_opt(config.DEFAULT_MAX_UDP_RESPONSE, false)},
+		additional = []dns.Record{opt_record()},
 	}
 	err: dns.Encode_Error
 	wire, _, err = dns.encode_message(msg, context.temp_allocator)
@@ -193,7 +193,7 @@ test_local_answers_with_their_opt_record_refused :: proc(t: ^testing.T) {
 	}
 	defer free_all(context.temp_allocator)
 	f := testkit.Fail_Nth{fail_at = 1, fail_for = 1}
-	first := mem.Allocator{procedure = testkit.fail_nth_proc, data = &f}
+	first := testkit.fail_nth(&f)
 	_, first_built := dnssec_failure_response(msg, dnssec.Result{status = .Bogus}, first, dns.MAX_UDP_SIZE)
 	testing.expect(t, f.seen >= 1, "the allocator was never asked for anything")
 	testing.expect(t, !first_built, "a DNSSEC failure was built without the client's OPT record")
@@ -219,7 +219,7 @@ the root.
 test_an_upstream_query_whose_name_cannot_be_folded_is_not_built :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 	f := testkit.Fail_Nth{fail_at = 1, fail_for = 1}
-	first := mem.Allocator{procedure = testkit.fail_nth_proc, data = &f}
+	first := testkit.fail_nth(&f)
 	q := dns.Question{name = "Example.COM.", type = .A, class = .IN}
 	wire, built := upstream_query(q, false, false, first)
 	testing.expect(t, f.seen >= 1, "the allocator was never asked for anything")
@@ -246,7 +246,7 @@ test_a_ddr_answer_keeps_its_opt_record_whatever_runs_dry :: proc(t: ^testing.T) 
 	query := dns.Message {
 		id         = 0x620,
 		question   = []dns.Question{{name = DDR_QNAME, type = .SVCB, class = .IN}},
-		additional = []dns.Record{dns.make_opt(config.DEFAULT_MAX_UDP_RESPONSE, false)},
+		additional = []dns.Record{opt_record()},
 	}
 	q := query.question[0]
 	want, want_err := dns.decode_message(build_resolver_arpa_response(&s, query, q, context.temp_allocator, config.DEFAULT_MAX_UDP_RESPONSE), context.temp_allocator)
@@ -258,7 +258,7 @@ test_a_ddr_answer_keeps_its_opt_record_whatever_runs_dry :: proc(t: ^testing.T) 
 	// the next append's grow.
 	for run in ([]int{1, 2, 3}) do for n := 1; ; n += 1 {
 		f := testkit.Fail_Nth{fail_at = n, fail_for = run}
-		one := mem.Allocator{procedure = testkit.fail_nth_proc, data = &f}
+		one := testkit.fail_nth(&f)
 		out := build_resolver_arpa_response(&s, query, q, one, config.DEFAULT_MAX_UDP_RESPONSE)
 		if f.seen < n {
 			break
@@ -310,14 +310,14 @@ test_a_loopback_answer_that_runs_dry_is_never_nodata :: proc(t: ^testing.T) {
 	query := dns.Message {
 		id         = 0x620,
 		question   = []dns.Question{{name = "localhost.", type = .A, class = .IN}},
-		additional = []dns.Record{dns.make_opt(config.DEFAULT_MAX_UDP_RESPONSE, false)},
+		additional = []dns.Record{opt_record()},
 	}
 	q := query.question[0]
 	defer free_all(context.temp_allocator)
 	built_once := false
 	for n := 1; ; n += 1 {
 		f := testkit.Fail_Nth{fail_at = n, fail_for = 1}
-		one := mem.Allocator{procedure = testkit.fail_nth_proc, data = &f}
+		one := testkit.fail_nth(&f)
 		out := answer_special_use(query, q, config.LOCALHOST_ZONE, .Loopback, one, config.DEFAULT_MAX_UDP_RESPONSE)
 		if f.seen < n {
 			break
@@ -357,7 +357,7 @@ test_a_dnssec_strip_that_runs_dry_is_whole_or_untouched :: proc(t: ^testing.T) {
 			{name = "example.com.", type = .A, class = .IN, ttl = 60, data = dns.Rdata_A{addr = {192, 0, 2, 1}}},
 			{name = "example.com.", type = .RRSIG, class = .IN, ttl = 60, data = dns.Rdata_Raw{data = make([]u8, 24, context.temp_allocator)}},
 		},
-		additional = []dns.Record{dns.make_opt(config.DEFAULT_MAX_UDP_RESPONSE, true)},
+		additional = []dns.Record{opt_record(do_bit = true)},
 	}
 	wire, _, err := dns.encode_message(reply, context.temp_allocator)
 	if !testing.expect_value(t, err, dns.Encode_Error.None) {
@@ -369,7 +369,7 @@ test_a_dnssec_strip_that_runs_dry_is_whole_or_untouched :: proc(t: ^testing.T) {
 	}
 	for run in ([]int{1, 2, 3}) do for n := 1; ; n += 1 {
 		f := testkit.Fail_Nth{fail_at = n, fail_for = run}
-		dry := mem.Allocator{procedure = testkit.fail_nth_proc, data = &f}
+		dry := testkit.fail_nth(&f)
 		out := strip_dnssec_records(wire, query, .A, nil, dry)
 		if f.seen < n {
 			break
@@ -425,7 +425,7 @@ test_an_upstream_option_that_cannot_be_stripped_is_not_forwarded :: proc(t: ^tes
 		return
 	}
 	marker := []u8{0xde, 0xad, 0xbe, 0xef, 0x62, 0x00}
-	opt := dns.make_opt(config.DEFAULT_MAX_UDP_RESPONSE, false)
+	opt := opt_record()
 	opt.data = dns.Rdata_OPT{options = []dns.EDNS_Option{{code = u16(dns.EDNS_Option_Code.NSID), data = marker}}}
 	// The OPT record ahead of a glue record, so the strip has to rebuild.
 	reply := dns.Message {
@@ -451,7 +451,7 @@ test_an_upstream_option_that_cannot_be_stripped_is_not_forwarded :: proc(t: ^tes
 	testing.expect(t, !forwarded, "with memory to spare the upstream's option was forwarded")
 	for run in ([]int{1, 2, 3, 8}) do for n := 1; ; n += 1 {
 		f := testkit.Fail_Nth{fail_at = n, fail_for = run}
-		dry := mem.Allocator{procedure = testkit.fail_nth_proc, data = &f}
+		dry := testkit.fail_nth(&f)
 		spent := 0
 		out := normalise_client_opt(wire, query, .Forwarded, &spent, dry)
 		if f.seen < n {
@@ -679,7 +679,7 @@ test_a_refresh_without_room_is_declined :: proc(t: ^testing.T) {
 	for n in 1 ..= 4 {
 		fail := testkit.Fail_Nth{fail_at = n, fail_for = 1}
 		heap := context.allocator
-		context.allocator = mem.Allocator{procedure = testkit.fail_nth_proc, data = &fail}
+		context.allocator = testkit.fail_nth(&fail)
 		r := start_refresh(&f.srv, "refresh.example.", query, .UDP, "192.0.2.1", dns.MAX_UDP_SIZE, time.tick_now())
 		context.allocator = heap
 		if !testing.expectf(t, r == nil, "allocation %d refused: a refresh was started", n) {
@@ -710,7 +710,7 @@ test_a_doh2_connection_without_room_is_not_served :: proc(t: ^testing.T) {
 		fail_for = 1,
 	}
 	{
-		context.allocator = mem.Allocator{procedure = testkit.fail_nth_proc, data = &f}
+		context.allocator = testkit.fail_nth(&f)
 		// No TLS connection: one touched before the refusal would trap.
 		serve_doh2(&s, nil, "dry", {})
 	}

@@ -4,7 +4,6 @@ import "core:net"
 import "core:strings"
 import "core:testing"
 import "elodin:config"
-import "elodin:testkit"
 
 /*
 A datagram that proves its source with a server cookie is charged to a pool of
@@ -35,14 +34,7 @@ cookie_query :: proc(cookie: []u8) -> []u8 {
 // also a test that the two read an address the same way.
 @(private = "file")
 issued_to :: proc(k: ^Cookie_Keeper, client: net.Endpoint) -> [COOKIE_REPLY_LEN]u8 {
-	req: Cookie_Request
-	copy(req.client[:], testkit.unhex(RFC9018_CLIENT_COOKIE))
-	ok: bool
-	req.ip_len, ok = cookie_client_ip(net.endpoint_to_string(client, context.temp_allocator), req.ip[:])
-	if !ok {
-		panic("the client's address does not bind a cookie")
-	}
-	return make_cookie(k, req, cookie_now())
+	return make_cookie(k, cookie_request(RFC9018_CLIENT_COOKIE, net.endpoint_to_string(client, context.temp_allocator)), cookie_now())
 }
 
 @(test)
@@ -214,9 +206,9 @@ test_a_replayed_cookie_cannot_refuse_the_prefix_connections :: proc(t: ^testing.
 // rescued answers are weighed against a pool of their own; the lines say so.
 @(test)
 test_the_byte_figure_says_a_cookie_doubles_it :: proc(t: ^testing.T) {
-	line, said := rate_limit_denomination_line(500, 128, 1232, context.temp_allocator, cookies = true)
+	line, said := rate_limit_denomination_line(500, 128, config.DEFAULT_MAX_UDP_RESPONSE, context.temp_allocator, cookies = true)
 	testing.expect(t, said && strings.contains(line, COOKIE_RESCUE_BYTES), "the startup line hides the rescue pool's bytes")
-	line, said = rate_limit_denomination_line(500, 128, 1232, context.temp_allocator)
+	line, said = rate_limit_denomination_line(500, 128, config.DEFAULT_MAX_UDP_RESPONSE, context.temp_allocator)
 	testing.expect(t, said && !strings.contains(line, COOKIE_RESCUE_BYTES), "the rescue pool was named with cookies off")
 
 	prefix, parsed := config.parse_prefix("198.51.100.0/24")
@@ -224,7 +216,7 @@ test_the_byte_figure_says_a_cookie_doubles_it :: proc(t: ^testing.T) {
 		return
 	}
 	overrides := []config.Rate_Limit_Override{{prefix = prefix, responses_per_second = 4000, slip = 2}}
-	lines := rate_limit_override_lines(overrides, 128, 1232, context.temp_allocator, cookies = true)
+	lines := rate_limit_override_lines(overrides, estimate = 128, ceiling = config.DEFAULT_MAX_UDP_RESPONSE, allocator = context.temp_allocator, cookies = true)
 	testing.expect(t, len(lines) == 2 && strings.contains(lines[1], COOKIE_RESCUE_BYTES), "an override's line hides the rescue pool's bytes")
 	free_all(context.temp_allocator)
 }

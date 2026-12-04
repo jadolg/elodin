@@ -34,7 +34,7 @@ cookie_opt :: proc() -> dns.Record {
 // A query for `name` with two OPT records, the client's cookie in the second.
 @(private = "file")
 two_opts_with_cookie :: proc(name: string) -> []u8 {
-	return query_with_records(name, dns.make_opt(1232, false), cookie_opt())
+	return query_with_records(name, opt_record(), cookie_opt())
 }
 
 // The mock: it answers `name` with SERVED and reports a cookie that reached it.
@@ -58,7 +58,7 @@ truncated_opt :: proc() -> dns.Record {
 	raw := make([]u8, 3, context.temp_allocator)
 	raw[0], raw[1] = 0, 12 // OPTION-CODE: Padding, and then nothing to say how long
 	raw[2] = 0
-	opt := dns.make_opt(1232, false)
+	opt := opt_record()
 	opt.data = dns.Rdata_Raw{data = raw}
 	return opt
 }
@@ -121,7 +121,7 @@ test_an_opt_with_a_non_root_owner_is_refused :: proc(t: ^testing.T) {
 	}
 	defer harness_stop(&h)
 
-	opt := dns.make_opt(1232, false)
+	opt := opt_record()
 	opt.name = "example."
 	expect_refused_unforwarded(t, &h, query_with_records("owner.example.", opt), "a query with a non-root OPT owner was forwarded")
 	free_all(context.temp_allocator)
@@ -174,7 +174,7 @@ test_a_second_opt_record_is_refused_whatever_the_cache_holds :: proc(t: ^testing
 
 	// A plain query for the name first, so there is an entry to be tempted by.
 	warm := cookie_mock("warm.example.")
-	_, first, _ := harness_sniff(&h, &warm, query_with_records("warm.example.", dns.make_opt(1232, false))) // lint:allow `served` and the outcome are asserted below
+	_, first, _ := harness_sniff(&h, &warm, query_with_records("warm.example.", opt_record())) // lint:allow `served` and the outcome are asserted below
 	if !testing.expect(t, warm.served, "the mock upstream never answered the first query") {
 		return
 	}

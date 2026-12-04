@@ -595,7 +595,6 @@ Setting_Value :: struct {
 }
 
 // The bytes one SETTINGS entry takes (RFC 9113 6.5.1).
-@(private)
 SETTING_SIZE :: 6
 // A PRIORITY frame, and the priority section a HEADERS frame may carry.
 PRIORITY_SIZE :: 5

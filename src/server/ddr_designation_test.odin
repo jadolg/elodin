@@ -223,7 +223,7 @@ test_ddr_addresses_keep_the_opt_record :: proc(t: ^testing.T) {
 		s := designating_server(&cfg)
 		rewrite_many_addresses(&cfg, c.addresses)
 
-		resp := ask_message(t, &s, "_dns.resolver.arpa.", .SVCB, dns.make_opt(1232, false))
+		resp := ask_message(t, &s, "_dns.resolver.arpa.", .SVCB, opt_record())
 
 		testing.expect_value(t, len(resp.answer), 2)
 		testing.expectf(t, dns.edns_present(resp), "%d addresses took the OPT record's place", c.addresses)

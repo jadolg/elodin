@@ -100,7 +100,7 @@ operator_and_list_engine :: proc(t: ^testing.T, cfg: ^config.Config, path, text:
 		return nil
 	}
 	engine := filter.engine_make()
-	filter.engine_swap(engine, block, allow)
+	swap_rules(engine, block, allow)
 	return engine
 }
 

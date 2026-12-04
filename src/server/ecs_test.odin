@@ -53,7 +53,7 @@ ecs_opt :: proc(prefix: [4]u8) -> dns.Record {
 // An A query, optionally carrying an ECS option naming `prefix`/24.
 @(private = "file")
 ecs_query :: proc(name: string, prefix: [4]u8, with_ecs: bool) -> []u8 {
-	return query_with_records(name, ecs_opt(prefix) if with_ecs else dns.make_opt(1232, false))
+	return query_with_records(name, ecs_opt(prefix) if with_ecs else opt_record())
 }
 
 /*
@@ -159,7 +159,7 @@ test_an_unstrippable_client_subnet_is_not_forwarded :: proc(t: ^testing.T) {
 	expect_refused_unforwarded(
 		t,
 		&h,
-		query_with_records("cdn.example.", dns.make_opt(1232, false), ecs_opt({198, 51, 100, 0})),
+		query_with_records("cdn.example.", opt_record(), ecs_opt({198, 51, 100, 0})),
 		"the query reached the upstream with a subnet still on it",
 	)
 	free_all(context.temp_allocator)
@@ -195,7 +195,7 @@ test_a_client_subnet_behind_unreadable_opt_bytes_is_not_forwarded :: proc(t: ^te
 	append(&raw, ..ecs_payload({198, 51, 100, 0}))
 	append(&raw, 0, 3, 0) // an option header cut short
 
-	opt := dns.make_opt(1232, false)
+	opt := opt_record()
 	opt.data = dns.Rdata_Raw{data = raw[:]}
 	expect_refused_unforwarded(
 		t,
@@ -234,7 +234,7 @@ ecs_opt_repeated :: proc(n: int) -> dns.Record {
 	for i in 0 ..< n {
 		options[i] = dns.EDNS_Option{code = u16(dns.EDNS_Option_Code.Client_Subnet), data = ecs_payload({198, 51, u8(100 + i), 0})}
 	}
-	opt := dns.make_opt(1232, false)
+	opt := opt_record()
 	opt.data = dns.Rdata_OPT{options = options}
 	return opt
 }

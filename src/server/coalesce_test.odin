@@ -9,10 +9,8 @@ import "core:time"
 import "elodin:cache"
 import "elodin:config"
 import "elodin:dns"
-import "elodin:dnssec"
 import "elodin:filter"
 import "elodin:loop"
-import "elodin:upstream"
 
 /*
 Issue #311: identical questions that arrive while the first is still out are one
@@ -286,16 +284,12 @@ Burst_Result :: struct {
 	cache_stats: cache.Stats,
 }
 
-// The mock, the server pointed at it, and what the server owns. The caller keeps
-// it where it declared it: `srv` points at `cfg`.
+// The harness `b` describes, and the filter engine when `b.cloak`. The caller
+// keeps it where it declared it: `srv` points at `cfg`.
 @(private = "file")
 Burst_Fixture :: struct {
-	socket:  net.UDP_Socket,
-	cfg:     config.Config,
-	group:   ^upstream.Group,
-	answers: ^cache.Cache,
-	engine:  ^filter.Engine,
-	srv:     Server,
+	using harness: Harness,
+	engine:        ^filter.Engine,
 }
 
 // Bind the mock and build the server `b` describes. On false nothing is left to
@@ -303,32 +297,15 @@ Burst_Fixture :: struct {
 @(private = "file")
 burst_start :: proc(t: ^testing.T, f: ^Burst_Fixture, b: Burst) -> bool {
 	// Short, because it is how the mock's loop gets to look at `stop`.
-	socket, spec, bound := bind_mock(t, wait = 100 * time.Millisecond)
-	if !bound {
+	if !harness_bind(t, &f.harness, wait = 100 * time.Millisecond) {
 		return false
 	}
-	f.socket = socket
-	f.cfg = test_config(loopback_upstream(spec.port))
 	f.cfg.blocking.enabled = b.cloak
 	f.cfg.rebind.enabled = b.rebind
-	f.cfg.cache.enabled = !b.no_cache
-	f.cfg.dnssec.enabled = b.validating
 	f.cfg.upstream.attempts = b.attempts if b.attempts > 0 else 1
 	f.cfg.upstream.timeout = b.timeout if b.timeout > 0 else 4 * time.Second
-	group, gerr := upstream.make_group(f.cfg.upstream, context.allocator)
-	if !testing.expectf(t, gerr == .None, "cannot build the upstream group: %v", gerr) {
-		net.close(socket)
+	if !harness_build(t, &f.harness, caching = !b.no_cache, validating = b.validating, chain_lookups = true) {
 		return false
-	}
-	f.group = group
-	f.answers = cache.make_cache(cache.Options{max_entries = 8, max_ttl = 3600})
-	f.srv = Server {
-		cfg     = &f.cfg,
-		group   = f.group,
-		answers = f.answers,
-	}
-	if b.validating {
-		f.srv.validator = dnssec.make_validator(validator_query, &f.srv, dnssec.Options{})
 	}
 	if b.cloak {
 		f.engine = make_engine(t, {"tracker.evil.test"}, nil)
@@ -342,12 +319,7 @@ burst_stop :: proc(f: ^Burst_Fixture) {
 	if f.engine != nil {
 		filter.engine_destroy(f.engine)
 	}
-	if f.srv.validator != nil {
-		dnssec.destroy_validator(f.srv.validator)
-	}
-	cache.destroy(f.answers)
-	upstream.destroy_group(f.group)
-	net.close(f.socket)
+	harness_stop(&f.harness)
 }
 
 // What a hand-made leader forwarded when `b.other_message`: a global, since the
@@ -437,10 +409,7 @@ is -1 when the fixture could not be set up.
 @(private = "file")
 run_burst :: proc(t: ^testing.T, clients: ^[CLIENTS]Client, b: Burst = {}) -> (r: Burst_Result) {
 	f: Burst_Fixture
-	// Everything the fixture starts ends before this returns; through `rawptr` so
-	// the escape analysis takes that.
-	fp := (^Burst_Fixture)(rawptr(&f))
-	if !burst_start(t, fp, b) {
+	if !burst_start(t, &f, b) {
 		return {queries = -1}
 	}
 	defer burst_stop(&f)
@@ -463,7 +432,9 @@ run_burst :: proc(t: ^testing.T, clients: ^[CLIENTS]Client, b: Burst = {}) -> (r
 	leaders: [2]Flight
 	leading := lead_by_hand(t, &f.srv, b, ttl, &leaders[0], key_buf[:])
 	threads: [CLIENTS]^thread.Thread
-	start_clients(t, &fp.srv, b, clients, &threads, asking)
+	// The clients are joined before this returns; through `rawptr` so the escape
+	// analysis takes that.
+	start_clients(t, (^Server)(rawptr(&f.srv)), b, clients, &threads, asking)
 	if leading {
 		land_by_hand(t, &f.srv, b, &leaders, asking)
 	}
@@ -882,7 +853,7 @@ test_followers_of_a_bogus_leader_are_refused_from_its_verdict :: proc(t: ^testin
 // `refuse_over_budget` stores it.
 @(private = "file")
 remember_over_budget_by_hand :: proc(t: ^testing.T, srv: ^Server) {
-	query := test_query(QNAME, opt = dns.make_opt(config.DEFAULT_MAX_UDP_RESPONSE, false))
+	query := test_query(QNAME, opt = opt_record())
 	msg, derr := dns.decode_message(query, context.temp_allocator)
 	if !testing.expectf(t, derr == .None, "the query does not decode: %v", derr) {
 		return

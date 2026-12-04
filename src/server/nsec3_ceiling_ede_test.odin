@@ -242,7 +242,7 @@ expire_all :: proc(answers: ^cache.Cache) {
 // A client's query for `name` that offers an OPT record with DO set.
 @(private = "file")
 ceiling_query :: proc(name: string, id: u16 = 0x3131) -> []u8 {
-	return test_query(name, id = id, opt = dns.make_opt(config.DEFAULT_MAX_UDP_RESPONSE, true))
+	return test_query(name, id = id, opt = opt_record(do_bit = true))
 }
 
 // The extended error an insecure NXDOMAIN from the fixture zone carries.

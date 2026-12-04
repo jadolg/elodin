@@ -36,7 +36,7 @@ edns_query :: proc() -> dns.Message {
 	question := make([]dns.Question, 1, context.temp_allocator)
 	question[0] = dns.Question{name = QNAME, type = .A, class = .IN}
 	additional := make([]dns.Record, 1, context.temp_allocator)
-	additional[0] = dns.make_opt(1232, false)
+	additional[0] = opt_record()
 	return dns.Message{id = 7, question = question, additional = additional}
 }
 
@@ -104,7 +104,7 @@ test_an_answer_with_its_own_record_is_not_rebuilt_for_a_mint :: proc(t: ^testing
 	wire := loose_answer()
 	m, _ := dns.decode_message(wire, context.temp_allocator)
 	additional := make([]dns.Record, 1, context.temp_allocator)
-	additional[0] = dns.make_opt(1232, false)
+	additional[0] = opt_record()
 	m.additional = additional
 	with_opt, _, _ := dns.encode_message(m, context.temp_allocator)
 	limit := len(with_opt) - 20

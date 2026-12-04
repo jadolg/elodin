@@ -319,7 +319,7 @@ expect_content_length :: proc(t: ^testing.T, c: Content_Length_Case) -> bool {
 		// connection then closes.
 		testing.expectf(t, status == 400, "%s: answered %d, want 400", c.what, status)
 	}
-return true
+	return true
 }
 
 /*
@@ -340,7 +340,6 @@ test_content_length_over_the_limit_is_a_413 :: proc(t: ^testing.T) {
 		what:    string,
 	}
 
-	HOST :: "Host: dns.example\r\n"
 	OVER :: "Content-Length: 100000\r\n"
 	// On the stack: the loop below frees the temp allocator after every case.
 	just_over_buf: [64]u8
@@ -802,7 +801,7 @@ expect_chunked :: proc(t: ^testing.T, c: Chunked_Case) -> bool {
 		testing.expectf(t, !parsed, "%s was accepted", c.what)
 		testing.expectf(t, status == c.status, "%s: answered %d, want %d", c.what, status, c.status)
 	}
-return true
+	return true
 }
 
 // The bounds a chunked body is held to across its chunks: the content's
@@ -898,19 +897,11 @@ test_the_close_after_a_chunked_request_keeps_its_answer :: proc(t: ^testing.T) {
 	// The listener's close, which is what an RST would come from.
 	net.close(accepted)
 
-	reply := make([dynamic]u8, 0, 4096, context.temp_allocator)
-	for len(reply) < 4096 {
-		chunk: [512]u8
-		n, rerr := net.recv_tcp(client, chunk[:])
-		if !testing.expectf(t, rerr == nil, "the answer did not survive the close: %v", rerr) {
-			return
-		}
-		if n == 0 {
-			break
-		}
-		append(&reply, ..chunk[:n])
+	reply, rerr := read_until_close(client, 3 * time.Second)
+	if !testing.expectf(t, rerr == nil, "the answer did not survive the close: %v", rerr) {
+		return
 	}
-	testing.expectf(t, strings.count(string(reply[:]), "HTTP/1.1 ") == 1 && strings.has_prefix(string(reply[:]), "HTTP/1.1 404 "), "the client read %q, want one 404", string(reply[:min(len(reply), 60)]))
+	testing.expectf(t, strings.count(reply, "HTTP/1.1 ") == 1 && strings.has_prefix(reply, "HTTP/1.1 404 "), "the client read %q, want one 404", reply[:min(len(reply), 60)])
 	free_all(context.temp_allocator)
 }
 
@@ -1083,7 +1074,7 @@ expect_continue :: proc(t: ^testing.T, c: Continue_Case) -> bool {
 	}
 	net.close(client)
 	delete(cr.r.buf)
-return true
+	return true
 }
 
 // The HTTP/1.0 half of `test_expect_100_continue_is_answered_before_the_body`.

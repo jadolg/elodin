@@ -31,7 +31,7 @@ EDNS client.
 */
 @(private = "file")
 padding_query :: proc(pad: bool) -> []u8 {
-	wire := test_query(PADDED, id = 0x7f7f, opt = dns.make_opt(config.DEFAULT_MAX_UDP_RESPONSE, false))
+	wire := test_query(PADDED, id = 0x7f7f, opt = opt_record())
 	if !pad {
 		return wire
 	}

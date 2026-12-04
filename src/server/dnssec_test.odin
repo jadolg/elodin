@@ -1,6 +1,5 @@
 package server
 
-import "core:mem"
 import "core:testing"
 import "elodin:cache"
 import "elodin:dns"
@@ -113,7 +112,7 @@ client_query :: proc(dnssec_ok: bool, with_edns := true, type := dns.Type.A) -> 
 	msg.flags.rd = true
 	if with_edns {
 		additional := make([]dns.Record, 1, context.temp_allocator)
-		additional[0] = dns.make_opt(1232, dnssec_ok)
+		additional[0] = opt_record(do_bit = dnssec_ok)
 		msg.additional = additional
 	}
 	return msg
@@ -194,14 +193,15 @@ test_ad_bit_records_the_verdict :: proc(t: ^testing.T) {
 	if !testing.expect(t, secure_ok, "the response was not presented") {
 		return
 	}
-	testing.expect(t, secure[3] & 0x20 != 0, "AD should record a secure verdict")
+	testing.expect(t, flags_of(t, secure).ad, "AD should record a secure verdict")
 
 	// Not secure: the bit must come off even though the upstream may have set it.
-	insecure_wire, insecure_encoded := encode(t, signed_response())
+	claims_ad := signed_response()
+	claims_ad.flags.ad = true
+	insecure_wire, insecure_encoded := encode(t, claims_ad)
 	if !insecure_encoded {
 		return
 	}
-	insecure_wire[3] |= 0x20
 	insecure, insecure_ok := present_response(
 		insecure_wire,
 		client_query(true),
@@ -213,35 +213,36 @@ test_ad_bit_records_the_verdict :: proc(t: ^testing.T) {
 	if !testing.expect(t, insecure_ok, "the response was not presented") {
 		return
 	}
-	testing.expect(t, insecure[3] & 0x20 == 0, "AD must not survive an unauthenticated answer")
+	testing.expect(t, !flags_of(t, insecure).ad, "AD must not survive an unauthenticated answer")
 	free_all(context.temp_allocator)
 }
 
 @(test)
 test_ad_bit_only_reaches_clients_that_asked :: proc(t: ^testing.T) {
 	// RFC 6840 section 5.8. The same stored bytes, three clients.
-	wire, encoded := encode(t, signed_response())
+	stored := signed_response()
+	stored.flags.ad = true
+	wire, encoded := encode(t, stored)
 	if !encoded {
 		return
 	}
-	wire[3] |= 0x20
 
 	with_do := make([]u8, len(wire), context.temp_allocator)
 	copy(with_do, wire)
 	apply_ad_policy(with_do, client_query(true))
-	testing.expect(t, with_do[3] & 0x20 != 0, "a DO client asked and should be told")
+	testing.expect(t, flags_of(t, with_do).ad, "a DO client asked and should be told")
 
 	asked_ad := make([]u8, len(wire), context.temp_allocator)
 	copy(asked_ad, wire)
 	query_with_ad := client_query(false)
 	query_with_ad.flags.ad = true
 	apply_ad_policy(asked_ad, query_with_ad)
-	testing.expect(t, asked_ad[3] & 0x20 != 0, "a client setting AD asked and should be told")
+	testing.expect(t, flags_of(t, asked_ad).ad, "a client setting AD asked and should be told")
 
 	silent := make([]u8, len(wire), context.temp_allocator)
 	copy(silent, wire)
 	apply_ad_policy(silent, client_query(false))
-	testing.expect(t, silent[3] & 0x20 == 0, "a client that asked nothing should be told nothing")
+	testing.expect(t, !flags_of(t, silent).ad, "a client that asked nothing should be told nothing")
 	free_all(context.temp_allocator)
 }
 
@@ -249,28 +250,28 @@ test_ad_bit_only_reaches_clients_that_asked :: proc(t: ^testing.T) {
 test_cd_bit_is_not_echoed_back :: proc(t: ^testing.T) {
 	// Our own upstream query sets CD, and the upstream echoes it. Passing that
 	// on would tell a client that its answer went unchecked.
-	wire, encoded := encode(t, signed_response())
+	echoed := signed_response()
+	echoed.flags.cd = true
+	wire, encoded := encode(t, echoed)
 	if !encoded {
 		return
 	}
-	wire[3] |= 0x10
 
 	out, out_ok := present_response(wire, client_query(true), .A, secure_verdict(), nil, context.temp_allocator)
 	if !testing.expect(t, out_ok, "the response was not presented") {
 		return
 	}
-	testing.expect(t, out[3] & 0x10 == 0, "CD should be clear for a client that did not set it")
+	testing.expect(t, !flags_of(t, out).cd, "CD should be clear for a client that did not set it")
 
-	stripped_wire, stripped_encoded := encode(t, signed_response())
+	stripped_wire, stripped_encoded := encode(t, echoed)
 	if !stripped_encoded {
 		return
 	}
-	stripped_wire[3] |= 0x10
 	stripped, stripped_ok := present_response(stripped_wire, client_query(false), .A, secure_verdict(), nil, context.temp_allocator)
 	if !testing.expect(t, stripped_ok, "the response was not presented") {
 		return
 	}
-	testing.expect(t, stripped[3] & 0x10 == 0, "CD should be clear on a stripped answer too")
+	testing.expect(t, !flags_of(t, stripped).cd, "CD should be clear on a stripped answer too")
 	free_all(context.temp_allocator)
 }
 
@@ -341,7 +342,7 @@ test_ad_never_goes_out_over_records_the_verdict_missed :: proc(t: ^testing.T) {
 	if !testing.expect(t, out_ok, "the response was not presented") {
 		return
 	}
-	testing.expect(t, out[3] & 0x20 != 0, "AD should record the secure verdict")
+	testing.expect(t, flags_of(t, out).ad, "AD should record the secure verdict")
 
 	decoded, derr := dns.decode_message(out, context.temp_allocator)
 	if !testing.expect_value(t, derr, dns.Decode_Error.None) {
@@ -392,7 +393,7 @@ test_a_pruned_answer_survives_the_strip_for_a_client_without_do :: proc(t: ^test
 	if !testing.expect(t, out_ok, "the response was not presented") {
 		return
 	}
-	testing.expect(t, out[3] & 0x20 != 0, "AD should record the secure verdict")
+	testing.expect(t, flags_of(t, out).ad, "AD should record the secure verdict")
 
 	decoded, derr := dns.decode_message(out, context.temp_allocator)
 	if !testing.expect_value(t, derr, dns.Decode_Error.None) {
@@ -597,7 +598,7 @@ test_a_pruned_answer_is_still_cached_and_served :: proc(t: ^testing.T) {
 	if !ok {
 		return
 	}
-	testing.expect(t, served[3] & 0x20 != 0, "the stored verdict should reach a client that set DO")
+	testing.expect(t, flags_of(t, served).ad, "the stored verdict should reach a client that set DO")
 	hit, hderr := dns.decode_message(served, context.temp_allocator)
 	if !testing.expect_value(t, hderr, dns.Decode_Error.None) {
 		return
@@ -739,7 +740,7 @@ test_ad_bit_is_not_forwarded_when_we_did_not_validate :: proc(t: ^testing.T) {
 		}
 		testing.expectf(
 			t,
-			len(out) >= dns.HEADER_SIZE && out[3] & 0x20 == 0,
+			!flags_of(t, out).ad,
 			"%s: the upstream's AD bit reached the client as ours",
 			c.name,
 		)
@@ -784,8 +785,8 @@ test_formerr_for_an_unparseable_query_carries_its_id :: proc(t: ^testing.T) {
 	id, id_ok := dns.peek_id(out)
 	testing.expect(t, id_ok, "the response is too short to carry an id")
 	testing.expectf(t, id == 0xabcd, "the reply carries id %04x, not the query's abcd", id)
-	testing.expect(t, out[2] & 0x80 != 0, "the reply is not marked as a response")
-	testing.expect_value(t, out[3] & 0xf, u8(dns.Rcode.Form_Err))
+	testing.expect(t, flags_of(t, out).qr, "the reply is not marked as a response")
+	testing.expect_value(t, flags_of(t, out).rcode, u8(dns.Rcode.Form_Err))
 
 	free_all(context.temp_allocator)
 }
@@ -836,7 +837,7 @@ test_unvalidated_answer_is_not_cached_with_ad :: proc(t: ^testing.T) {
 	// The client's copy carries no AD either.
 	testing.expect(
 		t,
-		len(out) >= dns.HEADER_SIZE && out[3] & 0x20 == 0,
+		!flags_of(t, out).ad,
 		"the upstream's AD bit reached the client as ours",
 	)
 
@@ -847,7 +848,7 @@ test_unvalidated_answer_is_not_cached_with_ad :: proc(t: ^testing.T) {
 	if found {
 		testing.expect(
 			t,
-			len(stored) >= dns.HEADER_SIZE && stored[3] & 0x20 == 0,
+			!flags_of(t, stored).ad,
 			"an answer we never validated was cached carrying AD",
 		)
 	}
@@ -873,10 +874,11 @@ test_cd_bit_echoes_the_client_not_the_upstream :: proc(t: ^testing.T) {
 	}
 	for c in cases {
 		out, ok := serve_cached_with_ad(t, c)
-		if !ok || len(out) < dns.HEADER_SIZE {
+		if !ok {
 			continue
 		}
-		testing.expectf(t, (out[3] & 0x10 != 0) == c.cd, "%s: cd is %v, the client asked with %v", c.name, out[3] & 0x10 != 0, c.cd)
+		cd := flags_of(t, out).cd
+		testing.expectf(t, cd == c.cd, "%s: cd is %v, the client asked with %v", c.name, cd, c.cd)
 	}
 }
 
@@ -885,24 +887,26 @@ test_settle_header_states_this_servers_rd_ra_aa_z :: proc(t: ^testing.T) {
 	// RFC 1035 section 4.1.1. An authoritative-only upstream's answer - AA set,
 	// RA clear, and Z set by a careless one - stored for a client that set RD,
 	// then served to one that did not.
-	wire, encoded := encode(t, signed_response())
+	upstream := signed_response()
+	upstream.flags.aa, upstream.flags.rd, upstream.flags.ra, upstream.flags.z = true, true, false, true
+	wire, encoded := encode(t, upstream)
 	if !encoded {
 		return
 	}
-	wire[2] |= 0x04 | 0x01
-	wire[3] = (wire[3] &~ 0x80) | 0x40
 
 	no_rd := client_query(false)
 	no_rd.flags.rd = false
 	settle_header(wire, no_rd, false)
-	testing.expect(t, wire[2] & 0x04 == 0, "AA is an authority's to set, not a forwarder's")
-	testing.expect(t, wire[3] & 0x80 != 0, "RA says this server recurses, whatever the upstream said")
-	testing.expect(t, wire[2] & 0x01 == 0, "RD is copied from this client's query, which left it clear")
-	testing.expect(t, wire[3] & 0x40 == 0, "Z must be zero in every response")
+	settled := flags_of(t, wire)
+	testing.expect(t, !settled.aa, "AA is an authority's to set, not a forwarder's")
+	testing.expect(t, settled.ra, "RA says this server recurses, whatever the upstream said")
+	testing.expect(t, !settled.rd, "RD is copied from this client's query, which left it clear")
+	testing.expect(t, !settled.z, "Z must be zero in every response")
 
 	settle_header(wire, client_query(false), true)
-	testing.expect(t, wire[2] & 0x01 != 0, "RD is copied from this client's query, which set it")
-	testing.expect(t, wire[2] & 0x04 == 0 && wire[3] & 0x80 != 0, "the validated path settles AA and RA too")
+	settled = flags_of(t, wire)
+	testing.expect(t, settled.rd, "RD is copied from this client's query, which set it")
+	testing.expect(t, !settled.aa && settled.ra, "the validated path settles AA and RA too")
 
 	// Shorter than a header: nothing to settle, and nothing to write past.
 	short := []u8{0, 0, 0x04}
@@ -1032,21 +1036,21 @@ test_a_prune_that_runs_dry_presents_nothing :: proc(t: ^testing.T) {
 	if !testing.expect(t, whole_ok, "the answer was not presented with nothing refused") {
 		return
 	}
-	testing.expect(t, whole[3] & 0x20 != 0, "AD did not record a secure verdict with nothing refused")
+	testing.expect(t, flags_of(t, whole).ad, "AD did not record a secure verdict with nothing refused")
 	query, verdict := client_query(true), secure_verdict()
 	refused := 0
 	for n := 1; ; n += 1 {
 		// The request's arena; `testkit.Fail_Nth` hands what it passes on to the temp
 		// allocator, so that one is left alone.
 		f := testkit.Fail_Nth{fail_at = n, fail_for = 1}
-		out, ok := present_response(wire, query, .A, verdict, nil, mem.Allocator{procedure = testkit.fail_nth_proc, data = &f})
+		out, ok := present_response(wire, query, .A, verdict, nil, testkit.fail_nth(&f))
 		if f.seen < n {
 			break
 		}
 		refused += 1
 		// A refusal past the prune - the AD-less copy's own rebuild - is not
 		// this test's; the prune's are the ones that leave AD off.
-		testing.expectf(t, !ok || out[3] & 0x20 != 0, "allocation %d refused: presented without AD", n)
+		testing.expectf(t, !ok || flags_of(t, out).ad, "allocation %d refused: presented without AD", n)
 	}
 	testing.expect(t, refused > 0, "the prune allocated nothing to refuse")
 }

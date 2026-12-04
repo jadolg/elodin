@@ -308,7 +308,7 @@ chase_dry_sweep :: proc(
 	questions := []dns.Question{{name = name, type = .A, class = .IN}}
 	msg := dns.Message{id = 0x3202, question = questions}
 	msg.flags.rd = true
-	opt := []dns.Record{dns.make_opt(1232, false)}
+	opt := []dns.Record{opt_record()}
 	if edns {
 		msg.additional = opt
 	}
@@ -322,7 +322,7 @@ chase_dry_sweep :: proc(
 	// append behind it, so an encode fails only when the grow is refused too.
 	for run in ([]int{1, 3}) do for n := 1; ; n += 1 {
 		f := testkit.Fail_Nth{fail_at = n, fail_for = run}
-		one := mem.Allocator{procedure = testkit.fail_nth_proc, data = &f}
+		one := testkit.fail_nth(&f)
 		spent := 0
 		before := chase_answers_counted(&s)
 		st := stage_state(&s, msg, &spent, one)
@@ -373,7 +373,7 @@ test_a_rewrite_that_runs_dry_stays_matched :: proc(t: ^testing.T) {
 	for run in ([]int{1, 2, 3, 8}) {
 		for from := 1; ; from += 1 {
 			f := testkit.Fail_Nth{fail_at = from, fail_for = run}
-			dry := mem.Allocator{procedure = testkit.fail_nth_proc, data = &f}
+			dry := testkit.fail_nth(&f)
 			out, matched, _ := apply_rewrite(&s, msg, questions[0], dry, dns.MAX_UDP_SIZE) // lint:allow the alias is no part of what runs dry
 			if f.seen < from {
 				break
@@ -442,7 +442,7 @@ test_a_reverse_rewrite_that_runs_dry_stays_matched :: proc(t: ^testing.T) {
 	}
 	for run in ([]int{1, 3}) do for from := 1; ; from += 1 {
 		f := testkit.Fail_Nth{fail_at = from, fail_for = run}
-		dry := mem.Allocator{procedure = testkit.fail_nth_proc, data = &f}
+		dry := testkit.fail_nth(&f)
 		out, matched := apply_reverse_rewrite(&s, msg, questions[0], dry, dns.MAX_UDP_SIZE)
 		if f.seen < from {
 			break

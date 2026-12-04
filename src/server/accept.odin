@@ -63,6 +63,7 @@ arriving together - a network event does not produce exactly one - still costs
 nothing.
 */
 ACCEPT_FAST_RETRIES :: 3
+#assert(ACCEPT_FAST_RETRIES > 1)
 
 /*
 The first wait, and the longest one.
