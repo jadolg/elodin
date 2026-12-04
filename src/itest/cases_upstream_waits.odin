@@ -14,11 +14,11 @@ UPSTREAM_WAITS :: 6
 Issue #623: misses held by a dead upstream fill `server.max_pending`, and then
 the readers shed cache hits with them.
 
-`max_pending` is 8, so 6 may wait on an upstream and 2 are kept for answers that
-need none. The upstream goes silent after the cache is filled, with a
+`max_pending` is 8, so `UPSTREAM_WAITS` may wait on an upstream and the rest are
+kept for answers that need none. The upstream goes silent after the cache is filled, with a
 five-second timeout and one attempt, so every miss sent to it holds its place
 for the rest of the cases. What says the places are taken is the mock having
-been asked by six of them: a miss reaches the upstream only once it has one.
+been asked by `UPSTREAM_WAITS` of them: a miss reaches the upstream only once it has one.
 */
 run_upstream_wait_cases :: proc(r: ^Runner) {
 	hit := "hit.waits.example."
@@ -76,7 +76,7 @@ run_upstream_wait_cases :: proc(r: ^Runner) {
 		for i in 0 ..< 16 {
 			_, _ = net.send_udp(flood, build_query(fmt.tprintf("miss%d.waits.example.", i), u16(dns.Type.A), id = u16(100 + i)), to)
 		}
-		check(r, mock_wait_for(mock, asked_more_than, UPSTREAM_WAITS - 1, &srv), "fewer than six misses reached the silent upstream")
+		check(r, mock_wait_for(mock, asked_more_than, UPSTREAM_WAITS - 1, &srv), "fewer than %d misses reached the silent upstream", UPSTREAM_WAITS)
 		check_eq_int(r, mock_total(mock), UPSTREAM_WAITS, "misses that reached the silent upstream")
 		/*
 		The ten past the bound are each settled before the hit goes out: refused at
