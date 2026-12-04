@@ -355,6 +355,7 @@ main :: proc() {
 	run_upstream_header_cases(&r)
 	run_stale_connection_cases(&r)
 	run_tc_backlog_cases(&r)
+	run_slow_name_gate_cases(&r)
 	run_query_id_cases(&r)
 
 	if cert_ok {
