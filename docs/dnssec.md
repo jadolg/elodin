@@ -313,10 +313,13 @@ still wins.
   section 5.11). If no root trust anchor survives the probe, or no anchor for a
   zone below it does, the server refuses to start; the built-in anchors both use
   RSA/SHA-256.
-- **A policy can also refuse a key size.** Fedora's and RHEL's DEFAULT policy
-  requires RSA keys of at least 2048 bits. The probe uses a 2048-bit key, so RSA
-  reports runnable, and a zone with a 1024-bit RSA zone-signing key then fails its
-  signature check inside a secure zone: SERVFAIL, not an unvalidated answer.
+- **FIPS mode also refuses small RSA keys.** OpenSSL's FIPS provider, which a
+  RHEL host in FIPS mode loads, refuses RSA keys narrower than 1024 bits, where
+  elodin's own floor is 512 (RFC 3110 section 3). The probe uses a 2048-bit key,
+  so RSA reports runnable, and a zone signed with a 512- to 1023-bit RSA key then
+  fails its signature check inside a secure zone: SERVFAIL, not an unvalidated
+  answer. Fedora's and RHEL's crypto policies (DEFAULT, FUTURE, FIPS) set no RSA
+  key size floor of their own for signature checks.
 - **The [static build](install.md#static-tarballs-for-musl-systems-and-any-other-amd64-or-arm64-linux)
   reads no host crypto policy**: on Fedora and RHEL it verifies RSA/SHA-1
   (algorithms 5 and 7), and the startup probe warns about neither.

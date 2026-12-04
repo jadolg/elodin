@@ -61,7 +61,7 @@ Bogus there.
 A second, smaller RSA vector would not move that case to the delegation where
 it belongs. This table holds one bit per algorithm and knows nothing of key
 sizes, so requiring both vectors to verify would refuse RSA outright on such a
-host - taking every 2048-bit zone with it to spare the 1024-bit ones. Answering
+host - taking every 2048-bit zone with it to spare the narrower ones. Answering
 it properly means asking about the key in hand rather than about the algorithm,
 at the DS, which is a larger change than a vector.
 */
