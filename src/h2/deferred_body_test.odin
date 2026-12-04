@@ -395,3 +395,31 @@ test_a_left_body_holds_the_drain_until_it_is_written :: proc(t: ^testing.T) {
 
 	conn_done(t, c, &track, "drain behind a left body", &log)
 }
+
+/*
+A shutdown's drain refuses only streams no handler was given. One whose answer
+went out with its body left on the stream was acted on: it is named by the
+GOAWAY and is not reset as REFUSED_STREAM, which RFC 9113 8.7 keeps for a
+stream not processed at all.
+*/
+@(test)
+test_a_drain_refuses_no_stream_with_its_body_left :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	allocator := track_allocations(&track)
+	log: Frame_Log
+	released: Released
+	c := waiting_conn(t, &log, &released, allocator)
+	c.write_timeout = REGRESSION_WAIT
+	testing.expect(t, respond_owned(t, c, 10), "respond failed")
+	// The premise: the body is left on the stream, which is no longer marked as
+	// its handler's.
+	testing.expect_value(t, c.deferred, 1)
+
+	drain(c)
+
+	testing.expect_value(t, count_frames(&log, .Goaway, 0), 1)
+	testing.expect_value(t, log.goaway_code, Error_Code.No_Error)
+	testing.expect_value(t, log.goaway_last, 1)
+	testing.expect_value(t, count_frames(&log, .Rst_Stream, 1), 0)
+	conn_done(t, c, &track, "drain with a left body", &log)
+}

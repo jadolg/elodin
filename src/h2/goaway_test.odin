@@ -437,7 +437,7 @@ drain_answer_handler :: proc(c: ^Conn, req: ^Request) {
 With the owner's `stop` set, a read that fails is a shutdown and not a peer
 gone: GOAWAY(NO_ERROR) names the last stream a handler was given, a stream still
 waiting on its body is refused as safe to retry (RFC 9113 8.7), and `serve`
-returns only once the handler has answered.
+returns only once the handler has answered, however long that takes.
 */
 @(test)
 test_a_stopping_serve_answers_what_it_handed_on :: proc(t: ^testing.T) {
@@ -465,6 +465,8 @@ test_a_stopping_serve_answers_what_it_handed_on :: proc(t: ^testing.T) {
 	}
 	d.c = c
 	c.stop = &d.stop
+	// The wait is not cut short at it: what is named in the GOAWAY is answered.
+	c.write_timeout = time.Nanosecond
 	serve(c)
 	if testing.expect(t, d.thread != nil, "the request was never handed on") {
 		thread.join(d.thread)
@@ -497,45 +499,6 @@ test_a_stopping_serve_answers_what_it_handed_on :: proc(t: ^testing.T) {
 
 	delete(d.h.written)
 	conn_done(t, c, &track, "serve after a stop")
-}
-
-/*
-The wait for handlers ends at `write_timeout`: a handler that never answers
-does not hold the connection open past it.
-*/
-@(test)
-test_a_stopping_serve_waits_no_longer_than_write_timeout :: proc(t: ^testing.T) {
-	track: mem.Tracking_Allocator
-	allocator := track_allocations(&track)
-
-	input := make([dynamic]u8, 0, 256, context.temp_allocator)
-	append(&input, ..transmute([]u8)string(PREFACE))
-	append(&input, ..frame_bytes(.Settings, 0, 0, nil))
-	append(&input, ..frame_bytes(.Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 1, request_block()))
-	script := slice.clone(input[:])
-	defer delete(script)
-
-	d := Drain_Answer {
-		h = {in_data = script, written = make([dynamic]u8, 0, 256, allocator)},
-	}
-	c := make_conn(IO{user = &d, read = serve_harness_read_drain, write = drain_answer_write}, drain_answer_handler, &d, allocator)
-	if !testing.expect(t, c != nil, "no connection") {
-		delete(d.h.written)
-		return
-	}
-	d.c = c
-	c.stop = &d.stop
-	c.write_timeout = 20 * time.Millisecond
-	serve(c)
-
-	testing.expect(t, d.h.saw_goaway, "no GOAWAY")
-	testing.expect_value(t, d.stream_id, 1)
-	if d.req != nil {
-		request_destroy(c, d.req)
-		conn_unref(c)
-	}
-	delete(d.h.written)
-	conn_done(t, c, &track, "serve past write_timeout")
 }
 
 // A stop set while a frame is handled ends the connection before the next is read.

@@ -1,9 +1,12 @@
 package server
 
 import "core:net"
+import "core:sync"
+import "core:sys/linux"
 import "core:testing"
 import "core:time"
 import "elodin:config"
+import "elodin:loop"
 
 /*
 A connection asks the listeners' `stop` before each request it reads, so one
@@ -92,3 +95,71 @@ test_a_response_on_a_stopping_connection_says_close :: proc(t: ^testing.T) {
 	testing.expect_value(t, http_connection_field(Conn{}, keep_alive = true), "keep-alive")
 	testing.expect_value(t, http_connection_field(Conn{}, keep_alive = false), "close")
 }
+
+@(private = "file")
+Lingering :: struct {
+	conn:    Conn,
+	started: loop.Sema,
+	done:    sync.Sema,
+}
+
+/*
+The drain before a close is not cut short by the interrupt a shutdown sends to
+every connection's read: what the client sent behind the answers is still taken
+off the socket, so the close does not reset the connection and take those
+answers back.
+*/
+@(test)
+test_a_linger_outlasts_the_shutdown_interrupt :: proc(t: ^testing.T) {
+	client, accepted, paired := loopback_tcp_pair(t)
+	if !paired {
+		return
+	}
+	defer net.close(client)
+	defer net.close(accepted)
+	if !testing.expect(t, net.set_blocking(accepted, false) == nil, "cannot make the socket non-blocking") {
+		return
+	}
+	tl: Test_Loop
+	if !testing.expect(t, start_test_loop(&tl), "no loop") {
+		return
+	}
+	defer stop_test_loop(&tl)
+
+	stop := true
+	lg := Lingering {
+		conn = Conn{socket = accepted, stop = &stop},
+	}
+	h, spawned := loop.spawn(tl.loops[0], proc(data: rawptr) {
+		lg := (^Lingering)(data)
+		// Posted and parked in the linger's first read in one turn, so the
+		// interrupt finds it waiting there.
+		loop.sema_post(&lg.started)
+		conn_linger(lg.conn, LINGER_WAIT, LINGER_WAIT, len(PIPELINED))
+		sync.sema_post(&lg.done)
+	}, &lg)
+	if !testing.expect(t, spawned, "no fiber") {
+		return
+	}
+	testing.expect(t, loop.sema_wait_with_timeout(&lg.started, LINGER_WAIT), "the linger never started")
+	loop.interrupt(h, linux.Fd(accepted))
+	marker: sync.Sema
+	// Run after the interrupt is acted on, posts being taken in order.
+	_, marked := loop.spawn(tl.loops[0], proc(data: rawptr) {
+		sync.sema_post((^sync.Sema)(data))
+	}, &marker)
+	testing.expect(t, marked, "no marker fiber")
+	testing.expect(t, sync.sema_wait_with_timeout(&marker, LINGER_WAIT), "the marker never ran")
+	_, serr := net.send_tcp(client, transmute([]u8)string(PIPELINED))
+	testing.expectf(t, serr == nil, "cannot send: %v", serr)
+	testing.expect(t, sync.sema_wait_with_timeout(&lg.done, LINGER_WAIT), "the linger never ended")
+
+	buf: [len(PIPELINED)]u8
+	n, rerr := net.recv_tcp(accepted, buf[:])
+	testing.expectf(t, rerr == .Would_Block, "the linger left %d bytes unread (%v)", n, rerr)
+}
+
+@(private = "file")
+PIPELINED :: "pipelined"
+@(private = "file")
+LINGER_WAIT :: 5 * time.Second

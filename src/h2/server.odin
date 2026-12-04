@@ -457,12 +457,12 @@ stopping :: proc(c: ^Conn) -> bool {
 
 /*
 End the connection for a shutdown, as RFC 9113 section 6.8 has a server do:
-GOAWAY(NO_ERROR) naming the last stream a handler was given, then the streams
-handlers hold are answered before `serve` closes, for up to `write_timeout`. No
-frame is read meanwhile, so an answer left on a stream for the peer's window
-(`send_deferred`) goes unsent. A stream read but never given to a handler - its
-body or header block still to come - is reset as REFUSED_STREAM (section 8.7),
-so the peer may send it again elsewhere.
+GOAWAY(NO_ERROR) naming the last stream a handler was given, then every
+handler answers before `serve` closes, as `conn_wait_idle` waits for them
+after it anyway. No frame is read meanwhile, so the rest of a body left on a
+stream for the peer's window (`send_deferred`) goes unsent. A stream read but
+never given to a handler - its body or header block still to come - is reset
+as REFUSED_STREAM (section 8.7), so the peer may send it again elsewhere.
 */
 @(private)
 drain :: proc(c: ^Conn) {
@@ -472,7 +472,8 @@ drain :: proc(c: ^Conn) {
 	// Only this fiber gives a stream to a handler or retires one never given,
 	// so these stay as they are once the lock goes.
 	for _, s in c.streams {
-		if !s.dispatched && s.state != .Closed {
+		// A body left in `owned` is a stream that was answered.
+		if !s.dispatched && s.owned == nil && s.state != .Closed {
 			append(&refused, s)
 		}
 	}
@@ -485,15 +486,7 @@ drain :: proc(c: ^Conn) {
 			break
 		}
 	}
-	start := loop.tick_now()
-	loop.lock(&c.mu)
-	defer loop.unlock(&c.mu)
-	for c.refs > 1 {
-		left := c.write_timeout - loop.tick_since(start)
-		if left <= 0 || !loop.cond_wait_with_timeout(&c.cond, &c.mu, left) {
-			return
-		}
-	}
+	conn_wait_idle(c)
 }
 
 @(private)

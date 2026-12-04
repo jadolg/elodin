@@ -13,7 +13,8 @@ instead of being served until its client goes idle for `client_timeout` (#840).
 The mock holds every upstream reply until one query from each connection is
 waiting, so each connection has a query in flight when the stop is signalled,
 decided by the case and not by a clock. The case's own query to the mock is
-what releases them, once the server has logged the signal.
+what releases them, once the server has closed its listeners, which it does
+only after setting `stop`.
 */
 
 // One name for each transport, so no two of the queries are one upstream query.
@@ -58,6 +59,9 @@ run_drain_cases :: proc(r: ^Runner) {
 		udp_port,
 		upstream_at(upstream_port),
 		log = "{ level: info }",
+		// Past the time the case holds the answers, so none of them is the
+		// server giving up on the upstream.
+		timeout = "10s",
 		tcp = tcp_at(tcp_port),
 		listeners_extra = fmt.tprintf("%s\n%s", dot_listener(r, dot_port), doh_listener(r, doh_port)),
 		extra = fmt.tprintf("server:\n  client_timeout: %v\n", DRAIN_CLIENT_TIMEOUT),
@@ -120,7 +124,7 @@ run_drain_cases :: proc(r: ^Runner) {
 	if !check(r, posix.kill(posix.pid_t(srv.process.pid), .SIGTERM) == .OK, "cannot signal the server") {
 		return
 	}
-	if !check(r, wait_for_log(&srv, "signal received, shutting down"), "the server never took the signal") {
+	if !check(r, wait_port_closed(&srv, tcp_port), "the server never closed its listeners") {
 		return
 	}
 	// The last query the hold waits for, which sends every held answer.

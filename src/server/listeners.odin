@@ -301,8 +301,8 @@ Separate from `stop_listeners` and called right after it rather than as part of
 the same sweep, so a scrape lands throughout `conn_manager_shutdown` instead of
 finding the port already closed. That join is where shutdown actually spends
 its time: it waits, with no overall deadline, for every client connection to
-answer what it has read, and one caught halfway through a message, or with a
-client slow to read, can hold out for `server.client_timeout`. An operator
+answer what it has read: a query waits on its upstreams, and a client slow to
+read its answers can hold out for `server.client_timeout`. An operator
 watching `elodin_connections_active` fall to zero during that stretch is
 watching the shutdown succeed; one watching a gap where the endpoint used to be
 cannot tell a slow stop from a stuck one.
@@ -2302,10 +2302,17 @@ conn_linger :: proc(conn: Conn, idle, timeout: time.Duration, max_bytes: int) {
 	start := loop.tick_now()
 	chunk := make([]u8, 4096, context.temp_allocator)
 	discarded := 0
+	// The one interrupt `conn_manager_shutdown` sends may end a read here, and
+	// is not the client: that read is made again, once.
+	retried := !conn_stopping(conn)
 	for discarded < max_bytes && loop.tick_since(start) < timeout {
 		n, ok := conn_read(conn, chunk)
 		if !ok {
-			return
+			if retried {
+				return
+			}
+			retried = true
+			continue
 		}
 		discarded += n
 	}
