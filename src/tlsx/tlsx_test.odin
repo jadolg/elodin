@@ -145,7 +145,7 @@ listen_loopback :: proc(t: ^testing.T, loc := #caller_location) -> (listener: ne
 	return sock, ep, true
 }
 
-@(private = "file")
+@(private)
 Accept_Ctx :: struct {
 	listener: net.TCP_Socket,
 	ctx:      ^Context,
@@ -153,7 +153,7 @@ Accept_Ctx :: struct {
 	done:     bool,
 }
 
-@(private = "file")
+@(private)
 accept_worker :: proc(a: ^Accept_Ctx) {
 	defer sync.atomic_store(&a.done, true)
 	sock, _, err := net.accept_tcp(a.listener)
@@ -508,6 +508,11 @@ verified_handshake :: proc(t: ^testing.T, hostname: string) -> (err: Error, ran:
 		return .None, false
 	}
 	defer net.close(listener)
+	// Bounds the accept, so a dial that fails below does not leave the join
+	// waiting on it for ever.
+	if lerr := net.set_option(listener, .Receive_Timeout, 10 * time.Second); !testing.expectf(t, lerr == nil, "listener timeout: %v", lerr) {
+		return .None, false
+	}
 
 	sctx, serr := server_context(cert, key)
 	if serr != .None {

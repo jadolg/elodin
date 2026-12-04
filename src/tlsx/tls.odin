@@ -466,8 +466,9 @@ client_context :: proc(
 
 /*
 A fresh `SSL_CTX` for either end, held to `hold_to_floor`, or the reason there
-is none. A server picks the suite by its own order, neither end renegotiates,
-and an idle connection hands its record buffers back.
+is none. A server picks the suite by its own order and offers the groups of
+`GROUP_LISTS`, neither end renegotiates, and an idle connection hands its record
+buffers back.
 */
 @(private)
 new_ssl_ctx :: proc(server: bool) -> (^SSL_CTX, Error) {
@@ -497,6 +498,10 @@ new_ssl_ctx :: proc(server: bool) -> (^SSL_CTX, Error) {
 		// client that puts ChaCha20 first, as one without AES instructions
 		// does, keeps it.
 		SSL_CTX_set_options(ptr, SSL_OP_CIPHER_SERVER_PREFERENCE | SSL_OP_PRIORITIZE_CHACHA)
+		if !set_groups(ptr) {
+			SSL_CTX_free(ptr)
+			return nil, .Context_Failed
+		}
 	}
 	/*
 	Without the mode OpenSSL keeps its record buffers, ~17 KB each, for the
@@ -510,6 +515,51 @@ new_ssl_ctx :: proc(server: bool) -> (^SSL_CTX, Error) {
 	*/
 	ssl_ctx_set_mode(ptr, SSL_MODE_RELEASE_BUFFERS)
 	return ptr, .None
+}
+
+/*
+The key-exchange groups a server offers, as `SSL_CTX_set1_groups_list` reads
+them: tried in order, and the first OpenSSL accepts is the context's. Each holds
+only the groups RFC 8446 section 9.1 asks of every TLS 1.3 implementation,
+secp256r1 (MUST) and X25519 (SHOULD), and the X25519MLKEM768 hybrid where
+OpenSSL has it; none costs a server much over X25519 to answer. OpenSSL's own
+list also has X448, secp384r1, secp521r1 and the finite-field groups, and a
+client naming only `ffdhe3072` makes each handshake cost the server about three
+times what X25519 does (#800). A client offering none of these is refused
+with handshake_failure (RFC 8446 section 4.1.1); one offering one of them
+without a key share for it gets a HelloRetryRequest (section 4.1.4).
+
+The first is OpenSSL 3.5's own default with its expensive tuples dropped: `/`
+ends a tuple, the server taking the first tuple the client shares a group with
+and, within it, a group the client sent a key share for. OpenSSL before 3.5
+parses no `/` and takes the second, or the third when its providers lack X25519
+(FIPS). No list skips a group with `?`: OpenSSL 3.3 reads `?` but not `/`,
+and would take the first list as secp256r1 alone rather than refuse it.
+
+A host policy's `Groups` (openssl.cnf) is replaced, not narrowed: OpenSSL has
+no call that reads a context's list back.
+
+A client keeps OpenSSL's list. Over TLS 1.2 its groups also bound the curve of
+the server's certificate (RFC 8422 section 4), so this list would refuse an
+upstream or list host serving a P-384 key, and what it costs to reach one is
+the operator's choice, not a client's.
+*/
+@(private)
+GROUP_LISTS :: [?]cstring{"X25519MLKEM768/X25519:secp256r1", "X25519:secp256r1", "secp256r1"}
+
+// Gives `ptr` the first of `GROUP_LISTS` OpenSSL accepts; false when it takes
+// none.
+@(private = "file")
+set_groups :: proc(ptr: ^SSL_CTX) -> bool {
+	for list in GROUP_LISTS {
+		if ssl_ctx_set1_groups_list(ptr, list) {
+			// A list refused before this one left its parse error queued,
+			// which `last_error` would report for some later failure.
+			ERR_clear_error()
+			return true
+		}
+	}
+	return false
 }
 
 /*

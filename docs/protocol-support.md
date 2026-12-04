@@ -73,7 +73,15 @@ order, keeping ChaCha20 for a client that puts it first. TLS 1.3 follows the
 same order: AES-128-GCM, AES-256-GCM, then ChaCha20-Poly1305. A peer that speaks
 TLS 1.2 only, with none of those suites, cannot connect: static RSA, CBC and
 finite-field DHE are not offered (RFC 9325 sections 4.1 and 4.2, and RFC 9113
-Appendix A for DoH over HTTP/2). TLS 1.2 renegotiation is off at both ends (RFC 9113
+Appendix A for DoH over HTTP/2). The listeners offer the key-exchange groups
+X25519MLKEM768 (where OpenSSL has it), X25519 and secp256r1, those RFC 8446
+section 9.1 asks of every TLS 1.3 peer, and no other: a client offering none of
+them gets a handshake_failure alert, so it cannot make a listener answer with
+finite-field DH, secp384r1, secp521r1 or X448, which cost it up to three times
+the CPU of X25519 (ffdhe3072, OpenSSL 3.5) and more again for the ffdhe4096 to
+ffdhe8192 that OpenSSL before 3.5 also offers. Towards upstreams and list hosts OpenSSL's own groups stay,
+since over TLS 1.2 they also bound the curve of the server's certificate (RFC
+8422 section 4). TLS 1.2 renegotiation is off at both ends (RFC 9113
 section 9.2.1): a server's request for one is answered with a no_renegotiation
 alert and no renegotiation happens (a server that insists then ends the
 connection), and a client's is refused.

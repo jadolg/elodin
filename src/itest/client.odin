@@ -984,11 +984,12 @@ set_receive_buffer :: proc(socket: net.UDP_Socket, bytes: int) -> (granted: int)
 /*
 One TLS 1.2 handshake with `port` offering `offered`, or a TLS 1.3 one with
 `tls13`, and the suite and ALPN protocol agreed; an empty suite is a handshake
-the server refused. `failed` says why no handshake could be attempted at all -
-the client could not be built, could not offer that list, or could not reach
-the port - which says nothing about the server's suites.
+the server refused. `groups`, when given, are the only key-exchange groups
+offered. `failed` says why no handshake could be attempted at all - the client
+could not be built, could not offer that list, or could not reach the port -
+which says nothing about the server's suites.
 */
-tls_handshake :: proc(port: int, offered: cstring, alpn: []string, tls13 := false) -> (chosen, agreed, failed: string) {
+tls_handshake :: proc(port: int, offered: cstring, alpn: []string, tls13 := false, groups: cstring = nil) -> (chosen, agreed, failed: string) {
 	version := tlsx.TLS1_3_VERSION if tls13 else tlsx.TLS1_2_VERSION
 	ctx, built := raw_tls_context(version, alpn)
 	if !built {
@@ -1001,6 +1002,9 @@ tls_handshake :: proc(port: int, offered: cstring, alpn: []string, tls13 := fals
 		}
 	} else if tlsx.SSL_CTX_set_cipher_list(ctx.ptr, offered) != 1 {
 		return "", "", fmt.tprintf("this client cannot offer %s", offered)
+	}
+	if groups != nil && !tlsx.ssl_ctx_set1_groups_list(ctx.ptr, groups) {
+		return "", "", fmt.tprintf("this client cannot offer the groups %s", groups)
 	}
 	if !tcp_port_open(port) {
 		return "", "", fmt.tprintf("nothing listens on port %d", port)

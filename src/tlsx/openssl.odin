@@ -86,6 +86,7 @@ SSL_ERROR_ZERO_RETURN :: 6
 SSL_CTRL_MODE :: 33
 SSL_CTRL_SET_SESS_CACHE_MODE :: 44
 SSL_CTRL_SET_TLSEXT_HOSTNAME :: 55
+SSL_CTRL_SET_GROUPS_LIST :: 92
 SSL_CTRL_GET_CHAIN_CERTS :: 115
 SSL_CTRL_SET_MIN_PROTO_VERSION :: 123
 SSL_CTRL_SET_MAX_PROTO_VERSION :: 124
@@ -293,6 +294,12 @@ ssl_ctx_get_max_proto_version :: proc(ctx: ^SSL_CTX) -> c.long {
 
 ssl_ctx_set_max_proto_version :: proc(ctx: ^SSL_CTX, version: c.long) -> bool {
 	return SSL_CTX_ctrl(ctx, SSL_CTRL_SET_MAX_PROTO_VERSION, version, nil) == 1
+}
+
+// `SSL_CTX_set1_groups_list`: false, with the context's groups unchanged, when
+// OpenSSL cannot parse `list` or lacks a group it names.
+ssl_ctx_set1_groups_list :: proc(ctx: ^SSL_CTX, list: cstring) -> bool {
+	return SSL_CTX_ctrl(ctx, SSL_CTRL_SET_GROUPS_LIST, 0, rawptr(list)) == 1
 }
 
 // OpenSSL answers with the previous mode, and setting one cannot fail.

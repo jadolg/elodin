@@ -74,6 +74,48 @@ run_tls_cipher_cases :: proc(r: ^Runner) {
 		}
 		end_case(r)
 	}
+	/*
+	Issue #800: the key-exchange groups are X25519MLKEM768, X25519 and
+	secp256r1, so a client cannot make each handshake cost the server more by
+	naming a finite-field group, secp384r1, secp521r1 or X448. The RSA
+	certificate lets TLS 1.2 offer a curve alone, which a P-256 one would not
+	(RFC 8422 section 4); finite-field groups are no ECDHE curve, so they are
+	TLS 1.3 rows only. One offering a group of both kinds gets the cheap one.
+	*/
+	group_rows := []struct {
+		groups:     cstring,
+		over_tls12: bool,
+		// The handshake completes.
+		agreed:     bool,
+	} {
+		{groups = "X25519", over_tls12 = true, agreed = true},
+		{groups = "secp256r1", over_tls12 = true, agreed = true},
+		{groups = "ffdhe3072:secp256r1", agreed = true},
+		{groups = "ffdhe2048"},
+		{groups = "ffdhe3072"},
+		{groups = "secp384r1", over_tls12 = true},
+		{groups = "secp521r1", over_tls12 = true},
+		{groups = "x448", over_tls12 = true},
+	}
+	for row in group_rows {
+		for tls12 in ([]bool{false, true}) {
+			if tls12 && !row.over_tls12 {
+				continue
+			}
+			for doh in ([]bool{false, true}) {
+				listener := "doh (h2)" if doh else "dot"
+				verdict := "is agreed" if row.agreed else "is refused"
+				start_case(r, fmt.tprintf("%s: tls %s offering the groups %s %s", listener, "1.2" if tls12 else "1.3", row.groups, verdict))
+				offered: cstring = "ECDHE-RSA-AES128-GCM-SHA256" if tls12 else "TLS_AES_128_GCM_SHA256"
+				alpn: []string = {"h2"} if doh else nil
+				chosen, _, failed := tls_handshake(doh_port if doh else dot_port, offered, alpn, tls13 = !tls12, groups = row.groups)
+				if check(r, failed == "", "%s", failed) {
+					check(r, (chosen != "") == row.agreed, "negotiated %q", chosen)
+				}
+				end_case(r)
+			}
+		}
+	}
 	for row in rows {
 		for doh in ([]bool{false, true}) {
 			listener := "doh (h2)" if doh else "dot"
