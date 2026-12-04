@@ -130,8 +130,13 @@ QUOTED = [
     (PROD, 'f("%*d %q", w, n, quote.Quoted(s))\n', False),
     (PROD, 'f("%*d %q", w, n, s)\n', True),
     (PROD, 'f("%.*f %q", p, x, quote.Quoted(s))\n', False),
-    # An argument index cannot be paired.
+    # An argument index cannot be paired, wherever fmt reads one: before the verb,
+    # after a width or precision, or on a `*`.
     (PROD, 'f("%[1]q", quote.Quoted(s))\n', True),
+    (PROD, 'logx.warnf("rule %-20[1]q adds nothing", rule)\n', True),
+    (PROD, 'f("%.0[1]q", s)\n', True),
+    (PROD, 'f("%*[2]d %q", n, w, quote.Quoted(s))\n', True),
+    (PROD, 'f("%.*[2]f %q", x, p, quote.Quoted(s))\n', True),
     # Wrapped, under another verb.
     (PROD, 'f("[%s]", quote.Quoted(s))\n', True),
     (PROD, 'f("[%v] %q", quote.Quoted(s), quote.Quoted(t))\n', True),

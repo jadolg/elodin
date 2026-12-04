@@ -319,9 +319,10 @@ def expect_formats(path, source, hits):
             hits.append(f"{path}:{n}: expect-format: testing.expect does not format its message; use testing.expectf\n    {line.strip()}")
 
 
-# A `fmt` verb: flags, an argument index, width and precision (its `.` kept, as
-# `%.q` sets one), then the verb's letter; or a `{...}` placeholder, or `{{`.
-VERB = re.compile(r"%([-+# 0]*)(\[\d+\])?(\d+|\*)?(\.\d*|\.\*)?([a-zA-Z%])|(\{\{|\{[^{}]*\})")
+# A `fmt` verb as Odin's reads it: flags, width and precision (its `.` kept, as
+# `%.q` sets one; a `*` may name its argument), an argument index, then the
+# verb's letter; or a `{...}` placeholder, or `{{`.
+VERB = re.compile(r"%([-+# 0]*)(\d+|\*(?:\[\d+\])?)?(\.\d*|\.\*(?:\[\d+\])?)?(\[\d+\])?([a-zA-Z%])|(\{\{|\{[^{}]*\})")
 # The verbs that write a rune past ASCII as itself: `{q` is a `{:q}` or `{:w}` placeholder.
 RAW = ("q", "w", "{q")
 # One string literal, raw or not.
@@ -342,7 +343,7 @@ def verbs_of(text):
     """The verbs of `text` as (flags, index, width, precision, verb), `%%` and `{{` left out."""
     # A placeholder is verb `{`, or `{q` if it writes as `q` or `w` does.
     out = []
-    for flags, index, width, prec, verb, brace in VERB.findall(text):
+    for flags, width, prec, index, verb, brace in VERB.findall(text):
         if brace and brace != "{{":
             out.append(("", "", "", "", "{q" if ":" in brace and brace[-2] in "qw" else "{"))
         elif verb and verb != "%":
@@ -368,10 +369,11 @@ def format_misses(verbs, values):
     """What is wrong with how `verbs` take `values` where one of them is `%q`, as messages."""
     misses = []
     for flags, index, width, prec, verb in verbs:
-        if index:
-            return [f"{verb_text(flags, index + width, prec, verb)} names its argument; give the values in order, so each %q can be checked"]
+        if index or "[" in width + prec:
+            return [f"{verb_text(flags, width, prec + index, verb)} names its argument; give the values in order, so each %q can be checked"]
         if verb.startswith("{"):
-            return ["a {} placeholder cannot be paired with the values in order, and {:q} writes a rune past ASCII as itself; use % verbs and a plain %q of quote.Quoted(...)"]
+            return ["a {} placeholder cannot be paired with the values in order, and {:q} writes a rune past ASCII "
+                    "as itself; use % verbs and a plain %q of quote.Quoted(...)"]
         # A `*` width or precision takes a value of its own first.
         values = values[(width == "*") + (prec == ".*"):]
         if not values:
