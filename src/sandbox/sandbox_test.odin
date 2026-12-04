@@ -643,3 +643,170 @@ test_the_filter_lets_a_directory_be_removed :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, !os.exists(dir), "the directory is still there")
 }
+
+// fcntl's commands: the four a serving process issues - O_NONBLOCK by
+// `net.set_blocking`, O_APPEND on the log, FD_CLOEXEC by musl's `open` - and
+// EPERM for the rest, among them each that names a process to signal (#791).
+@(test)
+test_the_filter_lets_fcntl_set_flags_and_never_name_an_owner :: proc(t: ^testing.T) {
+	body :: proc(_: []string) -> u8 {
+		if !install_filter() {
+			return 1
+		}
+		fd := linux.syscall(linux.SYS_socket, uintptr(linux.Address_Family.INET), uintptr(linux.Socket_Type.DGRAM), uintptr(0))
+		if fd < 0 {
+			return 1 << 1
+		}
+		defer linux.close(linux.Fd(fd))
+		fcntl :: proc(fd: int, cmd: linux.FCntl_Command, arg: uintptr = 0) -> int {
+			return linux.syscall(linux.SYS_fcntl, uintptr(fd), uintptr(cmd), arg)
+		}
+		failed: u8
+		NONBLOCK :: uintptr(1 << uint(linux.Open_Flags_Bits.NONBLOCK))
+		APPEND :: uintptr(1 << uint(linux.Open_Flags_Bits.APPEND))
+		ASYNC :: uintptr(1 << uint(linux.Open_Flags_Bits.ASYNC))
+		flags := fcntl(fd, .GETFL)
+		if flags < 0 || fcntl(fd, .SETFL, uintptr(flags) | NONBLOCK | APPEND) != 0 || fcntl(fd, .GETFL) & int(NONBLOCK) == 0 {
+			failed |= 1 << 2
+		}
+		if fcntl(fd, .SETFD, 1) != 0 || fcntl(fd, .GETFD) != 1 {
+			failed |= 1 << 3
+		}
+		// O_ASYNC with a flag the call may set, and the call left as it was.
+		if errno_of(fcntl(fd, .SETFL, NONBLOCK | ASYNC)) != .EPERM || fcntl(fd, .GETFL) & int(ASYNC) != 0 {
+			failed |= 1 << 4
+		}
+		self := uintptr(linux.getpid())
+		owner: [2]i32 = {0, i32(self)}
+		if errno_of(fcntl(fd, .SETOWN, self)) != .EPERM ||
+		   errno_of(fcntl(fd, .SETOWN_EX, uintptr(&owner))) != .EPERM ||
+		   errno_of(fcntl(fd, .SETSIG, uintptr(linux.Signal.SIGUSR1))) != .EPERM ||
+		   errno_of(fcntl(fd, .SETLEASE, 0)) != .EPERM ||
+		   errno_of(fcntl(fd, .DUPFD_CLOEXEC, 0)) != .EPERM {
+			failed |= 1 << 5
+		}
+		return failed
+	}
+	if out, ok := run_child(t, body); ok {
+		expect_passed(t, out)
+	}
+}
+
+/*
+What `probe_signal_through_socket`'s prober saw: `status` its exit status, bit
+1 to 3 set when F_SETOWN, F_SETSIG and F_SETFL with O_ASYNC were refused with
+EPERM; and what ended the victim, SIGUSR1 from the socket or else the SIGKILL
+that cleans it up.
+*/
+@(private = "file")
+Signal_Probe :: struct {
+	status:      int,
+	victim_died: posix.Signal,
+}
+
+/*
+The kernel signals a socket's owner when a datagram arrives on it, given an
+owner (F_SETOWN), a signal (F_SETSIG) and O_ASYNC: a kill the filter's `kill`
+rule never sees (#791). A victim of the same uid waits, a prober asks for that
+signal to it on a socket of its own, filtered or not, and sends itself a datagram,
+read back before it exits so that the signal, if any, is sent by then.
+*/
+@(private = "file")
+probe_signal_through_socket :: proc(t: ^testing.T, filtered: bool, loc := #caller_location) -> (probe: Signal_Probe, ok: bool) {
+	victim := posix.fork()
+	if victim < 0 {
+		testing.expectf(t, false, "fork: %v", posix.errno(), loc = loc)
+		return {}, false
+	}
+	if victim == 0 {
+		for {
+			posix.pause()
+		}
+	}
+	reaped := false
+	defer if !reaped {
+		posix.kill(victim, .SIGKILL)
+		posix.waitpid(victim, nil, {})
+	}
+	prober := posix.fork()
+	if prober < 0 {
+		testing.expectf(t, false, "fork: %v", posix.errno(), loc = loc)
+		return {}, false
+	}
+	if prober == 0 {
+		linux.exit_group(i32(signal_through_socket(i32(victim), filtered)))
+	}
+	status: i32
+	if posix.waitpid(prober, &status, {}) != prober {
+		testing.expectf(t, false, "waitpid: %v", posix.errno(), loc = loc)
+		return {}, false
+	}
+	if !posix.WIFEXITED(status) {
+		testing.expectf(t, false, "the prober was killed by %v", posix.WTERMSIG(status), loc = loc)
+		return {}, false
+	}
+	probe.status = int(posix.WEXITSTATUS(status))
+	posix.kill(victim, .SIGKILL)
+	if posix.waitpid(victim, &status, {}) != victim || !posix.WIFSIGNALED(status) {
+		testing.expectf(t, false, "the victim was not reaped as killed: %v %x", posix.errno(), status, loc = loc)
+		return {}, false
+	}
+	reaped = true
+	probe.victim_died = posix.WTERMSIG(status)
+	return probe, true
+}
+
+// The prober's body: bit 0 for a socket it could not set up or a datagram that
+// did not come back, bits 1 to 3 for the three fcntl calls refused with EPERM.
+@(private = "file")
+signal_through_socket :: proc(victim: i32, filtered: bool) -> u8 {
+	fd, err := linux.socket(.INET, .DGRAM, {}, linux.Protocol(0))
+	if err != .NONE {
+		return 1
+	}
+	defer linux.close(fd)
+	addr := linux.Sock_Addr_In {
+		sin_family = .INET,
+		sin_addr   = {127, 0, 0, 1},
+	}
+	size := u32(size_of(addr))
+	wait := linux.Time_Val{seconds = 10}
+	if linux.bind(fd, &addr) != .NONE ||
+	   linux.syscall(linux.SYS_getsockname, fd, &addr, &size) != 0 ||
+	   linux.setsockopt(fd, linux.SOL_SOCKET, linux.Socket_Option.RCVTIMEO_OLD, &wait) != .NONE {
+		return 1
+	}
+	if filtered && !install_filter() {
+		return 1
+	}
+	refused: u8
+	calls := [3][2]uintptr {
+		{uintptr(linux.FCntl_Command.SETOWN), uintptr(victim)},
+		{uintptr(linux.FCntl_Command.SETSIG), uintptr(linux.Signal.SIGUSR1)},
+		{uintptr(linux.FCntl_Command.SETFL), uintptr(1 << uint(linux.Open_Flags_Bits.ASYNC))},
+	}
+	for call, i in calls {
+		if errno_of(linux.syscall(linux.SYS_fcntl, fd, call[0], call[1])) == .EPERM {
+			refused |= 1 << uint(i + 1)
+		}
+	}
+	buf: [1]u8
+	if n, serr := linux.sendto(fd, buf[:], {}, &addr); n != 1 || serr != .NONE {
+		return refused | 1
+	}
+	if n, rerr := linux.recvfrom(fd, buf[:], {}, &addr); n != 1 || rerr != .NONE {
+		return refused | 1
+	}
+	return refused
+}
+
+// The road open without the filter, so that the refusal is the filter's.
+@(test)
+test_the_filter_refuses_a_signal_sent_through_a_socket :: proc(t: ^testing.T) {
+	if open, ok := probe_signal_through_socket(t, filtered = false); ok {
+		testing.expectf(t, open.status == 0 && open.victim_died == .SIGUSR1, "unfiltered: status %b, victim died of %v", open.status, open.victim_died)
+	}
+	if shut, ok := probe_signal_through_socket(t, filtered = true); ok {
+		testing.expectf(t, shut.status == 0b1110 && shut.victim_died == .SIGKILL, "filtered: status %b, victim died of %v", shut.status, shut.victim_died)
+	}
+}

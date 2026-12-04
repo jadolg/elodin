@@ -404,12 +404,18 @@ directory or a new `file:` list elsewhere, cannot read it until a restart, and
 says so as for any file it cannot open. The syscall allowlist kills the process
 on any call off the list. The calls a serving process makes on glibc and musl,
 on x86_64 and arm64, are on it. A libc that makes another one ends the process
-with `SIGSYS`; set `basic` and report it. `execve`, `ptrace`, `bind`, `ioctl`,
-new processes (a `clone` that is not a thread) and namespaces, sockets other
-than IPv4 and IPv6 streams and datagrams over TCP or UDP (no raw sockets, no
-SCTP), scheduling policies other than the default and the one the process was started
-under, and socket options other
-than the read and write timeouts and `TCP_NODELAY` are not on it.
+with `SIGSYS`; set `basic` and report it. `execve`, `ptrace`, `bind` and
+`ioctl` are not on it. Some calls are on it only with some arguments, and with
+others fail with `EPERM` (`EAFNOSUPPORT` for a socket's family) rather than end
+the process: new processes (a `clone` that is not a thread) and namespaces,
+sockets other than IPv4 and IPv6 streams and datagrams over TCP or UDP (no raw
+sockets, no SCTP), scheduling policies other than the default and the one the
+process was started under, signals to another process, socket options other
+than the read and write timeouts and `TCP_NODELAY`, and `fcntl` commands other
+than reading and setting the descriptor and file status flags (no `F_SETOWN`,
+`F_SETSIG` or `O_ASYNC`, with which the kernel would signal another process).
+An `Operation not permitted` under `strict` that `basic` does not give is the
+filter's; report it too.
 `strict` refuses to start where the filter cannot be installed, which includes
 any architecture other than x86_64 and arm64.
 
