@@ -217,6 +217,21 @@ wait_until :: proc(data: ^$T, ready: proc(data: ^T) -> bool, within: time.Durati
 	return ready(data)
 }
 
+/*
+Whether `m` has counted `n` queries within `within`. A mute mock sends nothing
+back, so nothing orders its count before the caller's timeout: the caller can
+be done while the mock's thread has yet to read what it was sent.
+*/
+@(private)
+await_hits :: proc(m: ^Echo_Mock, n: int, within := 5 * time.Second) -> bool {
+	Want :: struct {
+		m: ^Echo_Mock,
+		n: int,
+	}
+	want := Want{m, n}
+	return wait_until(&want, proc(w: ^Want) -> bool {return sync.atomic_load(&w.m.hits) >= w.n}, within)
+}
+
 // `msg` behind its two-byte length prefix (RFC 1035 section 4.2.2), in `allocator`.
 @(private)
 frame_tcp :: proc(msg: []u8, allocator := context.temp_allocator) -> []u8 {
