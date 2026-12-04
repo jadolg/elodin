@@ -54,6 +54,9 @@ Fiber :: struct {
 	cancelled:    bool,
 	// Whether `cancel` may end the park in progress; see `park`.
 	cancellable:  bool,
+	// An `interrupt` kept for the fiber's next read of `interrupt_fd`. Loop only.
+	interrupted:  bool,
+	interrupt_fd: linux.Fd,
 	// Whether a park gives back the stack below it; see `set_idle`.
 	idle:         bool,
 	deadline:     Tick,

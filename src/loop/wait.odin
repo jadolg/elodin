@@ -63,6 +63,10 @@ wait_fd :: proc(fd: linux.Fd, events: Events, deadline: Tick) -> Wait_Result {
 	if f.cancelled {
 		return .Cancelled
 	}
+	if f.interrupted && f.interrupt_fd == fd && .In in events {
+		f.interrupted = false
+		return .Interrupted
+	}
 	// Kept in `fds` once made, waited on or not, so a wait that parks allocates
 	// nothing; `destroy` frees them.
 	w := l.fds[fd]

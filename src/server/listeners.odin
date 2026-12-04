@@ -2302,13 +2302,14 @@ conn_linger :: proc(conn: Conn, idle, timeout: time.Duration, max_bytes: int) {
 	start := loop.tick_now()
 	chunk := make([]u8, 4096, context.temp_allocator)
 	discarded := 0
-	// The one interrupt `conn_manager_shutdown` sends may end a read here, and
-	// is not the client: that read is made again, once.
-	retried := !conn_stopping(conn)
+	retried := false
 	for discarded < max_bytes && loop.tick_since(start) < timeout {
+		began := loop.tick_now()
 		n, ok := conn_read(conn, chunk)
 		if !ok {
-			if retried {
+			// The one interrupt `conn_manager_shutdown` sends may end a read here
+			// before its wait is out, and is not the client: made again, once.
+			if retried || !conn_stopping(conn) || loop.tick_since(began) >= idle {
 				return
 			}
 			retried = true
@@ -2335,7 +2336,7 @@ Conn :: struct {
 	/*
 	The listeners' `stop`, nil for a connection no listener accepted. Set, the
 	connection reads no further request: its reader asks before each one, and
-	`conn_manager_shutdown` interrupts a read already waiting.
+	`conn_manager_shutdown` interrupts the read it waits in, or else its next.
 	*/
 	stop:   ^bool,
 }

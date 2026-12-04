@@ -274,10 +274,9 @@ conn_manager_stop_permanent :: proc(cm: ^Conn_Manager) {
 /*
 Wait for every connection fiber to finish, and refuse any spawn after it.
 Callers set `stop` and stop the listener loops first. A client connection
-reads no request after `stop` (`conn_stopping`), and a read already waiting is
-interrupted here, a message half read with it, so a connection ends once what it
-has read is answered. A reader that had stepped out of a read (`loop.take_turn`)
-when the interrupt lands finishes that read under its own budget.
+reads no request after `stop` (`conn_stopping`), and its read is interrupted
+here - the one it is waiting in, or else its next - a message half read with
+it, so a connection ends once what it has read is answered.
 
 The table shrinks as connections end, whichever order they finish in, so
 `active_connections` counts down the connections still open - which is what

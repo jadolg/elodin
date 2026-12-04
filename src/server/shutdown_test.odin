@@ -1,6 +1,7 @@
 package server
 
 import "core:net"
+import "core:strings"
 import "core:sync"
 import "core:sys/linux"
 import "core:testing"
@@ -126,7 +127,8 @@ test_a_linger_outlasts_the_shutdown_interrupt :: proc(t: ^testing.T) {
 	}
 	defer stop_test_loop(&tl)
 
-	stop := true
+	// Unset as the linger starts: a shutdown that lands during it.
+	stop := false
 	lg := Lingering {
 		conn = Conn{socket = accepted, stop = &stop},
 	}
@@ -142,6 +144,15 @@ test_a_linger_outlasts_the_shutdown_interrupt :: proc(t: ^testing.T) {
 		return
 	}
 	testing.expect(t, loop.sema_wait_with_timeout(&lg.started, LINGER_WAIT), "the linger never started")
+	// Set once the linger waits in its read, so it began before the stop.
+	began := time.tick_now()
+	for sync.atomic_load(&h.fiber.state) != .Parked && time.tick_since(began) < LINGER_WAIT {
+		time.sleep(time.Millisecond) // lint:allow a fiber's state moves on its loop's thread; nothing signals it
+	}
+	if !testing.expect(t, sync.atomic_load(&h.fiber.state) == .Parked, "the linger never waited") {
+		return
+	}
+	sync.atomic_store(&stop, true)
 	loop.interrupt(h, linux.Fd(accepted))
 	marker: sync.Sema
 	// Run after the interrupt is acted on, posts being taken in order.
@@ -163,3 +174,117 @@ test_a_linger_outlasts_the_shutdown_interrupt :: proc(t: ^testing.T) {
 PIPELINED :: "pipelined"
 @(private = "file")
 LINGER_WAIT :: 5 * time.Second
+
+@(private = "file")
+Pipelined_Reader :: struct {
+	s:      ^Server,
+	conn:   Conn,
+	// What a read of the socket found once `serve_doh` had returned.
+	left:   net.TCP_Recv_Error,
+	done:   sync.Sema,
+}
+
+@(private = "file")
+Blocker :: struct {
+	reader:      loop.Handle,
+	fd:          linux.Fd,
+	interrupted: sync.Sema,
+	release:     sync.Sema,
+}
+
+/*
+A shutdown that ends the read of a request pipelined behind an answer, before
+the request has arrived whole, drains what the client sent of it before the
+close, as the check before each request does: closed on unread bytes, the
+connection is reset and the answer already written goes with it.
+
+The interrupt is sent from a fiber on the reader's loop that then holds the
+loop's thread, so the rest of the request is in the socket, unread, when the
+interrupted reader runs again.
+*/
+@(test)
+test_a_stopping_doh_connection_drains_a_request_cut_short :: proc(t: ^testing.T) {
+	client, accepted, paired := loopback_tcp_pair(t)
+	if !paired {
+		return
+	}
+	defer net.close(client)
+	defer net.close(accepted)
+	if !testing.expect(t, net.set_blocking(accepted, false) == nil, "cannot make the socket non-blocking") {
+		return
+	}
+	if !set_wait(t, client, .Receive_Timeout, LINGER_WAIT) {
+		return
+	}
+	tl: Test_Loop
+	if !testing.expect(t, start_test_loop(&tl), "no loop") {
+		return
+	}
+	defer stop_test_loop(&tl)
+
+	cfg := config.default_config()
+	s := Server {
+		cfg = &cfg,
+	}
+	stop := false
+	pr := Pipelined_Reader {
+		s    = &s,
+		conn = Conn{socket = accepted, peer = net.Endpoint{address = net.IP4_Loopback, port = 1}, stop = &stop},
+	}
+	h, spawned := loop.spawn(tl.loops[0], proc(data: rawptr) {
+		pr := (^Pipelined_Reader)(data)
+		serve_doh(pr.s, pr.conn, "test")
+		buf: [64]u8
+		_, pr.left = net.recv_tcp(pr.conn.socket, buf[:])
+		sync.sema_post(&pr.done)
+	}, &pr)
+	if !testing.expect(t, spawned, "no fiber") {
+		return
+	}
+
+	first :: "GET /not-served HTTP/1.1\r\nHost: dns.example\r\n\r\n"
+	second_head :: "GET /not-served HTTP/1.1\r\nHo"
+	second_rest :: "st: dns.example\r\n\r\n"
+	if _, serr := net.send_tcp(client, transmute([]u8)string(first + second_head)); !testing.expectf(t, serr == nil, "cannot send: %v", serr) {
+		return
+	}
+	// The first answer, whole: the reader has moved on to the second request.
+	buf: [512]u8 // lint:allow one 404's head and body, read to its blank line
+	got := 0
+	for !strings.contains(string(buf[:got]), "not found\n") {
+		n, rerr := net.recv_tcp(client, buf[got:])
+		if !testing.expectf(t, rerr == nil && n > 0, "no first answer (%v after %q)", rerr, string(buf[:got])) {
+			return
+		}
+		got += n
+	}
+	// The premise: the reader waits in the read of the second request.
+	began := time.tick_now()
+	for sync.atomic_load(&h.fiber.state) != .Parked && time.tick_since(began) < LINGER_WAIT {
+		time.sleep(time.Millisecond) // lint:allow a fiber's state moves on its loop's thread; nothing signals it
+	}
+	if !testing.expect(t, sync.atomic_load(&h.fiber.state) == .Parked, "the reader never waited on the second request") {
+		return
+	}
+	sync.atomic_store(&stop, true)
+
+	b := Blocker {
+		reader = h,
+		fd     = linux.Fd(accepted),
+	}
+	_, blocking := loop.spawn(tl.loops[0], proc(data: rawptr) {
+		b := (^Blocker)(data)
+		loop.interrupt(b.reader, b.fd)
+		sync.sema_post(&b.interrupted)
+		_ = sync.sema_wait_with_timeout(&b.release, LINGER_WAIT) // lint:allow holds the loop's thread; the test posts it
+	}, &b)
+	if !testing.expect(t, blocking, "no blocker fiber") {
+		return
+	}
+	testing.expect(t, sync.sema_wait_with_timeout(&b.interrupted, LINGER_WAIT), "the interrupt was never sent")
+	_, serr := net.send_tcp(client, transmute([]u8)string(second_rest))
+	testing.expectf(t, serr == nil, "cannot send: %v", serr)
+	sync.sema_post(&b.release)
+	testing.expect(t, sync.sema_wait_with_timeout(&pr.done, LINGER_WAIT), "the reader never finished")
+	testing.expectf(t, pr.left == .Would_Block, "the rest of the request was left unread (%v)", pr.left)
+}

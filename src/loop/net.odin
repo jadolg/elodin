@@ -113,10 +113,10 @@ socket_wait :: proc(
 	switch wait_fd(fd, events, deadline^) {
 	case .Ready:
 		return true
-	case .Cancelled, .Failed:
-		// Either may return without parking; one that parked has its count reset.
+	case .Cancelled, .Failed, .Interrupted:
+		// Any may return without parking; one that parked has its count reset.
 		take_turn()
-	case .Timeout, .Interrupted:
+	case .Timeout:
 	}
 	return false
 }

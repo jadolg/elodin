@@ -888,13 +888,8 @@ serve_doh :: proc(s: ^Server, conn: Conn, client: string) {
 	// A client pipelining requests the cache answers never lets this fiber park;
 	// its reads and writes step aside between them (`loop.take_turn`).
 	for {
-		// Shutting down: no further request is read, and one the client already
-		// sent behind the last answer is drained so the close does not take that
-		// answer back (`http_linger`).
 		if conn_stopping(conn) {
-			if answered {
-				http_linger(conn, STREAM_LINGER_IDLE)
-			}
+			doh_wind_down(conn, answered)
 			return
 		}
 		// Nothing to free: the round before this one reset the arena on its way out.
@@ -909,6 +904,12 @@ serve_doh :: proc(s: ^Server, conn: Conn, client: string) {
 		}
 
 		req, status, ok := read_http_request(&r)
+		// A read the shutdown cut short is no request to refuse.
+		if !ok && conn_stopping(conn) {
+			free_all(context.temp_allocator)
+			doh_wind_down(conn, answered)
+			return
+		}
 		if !ok {
 			// The connection ends either way: `keep_alive` is false, so nothing
 			// further is read off a connection whose next byte this server cannot
@@ -942,6 +943,18 @@ serve_doh :: proc(s: ^Server, conn: Conn, client: string) {
 			}
 			return
 		}
+	}
+}
+
+/*
+End an HTTP/1.1 connection the server is shutting down. A request the client
+sent behind the last answer, whole or not, is drained (`http_linger`), so the
+close does not reset the connection and take that answer back.
+*/
+@(private)
+doh_wind_down :: proc(conn: Conn, answered: bool) {
+	if answered {
+		http_linger(conn, STREAM_LINGER_IDLE)
 	}
 }
 

@@ -382,6 +382,8 @@ Drain_Answer :: struct {
 	goaway_seen:  sync.Sema,
 	thread:       ^thread.Thread,
 	answer:       bool,
+	// A request reached the handler with `answer` unset.
+	handed_on:    bool,
 	// What the answering thread saw: the GOAWAY before it answered, and the
 	// answer written.
 	waited:       bool,
@@ -414,17 +416,19 @@ drain_answer_write :: proc(user: rawptr, buf: []u8) -> bool {
 	return true
 }
 
-// Holds the request as a handler fiber of the server's would, answering it once
-// this end's GOAWAY has gone out when `answer` is set.
+// With `answer` set, holds the request as a handler fiber of the server's would,
+// answering it once this end's GOAWAY has gone out; unset, notes and drops it.
 @(private = "file")
 drain_answer_handler :: proc(c: ^Conn, req: ^Request) {
 	d := cast(^Drain_Answer)c.user
+	if !d.answer {
+		d.handed_on = true
+		request_destroy(c, req)
+		return
+	}
 	conn_ref(c)
 	d.req = req
 	d.stream_id = req.stream_id
-	if !d.answer {
-		return
-	}
 	d.thread = thread.create_and_start_with_poly_data(d, proc(d: ^Drain_Answer) {
 		d.waited = sync.sema_wait_with_timeout(&d.goaway_seen, 5 * time.Second)
 		d.responded = respond(d.c, d.stream_id, Response{status = 200})
@@ -531,7 +535,7 @@ test_a_stopping_serve_reads_no_further_frame :: proc(t: ^testing.T) {
 	testing.expect(t, d.h.saw_goaway, "no GOAWAY")
 	testing.expect_value(t, d.h.code, Error_Code.No_Error)
 	testing.expect_value(t, d.h.last, 0)
-	testing.expect(t, d.req == nil, "a request read after the stop was handed on")
+	testing.expect(t, !d.handed_on, "a request read after the stop was handed on")
 	testing.expect_value(t, d.h.in_pos, settings_end)
 	delete(d.h.written)
 	conn_done(t, c, &track, "serve stopped before a frame")

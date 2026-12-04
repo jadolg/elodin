@@ -383,6 +383,7 @@ spawn :: proc(l: ^Loop, fn: proc(data: rawptr), data: rawptr) -> (h: Handle, ok:
 	f.fn = fn
 	f.data = data
 	f.cancelled = false
+	f.interrupted = false
 	f.wake_reason = .None
 	f.idle = false
 	// A job starts from the zero values a fresh thread would, whatever the last
@@ -443,17 +444,14 @@ cancel_local :: proc(l: ^Loop, f: ^Fiber, incarnation: u64) {
 }
 
 /*
-End the wait the fiber `h` names is making to read `fd`, if it is still that
-fiber and is making one now: the wait returns `.Interrupted`, and the read
-fails as one that timed out does. From any thread.
+End one wait of the fiber `h` names to read `fd`, if it is still that fiber: the
+one it is making now, or else its next. That wait returns `.Interrupted`, and
+the read fails as one that timed out does. From any thread.
 
-Nothing else: unlike `cancel` it marks nothing on the fiber, so a fiber that is
-not waiting to read `fd` when the interrupt lands - running, or waiting on
-anything else - is not touched, and every wait after it is an ordinary one.
-A caller that must not miss the fiber sets a flag the fiber reads before each
-read, first: the post is acted on between the fiber's turns, so a fiber that
-read the flag unset is waiting in that read when it lands - or has given its
-turn up inside it (`take_turn`) and finishes it as an ordinary read.
+Nothing else: unlike `cancel` it ends no other wait - a write, a lock, a read of
+another descriptor - and the read after the one it ends is an ordinary one.
+Kept rather than dropped when the fiber is not reading `fd` as it lands, so a
+fiber not yet started, woken and not yet run, or busy elsewhere is not missed.
 */
 interrupt :: proc(h: Handle, fd: linux.Fd) {
 	if h.fiber == nil {
@@ -470,19 +468,22 @@ interrupt :: proc(h: Handle, fd: linux.Fd) {
 @(private)
 interrupt_local :: proc(l: ^Loop, f: ^Fiber, incarnation: u64, fd: linux.Fd) {
 	// The state before the incarnation, as in `cancel_local`.
-	if sync.atomic_load(&f.state) != .Parked || sync.atomic_load(&f.incarnation) != incarnation {
+	state := sync.atomic_load(&f.state)
+	if state == .Free || state == .Done || sync.atomic_load(&f.incarnation) != incarnation {
 		return
 	}
-	w := l.fds[fd]
-	if w == nil {
-		return
-	}
-	for waiter in w.waiters {
-		if waiter.fiber == f && waiter.token == f.token && .In in waiter.events {
-			wake_local(f, f.token, .Interrupted)
-			return
+	if state == .Parked {
+		if w := l.fds[fd]; w != nil {
+			for waiter in w.waiters {
+				if waiter.fiber == f && waiter.token == f.token && .In in waiter.events {
+					wake_local(f, f.token, .Interrupted)
+					return
+				}
+			}
 		}
 	}
+	f.interrupted = true
+	f.interrupt_fd = fd
 }
 
 @(private)
