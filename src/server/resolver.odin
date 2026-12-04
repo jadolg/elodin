@@ -1592,64 +1592,6 @@ a fresh cache hit, the RD=0 gate, a remembered refusal (a Bogus verdict or a
 reply over the name budget), and the wait on an expired entry's refresh. Settles the cache keys and `validating` for the
 stages after it.
 */
-/*
-Serve the refusal this question is remembered under, if there is one: the
-verdict it was refused under, or a reply that ran past the name budget. `found`
-false leaves the query to go on.
-
-Asked last in `answer_from_cache` rather than up with the answer lookup, and
-the position is the whole of what it means. This is the last thing before the
-query goes to an upstream, which is the cost it exists to save: a live answer is
-served before it is ever reached, and an RD=0 query - which makes no upstream
-call to save - is refused by the RD gate whatever verdict is held.
-
-That ordering also says what happens when a verdict and a fresh answer exist
-at once: the answer wins, which is the right way round for a zone that has
-been fixed and re-fetched by a request the verdict did not apply to.
-
-A verdict is served only while this request would have reached one of its own.
-`validating` is recomputed per query - a validator switched off by a reload,
-a zone since given an `upstream.zones` route, an anchor taken away from one
-that has one (`served_locally` reads an anchor as the operator asking for
-that zone to be validated, so adding one turns validation on rather than
-off) - and the entry carries no record of the rules it was refused under, so
-serving it to a request that is not being validated would be a verdict
-outliving the configuration that reached it.
-
-An expired verdict is passed over rather than lent out as the stale fallback. A
-verdict is not data to cover an outage with, which is the reading
-`serve_stale` is given where the upstream fails: the client is told
-SERVFAIL either way, and holding a minute-old refusal for a day to say it
-would be the memory outliving the thing it remembered. `cache.deadline`
-gives a verdict no stale window for that reason, so this asks a question the
-cache has already answered - and asks it anyway rather than resting on it.
-
-A reply refused for running past the name budget is served in the same place
-for the same reason, and for any request: the refusal is about the bytes this
-question brings back, which every reader of them refuses alike
-(`refuse_over_budget`).
-*/
-@(private)
-answer_remembered_refusal :: proc(st: ^Query_State) -> (result, found: bool) {
-	if st.validating {
-		if remembered, held := stored_verdict(st.s, st.verdict_key, st.allocator); held {
-			return answered(st, serve_verdict(st.s, remembered, .Bogus, st.query, st.msg, st.q, st.proto, st.client, st.started)), true
-		}
-	}
-	if remembered, held := stored_verdict(st.s, st.over_budget_key, st.allocator); held {
-		return serve_over_budget(st, remembered), true
-	}
-	return false, false
-}
-
-// The key `st`'s question is stored under as `kind`, built in `kind`'s `size`
-// bytes of `keys`.
-@(private)
-question_key :: proc(st: ^Query_State, keys: []u8, size: int, kind: cache.Key_Kind, policy: u64) -> string {
-	at := int(kind) * size
-	return cache.make_key(keys[at:at + size], st.q.name, st.q.type, st.q.class, dns.edns_do(st.msg), st.msg.flags.cd, kind = kind, policy = policy)
-}
-
 @(private)
 answer_from_cache :: proc(st: ^Query_State) -> bool {
 	// A client that sets CD is asking for the upstream's answer whatever we
@@ -1881,6 +1823,65 @@ answer_from_cache :: proc(st: ^Query_State) -> bool {
 		return answered(st, upstream_failed(st))
 	}
 	return false
+}
+
+/*
+Serve the refusal this question is remembered under, if there is one: the
+verdict it was refused under, or a reply that ran past the name budget. `found`
+false leaves the query to go on.
+
+Asked after the fresh hit and the RD=0 gate in `answer_from_cache`, rather than
+up with the answer lookup, and before the wait on an expired entry's refresh;
+the position is the whole of what it means. Past it the query goes to an
+upstream, which is the cost it exists to save: a live answer is served before it
+is ever reached, and an RD=0 query - which makes no upstream call to save - is
+refused by the RD gate whatever verdict is held.
+
+That ordering also says what happens when a verdict and a fresh answer exist
+at once: the answer wins, which is the right way round for a zone that has
+been fixed and re-fetched by a request the verdict did not apply to.
+
+A verdict is served only while this request would have reached one of its own.
+`validating` is recomputed per query - a validator switched off by a reload,
+a zone since given an `upstream.zones` route, an anchor taken away from one
+that has one (`served_locally` reads an anchor as the operator asking for
+that zone to be validated, so adding one turns validation on rather than
+off) - and the entry carries no record of the rules it was refused under, so
+serving it to a request that is not being validated would be a verdict
+outliving the configuration that reached it.
+
+An expired verdict is passed over rather than lent out as the stale fallback. A
+verdict is not data to cover an outage with, which is the reading
+`serve_stale` is given where the upstream fails: the client is told
+SERVFAIL either way, and holding a minute-old refusal for a day to say it
+would be the memory outliving the thing it remembered. `cache.deadline`
+gives a verdict no stale window for that reason, so this asks a question the
+cache has already answered - and asks it anyway rather than resting on it.
+
+A reply refused for running past the name budget is served in the same place
+for the same reason, and for any request: the refusal is about the bytes this
+question brings back, which every reader of them refuses alike
+(`refuse_over_budget`).
+*/
+@(private)
+answer_remembered_refusal :: proc(st: ^Query_State) -> (result, found: bool) {
+	if st.validating {
+		if remembered, held := stored_verdict(st.s, st.verdict_key, st.allocator); held {
+			return answered(st, serve_verdict(st.s, remembered, .Bogus, st.query, st.msg, st.q, st.proto, st.client, st.started)), true
+		}
+	}
+	if remembered, held := stored_verdict(st.s, st.over_budget_key, st.allocator); held {
+		return serve_over_budget(st, remembered), true
+	}
+	return false, false
+}
+
+// The key `st`'s question is stored under as `kind`, built in `kind`'s `size`
+// bytes of `keys`.
+@(private)
+question_key :: proc(st: ^Query_State, keys: []u8, size: int, kind: cache.Key_Kind, policy: u64) -> string {
+	at := int(kind) * size
+	return cache.make_key(keys[at:at + size], st.q.name, st.q.type, st.q.class, dns.edns_do(st.msg), st.msg.flags.cd, kind = kind, policy = policy)
 }
 
 /*
