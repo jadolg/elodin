@@ -1,8 +1,8 @@
 package h2
 
+import "core:bytes"
 import "core:mem"
 import "core:net"
-import "core:slice"
 import "core:sync"
 import "core:testing"
 import "core:thread"
@@ -511,9 +511,7 @@ test_client_goaway_refuses_a_stream_it_does_not_name :: proc(t: ^testing.T) {
 		if !ok {
 			return
 		}
-		// Last stream 0, NO_ERROR.
-		payload: [8]u8
-		_ = test_send(client, frame_bytes(.Goaway, 0, 0, payload[:])) // lint:allow a lost frame shows as the request's error below
+		_ = test_send(client, frame_bytes(.Goaway, 0, 0, goaway_payload(0))) // lint:allow a lost frame shows as the request's error below
 	}
 	p := Peer{script = run_script}
 	if !start_peer(t, &p) {
@@ -1179,7 +1177,7 @@ test_client_data_on_a_peer_reset_stream_is_refused :: proc(t: ^testing.T) {
 }
 
 /*
-The HEADERS half of the same idle-stream rule `client_handle_data` got:
+The HEADERS half of the idle-stream rule `client_handle_data` holds to:
 an id this client never allocated - past `next_stream_id`, or even, since
 this client opens only odd ids and push is refused - is idle, and RFC 9113
 5.1 makes DATA or HEADERS on one a connection error of type PROTOCOL_ERROR.
@@ -2830,22 +2828,6 @@ test_a_refused_write_wakes_the_requests_on_the_client :: proc(t: ^testing.T) {
 	free_all(context.temp_allocator)
 }
 
-@(private = "file")
-Refused_Client :: struct {
-	harness: Serve_Harness,
-	writer:  Refusing_Writer,
-}
-
-@(private = "file")
-refused_client_read :: proc(user: rawptr, buf: []u8) -> (n: int, ok: bool) {
-	return serve_harness_read(&(cast(^Refused_Client)user).harness, buf)
-}
-
-@(private = "file")
-refused_client_write :: proc(user: rawptr, buf: []u8) -> bool {
-	return refusing_write(&(cast(^Refused_Client)user).writer, buf)
-}
-
 /*
 A client a refused write has closed reads no further: nothing it read could be
 answered, and every request on it has already come back `Closed`.
@@ -2853,27 +2835,27 @@ answered, and every request on it has already come back `Closed`.
 @(test)
 test_a_refused_write_ends_the_client_read :: proc(t: ^testing.T) {
 	// Off the temp allocator, which `client_serve` resets between frames.
-	input, err := slice.clone(frame_bytes(.Settings, 0, 0, nil), context.allocator)
-	if !testing.expectf(t, err == nil, "no room for the input: %v", err) {
-		return
-	}
+	input := bytes.concatenate({frame_bytes(.Settings, 0, 0, nil)})
 	defer delete(input)
-	io := Refused_Client {
-		harness = {in_data = input},
-		writer = {allowed = max(int)},
+	w := Refusing_Writer {
+		allowed = max(int),
 	}
-	c := client_make(IO{user = &io, read = refused_client_read, write = refused_client_write})
+	h := serve_harness(input)
+	defer serve_harness_destroy(&h)
+	h.write = refusing_write
+	h.user = &w
+	c := client_make(IO{user = &h, read = wire_read, write = serve_harness_write})
 	if !testing.expect(t, c != nil, "no client") {
 		return
 	}
 	defer client_unref(c)
-	sync.atomic_store(&io.writer.allowed, 0)
+	sync.atomic_store(&w.allowed, 0)
 	_, rerr := client_request(c, GET_REQUEST, REFUSED_WRITE_WAIT)
 	// The premise: the request's write was the one refused.
 	testing.expect_value(t, rerr, Client_Error.Closed)
 
 	client_serve(c)
-	testing.expectf(t, io.harness.in_pos == 0, "the reader read %d bytes off a connection a refused write closed", io.harness.in_pos)
+	testing.expectf(t, h.pos == 0, "the reader read %d bytes off a connection a refused write closed", h.pos)
 	free_all(context.temp_allocator)
 }
 

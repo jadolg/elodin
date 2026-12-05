@@ -1,5 +1,6 @@
 package h2
 
+import "core:bytes"
 import "core:mem"
 import "core:testing"
 
@@ -101,17 +102,6 @@ test_data_and_headers_on_stream_zero_are_a_shape_error :: proc(t: ^testing.T) {
 	}
 }
 
-@(private = "file")
-pings_written :: proc(written: []u8) -> (n: int) {
-	pos := 0
-	for fh in next_frame(written, &pos) {
-		if fh.type == .Ping {
-			n += 1
-		}
-	}
-	return
-}
-
 /*
 RFC 9113 section 3.4: the client's preface "MUST be followed by a SETTINGS
 frame", and an invalid preface is a connection error of type PROTOCOL_ERROR. A
@@ -132,32 +122,26 @@ test_the_server_holds_the_preface_to_a_settings_frame :: proc(t: ^testing.T) {
 	for row in cases {
 		track: mem.Tracking_Allocator
 		allocator := track_allocations(&track)
-		// Not the temp arena, which `serve` frees after every frame.
-		input := make([dynamic]u8, 0, len(PREFACE) + 2 * FRAME_HEADER_SIZE + 8, allocator)
-		append(&input, ..transmute([]u8)string(PREFACE))
-		write_frame_header(&input, row.first.length, row.first.type, row.first.flags, row.first.stream_id)
-		for _ in 0 ..< row.first.length {
-			append(&input, 0)
-		}
-		// A PING after it, answered only once the preface is whole.
-		write_frame_header(&input, 8, .Ping, 0, 0)
-		append(&input, 1, 2, 3, 4, 5, 6, 7, 8)
-		h := Serve_Harness {
-			in_data = input[:],
-			written = make([dynamic]u8, 0, 128, allocator),
-		}
-		c := make_conn(IO{user = &h, read = serve_harness_read, write = serve_harness_write}, ignore_request, nil, allocator)
+		ping := [PING_SIZE]u8{1, 2, 3, 4, 5, 6, 7, 8}
+		input := serve_input(
+			frame_bytes(row.first.type, row.first.flags, row.first.stream_id, make([]u8, row.first.length, context.temp_allocator)),
+			// A PING after it, answered only once the preface is whole.
+			frame_bytes(.Ping, 0, 0, ping[:]),
+		)
+		defer delete(input)
+		h := serve_harness(input)
+		defer serve_harness_destroy(&h)
+		c := make_conn(IO{user = &h, read = wire_read, write = serve_harness_write}, ignore_request, nil, allocator)
+		defer conn_done(t, c, &track, row.name)
 		serve(c)
+		acks := count_frames(&h, .Ping, flags = FLAG_ACK)
 		if row.answered {
-			testing.expectf(t, pings_written(h.written[:]) == 1, "%s: the PING after the preface was not answered", row.name)
-			testing.expectf(t, !h.saw_goaway, "%s: a GOAWAY (%v) after a whole preface", row.name, h.code)
+			testing.expectf(t, acks == 1, "%s: the PING after the preface was not answered", row.name)
+			testing.expectf(t, !saw_frame(&h, .Goaway), "%s: a GOAWAY (%v) after a whole preface", row.name, h.goaway_code)
 		} else {
-			testing.expectf(t, pings_written(h.written[:]) == 0, "%s: a PING was answered ahead of the client's SETTINGS", row.name)
-			testing.expectf(t, h.saw_goaway && h.code == .Protocol_Error, "%s: GOAWAY %v (sent: %v), want PROTOCOL_ERROR", row.name, h.code, h.saw_goaway)
+			testing.expectf(t, acks == 0, "%s: a PING was answered ahead of the client's SETTINGS", row.name)
+			testing.expectf(t, saw_frame(&h, .Goaway) && h.goaway_code == .Protocol_Error, "%s: GOAWAY %v (sent: %v), want PROTOCOL_ERROR", row.name, h.goaway_code, saw_frame(&h, .Goaway))
 		}
-		delete(h.written)
-		delete(input)
-		conn_done(t, c, &track, row.name)
 	}
 }
 
@@ -178,37 +162,22 @@ test_the_client_holds_the_server_preface_to_a_settings_frame :: proc(t: ^testing
 		track: mem.Tracking_Allocator
 		allocator := track_allocations(&track)
 		// Not the temp arena, which `client_serve` frees after every frame.
-		input := make([dynamic]u8, 0, FRAME_HEADER_SIZE + 8, allocator)
-		write_frame_header(&input, row.first.length, row.first.type, row.first.flags, row.first.stream_id)
-		for _ in 0 ..< row.first.length {
-			append(&input, 0)
-		}
-		h := Serve_Harness {
-			in_data = input[:],
-			written = make([dynamic]u8, 0, 128, allocator),
-		}
-		log := Frame_Log {
-			frames = make([dynamic]Frame_Header, 0, 8, allocator),
-		}
-		h.user = &log
-		c := client_make(IO{user = &h, read = serve_harness_read, write = client_harness_write}, allocator)
+		input := bytes.concatenate({frame_bytes(row.first.type, row.first.flags, row.first.stream_id, make([]u8, row.first.length, context.temp_allocator))})
+		defer delete(input)
+		h := serve_harness(input)
+		defer serve_harness_destroy(&h)
+		c := client_make(IO{user = &h, read = wire_read, write = serve_harness_write}, allocator)
+		defer client_done(t, c, &track, row.name)
 		client_serve(c)
 		if row.refuse {
-			if testing.expectf(t, saw_frame(&log, .Goaway), "%s: no GOAWAY", row.name) {
-				testing.expectf(t, log.goaway_code == .Protocol_Error, "%s: GOAWAY %v, want PROTOCOL_ERROR", row.name, log.goaway_code)
+			if testing.expectf(t, saw_frame(&h, .Goaway), "%s: no GOAWAY", row.name) {
+				testing.expectf(t, h.goaway_code == .Protocol_Error, "%s: GOAWAY %v, want PROTOCOL_ERROR", row.name, h.goaway_code)
 			}
 		} else {
-			testing.expectf(t, !saw_frame(&log, .Goaway), "%s: a GOAWAY (%v) after a SETTINGS preface", row.name, log.goaway_code)
+			testing.expectf(t, !saw_frame(&h, .Goaway), "%s: a GOAWAY (%v) after a SETTINGS preface", row.name, h.goaway_code)
 			// And the SETTINGS was taken: the client acknowledged it.
-			acked := false
-			for f in log.frames {
-				acked ||= f.type == .Settings && f.flags & FLAG_ACK != 0
-			}
-			testing.expectf(t, acked, "%s: the server's SETTINGS was not acknowledged", row.name)
+			testing.expectf(t, count_frames(&h, .Settings, flags = FLAG_ACK) > 0, "%s: the server's SETTINGS was not acknowledged", row.name)
 		}
-		delete(h.written)
-		delete(input)
-		client_done(t, c, &track, row.name, &log)
 	}
 }
 
@@ -232,12 +201,4 @@ test_a_table_size_update_is_held_to_the_start_of_a_block :: proc(t: ^testing.T) 
 	testing.expect_value(t, len(fields), 1)
 	testing.expect_value(t, early.max_size, 0)
 	free_all(context.temp_allocator)
-}
-
-// The client's writes, into the `Frame_Log` the harness carries: `log_write`
-// steps over the client's preface, which is not a frame.
-@(private = "file")
-client_harness_write :: proc(user: rawptr, buf: []u8) -> bool {
-	h := cast(^Serve_Harness)user
-	return log_write(h.user, buf)
 }
