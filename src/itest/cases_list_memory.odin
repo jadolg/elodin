@@ -452,7 +452,7 @@ run_connection_memory_cases :: proc(r: ^Runner) {
 	fds2, f2ok := fds1, true
 	hang := wait_on(&srv)
 	for f2ok && fds2 > fds0 && !stop_waiting(hang) {
-		time.sleep(20 * time.Millisecond)
+		time.sleep(20 * time.Millisecond) // lint:allow a poll `stop_waiting` bounds: nothing signals a descriptor closed
 		fds2, f2ok = open_descriptor_count(pid)
 	}
 	if !check(r, f2ok, "cannot count the server's descriptors after the connections closed") {
@@ -470,7 +470,7 @@ run_connection_memory_cases :: proc(r: ^Runner) {
 	after, aok := proc_status_int(pid, "VmRSS")
 	hang = wait_on(&srv)
 	for aok && after - base > CONN_BURST * KEPT_KIB_PER_CONN && !stop_waiting(hang) {
-		time.sleep(100 * time.Millisecond)
+		time.sleep(100 * time.Millisecond) // lint:allow a poll `stop_waiting` bounds: nothing signals a stack handed back
 		after, aok = proc_status_int(pid, "VmRSS")
 	}
 	huge, sok := proc_status_int(pid, "AnonHugePages", "smaps_rollup")

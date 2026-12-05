@@ -1,10 +1,12 @@
 package itest
 
+import "core:encoding/endian"
 import "core:fmt"
 import "core:net"
 import "core:sync"
 import "core:time"
 import "elodin:dns"
+import "elodin:upstream"
 
 /*
 A `udp` upstream's TCP retry turns away what its connection cannot answer in
@@ -69,20 +71,42 @@ run_tc_backlog_cases :: proc(r: ^Runner) {
 }
 
 /*
+An unbound client socket whose reads wait 5 ms, and the server's loopback
+endpoint at `udp_port`; false where the socket cannot be opened or bounded.
+*/
+@(private = "file")
+paced_socket :: proc(udp_port: int) -> (socket: net.UDP_Socket, endpoint: net.Endpoint, ok: bool) {
+	err: net.Network_Error
+	socket, err = net.make_unbound_udp_socket(.IP4)
+	if err != nil {
+		return
+	}
+	if net.set_option(socket, .Receive_Timeout, 5 * time.Millisecond) != nil {
+		net.close(socket)
+		return
+	}
+	return socket, net.Endpoint{address = net.IP4_Loopback, port = udp_port}, true
+}
+
+// Whether `mock` has been asked an NS query, the gate's gauge.
+@(private = "file")
+mock_gauged :: proc(mock: ^Mock) -> bool {
+	sync.mutex_lock(&mock.mu)
+	defer sync.mutex_unlock(&mock.mu)
+	return mock_saw_type(mock, int(dns.Type.NS))
+}
+
+/*
 `QUERIES` truncated names, each its own, one every `PACE`, counting the answers
 as they come; -1 when the client socket cannot be opened, bounded or sent from.
 */
 @(private = "file")
 paced_big_queries :: proc(udp_port: int) -> (answered: int) {
-	socket, err := net.make_unbound_udp_socket(.IP4)
-	if err != nil {
+	socket, endpoint, opened := paced_socket(udp_port)
+	if !opened {
 		return -1
 	}
 	defer net.close(socket)
-	if net.set_option(socket, .Receive_Timeout, 5 * time.Millisecond) != nil {
-		return -1
-	}
-	endpoint := net.Endpoint{address = net.IP4_Loopback, port = udp_port}
 
 	sent := 0
 	start := time.tick_now()
@@ -101,7 +125,7 @@ paced_big_queries :: proc(udp_port: int) -> (answered: int) {
 		if rerr != nil || n < dns.HEADER_SIZE {
 			continue
 		}
-		if int(buf[0]) << 8 | int(buf[1]) < QUERIES && dns.Rcode(buf[3] & 0x0f) == .No_Error {
+		if int(endian.unchecked_get_u16be(buf[:n])) < QUERIES && dns.Rcode(buf[3] & 0x0f) == .No_Error {
 			answered += 1
 		}
 	}
@@ -193,7 +217,7 @@ slow_name_gate_case :: proc(r: ^Runner, tls: bool) {
 	config := base_config(
 		udp_port,
 		fmt.tprintf("[{{ name: piped, type: %s, address: 127.0.0.1, port: %d%s }}]", transport, upstream_port, tls_extra),
-		timeout = "3s", // SLOW_NAME_TIMEOUT
+		timeout = fmt.tprintf("%dms", int(SLOW_NAME_TIMEOUT / time.Millisecond)),
 		extra = fmt.tprintf(
 			"server:\n  max_pending: %d\nmetrics: {{ enabled: true, address: 127.0.0.1, port: %d }}",
 			SLOW_IN_FLIGHT_ROOM,
@@ -219,11 +243,8 @@ slow_name_gate_case :: proc(r: ^Runner, tls: bool) {
 		end_case(r)
 		return
 	}
-	check(r, slow >= PIPE_WINDOW, "only %d slow names were answered: the gate's window never filled", slow)
-	sync.mutex_lock(&mock.mu)
-	gauged := mock_saw_type(mock, int(dns.Type.NS))
-	sync.mutex_unlock(&mock.mu)
-	check(r, gauged, "no gauge query reached the upstream, so the gate was never in question")
+	check(r, slow >= upstream.PIPE_BACKLOG_SAMPLES, "only %d slow names were answered: the gate's window never filled", slow)
+	check(r, mock_gauged(mock), "no gauge query reached the upstream, so the gate was never in question")
 	backlogged := metric_value(
 		metrics_page(&srv, metrics_port),
 		`elodin_upstream_failure_kind_total{upstream="piped",error="backlogged"}`,
@@ -240,10 +261,6 @@ slow_name_gate_case :: proc(r: ^Runner, tls: bool) {
 	end_case(r)
 }
 
-// The gate's window, `upstream.PIPE_BACKLOG_SAMPLES`, which is private to its package.
-@(private = "file")
-PIPE_WINDOW :: 8
-
 /*
 The attacker's slow names one every `ATTACK_PACE`, the victim's quick ones one
 every `VICTIM_PACE` from `VICTIM_START` or the gauge's verdict if that is
@@ -259,15 +276,11 @@ first, on the one stream. Where no gauge is sent, the victim never starts.
 */
 @(private = "file")
 attack_and_victim :: proc(udp_port: int, mock: ^Mock) -> (answered, slow, failed: int) {
-	socket, err := net.make_unbound_udp_socket(.IP4)
-	if err != nil {
+	socket, endpoint, opened := paced_socket(udp_port)
+	if !opened {
 		return -1, 0, 0
 	}
 	defer net.close(socket)
-	if net.set_option(socket, .Receive_Timeout, 5 * time.Millisecond) != nil {
-		return -1, 0, 0
-	}
-	endpoint := net.Endpoint{address = net.IP4_Loopback, port = udp_port}
 
 	attacks, victims, syncs := 0, 0, 0
 	gauged, synced, sync_out, sync_gauged := false, false, false, false
@@ -293,9 +306,7 @@ attack_and_victim :: proc(udp_port: int, mock: ^Mock) -> (answered, slow, failed
 			attacks += 1
 		}
 		if !gauged {
-			sync.mutex_lock(&mock.mu)
-			gauged = mock_saw_type(mock, int(dns.Type.NS))
-			sync.mutex_unlock(&mock.mu)
+			gauged = mock_gauged(mock)
 		}
 		// Paced as the attack is: a refusal comes back at once. One with no
 		// answer in the timeout is lost, and another goes.
@@ -319,7 +330,7 @@ attack_and_victim :: proc(udp_port: int, mock: ^Mock) -> (answered, slow, failed
 		if rerr != nil || n < dns.HEADER_SIZE {
 			continue
 		}
-		id := int(buf[0]) << 8 | int(buf[1])
+		id := int(endian.unchecked_get_u16be(buf[:n]))
 		victim := id >= VICTIM_ID && id < VICTIM_ID + VICTIMS
 		ok := dns.Rcode(buf[3] & 0x0f) == .No_Error
 		switch {

@@ -1,5 +1,6 @@
 package itest
 
+import "elodin:config"
 import "elodin:dns"
 import "elodin:server"
 
@@ -283,7 +284,7 @@ LP_FIXTURES := []Fixture{
 }
 
 run_dnssec_lapsed_cases :: proc(r: ^Runner) {
-	mock := signed_mock(r, "dnssec-lapsed", LP_FIXTURES)
+	mock := fixture_mock(r, "dnssec-lapsed", LP_FIXTURES)
 	srv, udp_port, ok := start_signed_pair(r, mock, LP_ANCHOR, "dnssec: a lapsed signature is named by its window", cache = true)
 	if !ok {
 		return
@@ -316,7 +317,7 @@ run_dnssec_lapsed_cases :: proc(r: ^Runner) {
 	for c in cases {
 		start_case(r, c.name)
 		asked := mock_total(mock)
-		res := query_udp(udp_port, build_query(c.qname, u16(dns.Type.A), edns_size = 1232, dnssec_ok = true))
+		res := query_udp(udp_port, build_query(c.qname, u16(dns.Type.A), edns_size = config.DEFAULT_MAX_UDP_RESPONSE, dnssec_ok = true))
 		if c.cached {
 			check(r, mock_total(mock) == asked, "the repeated question went upstream rather than to the remembered verdict")
 		}

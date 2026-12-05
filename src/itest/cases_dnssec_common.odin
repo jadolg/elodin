@@ -1,18 +1,9 @@
 package itest
 
+import "core:fmt"
+import "elodin:config"
 import "elodin:dns"
 import "elodin:server"
-import "elodin:testkit"
-
-// A mock named `name` on a port of its own, answering each of `fixtures` with
-// its captured response.
-signed_mock :: proc(r: ^Runner, name: string, fixtures: []Fixture) -> ^Mock {
-	mock := mock_make(name, next_port(r))
-	for f in fixtures {
-		mock_reply(mock, f.qname, f.qtype, testkit.unhex(f.response, context.allocator))
-	}
-	return mock
-}
 
 /*
 Start `mock` and, in front of it, a validating server that trusts `anchor` alone,
@@ -40,6 +31,37 @@ Signed_Verdict :: struct {
 	rcode: dns.Rcode,
 }
 
+// A row of `check_verdict_rows`: `qname`, what the case is about (the qname
+// when empty), and the rcode its answer must carry.
+Verdict_Row :: struct {
+	qname: string,
+	what:  string,
+	rcode: dns.Rcode,
+}
+
+// `check_signed_verdicts` over `rows`, each case named "dnssec: <prefix><what><suffix>
+// is secure" or "... is bogus", by its rcode.
+check_verdict_rows :: proc(r: ^Runner, udp_port: int, rows: []Verdict_Row, prefix := "", suffix := "") {
+	// On the heap, names and all: `end_case` frees the temporary allocator after
+	// every case.
+	cases, merr := make([]Signed_Verdict, len(rows))
+	if !check(r, merr == nil, "cannot allocate the verdict cases: %v", merr) {
+		return
+	}
+	defer delete(cases)
+	for v, i in rows {
+		cases[i] = Signed_Verdict {
+			name  = fmt.aprintf("dnssec: %s%s%s is %s", prefix, v.what if v.what != "" else v.qname, suffix, "secure" if v.rcode == .No_Error else "bogus"),
+			qname = v.qname,
+			rcode = v.rcode,
+		}
+	}
+	defer for c in cases {
+		delete(c.name)
+	}
+	check_signed_verdicts(r, udp_port, cases)
+}
+
 /*
 Ask each of `verdicts` as a case of its own: NOERROR must carry AD, and SERVFAIL
 must not, and must say why with extended error 6 (DNSSEC Bogus, RFC 8914 section
@@ -48,7 +70,7 @@ must not, and must say why with extended error 6 (DNSSEC Bogus, RFC 8914 section
 check_signed_verdicts :: proc(r: ^Runner, udp_port: int, verdicts: []Signed_Verdict) {
 	for c in verdicts {
 		start_case(r, c.name)
-		res := query_udp(udp_port, build_query(c.qname, u16(dns.Type.A), edns_size = 1232, dnssec_ok = true))
+		res := query_udp(udp_port, build_query(c.qname, u16(dns.Type.A), edns_size = config.DEFAULT_MAX_UDP_RESPONSE, dnssec_ok = true))
 		if check(r, res.ok, "no response") {
 			h := parse_header(r, res.wire)
 			check_eq_int(r, h.rcode, int(c.rcode), "rcode")

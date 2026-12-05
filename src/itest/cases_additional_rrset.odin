@@ -1,5 +1,6 @@
 package itest
 
+import "elodin:config"
 import "elodin:dns"
 
 /*
@@ -60,7 +61,7 @@ run_additional_rrset_cases :: proc(r: ^Runner) {
 		addresses: int,
 	} {
 		{name = "udp: an additional RRset too big for 512 bytes is left out whole, with TC clear", edns_size = 0, addresses = 0},
-		{name = "udp: the same RRset goes out whole where it fits", edns_size = 1232, addresses = MAIL_ADDRESSES},
+		{name = "udp: the same RRset goes out whole where it fits", edns_size = config.DEFAULT_MAX_UDP_RESPONSE, addresses = MAIL_ADDRESSES},
 	}
 	for c in cases {
 		start_case(r, c.name)

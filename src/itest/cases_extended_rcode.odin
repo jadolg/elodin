@@ -1,6 +1,7 @@
 package itest
 
 import "core:fmt"
+import "elodin:config"
 import "elodin:dns"
 
 /*
@@ -76,7 +77,7 @@ run_extended_rcode_cases :: proc(r: ^Runner) {
 
 				start_case(r, "an upstream BADVERS is not passed on as a NODATA")
 				{
-					res := query_udp(udp_port, build_query(DANE_NAME, u16(dns.Type.TLSA), edns_size = 1232))
+					res := query_udp(udp_port, build_query(DANE_NAME, u16(dns.Type.TLSA), edns_size = config.DEFAULT_MAX_UDP_RESPONSE))
 					if check(r, res.ok, "no response") {
 						if msg, decoded := decode_reply(r, res.wire); decoded {
 							// What a stub reads, and the whole of the harm: the
@@ -138,7 +139,7 @@ run_extended_rcode_cases :: proc(r: ^Runner) {
 				*/
 				start_case(r, "an upstream answering BADVERS is asked past rather than believed")
 				{
-					res := query_udp(udp_port, build_query(DANE_NAME, u16(dns.Type.TLSA), edns_size = 1232))
+					res := query_udp(udp_port, build_query(DANE_NAME, u16(dns.Type.TLSA), edns_size = config.DEFAULT_MAX_UDP_RESPONSE))
 					if check(r, res.ok, "no response") {
 						if msg, decoded := decode_reply(r, res.wire); decoded {
 							check_eq_int(r, int(dns.rcode_of(msg)), int(dns.Rcode.No_Error), "rcode")
@@ -195,7 +196,7 @@ run_extended_rcode_cases :: proc(r: ^Runner) {
 		start_case(r, "an upstream rcode a client cannot read is counted for the operator")
 		{
 			for _ in 0 ..< 3 {
-				res := query_udp(udp_port, build_query(DANE_NAME, u16(dns.Type.TLSA), edns_size = 1232))
+				res := query_udp(udp_port, build_query(DANE_NAME, u16(dns.Type.TLSA), edns_size = config.DEFAULT_MAX_UDP_RESPONSE))
 				check(r, res.ok, "no response")
 			}
 			page := metrics_page(&srv, metrics_port)

@@ -178,7 +178,7 @@ DB_MANY_DS :: "1234858000010042000000000664626d616e7900002b00010664626d616e79000
 			"2d26081d35639c5359f7b8fe4ed4309bd8ef503de4dcd8e8543b9bd9e11d03c8577d02"
 
 run_dnssec_ds_budget_cases :: proc(r: ^Runner) {
-	mock := signed_mock(r, "dnssec-ds-budget", DB_FIXTURES)
+	mock := fixture_mock(r, "dnssec-ds-budget", DB_FIXTURES)
 	mock_truncate_udp(mock, "dbmany.", u16(dns.Type.DS), testkit.unhex(DB_MANY_DS, context.allocator))
 	srv, udp_port, ok := start_signed_pair(r, mock, DB_ANCHOR, "dnssec: a DS set padded with digests that match nothing")
 	if !ok {

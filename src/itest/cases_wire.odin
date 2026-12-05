@@ -443,7 +443,7 @@ run_wire_cases :: proc(r: ^Runner) {
 		// (issue #423), with an OPT record of its own. What matters is
 		// therefore what the upstream received.
 		f := fixture("a")
-		query := build_query(f.qname, f.qtype, edns_size = 1232, dnssec_ok = true)
+		query := build_query(f.qname, f.qtype, edns_size = config.DEFAULT_MAX_UDP_RESPONSE, dnssec_ok = true)
 		res := query_udp(udp_port, query)
 		if check(r, res.ok, "no response") {
 			seen := mock_last_query(mock)
@@ -497,7 +497,7 @@ run_wire_cases :: proc(r: ^Runner) {
 		`match_client_opt` call serves a cache hit, so no EDNS client's hit pays
 		for a decode.
 		*/
-		query := build_query(FLAT_QNAME, u16(dns.Type.A), edns_size = 1232)
+		query := build_query(FLAT_QNAME, u16(dns.Type.A), edns_size = config.DEFAULT_MAX_UDP_RESPONSE)
 		res := query_udp(udp_port, query)
 		if check(r, res.ok, "no response") {
 			if check(r, len(res.wire) == len(flat) + 11, "length: got %d, want %d", len(res.wire), len(flat) + 11) {
@@ -537,7 +537,7 @@ run_wire_cases :: proc(r: ^Runner) {
 			asked := proc(r: ^Runner, port: int, mock: ^Mock, qname: string) -> int {
 				before := mock_total(mock)
 				for _ in 0 ..< 2 {
-					res := query_udp(port, build_query(qname, u16(dns.Type.A), edns_size = 1232))
+					res := query_udp(port, build_query(qname, u16(dns.Type.A), edns_size = config.DEFAULT_MAX_UDP_RESPONSE))
 					check(r, res.ok, "no response for %s", qname)
 				}
 				return mock_total(mock) - before
@@ -679,7 +679,7 @@ run_wire_cases :: proc(r: ^Runner) {
 		// OPT is the last eleven bytes; its root owner becomes a pointer to the
 		// question's name, which is one byte longer.
 		f := fixture("a")
-		q := build_query(f.qname, f.qtype, edns_size = 1232)
+		q := build_query(f.qname, f.qtype, edns_size = config.DEFAULT_MAX_UDP_RESPONSE)
 		bad := make([dynamic]u8, 0, len(q) + 1, context.temp_allocator)
 		append(&bad, ..q[:len(q) - 11])
 		append(&bad, 0xc0, 0x0c)

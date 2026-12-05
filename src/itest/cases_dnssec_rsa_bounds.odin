@@ -1,8 +1,5 @@
 package itest
 
-import "core:fmt"
-import "elodin:dns"
-
 /*
 Issue #793: an RSA key outside the sizes RFC 3110 section 3 and RFC 5702
 section 2 allow, or with a public exponent above `dnssec.MAX_EXPONENT`, verifies
@@ -384,7 +381,7 @@ RK_FIXTURES := []Fixture{
 }
 
 run_dnssec_rsa_bounds_cases :: proc(r: ^Runner) {
-	mock := signed_mock(r, "dnssec-rsa-bounds", RK_FIXTURES)
+	mock := fixture_mock(r, "dnssec-rsa-bounds", RK_FIXTURES)
 	srv, udp_port, ok := start_signed_pair(r, mock, RK_ANCHOR, "dnssec: rsa key bounds")
 	if !ok {
 		return
@@ -392,11 +389,7 @@ run_dnssec_rsa_bounds_cases :: proc(r: ^Runner) {
 	defer mock_stop(mock)
 	defer stop_server(&srv)
 
-	verdicts := [?]struct {
-		qname: string,
-		key:   string,
-		rcode: dns.Rcode,
-	} {
+	verdicts := [?]Verdict_Row {
 		// The premise: an ordinary RSA/SHA-256 key validates through this chain.
 		{"www.rkfine.", "a 2048-bit RSA/SHA-256 key", .No_Error},
 		{"www.rkceiling.", "a 4096-bit key with e = 2^32 + 1", .No_Error},
@@ -407,17 +400,5 @@ run_dnssec_rsa_bounds_cases :: proc(r: ^Runner) {
 		{"www.rknarrow.", "a 504-bit RSA/SHA-256 key", .Serv_Fail},
 		{"www.rknarrow512.", "a 1016-bit RSA/SHA-512 key", .Serv_Fail},
 	}
-	cases: [len(verdicts)]Signed_Verdict
-	for v, i in verdicts {
-		cases[i] = Signed_Verdict {
-			name  = fmt.aprintf("dnssec: an answer signed by %s is %s", v.key, "secure" if v.rcode == .No_Error else "bogus"),
-			qname = v.qname,
-			rcode = v.rcode,
-		}
-	}
-	// On the heap: `end_case` frees the temporary allocator after every case.
-	defer for c in cases {
-		delete(c.name)
-	}
-	check_signed_verdicts(r, udp_port, cases[:])
+	check_verdict_rows(r, udp_port, verdicts[:], prefix = "an answer signed by ")
 }

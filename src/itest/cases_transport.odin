@@ -4,6 +4,7 @@ import "core:encoding/base64"
 import "core:fmt"
 import "core:slice"
 import "core:strings"
+import "elodin:config"
 import "elodin:dns"
 import "elodin:server"
 import "elodin:testkit"
@@ -363,7 +364,7 @@ run_transport_cases :: proc(r: ^Runner) {
 	{
 		// The query as a padding client sends it: rounded up to a multiple of
 		// 128 (section 4.1), where the four bytes are the option's own header.
-		bare := build_query(fix.qname, fix.qtype, id = 0x1313, edns_size = 1232)
+		bare := build_query(fix.qname, fix.qtype, id = 0x1313, edns_size = config.DEFAULT_MAX_UDP_RESPONSE)
 		need := (dns.PAD_QUERY_BLOCK - (len(bare) + 4) % dns.PAD_QUERY_BLOCK) % dns.PAD_QUERY_BLOCK
 		/*
 		A whole extra block rather than nothing, when the four bytes of the
@@ -385,7 +386,7 @@ run_transport_cases :: proc(r: ^Runner) {
 			fix.qname,
 			fix.qtype,
 			id = 0x1313,
-			edns_size = 1232,
+			edns_size = config.DEFAULT_MAX_UDP_RESPONSE,
 			padding = pad,
 			allocator = context.allocator,
 		)
@@ -466,7 +467,7 @@ run_transport_cases :: proc(r: ^Runner) {
 			fix.qname,
 			fix.qtype,
 			id = 0x2b2b,
-			edns_size = 1232,
+			edns_size = config.DEFAULT_MAX_UDP_RESPONSE,
 			keepalive = true,
 			allocator = context.allocator,
 		)
@@ -486,7 +487,7 @@ run_transport_cases :: proc(r: ^Runner) {
 
 		start_case(r, "tcp: a client that did not ask is told nothing")
 		{
-			res := query_tcp(udp_port, build_query(fix.qname, fix.qtype, id = 0x2b2c, edns_size = 1232))
+			res := query_tcp(udp_port, build_query(fix.qname, fix.qtype, id = 0x2b2c, edns_size = config.DEFAULT_MAX_UDP_RESPONSE))
 			if check(r, res.ok, "no response over TCP") {
 				timeout, found := find_keepalive(r, res.wire)
 				check(r, !found, "an unasked-for keepalive option of %d bytes came back", len(timeout))
@@ -940,7 +941,7 @@ run_transport_cases :: proc(r: ^Runner) {
 		}
 		for a in ASKS {
 			before := mock_total(mock)
-			q := build_query("meta.example.", a.qtype, edns_size = 1232)
+			q := build_query("meta.example.", a.qtype, edns_size = config.DEFAULT_MAX_UDP_RESPONSE)
 			res := query_udp(udp_port, q)
 			if check(r, res.ok, "type %d: no response", a.qtype) {
 				h := parse_header(r, res.wire)

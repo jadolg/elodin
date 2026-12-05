@@ -223,7 +223,7 @@ wrote it as `+80`, fails the check rather than passing it by accident.
 */
 @(private = "file")
 port_of :: proc(text: string) -> int {
-	value, ok := netx.parse_decimal(text, 65535)
+	value, ok := netx.parse_decimal(text, u64(max(u16)))
 	return int(value) if ok else 0
 }
 

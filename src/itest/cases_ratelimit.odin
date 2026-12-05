@@ -154,7 +154,7 @@ run_rate_limit_cases :: proc(r: ^Runner) {
 		)
 		if ok {
 			defer stop_server(&srv)
-			edns := build_query("flood.example.", u16(dns.Type.A), edns_size = 1232, dnssec_ok = true)
+			edns := build_query("flood.example.", u16(dns.Type.A), edns_size = config.DEFAULT_MAX_UDP_RESPONSE, dnssec_ok = true)
 			edns[2] |= 0x04 // AA
 			edns[3] |= 0x40 // Z
 			tc, found := first_slipped_reply(udp_port, edns, QUERIES)

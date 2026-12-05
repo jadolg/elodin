@@ -728,7 +728,6 @@ build_reply :: proc(
 }
 
 // The server cookie this mock hands out; fixed, so a test can recognise it.
-@(private = "file")
 MOCK_SERVER_COOKIE := []u8{0xc0, 0x0c, 0x1e, 0x5e, 0x5e, 0x1e, 0x0c, 0xc0}
 
 @(private = "file")

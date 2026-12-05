@@ -1,6 +1,7 @@
 package itest
 
 import "core:strings"
+import "elodin:config"
 import "elodin:dns"
 import "elodin:testkit"
 
@@ -234,7 +235,7 @@ run_dnssec_ttl_cases :: proc(r: ^Runner) {
 	for c in cases {
 		start_case(r, c.name)
 		asked := mock_total(mock)
-		res := query_udp(udp_port, build_query(TTL_QNAME, u16(dns.Type.A), edns_size = 1232, dnssec_ok = c.dnssec_ok))
+		res := query_udp(udp_port, build_query(TTL_QNAME, u16(dns.Type.A), edns_size = config.DEFAULT_MAX_UDP_RESPONSE, dnssec_ok = c.dnssec_ok))
 		if c.cached {
 			check(r, mock_total(mock) == asked, "the repeated question went upstream rather than to the cache")
 		}
@@ -270,7 +271,7 @@ parity_signed_ttl_case :: proc(r: ^Runner, udp_port: int, reference: []u8, origi
 		qclass    = 1,
 		rd        = true,
 		edns      = true,
-		udp_size  = 1232,
+		udp_size  = config.DEFAULT_MAX_UDP_RESPONSE,
 		do_bit    = true,
 		transport = .UDP,
 		desc      = TTL_QNAME,
@@ -298,7 +299,7 @@ parity_signed_ttl_case :: proc(r: ^Runner, udp_port: int, reference: []u8, origi
 		dnssec_validation = true,
 		ttl_exact         = true,
 		transport         = .UDP,
-		client_udp_limit  = 1232,
+		client_udp_limit  = config.DEFAULT_MAX_UDP_RESPONSE,
 		cache             = true,
 		cache_age         = 5,
 	}
