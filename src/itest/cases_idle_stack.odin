@@ -346,8 +346,8 @@ stuck_hold_one :: proc(transport: Idle_Transport, tcp_port, dot_port, doh_port: 
 		s.c = tls_over(socket, []string{"h2"}) or_return
 		h, over := h2_over(s.c)
 		if !over {
-			// `h2_over` closed the session; the socket is left to close.
-			s.c.tls = nil
+			// `h2_over` closed the connection, socket and all, so none is left.
+			s.c = {}
 			return s, false
 		}
 		s.h = h

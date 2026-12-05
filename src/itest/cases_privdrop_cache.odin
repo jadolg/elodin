@@ -20,10 +20,14 @@ account making it is not what the case is about.
 */
 run_privdrop_cache_cases :: proc(r: ^Runner) {
 	NAME :: "privdrop: a hard link in the blocklist cache keeps the owner of the file it links to (#688)"
+	if posix.geteuid() != 0 {
+		skip_case(r, NAME, "starting as root and dropping to nobody needs root")
+		return
+	}
 	// Whatever uid `nobody` is here: 65534 on most systems, 99 on older ones.
 	_, nobody_uid, can_drop := nobody_drop()
 	if !can_drop {
-		skip_case(r, NAME, "dropping to nobody needs root and a nobody account")
+		fail(r, "%s: there is no nobody account to drop to", NAME)
 		return
 	}
 
