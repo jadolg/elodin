@@ -771,8 +771,9 @@ Server_Config :: struct {
 	// `dns.MAX_CHARACTER_STRING` bytes.
 	identity_text:              string,
 	rate_limit:                 Rate_Limit_Config,
-	// The machine every load measures, and which sizes were derived from it.
-	// Not a setting: filled in at load so startup and `--check` can report it.
+	// The machine the load measured, and which sizes were derived from it. Not
+	// a setting: filled in at load so startup and `--check` can report it. A
+	// reload keeps the startup one, which sized what it cannot resize.
 	sizing:                     Sizing,
 }
 

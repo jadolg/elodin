@@ -388,7 +388,7 @@ profile_servable_port :: proc(p: ^Profile_Signer, port: string) -> bool {
 	if port[0] == '0' {
 		return false
 	}
-	n, ok := netx.parse_decimal(port, 65535)
+	n, ok := netx.parse_decimal(port, u64(max(u16)))
 	return ok && (n == dns.DOH_DEFAULT_PORT || int(n) == p.doh_port)
 }
 
