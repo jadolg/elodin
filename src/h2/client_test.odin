@@ -611,7 +611,7 @@ test_client_lets_a_pending_request_finish_when_stream_ids_are_exhausted :: proc(
 	// One id short of exhaustion: stream A's request takes the last valid id,
 	// so a second request right behind it is the one that trips the close.
 	loop.lock(&c.mu)
-	c.next_stream_id = 0x7fff_ffff
+	c.next_stream_id = MAX_STREAM_ID
 	loop.unlock(&c.mu)
 
 	Waiter :: struct {
@@ -703,9 +703,9 @@ test_client_refuses_frame_larger_than_advertised_max :: proc(t: ^testing.T) {
 					return
 				}
 			}
-			if fh.type == .Goaway && len(body) >= 8 {
+			if fh.type == .Goaway && len(body) >= GOAWAY_FIXED_SIZE {
 				s.saw = true
-				s.code = Error_Code(read_u32(body[4:]))
+				s.code = Error_Code(read_u32(body[GOAWAY_CODE_AT:]))
 				return
 			}
 		}
@@ -1011,8 +1011,8 @@ test_oversized_response_returns_connection_credit :: proc(t: ^testing.T) {
 /*
 The client half of the same rule.
 
-`client_handle_window_update` refuses a window pushed past 2^31-1, and
-`client_handle_settings` refuses a retroactive delta that would take any open
+`handle_window_update` refuses a window pushed past 2^31-1, and
+`handle_settings` refuses a retroactive delta that would take any open
 stream on the shared multiplexed connection past that maximum.
 */
 @(test)
@@ -1026,7 +1026,7 @@ test_client_settings_window_change_is_bounded :: proc(t: ^testing.T) {
 	s := open_test_stream(c, 1, allocator)
 
 	grant := []u8{0x7f, 0xff, 0x00, 0x00} // MAX_WINDOW - DEFAULT_WINDOW
-	granted := client_handle_window_update(
+	granted := handle_window_update(
 		c,
 		Frame_Header{length = len(grant), type = .Window_Update, stream_id = 1},
 		grant,
@@ -1036,7 +1036,7 @@ test_client_settings_window_change_is_bounded :: proc(t: ^testing.T) {
 
 	clear(&log.frames)
 	settings := []u8{0, u8(Setting.Initial_Window_Size), 0, 1, 0, 0} // 65536
-	accepted := client_handle_settings(
+	accepted := handle_settings(
 		c,
 		Frame_Header{length = len(settings), type = .Settings, stream_id = 0},
 		settings,
@@ -1048,29 +1048,6 @@ test_client_settings_window_change_is_bounded :: proc(t: ^testing.T) {
 	client_stream_destroy(c, s)
 	delete_key(&c.streams, u32(1))
 	client_done(t, c, &track, "settings window overflow", &log)
-}
-
-/*
-The client half of the same rule: RFC 9113 6.1 makes DATA on stream 0 a
-connection error of type PROTOCOL_ERROR. `client_handle_data` refuses it before
-the stream table: the connection control stream never holds one, so it is not
-a miss like any other.
-*/
-@(test)
-test_client_data_on_stream_zero_is_rejected :: proc(t: ^testing.T) {
-	track: mem.Tracking_Allocator
-	allocator := track_allocations(&track)
-
-	log: Frame_Log
-	c := logged_client(&log, allocator)
-
-	body := []u8{'x'}
-	ok := client_handle_data(c, Frame_Header{length = len(body), type = .Data, stream_id = 0}, body)
-	testing.expect(t, !ok, "DATA on stream 0 was accepted")
-
-	testing.expect(t, saw_frame(&log, .Goaway), "no GOAWAY was sent for DATA on stream 0")
-
-	client_done(t, c, &track, "client data on stream zero", &log)
 }
 
 /*
@@ -1198,34 +1175,6 @@ test_client_data_on_a_peer_reset_stream_is_refused :: proc(t: ^testing.T) {
 	client_stream_destroy(c, s)
 	delete_key(&c.streams, u32(1))
 	client_done(t, c, &track, "client data on a peer-reset stream", &log)
-}
-
-/*
-RFC 9113 6.2: HEADERS is only ever sent on a stream, never on the connection
-control stream - a connection error of type PROTOCOL_ERROR, the same as DATA
-on stream 0. `client_handle_headers` refuses it, as the server's
-`handle_headers` does, before padding/priority stripping and HPACK decode.
-*/
-@(test)
-test_client_headers_on_stream_zero_is_rejected :: proc(t: ^testing.T) {
-	track: mem.Tracking_Allocator
-	allocator := track_allocations(&track)
-
-	log: Frame_Log
-	c := logged_client(&log, allocator)
-
-	block := make([dynamic]u8, 0, 64, context.temp_allocator)
-	encode_header(&block, ":status", "200")
-	ok := client_handle_headers(
-		c,
-		Frame_Header{length = len(block), type = .Headers, flags = FLAG_END_HEADERS, stream_id = 0},
-		block[:],
-	)
-	testing.expect(t, !ok, "HEADERS on stream 0 was accepted")
-
-	testing.expect(t, saw_frame(&log, .Goaway), "no GOAWAY was sent for HEADERS on stream 0")
-
-	client_done(t, c, &track, "client headers on stream zero", &log)
 }
 
 /*
@@ -1996,7 +1945,7 @@ test_client_waits_for_a_stream_slot_under_the_peers_limit :: proc(t: ^testing.T)
 	defer client_unref(c)
 
 	one := []u8{0, u8(Setting.Max_Concurrent_Streams), 0, 0, 0, 1}
-	testing.expect(t, client_handle_settings(c, Frame_Header{length = len(one), type = .Settings}, one))
+	testing.expect(t, handle_settings(c, Frame_Header{length = len(one), type = .Settings}, one))
 
 	reqs := [2]Limit_Request{{c = c}, {c = c}}
 	threads: [2]^thread.Thread
@@ -2039,7 +1988,7 @@ test_client_wait_for_a_stream_slot_ends_on_deadline_or_close :: proc(t: ^testing
 
 	// One slot, held by a stream that is never answered.
 	one := []u8{0, u8(Setting.Max_Concurrent_Streams), 0, 0, 0, 1}
-	testing.expect(t, client_handle_settings(c, Frame_Header{length = len(one), type = .Settings}, one))
+	testing.expect(t, handle_settings(c, Frame_Header{length = len(one), type = .Settings}, one))
 	held := open_test_stream(c, 1, context.allocator)
 	defer {
 		delete_key(&c.streams, u32(1))
@@ -2085,7 +2034,7 @@ test_client_a_zero_stream_limit_with_nothing_open_closes_the_connection :: proc(
 	defer client_unref(c)
 
 	zero := []u8{0, u8(Setting.Max_Concurrent_Streams), 0, 0, 0, 0}
-	testing.expect(t, client_handle_settings(c, Frame_Header{length = len(zero), type = .Settings}, zero))
+	testing.expect(t, handle_settings(c, Frame_Header{length = len(zero), type = .Settings}, zero))
 
 	start := time.tick_now()
 	_, err := client_request(
@@ -2147,7 +2096,7 @@ test_client_a_raised_stream_limit_lets_a_waiting_request_in :: proc(t: ^testing.
 
 	// One slot, held by a stream that is never answered.
 	one := []u8{0, u8(Setting.Max_Concurrent_Streams), 0, 0, 0, 1}
-	testing.expect(t, client_handle_settings(c, Frame_Header{length = len(one), type = .Settings}, one))
+	testing.expect(t, handle_settings(c, Frame_Header{length = len(one), type = .Settings}, one))
 	held := open_test_stream(c, 1, context.allocator)
 	defer {
 		delete_key(&c.streams, u32(1))
@@ -2163,7 +2112,7 @@ test_client_a_raised_stream_limit_lets_a_waiting_request_in :: proc(t: ^testing.
 	testing.expect_value(t, opened, 0)
 
 	two := []u8{0, u8(Setting.Max_Concurrent_Streams), 0, 0, 0, 2}
-	testing.expect(t, client_handle_settings(c, Frame_Header{length = len(two), type = .Settings}, two))
+	testing.expect(t, handle_settings(c, Frame_Header{length = len(two), type = .Settings}, two))
 	id, ok := limit_wait_opened(c, &log, 1)
 	testing.expect(t, ok, "the raised limit did not let the waiting request in")
 	limit_answer(c, id)
@@ -2519,8 +2468,8 @@ test_client_request_cut_short_by_this_ends_memory_is_out_of_memory :: proc(t: ^t
 			if !test_recv_full(client, payload) {
 				return
 			}
-			if fh.type == .Goaway && len(payload) >= 8 {
-				answer.goaway = Error_Code(read_u32(payload[4:]))
+			if fh.type == .Goaway && len(payload) >= GOAWAY_FIXED_SIZE {
+				answer.goaway = Error_Code(read_u32(payload[GOAWAY_CODE_AT:]))
 				answer.sent = true
 				return
 			}

@@ -4,9 +4,9 @@ import "core:mem"
 import "core:testing"
 
 /*
-RFC 9113 sections 6.3, 6.4, 6.5, 6.7 and 6.8: the error a PING, SETTINGS,
-PRIORITY, RST_STREAM or GOAWAY frame of the wrong shape draws, from the server
-and the client alike.
+RFC 9113 sections 6.1 to 6.5, 6.7 and 6.8: the error a DATA, HEADERS, PING,
+SETTINGS, PRIORITY, RST_STREAM or GOAWAY frame of the wrong shape draws, from
+the server and the client alike.
 */
 @(private = "file")
 Shape_Case :: struct {
@@ -20,6 +20,8 @@ Shape_Case :: struct {
 
 @(private = "file")
 SHAPE_CASES := []Shape_Case {
+	{name = "DATA on stream 0", h = {length = 1, type = .Data}, goaway = .Protocol_Error},
+	{name = "HEADERS on stream 0", h = {type = .Headers, flags = FLAG_END_HEADERS}, goaway = .Protocol_Error},
 	{name = "PING of 7 bytes", h = {length = 7, type = .Ping}, goaway = .Frame_Size_Error},
 	{name = "PING on a stream", h = {length = 8, type = .Ping, stream_id = 1}, goaway = .Protocol_Error},
 	{name = "SETTINGS of 5 bytes", h = {length = 5, type = .Settings}, goaway = .Frame_Size_Error},

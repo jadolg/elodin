@@ -562,7 +562,7 @@ send_initial_settings :: proc(c: ^Conn) -> bool {
 		{.Initial_Window_Size, RECV_WINDOW},
 		{.Max_Header_List_Size, MAX_HEADER_LIST},
 	}
-	buf: [2 * FRAME_HEADER_SIZE + SETTING_SIZE * len(settings) + 4]u8
+	buf: [2 * FRAME_HEADER_SIZE + SETTING_SIZE * len(settings) + WINDOW_UPDATE_SIZE]u8
 	return write_all(c, opening_frames(buf[:], "", settings[:]))
 }
 
@@ -642,7 +642,7 @@ handle_frame :: proc(c: ^Conn, h: Frame_Header, payload: []u8) -> bool {
 		says GOAWAY(NO_ERROR) once the last of them is (`close_stream`).
 		*/
 		// One with an error code is the peer closing (6.8): answered, and ended.
-		if Error_Code(read_u32(payload[4:])) != .No_Error {
+		if Error_Code(read_u32(payload[GOAWAY_CODE_AT:])) != .No_Error {
 			goaway(c, .No_Error)
 			return false
 		}
@@ -752,82 +752,9 @@ stream_is_idle :: proc(c: ^Conn, stream_id: u32) -> bool {
 }
 
 @(private)
-handle_settings :: proc(c: ^Conn, h: Frame_Header, payload: []u8) -> bool {
-	// The shape is `frame_shape_error`'s.
-	if h.flags & FLAG_ACK != 0 {
-		return true
-	}
-
-	loop.lock(&c.mu)
-	for i := 0; i + SETTING_SIZE <= len(payload); i += SETTING_SIZE {
-		id := Setting(read_u16(payload[i:]))
-		value := read_u32(payload[i + 2:])
-		if code, bad := setting_error(id, value); bad {
-			loop.unlock(&c.mu)
-			goaway(c, code)
-			return false
-		}
-		#partial switch id {
-		case .Enable_Push:
-			// RFC 9113 6.5.2: anything but 0 or 1 is a PROTOCOL_ERROR. This
-			// end never pushes, so a legal value changes nothing.
-			if value > 1 {
-				loop.unlock(&c.mu)
-				goaway(c, .Protocol_Error)
-				return false
-			}
-		case .Max_Frame_Size:
-			c.peer_max_frame = int(value)
-		case .Initial_Window_Size:
-			overflow := apply_initial_window(&c.peer_initial_window, value, c.streams)
-			loop.cond_broadcast(&c.cond)
-			if overflow {
-				loop.unlock(&c.mu)
-				goaway(c, .Flow_Control_Error)
-				return false
-			}
-		}
-	}
-	loop.unlock(&c.mu)
-	ack := settings_ack_frame()
-	return write_all(c, ack[:])
-}
-
-@(private)
-handle_window_update :: proc(c: ^Conn, h: Frame_Header, payload: []u8) -> bool {
-	increment, code, ok := window_increment(payload)
-	if !ok {
-		goaway(c, code)
-		return false
-	}
-
-	loop.lock(&c.mu)
-	if h.stream_id != 0 && stream_is_idle(c, h.stream_id) {
-		loop.unlock(&c.mu)
-		goaway(c, .Protocol_Error)
-		return false
-	}
-	overflow := false
-	if h.stream_id == 0 {
-		c.send_window += increment
-		overflow = c.send_window > MAX_WINDOW
-	} else if s, found := c.streams[h.stream_id]; found {
-		s.send_window += increment
-		overflow = s.send_window > MAX_WINDOW
-	}
-	loop.cond_broadcast(&c.cond)
-	loop.unlock(&c.mu)
-
-	if overflow {
-		goaway(c, .Flow_Control_Error)
-		return false
-	}
-	return true
-}
-
-@(private)
 handle_headers :: proc(c: ^Conn, h: Frame_Header, payload: []u8) -> bool {
-	if h.stream_id == 0 || h.stream_id % 2 == 0 {
+	// RFC 9113 5.1.1: a client opens odd ids.
+	if h.stream_id % 2 == 0 {
 		goaway(c, .Protocol_Error)
 		return false
 	}
@@ -1411,11 +1338,6 @@ finish_trailers :: proc(c: ^Conn, s: ^Stream, trailers: []Header_Field) -> bool 
 
 @(private)
 handle_data :: proc(c: ^Conn, h: Frame_Header, payload: []u8) -> bool {
-	if h.stream_id == 0 {
-		goaway(c, .Protocol_Error)
-		return false
-	}
-
 	data, ok := strip_padding(payload, h.flags)
 	if !ok {
 		goaway(c, .Protocol_Error)
@@ -1737,7 +1659,7 @@ give_connection_credit :: proc(c: ^Conn, n: int) -> bool {
 // Adds `n` to `owed` and, once CREDIT_BATCH has built up, is `due` with the
 // connection WINDOW_UPDATE that pays it all back. Server and client alike.
 @(private)
-owe_connection_credit :: proc(owed: ^int, n: int) -> (frame: [FRAME_HEADER_SIZE + 4]u8, due: bool) {
+owe_connection_credit :: proc(owed: ^int, n: int) -> (frame: [FRAME_HEADER_SIZE + WINDOW_UPDATE_SIZE]u8, due: bool) {
 	owed^ += n
 	if owed^ < CREDIT_BATCH {
 		return {}, false

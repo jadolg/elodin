@@ -339,7 +339,7 @@ client_send_preface :: proc(c: ^Client) -> bool {
 		{.Initial_Window_Size, RECV_WINDOW},
 		{.Max_Header_List_Size, MAX_HEADER_LIST},
 	}
-	buf: [len(PREFACE) + 2 * FRAME_HEADER_SIZE + SETTING_SIZE * len(settings) + 4]u8
+	buf: [len(PREFACE) + 2 * FRAME_HEADER_SIZE + SETTING_SIZE * len(settings) + WINDOW_UPDATE_SIZE]u8
 	return client_write_all(c, opening_frames(buf[:], PREFACE, settings[:]))
 }
 
@@ -356,7 +356,7 @@ client_handle_frame :: proc(c: ^Client, h: Frame_Header, payload: []u8) -> bool 
 	}
 	#partial switch h.type {
 	case .Settings:
-		return client_handle_settings(c, h, payload)
+		return handle_settings(c, h, payload)
 
 	case .Ping:
 		if h.flags & FLAG_ACK != 0 {
@@ -366,7 +366,7 @@ client_handle_frame :: proc(c: ^Client, h: Frame_Header, payload: []u8) -> bool 
 		return client_write_all(c, ack[:])
 
 	case .Window_Update:
-		return client_handle_window_update(c, h, payload)
+		return handle_window_update(c, h, payload)
 
 	case .Headers:
 		return client_handle_headers(c, h, payload)
@@ -434,11 +434,11 @@ successfully", so those are read to their end. No new request is taken, and
 client_handle_goaway :: proc(c: ^Client, payload: []u8) -> bool {
 	// One with an error code is the peer closing (6.8): answered, and ended, so
 	// every request on it fails at once as `Closed` and is asked again.
-	if Error_Code(read_u32(payload[4:])) != .No_Error {
+	if Error_Code(read_u32(payload[GOAWAY_CODE_AT:])) != .No_Error {
 		client_goaway(c, .No_Error)
 		return false
 	}
-	last := read_u32(payload) & 0x7fff_ffff
+	last := read_u32(payload) & MAX_STREAM_ID
 	loop.lock(&c.mu)
 	defer loop.unlock(&c.mu)
 	sync.atomic_store(&c.going_away, true)
@@ -466,89 +466,7 @@ client_in_flight :: proc(c: ^Client) -> bool {
 }
 
 @(private)
-client_handle_settings :: proc(c: ^Client, h: Frame_Header, payload: []u8) -> bool {
-	// The shape is `frame_shape_error`'s.
-	if h.flags & FLAG_ACK != 0 {
-		return true
-	}
-
-	loop.lock(&c.mu)
-	for i := 0; i + SETTING_SIZE <= len(payload); i += SETTING_SIZE {
-		id := Setting(read_u16(payload[i:]))
-		value := read_u32(payload[i + 2:])
-		if code, bad := setting_error(id, value); bad {
-			loop.unlock(&c.mu)
-			client_goaway(c, code)
-			return false
-		}
-		#partial switch id {
-		case .Enable_Push:
-			// RFC 9113 6.5.2: a server MUST NOT set it to 1, and a client
-			// treats 1 as a PROTOCOL_ERROR - as it does any value but 0 or 1.
-			if value != 0 {
-				loop.unlock(&c.mu)
-				client_goaway(c, .Protocol_Error)
-				return false
-			}
-		case .Max_Frame_Size:
-			c.peer_max_frame = int(value)
-		case .Max_Concurrent_Streams:
-			c.peer_max_streams = int(value)
-			// A raised limit lets a waiting request in.
-			loop.cond_broadcast(&c.slot_cond)
-		case .Initial_Window_Size:
-			overflow := apply_initial_window(&c.peer_initial_window, value, c.streams)
-			loop.cond_broadcast(&c.cond)
-			if overflow {
-				loop.unlock(&c.mu)
-				client_goaway(c, .Flow_Control_Error)
-				return false
-			}
-		}
-	}
-	loop.unlock(&c.mu)
-	ack := settings_ack_frame()
-	return client_write_all(c, ack[:])
-}
-
-@(private)
-client_handle_window_update :: proc(c: ^Client, h: Frame_Header, payload: []u8) -> bool {
-	increment, code, ok := window_increment(payload)
-	if !ok {
-		client_goaway(c, code)
-		return false
-	}
-
-	loop.lock(&c.mu)
-	overflow := false
-	if h.stream_id == 0 {
-		c.send_window += increment
-		overflow = c.send_window > MAX_WINDOW
-	} else if s, found := c.streams[h.stream_id]; found {
-		s.send_window += increment
-		overflow = s.send_window > MAX_WINDOW
-	} else if client_stream_is_idle(c, h.stream_id) {
-		loop.unlock(&c.mu)
-		client_goaway(c, .Protocol_Error)
-		return false
-	}
-	loop.cond_broadcast(&c.cond)
-	loop.unlock(&c.mu)
-
-	if overflow {
-		client_goaway(c, .Flow_Control_Error)
-		return false
-	}
-	return true
-}
-
-@(private)
 client_handle_headers :: proc(c: ^Client, h: Frame_Header, payload: []u8) -> bool {
-	if h.stream_id == 0 {
-		client_goaway(c, .Protocol_Error)
-		return false
-	}
-
 	/*
 	Same idle-stream rule as client_handle_data, and safe to answer before
 	HPACK decode for the same reason a connection error always is: a rejection
@@ -818,11 +736,6 @@ client_finish_headers :: proc(c: ^Client, stream_id: u32) -> bool {
 
 @(private)
 client_handle_data :: proc(c: ^Client, h: Frame_Header, payload: []u8) -> bool {
-	if h.stream_id == 0 {
-		client_goaway(c, .Protocol_Error)
-		return false
-	}
-
 	data, ok := strip_padding(payload, h.flags)
 	if !ok {
 		client_goaway(c, .Protocol_Error)
@@ -1158,7 +1071,10 @@ open_stream :: proc(c: ^Client, req: Client_Request, block: []u8, deadline: time
 	s.id = stream_id
 	s.head = req.method == "HEAD"
 	s.send_window = c.peer_initial_window
-	s.body = make([dynamic]u8, 0, 512, c.allocator)
+	// Sized for a classic DNS message and grown where it is used, as
+	// `client_make`'s tables are: a body this allocator had no room for starts
+	// empty, and the DATA that needs it fails then as `Out_Of_Memory`.
+	s.body = make([dynamic]u8, 0, dns.MAX_UDP_SIZE, c.allocator) // lint:allow discard an empty body fails where it grows
 
 	/*
 	The HEADERS write happens in the same critical section as the id
@@ -1223,7 +1139,7 @@ wait_for_slot :: proc(c: ^Client, deadline: time.Tick) -> Client_Error {
 	// peer's GOAWAY: `get_h2_conn` dials a fresh one instead of wrapping the id
 	// and colliding with a stream still keyed on the unmasked value in
 	// c.streams, and the streams already open finish.
-	if c.next_stream_id > 0x7fff_ffff {
+	if c.next_stream_id > MAX_STREAM_ID {
 		sync.atomic_store(&c.going_away, true)
 		loop.cond_broadcast(&c.slot_cond)
 		return .Closed

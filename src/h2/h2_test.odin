@@ -187,20 +187,20 @@ test_decode_rejects_bad_index :: proc(t: ^testing.T) {
 @(test)
 test_frame_header_round_trip :: proc(t: ^testing.T) {
 	out := make([dynamic]u8, 0, 16, context.temp_allocator)
-	write_frame_header(&out, 1234, .Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 0x7fffffff)
+	write_frame_header(&out, 1234, .Headers, FLAG_END_HEADERS | FLAG_END_STREAM, MAX_STREAM_ID)
 
 	h, ok := parse_frame_header(out[:])
 	testing.expect(t, ok, "parse failed")
 	testing.expect_value(t, h.length, 1234)
 	testing.expect_value(t, h.type, Frame_Type.Headers)
 	testing.expect_value(t, h.flags, u8(FLAG_END_HEADERS | FLAG_END_STREAM))
-	testing.expect_value(t, h.stream_id, u32(0x7fffffff))
+	testing.expect_value(t, h.stream_id, u32(MAX_STREAM_ID))
 
 	// The reserved top bit must be masked off on receipt.
 	out[5] |= 0x80
 	h2, ok2 := parse_frame_header(out[:])
 	testing.expect(t, ok2, "parse failed with the reserved bit set")
-	testing.expect_value(t, h2.stream_id, u32(0x7fffffff))
+	testing.expect_value(t, h2.stream_id, u32(MAX_STREAM_ID))
 	free_all(context.temp_allocator)
 }
 
@@ -435,29 +435,6 @@ test_a_response_carries_the_date_it_is_given :: proc(t: ^testing.T) {
 		conn_done(t, conn, &track, "dated response")
 	}
 	free_all(context.temp_allocator)
-}
-
-/*
-RFC 9113 6.1: DATA is only ever sent on a stream, never on the connection
-control stream, so one arriving with stream_id 0 is a connection error of
-type PROTOCOL_ERROR. `handle_data` refuses it, as `handle_headers` does, before
-it looks up a stream that can never be in the map.
-*/
-@(test)
-test_data_on_stream_zero_is_rejected :: proc(t: ^testing.T) {
-	track: mem.Tracking_Allocator
-	allocator := track_allocations(&track)
-
-	log: Frame_Log
-	c := logged_conn(&log, ignore_request, allocator)
-
-	body := []u8{'x'}
-	ok := handle_data(c, Frame_Header{length = len(body), type = .Data, stream_id = 0}, body)
-	testing.expect(t, !ok, "DATA on stream 0 was accepted")
-
-	testing.expect(t, saw_frame(&log, .Goaway), "no GOAWAY was sent for DATA on stream 0")
-
-	conn_done(t, c, &track, "data on stream zero", &log)
 }
 
 /*
