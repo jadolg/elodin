@@ -42,11 +42,13 @@ test_a_key_tag_query_name_that_does_not_fit_is_refused :: proc(t: ^testing.T) {
 
 	// Three labels of 63 octets and one of 55 are 249 octets on the wire, a
 	// zone DNS can name; `_ta-0001` puts 9 more in front, 258.
-	label := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	label := strings.repeat("a", dns.MAX_LABEL_LEN, context.temp_allocator)
 	long := strings.concatenate({label, ".", label, ".", label, ".", label[:55], "."}, context.temp_allocator)
-	wire: [256]u8
+	wire: [dns.MAX_NAME_WIRE]u8
 	_, zone_err := dns.encode_name(long, wire[:])
-	testing.expectf(t, zone_err == .None, "the premise: the zone is a name DNS can carry (%v)", zone_err)
+	if !testing.expectf(t, zone_err == .None, "the premise: the zone is a name DNS can carry (%v)", zone_err) {
+		return
+	}
 	_, name_fits := key_tag_query_name(long, []u16{1}, context.temp_allocator)
 	testing.expect(t, !name_fits, "a Key Tag query name past 255 octets was built")
 

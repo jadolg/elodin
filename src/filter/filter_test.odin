@@ -3,7 +3,9 @@ package filter
 import "core:sync"
 import "core:testing"
 import "core:thread"
+import "core:time"
 import "elodin:dns"
+import "elodin:testkit"
 
 // Parses `text` into a fresh pair of sets.
 @(private)
@@ -167,8 +169,11 @@ test_swap_waits_for_matches_on_other_threads :: proc(t: ^testing.T) {
 	b, a := build("blocked.example\n", .Domains)
 	engine_swap(sh.e, b, a)
 
-	readers: [3]^thread.Thread
-	for &r in readers {
+	// Bounds each wait on the readers, which only a thread that never runs reaches.
+	WAIT :: 10 * time.Second
+	READERS :: 3
+	readers: [READERS]^thread.Thread
+	for &r, i in readers {
 		r = thread.create_and_start_with_data(sh, proc(data: rawptr) {
 			sh := (^Shared)(data)
 			sync.atomic_add(&sh.started, 1)
@@ -179,14 +184,17 @@ test_swap_waits_for_matches_on_other_threads :: proc(t: ^testing.T) {
 				sync.atomic_add(&sh.matched, 1)
 			}
 		})
+		testing.expectf(t, r != nil, "reader %d did not start", i)
 	}
-	for sync.atomic_load(&sh.started) < len(readers) {
-		thread.yield()
-	}
+	started := testkit.wait_until(sh, proc(sh: ^Shared) -> bool {return sync.atomic_load(&sh.started) == READERS}, WAIT)
 	// Until the readers have matched against the swaps, however the threads
 	// are scheduled, rather than for a number of swaps they might all sleep through.
 	before := sync.atomic_load(&sh.matched)
-	for swaps := 0; swaps < 2000 || sync.atomic_load(&sh.matched) - before < 1000; swaps += 1 {
+	since := time.tick_now()
+	for swaps := 0; started && (swaps < 2000 || sync.atomic_load(&sh.matched) - before < 1000); swaps += 1 {
+		if time.tick_since(since) > WAIT {
+			break
+		}
 		nb, na := build("blocked.example\n", .Domains)
 		ob, oa := engine_swap(sh.e, nb, na)
 		set_destroy(ob)
@@ -194,9 +202,16 @@ test_swap_waits_for_matches_on_other_threads :: proc(t: ^testing.T) {
 	}
 	sync.atomic_store(&sh.stop, true)
 	for r in readers {
-		thread.join(r)
-		thread.destroy(r)
+		if r != nil {
+			thread.join(r)
+			thread.destroy(r)
+		}
 	}
+	if !testing.expect(t, started, "the readers never all started") {
+		return
+	}
+	matched := sync.atomic_load(&sh.matched) - before
+	testing.expectf(t, matched >= 1000, "the readers matched %d times against the swaps, not 1000", matched)
 	testing.expect_value(t, sync.atomic_load(&sh.wrong), 0)
 }
 
@@ -330,9 +345,8 @@ test_a_rule_covering_a_whole_top_level_domain_or_every_name_is_counted_broad :: 
 		testing.expectf(t, added == 1 && set.taken == 1, "%q: taken %d, parsed %d", c.rule, set.taken, added)
 		testing.expectf(t, (set.broad == 1) == c.broad, "%q: broad %d, want %v", c.rule, set.broad, c.broad)
 		// A pattern held already is counted again, as `parse_list` counts it.
-		if parse_list(block, allow, c.rule, .Adblock) == 1 {
-			testing.expectf(t, set.taken == 2 && set.broad == 2 * int(c.broad), "%q again: taken %d, broad %d", c.rule, set.taken, set.broad)
-		}
+		again := parse_list(block, allow, c.rule, .Adblock)
+		testing.expectf(t, again == 1 && set.taken == 2 && set.broad == 2 * int(c.broad), "%q again: taken %d, broad %d, parsed %d", c.rule, set.taken, set.broad, again)
 		set_destroy(block)
 		set_destroy(allow)
 	}

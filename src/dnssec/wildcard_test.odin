@@ -157,15 +157,12 @@ test_wildcard_answer_without_next_closer_cover_is_bogus :: proc(t: ^testing.T) {
 	wildcard-signed RRset - genuinely signed, just for the wrong name - stand
 	in for any name in the zone, including ones with real records of their own.
 	*/
-	v := scenario_validator(&WILDCARD_FIXTURES, WILDCARD_ANCHOR)
-	defer destroy_validator(v)
-
-	result := validate(
-		v,
+	result := scenario_validate(
+		&WILDCARD_FIXTURES,
 		"other.wildcardtest.",
 		.A,
 		scenario_fixture(WILDCARD_FIXTURES, "wc_wildcard_answer_no_cover"),
-		fixture_now(),
+		WILDCARD_ANCHOR,
 	)
 	testing.expectf(
 		t,

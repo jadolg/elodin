@@ -465,16 +465,17 @@ engine_generation :: proc(e: ^Engine) -> u64 {
 	}
 	/*
 	Read without the lock, which the write side makes safe: `generation` is only
-	ever moved inside `engine_swap`, under the write lock, by one store. So
-	an atomic load sees either the number before that store or the number after
+	ever moved inside `engine_swap`, under the write lock, by one atomic add. So
+	an atomic load sees either the number before that add or the number after
 	it, which is exactly what the read lock guarantees and is all a caller
 	needs - the stamp it then writes is compared for equality, never ordered
 	against another reader's.
 
 	Worth the paragraph because this is on the hot path: it runs once per query
-	on top of the read lock `engine_match` takes for the question and one more
-	per name in the chain, and a lock round trip here would be one more per
-	query for a number that only a list reload changes.
+	on top of the read locks `engine_match` takes for the question and for each
+	name in the chain, and `engine_walk` takes for a chain to walk, and a lock
+	round trip here would be one more per query for a number that only a list
+	reload changes.
 	*/
 	return sync.atomic_load(&e.generation)
 }

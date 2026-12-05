@@ -22,12 +22,23 @@ many_rrsets_wire :: proc(rrsets, sigs: int) -> []u8 {
 		append(&w, 0xc0, 0x0c, u8(type >> 8), u8(type), 0, 1, 0, 0, 1, 0x2c, 0, 0)
 	}
 	for i in 0 ..< sigs {
-		append(&w, 0xc0, 0x0c, 0, u8(dns.Type.RRSIG), 0, 1, 0, 0, 1, 0x2c, 0, 28)
-		append(&w, u8(FIRST_TYPE >> 8), u8(FIRST_TYPE & 0xff), 13, 2, 0, 0, 1, 0x2c)
-		append(&w, 0x7f, 0, 0, 0, 0x60, 0, 0, 0, u8(i >> 8), u8(i))
-		append(&w, 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 0, 0xaa)
+		rdata := sig_rdata(dns.Type(FIRST_TYPE), 2, u16(i))
+		append(&w, 0xc0, 0x0c, 0, u8(dns.Type.RRSIG), 0, 1, 0, 0, 1, 0x2c, 0, len(rdata))
+		append(&w, ..rdata[:])
 	}
 	return w[:]
+}
+
+// The RDATA of an RRSIG over `covered` with `labels` labels, signed by
+// `example.` with ECDSA P-256 for 300 seconds, its key tag `tag`: a signature
+// shaped right that verifies nothing.
+@(private = "file")
+sig_rdata :: proc(covered: dns.Type, labels: u8, tag: u16) -> [28]u8 {
+	return {
+		u8(u16(covered) >> 8), u8(covered), 13, labels, 0, 0, 1, 0x2c,
+		0x7f, 0, 0, 0, 0x60, 0, 0, 0, u8(tag >> 8), u8(tag),
+		7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 0, 0xaa,
+	}
 }
 
 // The first of the type numbers the RRsets take, unassigned (RFC 6895 section
@@ -102,10 +113,9 @@ many_cnames_wire :: proc(cnames, sigs: int) -> []u8 {
 	target := len(w)
 	append(&w, 6, 't', 'a', 'r', 'g', 'e', 't', 0)
 	for i in 0 ..< sigs {
-		append(&w, 0xc0, 0x10, 0, u8(dns.Type.RRSIG), 0, 1, 0, 0, 1, 0x2c, 0, 28)
-		append(&w, 0, u8(dns.Type.DNAME), 13, 1, 0, 0, 1, 0x2c)
-		append(&w, 0x7f, 0, 0, 0, 0x60, 0, 0, 0, u8(i >> 8), u8(i))
-		append(&w, 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 0, 0xaa)
+		rdata := sig_rdata(.DNAME, 1, u16(i))
+		append(&w, 0xc0, 0x10, 0, u8(dns.Type.RRSIG), 0, 1, 0, 0, 1, 0x2c, 0, len(rdata))
+		append(&w, ..rdata[:])
 	}
 	for i in 0 ..< cnames {
 		label := [3]u8{'c', 'a' + u8(i / 26 % 26), 'a' + u8(i % 26)}
@@ -145,9 +155,9 @@ grouped_a :: proc(owner: string, class: dns.Class, last: u8) -> dns.Record {
 // An RRSIG at `owner` over `covered`, signed by `example.`, its key tag telling it apart.
 @(private = "file")
 grouped_sig :: proc(owner: string, covered: dns.Type, tag: u8) -> dns.Record {
-	rdata := make([]u8, 28, context.temp_allocator)
-	copy(rdata, []u8{u8(u16(covered) >> 8), u8(covered), 13, 2, 0, 0, 1, 0x2c, 0x7f, 0, 0, 0, 0x60, 0, 0, 0, 0, tag})
-	copy(rdata[18:], []u8{7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 0, 0xaa})
+	fixed := sig_rdata(covered, 2, u16(tag))
+	rdata := make([]u8, len(fixed), context.temp_allocator)
+	copy(rdata, fixed[:])
 	return {name = owner, type = .RRSIG, class = .IN, ttl = 300, data = dns.Rdata_Raw{data = rdata}}
 }
 

@@ -18,10 +18,15 @@ query.
 @(private = "file")
 SS_OWNER :: "big.example.com."
 
-// 230 distinct 250-byte TXT records: 61,870 bytes on the wire.
+// The records in the TXT set `ss_big_txt` builds.
+@(private = "file")
+SS_RECORDS :: 230
+
+// `SS_RECORDS` distinct 250-byte TXT records: 63,940 bytes in the canonical form
+// a signature is checked over (RFC 4034 section 6.2), every owner written out.
 @(private = "file")
 ss_big_txt :: proc() -> []dns.Record {
-	records := make([]dns.Record, 230, context.temp_allocator)
+	records := make([]dns.Record, SS_RECORDS, context.temp_allocator)
 	for &rec, i in records {
 		chunk := make([]u8, 250, context.temp_allocator)
 		for j in 0 ..< len(chunk) {
@@ -61,7 +66,7 @@ ss_forged_rrsig :: proc() -> dns.Record {
 
 @(private = "file")
 ss_section :: proc(signatures: int) -> []dns.Record {
-	section := make([dynamic]dns.Record, 0, 230 + signatures, context.temp_allocator)
+	section := make([dynamic]dns.Record, 0, SS_RECORDS + signatures, context.temp_allocator)
 	append(&section, ..ss_big_txt())
 	for _ in 0 ..< signatures {
 		append(&section, ss_forged_rrsig())
@@ -126,7 +131,7 @@ test_signing_input_is_charged_to_the_request :: proc(t: ^testing.T) {
 		budget = Budget {
 			spent = &spent,
 		}
-		_, _, _, ok, exhausted, _ = verified_rrset(&budget, section[:230 + signatures], SS_OWNER, .TXT, .IN, "example.com.", keys, FIXTURE_TIME, context.temp_allocator) // lint:allow ok and exhausted are what this pins
+		_, _, _, ok, exhausted, _ = verified_rrset(&budget, section[:SS_RECORDS + signatures], SS_OWNER, .TXT, .IN, "example.com.", keys, FIXTURE_TIME, context.temp_allocator) // lint:allow ok and exhausted are what this pins
 		testing.expect(t, !ok && !exhausted)
 		testing.expect_value(t, budget.verifications, signatures)
 		testing.expect_value(t, exhausted_reason(&budget), VERIFICATIONS_SPENT)
@@ -323,7 +328,9 @@ test_the_render_charge_covers_what_the_arena_took :: proc(t: ^testing.T) {
 		block := (cast(^runtime.Arena)context.temp_allocator.data).curr_block
 		offset := max(0, int(block.capacity - block.used) - 256 * 1024) + k * 16 * 1024
 		if offset > 0 {
-			_ = make([]u8, offset, context.temp_allocator)
+			if _, merr := make([]u8, offset, context.temp_allocator); !testing.expect_value(t, merr, nil) {
+				return
+			}
 		}
 		spent := 0
 		budget := Budget {

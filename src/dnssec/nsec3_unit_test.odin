@@ -92,7 +92,7 @@ n3 :: proc(owner, next: string, types: []dns.Type, flags: u8 = 0, iterations: u1
 	on, ook := base32hex_decode(owner, owner_hash)
 	nn, nok := base32hex_decode(next, next_hash)
 	if !ook || !nok {
-		return {}
+		panic("an NSEC3 fixture hash is not base32hex")
 	}
 	return Nsec3_Rr {
 		hash = owner_hash[:on],

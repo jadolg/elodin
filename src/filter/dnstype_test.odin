@@ -247,8 +247,7 @@ test_dnstype_rules_are_counted_once_a_name :: proc(t: ^testing.T) {
 	// A name with a plain rule too is still one name, whichever comes first, and
 	// is taken back once.
 	for list in ([]string{"||c.example^\n||c.example^$dnstype=A\n", "||c.example^$dnstype=A\n||c.example^\n"}) {
-		b, a := set_make(), set_make()
-		parse_list(b, a, list, .Adblock)
+		b, a := build(list, .Adblock)
 		testing.expectf(t, b.count == 1, "%q counted %d", list, b.count)
 		parse_list(b, a, "||c.example^$badfilter\n", .Adblock)
 		testing.expectf(t, b.count == 0, "%q counted %d after its badfilter", list, b.count)

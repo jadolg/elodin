@@ -43,7 +43,7 @@ went on doing anyway.
 
 Sharing one budget across the chain walk is deliberate, and the cost is real: a
 padded DS set early in the walk can exhaust what a later step needs, turning a
-resolvable name Bogus. That is the trade `MAX_VERIFICATIONS_PER_QUERY` already
+resolvable name Indeterminate (SERVFAIL). That is the trade `MAX_VERIFICATIONS_PER_QUERY` already
 documents for the two paths it was introduced on - an attacker who can pad a
 response can already deny the answer by corrupting it - and it buys the thing
 that has no alternative, which is that the work stays bounded.
@@ -392,25 +392,26 @@ nothing caps the DS records a parent's response may carry.
 
 Duplicates survive the parent's signature, which is what makes N free to choose:
 `signing_input` sorts the RDATAs and drops the repeats, so the canonical form of
-a DS set padded with sixty-three copies of itself is the canonical form of the
-set, and the genuine RRSIG over it verifies exactly as it did.
+a DS set padded with fifteen copies of itself is the canonical form of the set,
+and the genuine RRSIG over it verifies exactly as it did.
 
 The genuine DNSKEY signature is removed here so that nothing verifies and every
 one of those iterations runs, which is the state an attacker arranges by
 replacing the signature rather than adding to it. Tried once per DS record,
-sixty-four DS records and eight forgeries would be 512 verifications for a
-single step.
+sixteen DS records and eight forgeries would be 128 verifications for a single
+step, twice `MAX_VERIFICATIONS_PER_QUERY`. The sixteen DS digests charge 16 of
+it, so only the signature loop's charge reaches the bound.
 */
 @(test)
 test_duplicate_ds_records_do_not_multiply_the_dnskey_check :: proc(t: ^testing.T) {
 	status, budget := kt_walk([]Padding {
-		{name = "cloudflare.com.", type = .DS, records = 63},
+		{name = "cloudflare.com.", type = .DS, records = 15},
 		{name = "cloudflare.com.", type = .DNSKEY, sigs = 8, drop_real = true},
 	})
 	testing.expectf(
 		t,
 		status == .Indeterminate,
-		"64 DS records times 8 forged signatures ran to completion (%v): the nested loop has no bound",
+		"16 DS records times 8 forged signatures ran to completion (%v): the nested loop has no bound",
 		status,
 	)
 	testing.expectf(

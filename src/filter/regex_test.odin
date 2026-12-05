@@ -498,7 +498,8 @@ test_regex_repetition_is_bounded_before_compiling :: proc(t: ^testing.T) {
 		// tens of thousands of instructions.
 		"/(abcdefghijklmnopqrstuvwxyzabcdef){1000}/",
 		// The same under `{0}`, which emits nothing but has its inside
-		// generated all the same: counted as nothing, it was compiled and kept.
+		// generated all the same: were it counted as nothing, it would be
+		// compiled and kept.
 		"/(?:(abcdefghijklmnopqrstuvwxyzabcdef){1000}){0}x/",
 	}
 	// Parses `rule` into a freshly marked scratch: what it added, and how far
@@ -562,7 +563,9 @@ test_regex_pattern_and_program_limits :: proc(t: ^testing.T) {
 	// there is: the scratch a match runs in is sized from that limit. Each
 	// `[a-z]?` is a split and a class, seven bytes.
 	big := fmt.tprintf("/[a-z]{{0,%d}}z/", (MAX_REGEX_PROGRAM - 18) / 7)
-	testing.expectf(t, parse_rule(block, allow, big) == 1, "%s was refused", big)
+	if !testing.expectf(t, parse_rule(block, allow, big) == 1, "%s was refused", big) {
+		return
+	}
 	size := len(block.regexes[0].re.program)
 	testing.expectf(t, size > MAX_REGEX_PROGRAM - 32 && size <= MAX_REGEX_PROGRAM, "%s compiled to %d bytes", big, size)
 	over := fmt.tprintf("/[a-z]{{0,%d}}y/", (MAX_REGEX_PROGRAM - 18) / 7 + 3)
@@ -598,7 +601,7 @@ test_regex_budget_per_set :: proc(t: ^testing.T) {
 	for block.regex_refused == 0 {
 		parse_rule(block, allow, fmt.tprintf("/^r%d[0-9a-f]{{60}}$/", i))
 		i += 1
-		if !testing.expect(t, i < 100_000) {
+		if !testing.expect(t, i < 100_000, "the budget never refused a pattern") {
 			return
 		}
 	}
@@ -641,6 +644,9 @@ test_regex_budget_charges_class_entries :: proc(t: ^testing.T) {
 	classes := strings.repeat(strings.to_string(class), (MAX_REGEX_PATTERN - 8) / len(strings.to_string(class)), context.temp_allocator)
 	entries *= len(classes) / len(strings.to_string(class))
 	for i := 0; block.regex_refused == 0; i += 1 {
+		if !testing.expect(t, i < 100_000, "the budget never refused a pattern") {
+			return
+		}
 		parse_rule(block, allow, fmt.tprintf("/%s%d/", classes, i))
 	}
 	testing.expectf(t, len(block.regexes) > 0 && len(block.regexes) <= MAX_REGEX_TOTAL / entries, "%d class-heavy patterns kept", len(block.regexes))
@@ -746,6 +752,9 @@ test_regex_budget_stops_at_the_first_refusal :: proc(t: ^testing.T) {
 	defer set_destroy(allow)
 
 	for i := 0; block.regex_refused == 0; i += 1 {
+		if !testing.expect(t, i < 100_000, "the budget never refused a pattern") {
+			return
+		}
 		parse_rule(block, allow, fmt.tprintf("/^r%d[0-9a-f]{{300}}$/", i))
 	}
 	kept := len(block.regexes)
