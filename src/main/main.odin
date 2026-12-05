@@ -372,16 +372,15 @@ route_implication_warning :: proc(
 			zones,
 			allocator = allocator,
 		), true
-	case cfg.rebind.enabled:
+	case:
+		// Only rebind protection is left: the guard above has already left for
+		// the file that gives up neither.
 		return fmt.aprintf(
 			"the route for %s exempts that zone from rebind protection, which is what a route asserts about a zone a local authority answers; if it is a public zone, that is a check you are giving up",
 			zones,
 			allocator = allocator,
 		), true
 	}
-	// Unreachable: the guard above has already left for the file that gives up
-	// neither, so one of the three arms holds. Odin wants the terminator.
-	return "", false
 }
 
 /*
@@ -480,13 +479,19 @@ main :: proc() {
 load_config :: proc(path: string, allocator := context.allocator) -> config.Config {
 	cfg, load_err := config.load_file(path, allocator)
 	if e, has := load_err.?; has {
-		fmt.eprintfln("elodin: %s is not usable:", path)
-		for msg in e.messages {
-			fmt.eprintfln("  - %s", msg)
-		}
+		print_unusable(path, e.messages)
 		os.exit(1)
 	}
 	return cfg
+}
+
+// What is wrong with the configuration at `path`, one problem a line, on stderr.
+@(private)
+print_unusable :: proc(path: string, problems: []string) {
+	fmt.eprintfln("elodin: %s is not usable:", path)
+	for msg in problems {
+		fmt.eprintfln("  - %s", msg)
+	}
 }
 
 /*
@@ -551,10 +556,7 @@ check_config :: proc(cfg: ^config.Config, config_path: string) {
 	// The certificates are read here, which the loader does not do.
 	ddr_problems, ddr_warnings := server.ddr_check(cfg, context.temp_allocator)
 	if len(ddr_problems) > 0 {
-		fmt.eprintfln("elodin: %s is not usable:", config_path)
-		for msg in ddr_problems {
-			fmt.eprintfln("  - %s", msg)
-		}
+		print_unusable(config_path, ddr_problems)
 		os.exit(1)
 	}
 	fmt.printfln("%s is valid: %d upstreams, %d zone routes, %d blocklists, %d rewrites",
@@ -568,8 +570,8 @@ check_config :: proc(cfg: ^config.Config, config_path: string) {
 		sizing_line(
 			cfg.server,
 			cfg.listeners.udp.readers,
-			cfg.dnssec.max_chain_walks if cfg.dnssec.enabled else 0,
-			cfg.dnssec.max_connection_walks if cfg.dnssec.enabled else 0,
+			chain_walks = cfg.dnssec.max_chain_walks if cfg.dnssec.enabled else 0,
+			connection_walks = cfg.dnssec.max_connection_walks if cfg.dnssec.enabled else 0,
 		),
 	)
 	fmt.printfln("  %s", allow_from_line(cfg.server))
@@ -629,7 +631,7 @@ print_rate_limit_lines :: proc(cfg: ^config.Config) {
 		cfg.server.rate_limit.response_size_estimate,
 		cfg.server.max_udp_response,
 		context.temp_allocator,
-		cfg.cookies.enabled,
+		cookies = cfg.cookies.enabled,
 	); say {
 		fmt.printfln("  %s", text)
 	}
@@ -642,10 +644,10 @@ print_rate_limit_lines :: proc(cfg: ^config.Config) {
 	}
 	for line in server.rate_limit_override_lines(
 		cfg.server.rate_limit.overrides,
-		cfg.server.rate_limit.response_size_estimate,
-		cfg.server.max_udp_response,
-		context.temp_allocator,
-		cfg.cookies.enabled,
+		estimate = cfg.server.rate_limit.response_size_estimate,
+		ceiling = cfg.server.max_udp_response,
+		allocator = context.temp_allocator,
+		cookies = cfg.cookies.enabled,
 	) {
 		fmt.printfln("  %s", line)
 	}
@@ -655,18 +657,7 @@ print_rate_limit_lines :: proc(cfg: ^config.Config) {
 // `server.ddr_check`'s.
 @(private)
 print_check_warnings :: proc(cfg: ^config.Config, ddr_warnings: []string) {
-	for rule in route_shaped_rules(cfg, context.temp_allocator) {
-		fmt.printfln("  warning: %s", route_rule_warning(rule, context.temp_allocator))
-	}
-	for route in cfg.upstream.zones {
-		if text, say := route_implication_warning(cfg, route, context.temp_allocator); say {
-			fmt.printfln("  warning: %s", text)
-		}
-	}
-	if text, say := mixed_validation_warning(cfg); say {
-		fmt.printfln("  warning: %s", text)
-	}
-	if text, say := connection_memory_warning(cfg); say {
+	for text in config_warnings(cfg) {
 		fmt.printfln("  warning: %s", text)
 	}
 	for text in ddr_warnings {
@@ -722,34 +713,45 @@ log_file_openable :: proc(path: string, guarded: bool) -> (ok: bool, hint: strin
 }
 
 /*
+The warnings both a start and `--check` give about the configuration, in the
+order both say them: the route-shaped list rules, what each route gives up,
+validation off across a group, and a connection table too large for the memory.
+In the temp allocator, as `config.connection_memory_warning` words its line there.
+*/
+@(private)
+config_warnings :: proc(cfg: ^config.Config) -> []string {
+	out := make([dynamic]string, 0, 0, context.temp_allocator)
+	for rule in route_shaped_rules(cfg, context.temp_allocator) {
+		append(&out, route_rule_warning(rule, context.temp_allocator))
+	}
+	for route in cfg.upstream.zones {
+		if text, say := route_implication_warning(cfg, route, context.temp_allocator); say {
+			append(&out, text)
+		}
+	}
+	if text, say := mixed_validation_warning(cfg); say {
+		append(&out, text)
+	}
+	if text, say := connection_memory_warning(cfg); say {
+		append(&out, text)
+	}
+	return out[:]
+}
+
+/*
 What the configuration gives up or leaves open, said at startup and again after
 every reload that puts a new one into effect, where an operator who has just
-edited the file is reading. `--check` prints the same lines from the same
-procedures, so the readings cannot drift apart.
+edited the file is reading. The `config_warnings` among them are the lines
+`--check` prints.
 */
 @(private)
 log_config_warnings :: proc(cfg: ^config.Config) {
-	misrouted := route_shaped_rules(cfg, context.temp_allocator)
 	if len(cfg.server.allow_from) == 0 {
 		logx.warnf("%s", allow_from_line(cfg.server))
 	} else {
 		logx.infof("%s", allow_from_line(cfg.server))
 	}
-	// Said under `--check` as well, which is where an operator looks before
-	// restarting; both readings go through the same procedure so the two can
-	// not drift apart.
-	for rule in misrouted {
-		logx.warnf("%s", route_rule_warning(rule, context.temp_allocator))
-	}
-	for route in cfg.upstream.zones {
-		if text, say := route_implication_warning(cfg, route, context.temp_allocator); say {
-			logx.warnf("%s", text)
-		}
-	}
-	if text, say := mixed_validation_warning(cfg); say {
-		logx.warnf("%s", text)
-	}
-	if text, say := connection_memory_warning(cfg); say {
+	for text in config_warnings(cfg) {
 		logx.warnf("%s", text)
 	}
 
@@ -828,19 +830,15 @@ mixed_validation_warning :: proc(cfg: ^config.Config) -> (text: string, say: boo
 		true
 }
 
-// Only with a stream listener, as the connection table is theirs. The machine is
-// measured here if no derivation needed it, and not stored: `sizing` reports a
-// machine only where a number came from it.
+// Only with a stream listener, as the connection table is theirs; measured
+// against `cfg.server.sizing.machine`: the load's own for `--check` and at
+// startup, and after a reload the startup one, which the reload keeps.
 @(private)
 connection_memory_warning :: proc(cfg: ^config.Config) -> (text: string, say: bool) {
 	if !config.stream_listeners_enabled(cfg.listeners) {
 		return "", false
 	}
-	m := cfg.server.sizing.machine
-	if m.memory == 0 {
-		m = config.probe_machine()
-	}
-	return config.connection_memory_warning(cfg.server.max_connections, m)
+	return config.connection_memory_warning(cfg.server.max_connections, cfg.server.sizing.machine)
 }
 
 // Runs on the process's own stack, never a fiber's: `scripts/stack_frames.py`
@@ -1016,20 +1014,29 @@ resolve_upstreams :: proc(s: ^server.Server) {
 		server.resolve_upstreams(s)
 		return
 	}
-	for !thread.is_done(worker) {
-		exit_if_stopped()
-		time.sleep(10 * time.Millisecond)
-	}
+	wait_unless_stopped(worker, thread.is_done)
 	thread.destroy(worker)
 }
 
-// End the process on a stop asked for while startup waits on the network:
-// nothing is read from the listeners yet, so there is nothing to drain.
+// How often startup, waiting on the network, looks for a stop. Short, as the
+// listeners wait on it: lists loaded from the cache are over in a moment.
 @(private)
-exit_if_stopped :: proc() {
-	if sync.atomic_load(&stop_requested) {
-		logx.infof("signal received, shutting down")
-		os.exit(0)
+STARTUP_POLL :: 10 * time.Millisecond
+
+/*
+Wait until `done(arg)`, or end the process on a stop asked for meanwhile:
+nothing is read from the listeners yet, so there is nothing to drain. Polled,
+as the stop is a flag a signal handler sets and the rebuild thread's end is
+seen only through `server.rebuild_done`.
+*/
+@(private)
+wait_unless_stopped :: proc(arg: $T, done: proc(_: T) -> bool) {
+	for !done(arg) {
+		if sync.atomic_load(&stop_requested) {
+			logx.infof("signal received, shutting down")
+			os.exit(0)
+		}
+		time.sleep(STARTUP_POLL)
 	}
 }
 
@@ -1046,15 +1053,10 @@ build_lists :: proc(s: ^server.Server, rebuild: ^server.Rebuild, opts: Options) 
 		logx.warnf("blocklists: cannot start a thread to build the rules; building them here")
 		return server.rebuild_rules(s, server.live_config(s), !opts.no_fetch)
 	}
-	for {
-		if collected, over := server.rebuild_collect(rebuild); over {
-			return collected
-		}
-		exit_if_stopped()
-		// Short, as the listeners wait on it: lists loaded from the cache are
-		// over in a moment.
-		time.sleep(10 * time.Millisecond)
-	}
+	wait_unless_stopped(rebuild, server.rebuild_done)
+	collected, over := server.rebuild_collect(rebuild)
+	assert(over, "a rebuild that is done is collected")
+	return collected
 }
 
 /*
@@ -1416,7 +1418,7 @@ tick :: proc(s: ^server.Server, listeners: ^server.Listeners, opts: Options, m: 
 		}
 	}
 
-	if loop.tick_since(m.last_report) >= 5 * time.Minute {
+	if loop.tick_since(m.last_report) >= REPORT_INTERVAL {
 		report(s, answers)
 		report_udp_drops(listeners, &m.last_udp_drops)
 		m.last_report = loop.tick_now()
@@ -1467,6 +1469,10 @@ report_udp_drops :: proc(l: ^server.Listeners, last: ^u64) {
 		len(l.udp),
 	)
 }
+
+// How often the maintenance tick logs the `stats` event and the kernel's UDP drops.
+@(private)
+REPORT_INTERVAL :: 5 * time.Minute
 
 report :: proc(s: ^server.Server, answers: ^cache.Cache) {
 	st := server.stats_of(s)

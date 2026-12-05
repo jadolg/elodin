@@ -48,9 +48,7 @@ test_ddr_name_must_be_a_hostname_outside_resolver_arpa :: proc(t: ^testing.T) {
 @(test)
 test_ddr_needs_an_encrypted_listener :: proc(t: ^testing.T) {
 	src := "upstream:\n  servers: [9.9.9.9]\nddr:\n  name: dns.example\n"
-	_, err := load_string(src, context.temp_allocator, tls_files = false)
-	e, has := err.?
-	testing.expect(t, has && strings.contains(e.messages[0], "nothing to designate"), "a designation with no DoT or DoH listener loaded")
+	expect_refused(t, src, "nothing to designate", tls_files = false)
 }
 
 // The dohpath is the path with `{?dns}` after it (RFC 9461 section 5), so it

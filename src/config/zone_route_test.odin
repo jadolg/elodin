@@ -445,16 +445,12 @@ test_a_trust_anchor_set_without_the_root_is_refused :: proc(t: ^testing.T) {
 
 	expect_refused(t, src("  trust_anchors:\n    - \"corp.example. " + ZONE_DS + "\"\n"), "dnssec.trust_anchors covers no root anchor", prefix = true)
 
-	_, with_root := load_string(
-		src("  trust_anchors:\n    - " + QUOTED_ROOT + "\n    - \"corp.example. " + ZONE_DS + "\"\n"),
-		context.temp_allocator,
-	)
-	testing.expect(t, with_root == nil, "the same set with the root anchored is a set a server can start on")
+	// The same set with the root anchored is a set a server can start on.
+	expect_loads(t, src("  trust_anchors:\n    - " + QUOTED_ROOT + "\n    - \"corp.example. " + ZONE_DS + "\"\n"))
 
 	// The built-in anchors are the root, so configuring none of your own is not
 	// the same as anchoring nothing.
-	_, none := load_string(src(""), context.temp_allocator)
-	testing.expect(t, none == nil, "no anchors at all uses the built-in root keys")
+	expect_loads(t, src(""))
 
 	/*
 	A root anchor with a typo in it is one error, not two. The set this reads
@@ -474,8 +470,6 @@ test_a_trust_anchor_set_without_the_root_is_refused :: proc(t: ^testing.T) {
 	`start_validator` returns before it looks at them - so a set left behind by
 	an operator who turned DNSSEC off must not stop the file from loading.
 	*/
-	off := src("  trust_anchors:\n    - \"corp.example. " + ZONE_DS + "\"\n", enabled = false)
-	_, disabled := load_string(off, context.temp_allocator)
-	testing.expect(t, disabled == nil, "anchors nothing reads should not stop a file loading")
+	expect_loads(t, src("  trust_anchors:\n    - \"corp.example. " + ZONE_DS + "\"\n", enabled = false))
 	free_all(context.temp_allocator)
 }

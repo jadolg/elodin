@@ -2,6 +2,7 @@ package config
 
 import "core:strings"
 import "core:testing"
+import "elodin:dns"
 
 /*
 The zone-file form of `answers:`, which is the half of a rewrite rule that says
@@ -22,7 +23,7 @@ answers_doc :: proc(answers: string) -> string {
 
 @(private = "file")
 rules_from :: proc(t: ^testing.T, answers: string, loc := #caller_location) -> []Rewrite {
-	cfg, ok := expect_loads(t, answers_doc(answers), loc)
+	cfg, ok := expect_loads(t, answers_doc(answers), loc = loc)
 	if !ok {
 		return nil
 	}
@@ -385,7 +386,7 @@ and a name over 255 bytes are the two ways to write one.
 @(test)
 test_rewrite_names_must_fit_on_the_wire :: proc(t: ^testing.T) {
 	long_label := strings.concatenate(
-		{strings.repeat("a", 64, context.temp_allocator), ".example.com"},
+		{strings.repeat("a", dns.MAX_LABEL_LEN + 1, context.temp_allocator), ".example.com"},
 		context.temp_allocator,
 	)
 	deep := strings.repeat("abcdefghij.", 26, context.temp_allocator)
@@ -406,7 +407,7 @@ test_rewrite_names_must_fit_on_the_wire :: proc(t: ^testing.T) {
 
 	// 63 bytes is the label limit, so one of exactly that is fine.
 	ok_label := strings.concatenate(
-		{strings.repeat("a", 63, context.temp_allocator), ".example.com"},
+		{strings.repeat("a", dns.MAX_LABEL_LEN, context.temp_allocator), ".example.com"},
 		context.temp_allocator,
 	)
 	rules := rules_from(t, strings.concatenate({`["MX 10 `, ok_label, `"]`}, context.temp_allocator))
@@ -441,7 +442,7 @@ is there to prevent.
 @(test)
 test_rewrite_domain_must_fit_the_wire :: proc(t: ^testing.T) {
 	long_label := strings.concatenate(
-		{strings.repeat("a", 64, context.temp_allocator), ".home"},
+		{strings.repeat("a", dns.MAX_LABEL_LEN + 1, context.temp_allocator), ".home"},
 		context.temp_allocator,
 	)
 	src := strings.concatenate(
@@ -479,7 +480,7 @@ an answer anybody can use anyway.
 */
 @(test)
 test_a_rule_may_not_hold_more_than_a_message :: proc(t: ^testing.T) {
-	long := strings.repeat("x", 255, context.temp_allocator)
+	long := strings.repeat("x", dns.MAX_CHARACTER_STRING, context.temp_allocator)
 	b := strings.builder_make(context.temp_allocator)
 	strings.write_string(&b, "[")
 	for i in 0 ..< 300 {
@@ -537,14 +538,14 @@ server chose is a mail domain that fails to verify with nothing in the log.
 */
 @(test)
 test_rewrite_txt_string_length_limit :: proc(t: ^testing.T) {
-	long := strings.repeat("x", 256, context.temp_allocator)
+	long := strings.repeat("x", dns.MAX_CHARACTER_STRING + 1, context.temp_allocator)
 	expect_refused(t, answers_doc(strings.concatenate({`["TXT `, long, `"]`}, context.temp_allocator)), "rewrites[0].answers[0]", "255")
 
 	// And 255 exactly is fine, the limit being inclusive.
-	ok_len := strings.repeat("x", 255, context.temp_allocator)
+	ok_len := strings.repeat("x", dns.MAX_CHARACTER_STRING, context.temp_allocator)
 	rules := rules_from(t, strings.concatenate({`["TXT `, ok_len, `"]`}, context.temp_allocator))
 	if testing.expect(t, len(rules) == 1 && len(rules[0].answers) == 1, "expected one answer") {
-		testing.expect_value(t, len(rules[0].answers[0].strings[0]), 255)
+		testing.expect_value(t, len(rules[0].answers[0].strings[0]), dns.MAX_CHARACTER_STRING)
 	}
 
 	free_all(context.temp_allocator)
@@ -563,6 +564,19 @@ test_a_wildcard_on_the_root_is_refused :: proc(t: ^testing.T) {
 		MINIMAL + "rewrites:\n  - domain: \"*.\"\n    answer: 192.168.1.50\n",
 		"rewrites[0].domain",
 		"rewrites every name",
+	)
+	free_all(context.temp_allocator)
+}
+
+// `*` alone names what `*.` does, and is refused the same way.
+@(test)
+test_a_bare_star_rewrite_is_refused_as_the_root :: proc(t: ^testing.T) {
+	expect_refused(
+		t,
+		MINIMAL + "rewrites:\n  - domain: \"*\"\n    answer: 192.168.1.50\n",
+		"rewrites[0].domain: \"*.\" rewrites every name; write the zone the rule is for, such as *.lan",
+		exact = true,
+		count = 1,
 	)
 	free_all(context.temp_allocator)
 }

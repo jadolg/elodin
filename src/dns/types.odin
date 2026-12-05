@@ -11,6 +11,12 @@ MAX_MESSAGE :: 65535
 // The longest <character-string>: one length octet's worth (RFC 1035 3.3).
 MAX_CHARACTER_STRING :: 255
 HEADER_SIZE :: 12
+// The ports a server listens on when nothing says otherwise: plain DNS's
+// (RFC 1035 section 4.2), DoT's (RFC 7858 section 3.1), and the `https`
+// scheme's for DoH (RFC 9110 section 4.2.2).
+DEFAULT_PORT :: 53
+DOT_DEFAULT_PORT :: 853
+DOH_DEFAULT_PORT :: 443
 // The most RDATA a record can carry: RDLENGTH is two octets (RFC 1035 3.2.1).
 MAX_RDLENGTH :: 0xffff
 // The largest payload an OPT record's figure is read as, and the most a

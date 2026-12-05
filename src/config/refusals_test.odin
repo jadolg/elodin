@@ -1,8 +1,6 @@
 package config
 
 import "core:fmt"
-import "core:slice"
-import "core:strings"
 import "core:testing"
 import "elodin:dns"
 
@@ -95,16 +93,9 @@ test_a_refused_server_is_reported_once :: proc(t: ^testing.T) {
 @(test)
 test_a_route_with_no_server_left_is_still_validated :: proc(t: ^testing.T) {
 	src := MINIMAL + "  zones:\n    - domains: [corp.example]\n      attempts: 0\n      servers: [\"tls://\"]\n"
-	_, err := load_string(src, context.temp_allocator)
-	e, has := err.?
-	if !testing.expectf(t, has, "accepted:\n%s", src) {
-		return
-	}
-	testing.expectf(t, len(e.messages) == 2, "wanted the server and the attempts, nothing else: %v", e.messages)
-	testing.expectf(t, slice.any_of_proc(e.messages, proc(m: string) -> bool {
-		return strings.has_prefix(m, "upstream.zones[0].servers[0]: cannot parse")
-	}), "the server is not reported: %v", e.messages)
-	testing.expectf(t, slice.contains(e.messages, "upstream.zones: the route for corp.example. needs attempts of at least 1"), "the attempts are not reported: %v", e.messages)
+	// The server and the attempts, nothing else.
+	expect_refused(t, src, "upstream.zones[0].servers[0]: cannot parse", prefix = true, count = 2)
+	expect_refused(t, src, "upstream.zones: the route for corp.example. needs attempts of at least 1", exact = true, count = 2)
 	free_all(context.temp_allocator)
 }
 
@@ -154,15 +145,15 @@ test_a_space_outside_ascii_at_a_names_end_is_refused :: proc(t: ^testing.T) {
 	expect_refused(t, MINIMAL + REWRITE + "\"   \"\n    answer: 10.0.0.1\n", "rewrites[0]: missing domain", exact = true)
 
 	// ASCII space is trimmed, and before the `*.` is looked for.
-	cfg, aerr := load_string(
+	cfg, aok := expect_loads(
+		t,
 		MINIMAL +
 		REWRITE +
 		"\" lan.example\\t\"\n    answer: \"CNAME host.example \"\n" +
 		"  - domain: \" *.wild.example\"\n    answer: 10.0.0.1\n" +
 		"rebind:\n  allow_domains: [\" home.example\\t\"]\n",
-		context.temp_allocator,
 	)
-	if testing.expectf(t, aerr == nil, "ASCII space was refused: %v", aerr) {
+	if aok {
 		testing.expect_value(t, cfg.rewrites[0].domain, "lan.example.")
 		testing.expect_value(t, cfg.rewrites[0].answers[0].name, "host.example.")
 		testing.expect_value(t, cfg.rewrites[1].domain, "wild.example.")
@@ -219,8 +210,7 @@ test_a_name_outside_ascii_is_refused :: proc(t: ^testing.T) {
 	// A trust anchor's owner is the name checked; its fields split on any
 	// space, as `dnssec.parse_trust_anchor` reads them, so a no-break space
 	// between two is a separator.
-	_, aerr := load_string(MINIMAL + "dnssec:\n  trust_anchors: [\". IN DS 20326\\_8 2 " + ROOT_DIGEST + "\"]\n", context.temp_allocator)
-	testing.expectf(t, aerr == nil, "a no-break space between DS fields was refused: %v", aerr)
+	expect_loads(t, MINIMAL + "dnssec:\n  trust_anchors: [\". IN DS 20326\\_8 2 " + ROOT_DIGEST + "\"]\n")
 	// The bare form has no owner: its first field is the key tag, and a digit
 	// past ASCII there is no DS record, not a name.
 	expect_refused(
@@ -232,11 +222,7 @@ test_a_name_outside_ascii_is_refused :: proc(t: ^testing.T) {
 
 	// The A-label loads, and so does a name of raw octets written as `\DDD`,
 	// which is the spelling a query with those octets is compared in.
-	cfg, err := load_string(
-		REWRITE + "xn--bcher-kva.lan\n    answer: 10.0.0.1\n  - domain: 'b\\195\\188cher.lan'\n    answer: 10.0.0.2\n",
-		context.temp_allocator,
-	)
-	if testing.expectf(t, err == nil, "%v", err) {
+	if cfg, ok := expect_loads(t, REWRITE + "xn--bcher-kva.lan\n    answer: 10.0.0.1\n  - domain: 'b\\195\\188cher.lan'\n    answer: 10.0.0.2\n"); ok {
 		testing.expect_value(t, cfg.rewrites[0].domain, "xn--bcher-kva.lan.")
 		testing.expect_value(t, cfg.rewrites[1].domain, "b\\195\\188cher.lan.")
 	}
@@ -263,8 +249,7 @@ test_rewrite_tokens_fold_ascii_only :: proc(t: ^testing.T) {
 
 	// And a TXT string keeps a space outside ASCII at its end: it is text, and
 	// the operator wrote it.
-	txt, terr := load_string(REWRITE + "\"TXT hello\\_\"\n", context.temp_allocator)
-	if testing.expectf(t, terr == nil, "%v", terr) {
+	if txt, ok := expect_loads(t, REWRITE + "\"TXT hello\\_\"\n"); ok {
 		testing.expect_value(t, txt.rewrites[0].answers[0].strings[0], "hello\u00a0")
 	}
 	free_all(context.temp_allocator)
@@ -275,7 +260,7 @@ test_rewrite_tokens_fold_ascii_only :: proc(t: ^testing.T) {
 @(test)
 test_an_allow_from_entry_with_a_unicode_space_is_refused :: proc(t: ^testing.T) {
 	expect_refused(t, MINIMAL + "server:\n  allow_from: [\"10.0.0.0/8\\_\"]\n", "server.allow_from[0]: \"10.0.0.0/8\\u00a0\" is not a network in CIDR form", prefix = true)
-	_, err := load_string(MINIMAL + "server:\n  allow_from: [\" 10.0.0.0/8 \"]\n", context.temp_allocator)
-	testing.expectf(t, err == nil, "ASCII space around an entry was not trimmed: %v", err)
+	// ASCII space around an entry is trimmed.
+	expect_loads(t, MINIMAL + "server:\n  allow_from: [\" 10.0.0.0/8 \"]\n")
 	free_all(context.temp_allocator)
 }
