@@ -1,7 +1,6 @@
 package h2
 
 import "core:mem"
-import "core:strconv"
 import "core:strings"
 import "core:sync"
 import "core:time"
@@ -597,34 +596,7 @@ handle_frame :: proc(c: ^Conn, h: Frame_Header, payload: []u8) -> bool {
 		return handle_data(c, h, payload)
 
 	case .Rst_Stream:
-		loop.lock(&c.mu)
-		if stream_is_idle(c, h.stream_id) {
-			loop.unlock(&c.mu)
-			goaway(c, .Protocol_Error)
-			return false
-		}
-		orphaned := false
-		if s, found := c.streams[h.stream_id]; found {
-			s.cancelled = true
-			set_state(c, s, .Closed)
-			// Nobody is coming for this one. See `Stream.dispatched`.
-			orphaned = !s.dispatched
-			// Wakes a handler parked in write_body's no-credit wait; without this
-			// it sleeps out the full write_timeout on a stream already known
-			// dead. Inside `found`, unlike the already_ended path in handle_data:
-			// there is no stream here for an unmatched id to have parked anyone
-			// on, so broadcasting for one would only wake every other handler on
-			// the connection to recheck a state that has not changed for them.
-			loop.cond_broadcast(&c.cond)
-		} else {
-			// Over for the peer too, so nothing more is in flight on it.
-			was_reset_here(c, h.stream_id, forget = true)
-		}
-		loop.unlock(&c.mu)
-		if orphaned {
-			close_stream(c, h.stream_id)
-		}
-		return true
+		return handle_rst_stream(c, h)
 
 	case .Priority:
 		// Its shape checked and its values ignored: RFC 9113 deprecates the
@@ -632,30 +604,7 @@ handle_frame :: proc(c: ^Conn, h: Frame_Header, payload: []u8) -> bool {
 		return true
 
 	case .Goaway:
-		/*
-		RFC 9113 6.8: a GOAWAY stops the streams its receiver would open, which
-		on this end is none, and "activity on streams numbered lower than or
-		equal to the last stream identifier might still complete". So the
-		requests the peer has sent are still read and answered, and this end
-		says GOAWAY(NO_ERROR) once the last of them is (`close_stream`).
-		*/
-		// One with an error code is the peer closing (6.8): answered, and ended.
-		if Error_Code(read_u32(payload[GOAWAY_CODE_AT:])) != .No_Error {
-			goaway(c, .No_Error)
-			return false
-		}
-		loop.lock(&c.mu)
-		c.peer_goaway = true
-		frame: [FRAME_HEADER_SIZE + GOAWAY_FIXED_SIZE]u8
-		drained := len(c.streams) == 0
-		if drained {
-			frame, drained = goaway_claim_locked(c, .No_Error)
-		}
-		loop.unlock(&c.mu)
-		if drained {
-			goaway_write(c, frame[:])
-		}
-		return !drained
+		return handle_goaway(c, payload)
 
 	case .Push_Promise:
 		// A client may not push.
@@ -664,6 +613,77 @@ handle_frame :: proc(c: ^Conn, h: Frame_Header, payload: []u8) -> bool {
 	}
 	// Unknown frame types must be ignored (RFC 9113 section 4.1).
 	return true
+}
+
+/*
+An RST_STREAM from the peer: the stream is cancelled and closed, and retired here
+when no handler holds it. One on an idle stream is a connection error of type
+PROTOCOL_ERROR (RFC 9113 5.1), and false says to drop the connection.
+*/
+@(private = "file")
+handle_rst_stream :: proc(c: ^Conn, h: Frame_Header) -> bool {
+	loop.lock(&c.mu)
+	if stream_is_idle(c, h.stream_id) {
+		loop.unlock(&c.mu)
+		goaway(c, .Protocol_Error)
+		return false
+	}
+	orphaned := false
+	if s, found := c.streams[h.stream_id]; found {
+		s.cancelled = true
+		set_state(c, s, .Closed)
+		// Nobody is coming for this one. See `Stream.dispatched`.
+		orphaned = !s.dispatched
+		// Wakes a handler parked in write_body's no-credit wait; without this
+		// it sleeps out the full write_timeout on a stream already known
+		// dead. Inside `found`, unlike the already_ended path in handle_data:
+		// there is no stream here for an unmatched id to have parked anyone
+		// on, so broadcasting for one would only wake every other handler on
+		// the connection to recheck a state that has not changed for them.
+		loop.cond_broadcast(&c.cond)
+	} else {
+		// Over for the peer too, so nothing more is in flight on it.
+		was_reset_here(c, h.stream_id, forget = true)
+	}
+	loop.unlock(&c.mu)
+	if orphaned {
+		close_stream(c, h.stream_id)
+	}
+	return true
+}
+
+/*
+A GOAWAY from the peer. One with an error code is answered with GOAWAY(NO_ERROR)
+and ends the connection. One without lets the streams already open finish, and
+this end's GOAWAY(NO_ERROR) follows the last of them: here when none is open,
+and false then says to drop the connection.
+*/
+@(private = "file")
+handle_goaway :: proc(c: ^Conn, payload: []u8) -> bool {
+	/*
+	RFC 9113 6.8: a GOAWAY stops the streams its receiver would open, which
+	on this end is none, and "activity on streams numbered lower than or
+	equal to the last stream identifier might still complete". So the
+	requests the peer has sent are still read and answered, and this end
+	says GOAWAY(NO_ERROR) once the last of them is (`close_stream`).
+	*/
+	// One with an error code is the peer closing (6.8): answered, and ended.
+	if Error_Code(read_u32(payload[GOAWAY_CODE_AT:])) != .No_Error {
+		goaway(c, .No_Error)
+		return false
+	}
+	loop.lock(&c.mu)
+	c.peer_goaway = true
+	frame: [FRAME_HEADER_SIZE + GOAWAY_FIXED_SIZE]u8
+	drained := len(c.streams) == 0
+	if drained {
+		frame, drained = goaway_claim_locked(c, .No_Error)
+	}
+	loop.unlock(&c.mu)
+	if drained {
+		goaway_write(c, frame[:])
+	}
+	return !drained
 }
 
 /*
@@ -809,39 +829,10 @@ handle_headers :: proc(c: ^Conn, h: Frame_Header, payload: []u8) -> bool {
 			goaway(c, .Protocol_Error)
 			return false
 		}
-	} else {
-		c.last_stream_id = h.stream_id
-
-		/*
-		A stream over the concurrency limit is refused, but not here. HPACK
-		state is per connection and order-dependent, so the block must still be
-		decoded to keep the decoder in step with the peer's encoder - RFC 9113
-		4.3 makes a block left undecoded a COMPRESSION_ERROR, whatever the
-		stream's fate. The stream is carried like any other through the block
-		(and its CONTINUATION frames), then reset in `finish_headers` instead of
-		served. Advancing `last_stream_id` above and setting `continuation_on`
-		below both happen on this path exactly as on the accepted one.
-		*/
-		// See MAX_HELD_STREAMS.
-		refused := len(c.streams) - c.closed_held >= MAX_CONCURRENT || len(c.streams) >= MAX_HELD_STREAMS
-
-		s := new(Stream, c.allocator)
-		// No room to track the stream, and its header block still has to be
-		// decoded in step with the peer's encoder: the connection ends.
-		if s == nil || map_insert(&c.streams, h.stream_id, s) == nil {
-			free(s, c.allocator)
-			loop.unlock(&c.mu)
-			goaway(c, .Internal_Error)
-			return false
-		}
-		s.id = h.stream_id
-		s.state = .Open
-		s.refused = refused
-		s.send_window = c.peer_initial_window
-		// Nothing allocated until DATA arrives, where `handle_data` charges it.
-		s.body = make([dynamic]u8, 0, 0, c.allocator)
-		s.end_stream = h.flags & FLAG_END_STREAM != 0
-		c.block_stream = s
+	} else if !open_request_stream(c, h) {
+		loop.unlock(&c.mu)
+		goaway(c, .Internal_Error)
+		return false
 	}
 	loop.unlock(&c.mu)
 
@@ -856,18 +847,69 @@ handle_headers :: proc(c: ^Conn, h: Frame_Header, payload: []u8) -> bool {
 		return false
 	}
 	if h.flags & FLAG_END_HEADERS == 0 {
-		// Held for the CONTINUATION frames that bring the rest of it.
-		delete(c.header_block)
-		c.header_block = make([dynamic]u8, 0, len(block), c.allocator)
-		if !append_whole(&c.header_block, block) {
-			goaway(c, .Internal_Error)
-			return false
-		}
-		c.continuation_on = h.stream_id
-		c.continuation_frames = 0
-		return true
+		return hold_header_block(c, h.stream_id, block)
 	}
 	return finish_headers(c, c.block_stream, block)
+}
+
+/*
+Open the stream a HEADERS frame on a new id starts, with the id as
+`c.last_stream_id` and the stream as `c.block_stream`; one over the concurrency
+limit is marked refused, for `finish_headers` to reset. False where there is no
+room to track it, with nothing left allocated. Called and left with `c.mu` held.
+*/
+@(private = "file")
+open_request_stream :: proc(c: ^Conn, h: Frame_Header) -> bool {
+	c.last_stream_id = h.stream_id
+
+	/*
+	A stream over the concurrency limit is refused, but not here. HPACK
+	state is per connection and order-dependent, so the block must still be
+	decoded to keep the decoder in step with the peer's encoder - RFC 9113
+	4.3 makes a block left undecoded a COMPRESSION_ERROR, whatever the
+	stream's fate. The stream is carried like any other through the block
+	(and its CONTINUATION frames), then reset in `finish_headers` instead of
+	served. Advancing `last_stream_id` above and setting `continuation_on`
+	in `hold_header_block` both happen on this path exactly as on the accepted
+	one.
+	*/
+	// See MAX_HELD_STREAMS.
+	refused := len(c.streams) - c.closed_held >= MAX_CONCURRENT || len(c.streams) >= MAX_HELD_STREAMS
+
+	s := new(Stream, c.allocator)
+	// No room to track the stream, and its header block still has to be
+	// decoded in step with the peer's encoder: the connection ends.
+	if s == nil || map_insert(&c.streams, h.stream_id, s) == nil {
+		free(s, c.allocator)
+		return false
+	}
+	s.id = h.stream_id
+	s.state = .Open
+	s.refused = refused
+	s.send_window = c.peer_initial_window
+	// Nothing allocated until DATA arrives, where `handle_data` charges it.
+	s.body = make([dynamic]u8, 0, 0, c.allocator)
+	s.end_stream = h.flags & FLAG_END_STREAM != 0
+	c.block_stream = s
+	return true
+}
+
+/*
+Hold the start of a header block on `stream_id` for the CONTINUATION frames that
+bring the rest of it. False where there is no room to, which ends the
+connection.
+*/
+@(private = "file")
+hold_header_block :: proc(c: ^Conn, stream_id: u32, block: []u8) -> bool {
+	delete(c.header_block)
+	c.header_block = make([dynamic]u8, 0, len(block), c.allocator)
+	if !append_whole(&c.header_block, block) {
+		goaway(c, .Internal_Error)
+		return false
+	}
+	c.continuation_on = stream_id
+	c.continuation_frames = 0
+	return true
 }
 
 @(private)
@@ -1165,7 +1207,7 @@ finish_headers :: proc(c: ^Conn, s: ^Stream, block: []u8) -> bool {
 	/*
 	Into the reader's per-frame arena, which `serve` resets after this frame:
 	up to MAX_HEADER_COUNT fields are decoded and a request keeps six of them,
-	so those six are cloned out below (`take`) and the rest go with the arena
+	so those six are cloned out (`request_of`) and the rest go with the arena
 	rather than one heap allocation and free apiece.
 	*/
 	headers, err := decode(&c.decoder, block, context.temp_allocator)
@@ -1201,8 +1243,8 @@ finish_headers :: proc(c: ^Conn, s: ^Stream, block: []u8) -> bool {
 	streams around it are not punished for one peer's bad request. Checked here
 	rather than in the DoH handler because none of it is about DNS - it is what
 	the HTTP/2 layer promises the layers above it about the request it hands
-	over, and the field that would break the promise is dropped by the loop
-	below before anyone above could see it.
+	over, and the field that would break the promise is dropped by `request_of`
+	before anyone above could see it.
 	*/
 	malformed, length := request_is_malformed(headers)
 	if malformed {
@@ -1212,9 +1254,69 @@ finish_headers :: proc(c: ^Conn, s: ^Stream, block: []u8) -> bool {
 	}
 	s.length = length
 
-	req := new(Request, c.allocator)
+	req, expect_continue := request_of(c, s, headers)
 	if req == nil {
 		return refuse_stream(c, s)
+	}
+
+	complete, over := charge_request_fields(c, s, req)
+	if over {
+		request_destroy(c, req)
+		return refuse_stream(c, s)
+	}
+
+	if !complete {
+		// Park the request until the body arrives.
+		s.pending = req
+		/*
+		RFC 9110 10.1.1: a server "MUST NOT wait for the content before sending
+		the 100 (Continue) response", on HTTP/2 an interim HEADERS without
+		END_STREAM (RFC 9113 8.1). A client that waits for it before its DATA
+		would otherwise stall for its own timeout.
+		*/
+		if expect_continue {
+			return send_continue(c, s.id)
+		}
+		return true
+	}
+	return dispatch(c, s, req)
+}
+
+/*
+Charge the fields `req` keeps to the connection's MAX_CONN_REQUEST and move `s`
+to the state its request leaves it in; `over` where they do not fit, with nothing
+charged and the state left as it is. `complete` is whether the request has
+ended, read in the same hold of `c.mu`.
+*/
+@(private = "file")
+charge_request_fields :: proc(c: ^Conn, s: ^Stream, req: ^Request) -> (complete: bool, over: bool) {
+	// Charged like body bytes: a stream parked for its body holds its fields as
+	// long as it holds the body, and a :path near MAX_HEADER_LIST on every
+	// stream pins as much as the bodies MAX_CONN_REQUEST exists to bound.
+	fields := len(req.method) + len(req.path) + len(req.authority) + len(req.scheme) + len(req.content_type) + len(req.accept)
+	loop.lock(&c.mu)
+	over = c.request_bytes + fields > MAX_CONN_REQUEST
+	if !over {
+		s.charged = fields
+		c.request_bytes += fields
+		set_state(c, s, .Half_Closed_Remote if s.end_stream else .Open)
+	}
+	complete = s.end_stream
+	loop.unlock(&c.mu)
+	return complete, over
+}
+
+/*
+The request on stream `s` that its decoded `headers` carry, with each of the
+fields a handler reads cloned onto the connection's allocator, and whether it
+asks for a 100 (Continue). Nil where there is no room for it, with nothing left
+allocated.
+*/
+@(private = "file")
+request_of :: proc(c: ^Conn, s: ^Stream, headers: []Header_Field) -> (req: ^Request, expect_continue: bool) {
+	req = new(Request, c.allocator)
+	if req == nil {
+		return nil, false
 	}
 	req.stream_id = s.id
 	req.allocator = c.allocator
@@ -1229,7 +1331,6 @@ finish_headers :: proc(c: ^Conn, s: ^Stream, block: []u8) -> bool {
 		dry^ ||= len(dst^) != len(value)
 	}
 	dry := false
-	expect_continue := false
 
 	for f in headers {
 		switch f.name {
@@ -1254,57 +1355,9 @@ finish_headers :: proc(c: ^Conn, s: ^Stream, block: []u8) -> bool {
 	}
 	if dry {
 		request_destroy(c, req)
-		return refuse_stream(c, s)
+		return nil, false
 	}
-
-	// Charged like body bytes: a stream parked for its body holds its fields as
-	// long as it holds the body, and a :path near MAX_HEADER_LIST on every
-	// stream pins as much as the bodies MAX_CONN_REQUEST exists to bound.
-	fields := len(req.method) + len(req.path) + len(req.authority) + len(req.scheme) + len(req.content_type) + len(req.accept)
-	loop.lock(&c.mu)
-	over := c.request_bytes + fields > MAX_CONN_REQUEST
-	if !over {
-		s.charged = fields
-		c.request_bytes += fields
-		set_state(c, s, .Half_Closed_Remote if s.end_stream else .Open)
-	}
-	complete := s.end_stream
-	loop.unlock(&c.mu)
-	if over {
-		request_destroy(c, req)
-		return refuse_stream(c, s)
-	}
-
-	if !complete {
-		// Park the request until the body arrives.
-		s.pending = req
-		/*
-		RFC 9110 10.1.1: a server "MUST NOT wait for the content before sending
-		the 100 (Continue) response", on HTTP/2 an interim HEADERS without
-		END_STREAM (RFC 9113 8.1). A client that waits for it before its DATA
-		would otherwise stall for its own timeout.
-		*/
-		if expect_continue {
-			return send_continue(c, s.id)
-		}
-		return true
-	}
-	return dispatch(c, s, req)
-}
-
-// The interim 100 (Continue) response, as a HEADERS frame of its own.
-@(private)
-send_continue :: proc(c: ^Conn, stream_id: u32) -> bool {
-	block := make([dynamic]u8, 0, 8, context.temp_allocator)
-	// Not through `status_text`, which holds a final response to 2xx-5xx.
-	encode_header(&block, ":status", "100")
-	frame := headers_frame(stream_id, block[:], end_stream = false) if len(block) > 0 else nil
-	// With no room for it, no 100: a client waiting on one sends its body when
-	// its own wait ends, and the other streams on the connection go on.
-	if frame == nil {
-		return true
-	}
-	return write_all(c, frame)
+	return req, expect_continue
 }
 
 /*
@@ -1768,383 +1821,4 @@ have been processed.
 */
 shutdown :: proc(c: ^Conn) {
 	goaway(c, .No_Error)
-}
-
-/*
-Send a response and close the stream.
-
-Safe to call from any thread. Where the peer's flow-control window has no room
-for the body, blocks until a WINDOW_UPDATE arrives or the connection closes;
-with `resp.owned`, leaves the rest of the body on the stream instead, which the
-reader then writes and closes (`send_deferred`).
-
-Allocates nothing on `context.temp_allocator`: the header block and the frames
-are the heap's, freed once written, so a caller whose scratch is empty waits on
-a peer that stops reading with no scratch to hold (#801).
-*/
-respond :: proc(c: ^Conn, stream_id: u32, resp: Response) -> bool {
-	assert(resp.owned == nil || c.release != nil, "h2.respond: Response.owned on a connection with no release")
-	resp := resp
-	owned := resp.owned
-	defer if owned != nil {
-		c.release(c, owned)
-	}
-	if resp.head {
-		resp.body = nil
-	}
-	loop.lock(&c.mu)
-	s, found := c.streams[stream_id]
-	cancelled := found && s.cancelled
-	if found && len(resp.body) == 0 {
-		// Its END_STREAM rides on the HEADERS below; see MAX_HELD_STREAMS.
-		set_state(c, s, .Closed)
-	}
-	loop.unlock(&c.mu)
-	if cancelled {
-		close_stream(c, stream_id)
-		return true
-	}
-
-	dry := false
-	watch := dns.Dry_Watch {
-		backing = context.allocator,
-		dry     = &dry,
-	}
-	block := make([dynamic]u8, 0, 128, dns.dry_watch_allocator(&watch))
-	defer delete(block)
-	status: [3]u8
-	encode_header(&block, ":status", status_text(&status, resp.status))
-	if resp.content_type != "" {
-		encode_header(&block, "content-type", resp.content_type)
-	}
-	if resp.cache_control != "" {
-		encode_header(&block, "cache-control", resp.cache_control)
-	}
-	if resp.content_disposition != "" {
-		encode_header(&block, "content-disposition", resp.content_disposition)
-	}
-	if resp.allow != "" {
-		encode_header(&block, "allow", resp.allow)
-	}
-	if !resp.head {
-		digits: [20]u8
-		encode_header(&block, "content-length", strconv.write_int(digits[:], i64(len(resp.body)), 10))
-	}
-	if resp.server != "" {
-		encode_header(&block, "server", resp.server)
-	}
-	if resp.date != "" {
-		encode_header(&block, "date", resp.date)
-	}
-
-	frame := headers_frame(stream_id, block[:], end_stream = len(resp.body) == 0, allocator = context.allocator)
-	defer delete(frame)
-	if dry || frame == nil {
-		abandon_response(c, stream_id)
-		close_stream(c, stream_id)
-		return false
-	}
-	if !write_all(c, frame) {
-		close_stream(c, stream_id)
-		return false
-	}
-
-	if len(resp.body) > 0 {
-		switch write_body(c, stream_id, resp.body, owned) {
-		case .Written:
-		case .Left:
-			owned = nil
-			return true
-		case .Failed:
-			close_stream(c, stream_id)
-			return false
-		}
-	}
-	close_stream(c, stream_id)
-	return true
-}
-
-// What `write_body` did with a body.
-@(private)
-Body_Outcome :: enum u8 {
-	// Sent whole, or nothing more to do: the stream was reset or is gone.
-	Written,
-	// Left on the stream with its `owned` block, for the reader to write.
-	Left,
-	Failed,
-}
-
-/*
-Write a response body, honouring flow control and the peer's frame size limit.
-With `owned`, the heap block `body` lies in, the rest is left on the stream the
-first time the window has no room for it, rather than waited for.
-*/
-@(private)
-write_body :: proc(c: ^Conn, stream_id: u32, body: []u8, owned: []u8 = nil) -> Body_Outcome {
-	// On the tick clock: a step of the wall clock must not cut every pending
-	// write off at once, nor hold a fiber for the length of the step.
-	deadline := time.tick_add(loop.tick_now(), c.write_timeout)
-	sent := 0
-	for sent < len(body) {
-		remaining := len(body) - sent
-
-		loop.lock(&c.mu)
-		chunk := 0
-		for {
-			if c.closed {
-				loop.unlock(&c.mu)
-				return .Failed
-			}
-			s, found := c.streams[stream_id]
-			if !found || s.cancelled {
-				loop.unlock(&c.mu)
-				return .Written
-			}
-			chunk = take_send_credit(&c.send_window, &s.send_window, c.peer_max_frame, remaining)
-			if chunk > 0 {
-				if chunk == remaining {
-					// This chunk carries END_STREAM; see MAX_HELD_STREAMS.
-					set_state(c, s, .Closed)
-				}
-				break
-			}
-			/*
-			Left rather than waited for, so a peer that keeps its window shut holds
-			the bytes and not the caller's fiber. The reader is what reads the
-			credit, so it writes the rest; what it holds is the deadline, which
-			the reader enforces between frames.
-			*/
-			if owned != nil {
-				s.out = body[sent:]
-				s.owned = owned
-				s.deadline = deadline
-				s.dispatched = false
-				if c.deferred == 0 || time.tick_diff(deadline, c.deferred_due) > 0 {
-					c.deferred_due = deadline
-				}
-				c.deferred += 1
-				loop.unlock(&c.mu)
-				return .Left
-			}
-			/*
-			No credit. A WINDOW_UPDATE or a close will wake us; the deadline is
-			what handles the peer that sends neither. Its reader stays perfectly
-			healthy, so nothing else would ever mark this connection dead, and
-			the wait would keep the query and its fiber for as long as the peer
-			felt like holding it.
-			*/
-			left := time.tick_diff(loop.tick_now(), deadline)
-			if left <= 0 {
-				// Marked here, under the same lock, for the same reason
-				// handle_data's already_ended path marks it before sending its
-				// own RST_STREAM: a DATA frame landing in the gap between this
-				// and respond's close_stream must find a stream already known
-				// dead, not send a second RST_STREAM onto one this end just reset.
-				s.cancelled = true
-				set_state(c, s, .Closed)
-				loop.cond_broadcast(&c.cond)
-				loop.unlock(&c.mu)
-				rst_stream(c, stream_id, .Cancel)
-				return .Failed
-			}
-			loop.cond_wait_with_timeout(&c.cond, &c.mu, left)
-		}
-		loop.unlock(&c.mu)
-
-		switch io_write_data_locked(c, stream_id, body[sent:sent + chunk], end_stream = sent + chunk >= len(body)) {
-		case .Written:
-		case .No_Room:
-			unspend_credit(c, stream_id, chunk)
-			abandon_response(c, stream_id)
-			return .Failed
-		case .Failed:
-			return .Failed
-		}
-		sent += chunk
-	}
-	return .Written
-}
-
-/*
-Give back `n` of send credit taken for a DATA frame there was no room to build.
-Not sent, so not spent (RFC 9113 6.9.1): the window is the connection's, and
-every other stream on it would be short of it.
-*/
-@(private)
-unspend_credit :: proc(c: ^Conn, stream_id: u32, n: int) {
-	loop.lock(&c.mu)
-	c.send_window += n
-	if s, found := c.streams[stream_id]; found {
-		s.send_window += n
-	}
-	loop.cond_broadcast(&c.cond)
-	loop.unlock(&c.mu)
-}
-
-/*
-Write what the peer's flow-control window has room for of the bodies `respond`
-left on their streams (`Stream.out`), and retire each stream once its body is
-through. One past its deadline is reset CANCEL and retired, as `write_body`
-resets one it waited out. Without `credit`, the frame just read granted none,
-and nothing is scanned before `Conn.deferred_due`.
-
-Reader only: it retires streams no handler holds, and the slices it writes from
-outside the lock are freed by nothing else while the reader runs. False once the
-connection cannot be written.
-
-A deadline is seen once a frame is read after it, so a stream may outlast it by
-the reader's wait for the next frame, which ends the connection in any case.
-*/
-@(private)
-send_deferred :: proc(c: ^Conn, credit: bool) -> bool {
-	loop.lock(&c.mu)
-	idle := c.deferred == 0 || !credit && time.tick_diff(loop.tick_now(), c.deferred_due) > 0
-	loop.unlock(&c.mu)
-	if idle {
-		return true
-	}
-	for {
-		loop.lock(&c.mu)
-		s, chunk, expired := next_deferred(c, loop.tick_now())
-		if s == nil {
-			loop.unlock(&c.mu)
-			return true
-		}
-		id := s.id
-		if expired {
-			// Marked before the RST goes out, as `write_body` marks it: DATA
-			// landing behind it then draws no second one.
-			s.cancelled = true
-			set_state(c, s, .Closed)
-			loop.unlock(&c.mu)
-			if !rst_stream(c, id, .Cancel) {
-				return false
-			}
-			close_stream(c, id)
-			continue
-		}
-		body := s.out[:chunk]
-		s.out = s.out[chunk:]
-		last := len(s.out) == 0
-		if last {
-			// This chunk carries END_STREAM; see MAX_HELD_STREAMS.
-			set_state(c, s, .Closed)
-		}
-		loop.unlock(&c.mu)
-
-		switch io_write_data_locked(c, id, body, end_stream = last) {
-		case .Written:
-		case .No_Room:
-			unspend_credit(c, id, chunk)
-			abandon_response(c, id)
-			close_stream(c, id)
-			continue
-		case .Failed:
-			return false
-		}
-		if last {
-			close_stream(c, id)
-		}
-	}
-}
-
-/*
-A stream with a body in `Stream.out` that the windows now have room for, with
-the credit taken for its next frame; or one past its deadline, `expired`; or nil
-for neither, with `Conn.deferred_due` set to the earliest deadline left. Caller
-holds `c.mu`.
-*/
-@(private = "file")
-next_deferred :: proc(c: ^Conn, now: time.Tick) -> (s: ^Stream, chunk: int, expired: bool) {
-	due_set := false
-	for _, d in c.streams {
-		if len(d.out) == 0 {
-			continue
-		}
-		if chunk = take_send_credit(&c.send_window, &d.send_window, c.peer_max_frame, len(d.out)); chunk > 0 {
-			return d, chunk, false
-		}
-		if time.tick_diff(d.deadline, now) >= 0 {
-			return d, 0, true
-		}
-		if !due_set || time.tick_diff(d.deadline, c.deferred_due) > 0 {
-			c.deferred_due = d.deadline
-			due_set = true
-		}
-	}
-	return nil, 0, false
-}
-
-/*
-Reset a stream whose response this end has no room to build: INTERNAL_ERROR
-(RFC 9113 7), so the peer is not left waiting on a response that never comes,
-and nothing short of it goes out. The caller retires the stream.
-*/
-@(private)
-abandon_response :: proc(c: ^Conn, stream_id: u32) {
-	loop.lock(&c.mu)
-	s, found := c.streams[stream_id]
-	need_rst := found && mark_stream_closed(c, s)
-	loop.unlock(&c.mu)
-	if need_rst {
-		rst_stream(c, stream_id, .Internal_Error)
-	}
-}
-
-/*
-Retire a stream and release it.
-
-The free happens under the lock, not after it. The reader looks streams
-up while holding `c.mu` and acts on what it finds; releasing one outside the
-lock would let this run between that lookup and the use, leaving the reader
-writing into memory that has already gone back to the allocator. Nothing done
-under it does I/O or takes another lock, so holding `c.mu` across it costs
-nothing. The last stream of a connection the peer has sent GOAWAY on is followed
-by this end's GOAWAY(NO_ERROR), outside the lock.
-*/
-@(private)
-close_stream :: proc(c: ^Conn, stream_id: u32, peer_sending := false) {
-	loop.lock(&c.mu)
-	s, found := c.streams[stream_id]
-	if !found {
-		loop.unlock(&c.mu)
-		return
-	}
-	// Reset by this end with the peer still sending: see Conn.reset_ids.
-	if peer_sending {
-		c.reset_ids[c.reset_next] = stream_id
-		c.reset_next = (c.reset_next + 1) % len(c.reset_ids)
-	}
-	delete_key(&c.streams, stream_id)
-	if s.state == .Closed {
-		c.closed_held -= 1
-	}
-	stream_destroy(c, s)
-	// Claimed in this hold: see `goaway_claim_locked`.
-	frame: [FRAME_HEADER_SIZE + GOAWAY_FIXED_SIZE]u8
-	drained := false
-	if c.peer_goaway && len(c.streams) == 0 {
-		frame, drained = goaway_claim_locked(c, .No_Error)
-	}
-	loop.unlock(&c.mu)
-	if drained {
-		goaway_write(c, frame[:])
-	}
-}
-
-/*
-The `:status` value as HPACK wants it: the code's three digits (RFC 9113 8.3.2).
-
-Converted rather than looked up, so that no status a caller sends can be missing
-from a table. RFC 9110 15 puts every valid code in 100 to 599, and `respond`
-sends a final response, which 15.2 says a 1xx is not (RFC 9113 8.6 forbids 101
-outright). Anything outside 200 to 599 is a caller's mistake - a Response left at
-its zero status - and goes out as 500 rather than as a field no client can use.
-*/
-@(private)
-status_text :: proc(buf: ^[3]u8, status: int) -> string {
-	if status < 200 || status > 599 {
-		return "500"
-	}
-	return strconv.write_int(buf[:], i64(status), 10)
 }

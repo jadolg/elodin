@@ -621,7 +621,7 @@ client_finish_headers :: proc(c: ^Client, stream_id: u32) -> bool {
 	s, found := c.streams[stream_id]
 	/*
 	RFC 9113 5.1: once a stream is done, the peer has reset it, or this end
-	has itself reset it (`rst_sent` - see client_send_body), only
+	has itself reset it (`rst_sent` - see client_take_body_credit), only
 	WINDOW_UPDATE, PRIORITY, and RST_STREAM are still allowed from it - a
 	second HEADERS block must not overwrite `s.status` out from under a
 	waiter that may already be reading it. Same one-shot RST_STREAM rule as
@@ -644,80 +644,7 @@ client_finish_headers :: proc(c: ^Client, stream_id: u32) -> bool {
 	*/
 	malformed := false
 	if found && !already_ended {
-		// Whether this block is the trailers, after a final head already taken.
-		trailing := s.final
-		if trailing {
-			// What the server refuses in a request's trailers.
-			malformed = trailers_are_malformed(headers, s.end_stream)
-		} else {
-			/*
-			Each section carries its own `:status`: one missing after an
-			interim response is not that response's again. And one `:status`,
-			ahead of the ordinary fields and with no other pseudo-header (8.3):
-			a second one would be read as the answer's over the first. The
-			ordinary fields are held to 8.2 as the trailers are.
-			*/
-			s.status = 0
-			s.length = {}
-			seen_status, seen_regular := false, false
-			for f in headers {
-				if len(f.name) > 0 && f.name[0] == ':' {
-					if f.name != ":status" || seen_status || seen_regular {
-						malformed = true
-						continue
-					}
-					seen_status = true
-					s.status = parse_status(f.value)
-				} else {
-					seen_regular = true
-					if field_is_malformed(f) {
-						malformed = true
-					}
-					// One, and a length (RFC 9110 8.6), as a request's is.
-					if f.name == "content-length" {
-						malformed ||= content_length_take(&s.length, f.value)
-					}
-				}
-			}
-			s.retry_after = retry_after
-			s.age = age
-			// A missing or malformed `:status` reads as 0, which is no interim
-			// response; nor is a 101, which HTTP/2 has no use for (8.6). Final,
-			// so no later block supplies the status, and malformed (8.3.2).
-			s.final = s.status < 100 || s.status > 199 || s.status == 101
-			malformed ||= s.status == 0 || !s.final && s.end_stream
-		}
-		if malformed {
-			// Trailers that fail the stream leave the head it already had
-			// standing: a refusal's status was the server's whole word.
-			s.malformed ||= !trailing
-			s.reset = true
-			loop.cond_broadcast(&c.cond)
-		} else {
-			/*
-			An upstream may PING about as often as it answers - keepalive, or
-			probing bandwidth - and one busy pooled connection answers far more
-			than MAX_CONTROL_FRAMES_PER_SECOND queries, so a flat budget would drop
-			every query in flight on it. Each response to a request of ours earns
-			one frame back instead: an upstream is held to our own query rate plus
-			the budget, never to a rate it can raise by itself. Once per stream,
-			and a stream id is only ever ours to open.
-			*/
-			if !s.refunded {
-				s.refunded = true
-				control_budget_refund(&c.control)
-			}
-			if s.end_stream {
-				if client_content_matches(s) {
-					s.done = true
-				} else {
-					// The head stands, as it does under failed trailers.
-					malformed = true
-					s.reset = true
-				}
-				loop.cond_broadcast(&c.cond)
-			}
-		}
+		malformed = client_take_section(c, s, headers, retry_after, age)
 	}
 	loop.unlock(&c.mu)
 
@@ -728,6 +655,104 @@ client_finish_headers :: proc(c: ^Client, stream_id: u32) -> bool {
 		return client_rst_stream(c, stream_id, .Stream_Closed)
 	}
 	return true
+}
+
+/*
+Take a header section into `s`, a stream still open: a response head, with
+`retry_after` and `age`, or the trailers after a final one. True where the
+section is malformed, or ends the stream on a body `client_content_matches`
+refuses, and the stream is then failed; a section that ends the stream otherwise
+completes it. Called and left with `c.mu` held.
+*/
+@(private = "file")
+client_take_section :: proc(c: ^Client, s: ^Client_Stream, headers: []Header_Field, retry_after, age: u32) -> (malformed: bool) {
+	// Whether this block is the trailers, after a final head already taken.
+	trailing := s.final
+	if trailing {
+		// What the server refuses in a request's trailers.
+		malformed = trailers_are_malformed(headers, s.end_stream)
+	} else {
+		malformed = client_take_head(s, headers, retry_after, age)
+	}
+	if malformed {
+		// Trailers that fail the stream leave the head it already had
+		// standing: a refusal's status was the server's whole word.
+		s.malformed ||= !trailing
+		s.reset = true
+		loop.cond_broadcast(&c.cond)
+	} else {
+		/*
+		An upstream may PING about as often as it answers - keepalive, or
+		probing bandwidth - and one busy pooled connection answers far more
+		than MAX_CONTROL_FRAMES_PER_SECOND queries, so a flat budget would drop
+		every query in flight on it. Each response to a request of ours earns
+		one frame back instead: an upstream is held to our own query rate plus
+		the budget, never to a rate it can raise by itself. Once per stream,
+		and a stream id is only ever ours to open.
+		*/
+		if !s.refunded {
+			s.refunded = true
+			control_budget_refund(&c.control)
+		}
+		if s.end_stream {
+			if client_content_matches(s) {
+				s.done = true
+			} else {
+				// The head stands, as it does under failed trailers.
+				malformed = true
+				s.reset = true
+			}
+			loop.cond_broadcast(&c.cond)
+		}
+	}
+	return malformed
+}
+
+/*
+Take a response head into `s`: its `:status` and `content-length`, `retry_after`
+and `age`, and whether it is the final response rather than an interim one. True
+where the head is malformed (RFC 9113 8.1.1). Called and left with `Client.mu`
+held.
+*/
+@(private = "file")
+client_take_head :: proc(s: ^Client_Stream, headers: []Header_Field, retry_after, age: u32) -> (malformed: bool) {
+	/*
+	Each section carries its own `:status`: one missing after an
+	interim response is not that response's again. And one `:status`,
+	ahead of the ordinary fields and with no other pseudo-header (8.3):
+	a second one would be read as the answer's over the first. The
+	ordinary fields are held to 8.2 as the trailers are.
+	*/
+	s.status = 0
+	s.length = {}
+	seen_status, seen_regular := false, false
+	for f in headers {
+		if len(f.name) > 0 && f.name[0] == ':' {
+			if f.name != ":status" || seen_status || seen_regular {
+				malformed = true
+				continue
+			}
+			seen_status = true
+			s.status = parse_status(f.value)
+		} else {
+			seen_regular = true
+			if field_is_malformed(f) {
+				malformed = true
+			}
+			// One, and a length (RFC 9110 8.6), as a request's is.
+			if f.name == "content-length" {
+				malformed ||= content_length_take(&s.length, f.value)
+			}
+		}
+	}
+	s.retry_after = retry_after
+	s.age = age
+	// A missing or malformed `:status` reads as 0, which is no interim
+	// response; nor is a 101, which HTTP/2 has no use for (8.6). Final,
+	// so no later block supplies the status, and malformed (8.3.2).
+	s.final = s.status < 100 || s.status > 199 || s.status == 101
+	malformed ||= s.status == 0 || !s.final && s.end_stream
+	return malformed
 }
 
 @(private)
@@ -762,7 +787,7 @@ client_handle_data :: proc(c: ^Client, h: Frame_Header, payload: []u8) -> bool {
 	}
 	/*
 	RFC 9113 5.1: once a stream is done, the peer has reset it, or this end
-	has itself reset it (`rst_sent` - see client_send_body), only
+	has itself reset it (`rst_sent` - see client_take_body_credit), only
 	WINDOW_UPDATE, PRIORITY, and RST_STREAM are still allowed from it. The
 	caller may already be reading `s.body` as a finished response, so this is
 	refused rather than appended to it.
@@ -1231,75 +1256,17 @@ await_response :: proc(c: ^Client, s: ^Client_Stream, deadline: time.Tick, alloc
 client_send_body :: proc(c: ^Client, s: ^Client_Stream, body: []u8, deadline: time.Tick) -> bool {
 	sent := 0
 	for sent < len(body) {
-		remaining := len(body) - sent
-
-		loop.lock(&c.mu)
-		chunk := 0
-		for {
-			/*
-			RFC 9113 8.1 lets a server answer before the request finishes
-			uploading, if the answer does not depend on the rest of it - a 413
-			on a body too large, a 401, a redirect. That response is already
-			sitting in `s.status`/`s.body`, so stopping here is success, not
-			failure: the caller in `client_request` goes straight to the wait
-			loop and returns it. RFC 9113 8.1 also asks the client to send
-			RST_STREAM(NO_ERROR) when it does this, so the peer is not left
-			holding the stream half-open - and one of its MAX_CONCURRENT_STREAMS
-			slots - for the rest of the connection's life waiting for a body
-			this end has already decided not to send.
-			*/
-			if s.done {
-				// RFC 9113 5.1 forbids sending anything but PRIORITY on a stream
-				// already closed with RST_STREAM - so if `rst_sent` is already
-				// true, the RST_STREAM(STREAM_CLOSED) that set it stands in for
-				// this one and a second RST_STREAM must not follow it. Set here
-				// regardless, not just when `rst_needed`: this is the point this
-				// stream becomes reset from our side either way, and DATA still
-				// in flight from the peer must route through `already_ended` in
-				// client_handle_data/client_finish_headers instead of the
-				// ordinary append path, on a stream this end just closed.
-				rst_needed := !s.rst_sent
-				s.rst_sent = true
-				loop.unlock(&c.mu)
-				if rst_needed {
-					client_rst_stream(c, s.id, .No_Error)
-				}
-				return true
-			}
-			// `rst_sent`: this connection has already answered a stream
-			// violation on this id with an RST_STREAM of its own - writing DATA
-			// after that is a frame on a stream we just reset.
-			if c.closed || s.reset || s.rst_sent {
-				loop.unlock(&c.mu)
-				return false
-			}
-			chunk = take_send_credit(&c.send_window, &s.send_window, c.peer_max_frame, remaining)
-			if chunk > 0 {
-				break
-			}
-			left := time.tick_diff(loop.tick_now(), deadline)
-			if left <= 0 {
-				// Marked before the write, same as the s.done branch above: DATA
-				// the peer already had in flight must find this stream already
-				// reset from our side, not take the ordinary append path.
-				s.rst_sent = true
-				loop.unlock(&c.mu)
-				// Matches the response-wait timeout below: a peer that stops
-				// granting window and says nothing else is given up on the same
-				// way, and left the same courtesy RST_STREAM rather than holding
-				// the stream open at the peer for the rest of the connection.
-				client_rst_stream(c, s.id, .Cancel)
-				return false
-			}
-			loop.cond_wait_with_timeout(&c.cond, &c.mu, left)
+		chunk, ok := client_take_body_credit(c, s, len(body) - sent, deadline)
+		if chunk == 0 {
+			return ok
 		}
-		loop.unlock(&c.mu)
 
 		switch io_write_data_locked(c, s.id, body[sent:sent + chunk], end_stream = sent + chunk >= len(body)) {
 		case .Written:
 		case .No_Room:
 			// No room for the rest of the body: reset rather than leave the
-			// peer waiting on it, and marked first, as the timeout above is.
+			// peer waiting on it, and marked first, as `client_take_body_credit` marks
+			// a stream it times out.
 			// The credit was not spent (RFC 9113 6.9.1), and goes back to
 			// whoever is waiting for it.
 			loop.lock(&c.mu)
@@ -1323,4 +1290,76 @@ client_send_body :: proc(c: ^Client, s: ^Client_Stream, body: []u8, deadline: ti
 		sent += chunk
 	}
 	return true
+}
+
+/*
+Take send credit for the next DATA frame of a request body with `remaining`
+bytes left to send, waiting until `deadline` for the window to have room.
+Returns the credit taken; or 0 with what `client_send_body` returns, true for a
+stream already answered and false for one that cannot carry the body, which a
+passed `deadline` resets CANCEL. Takes and lets go of `c.mu`.
+*/
+@(private = "file")
+client_take_body_credit :: proc(c: ^Client, s: ^Client_Stream, remaining: int, deadline: time.Tick) -> (chunk: int, ok: bool) {
+	loop.lock(&c.mu)
+	for {
+		/*
+		RFC 9113 8.1 lets a server answer before the request finishes
+		uploading, if the answer does not depend on the rest of it - a 413
+		on a body too large, a 401, a redirect. That response is already
+		sitting in `s.status`/`s.body`, so stopping here is success, not
+		failure: the caller in `client_request` goes straight to the wait
+		loop and returns it. RFC 9113 8.1 also asks the client to send
+		RST_STREAM(NO_ERROR) when it does this, so the peer is not left
+		holding the stream half-open - and one of its MAX_CONCURRENT_STREAMS
+		slots - for the rest of the connection's life waiting for a body
+		this end has already decided not to send.
+		*/
+		if s.done {
+			// RFC 9113 5.1 forbids sending anything but PRIORITY on a stream
+			// already closed with RST_STREAM - so if `rst_sent` is already
+			// true, the RST_STREAM(STREAM_CLOSED) that set it stands in for
+			// this one and a second RST_STREAM must not follow it. Set here
+			// regardless, not just when `rst_needed`: this is the point this
+			// stream becomes reset from our side either way, and DATA still
+			// in flight from the peer must route through `already_ended` in
+			// client_handle_data/client_finish_headers instead of the
+			// ordinary append path, on a stream this end just closed.
+			rst_needed := !s.rst_sent
+			s.rst_sent = true
+			loop.unlock(&c.mu)
+			if rst_needed {
+				client_rst_stream(c, s.id, .No_Error)
+			}
+			return 0, true
+		}
+		// `rst_sent`: this connection has already answered a stream
+		// violation on this id with an RST_STREAM of its own - writing DATA
+		// after that is a frame on a stream we just reset.
+		if c.closed || s.reset || s.rst_sent {
+			loop.unlock(&c.mu)
+			return 0, false
+		}
+		chunk = take_send_credit(&c.send_window, &s.send_window, c.peer_max_frame, remaining)
+		if chunk > 0 {
+			break
+		}
+		left := time.tick_diff(loop.tick_now(), deadline)
+		if left <= 0 {
+			// Marked before the write, same as the s.done branch above: DATA
+			// the peer already had in flight must find this stream already
+			// reset from our side, not take the ordinary append path.
+			s.rst_sent = true
+			loop.unlock(&c.mu)
+			// Matches the response-wait timeout in `await_response`: a peer that stops
+			// granting window and says nothing else is given up on the same
+			// way, and left the same courtesy RST_STREAM rather than holding
+			// the stream open at the peer for the rest of the connection.
+			client_rst_stream(c, s.id, .Cancel)
+			return 0, false
+		}
+		loop.cond_wait_with_timeout(&c.cond, &c.mu, left)
+	}
+	loop.unlock(&c.mu)
+	return chunk, true
 }

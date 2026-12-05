@@ -44,7 +44,7 @@ retry_after_now :: proc(value: string) -> (seconds: u32, ok: bool) {
 		return s, true
 	}
 	now := time.time_to_datetime(loop.now()) or_return // wall-clock: an HTTP-date is an instant on it
-	return date_retry_after(value, now)
+	return parse_retry_after(value, now)
 }
 
 /*
@@ -163,6 +163,16 @@ parse_http_date :: proc(value: string, now: dt.DateTime) -> (moment: dt.DateTime
 		}
 		clock = rest[12:20]
 	}
+	return http_date_moment(year, month, day, clock)
+}
+
+/*
+The moment the HTTP-date time of day `clock` names on the date `year`, `month`
+and `day`, in UTC. A second of 60 is the first second of the next minute, and a
+moment past year 9999 is refused.
+*/
+@(private = "file")
+http_date_moment :: proc(year, month, day: i64, clock: string) -> (moment: dt.DateTime, ok: bool) {
 	if clock[2] != ':' || clock[5] != ':' {
 		return
 	}
