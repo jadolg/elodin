@@ -376,7 +376,8 @@ reference, so a handler still running on another fiber cannot reach for a
 transport its owner has already torn down. Handlers waiting on flow control are
 released by the close that `serve` performs on its way out, and give up on their
 own deadline in any case, so this cannot wait indefinitely on a peer that has
-stopped reading.
+stopped reading. `drain` calls it before that close, where only the deadline
+releases them.
 */
 conn_wait_idle :: proc(c: ^Conn) {
 	loop.lock(&c.mu)
@@ -476,8 +477,7 @@ meanwhile is past the GOAWAY and ignored (`dispatch`). The shutdown's interrupt
 is for the read that brought the stop, so it ends none of these. Not `framed`, a
 read the stop cut short partway through a frame has left the next one's start
 unknown, and nothing more is read. A connection error in what is read is said
-with a second GOAWAY carrying its code, under the last stream id already named
-(sections 5.4.1 and 6.8).
+with a second GOAWAY carrying its code (`goaway`).
 
 Nothing is read until every handler is done, so one that waits on the window in
 `write_body` - a body given without `Response.owned` - holds the drain until its
@@ -519,10 +519,7 @@ drain :: proc(c: ^Conn, framed := true) {
 		free_all(context.temp_allocator)
 		h, payload, refuse, ok := read_frame(c.io, c.continuation_on)
 		if code, bad := refuse.?; bad {
-			loop.lock(&c.mu)
-			again := goaway_frame(c.goaway_last, code)
-			loop.unlock(&c.mu)
-			_ = write_all(c, again[:])
+			goaway(c, code)
 		}
 		if !ok || !handle_frame(c, h, payload) || !send_deferred(c, credit = h.type == .Window_Update || h.type == .Settings) {
 			return
@@ -1789,15 +1786,23 @@ was_reset_here :: proc(c: ^Conn, stream_id: u32, forget := false) -> bool {
 goaway :: proc(c: ^Conn, code: Error_Code) {
 	loop.lock(&c.mu)
 	frame, claimed := goaway_claim_locked(c, code)
+	// One already sent: a connection error is still said with its code, under
+	// the last stream id that one named (RFC 9113 5.4.1, 6.8).
+	again := !claimed && code != .No_Error
+	if again {
+		frame = goaway_frame(c.goaway_last, code)
+	}
 	loop.unlock(&c.mu)
 	if claimed {
 		goaway_write(c, frame[:])
+	} else if again {
+		_ = write_all(c, frame[:])
 	}
 }
 
 /*
 The GOAWAY this end sends, claimed under `c.mu`: false when one already was.
-Only `drain` sends another after it, to give a connection error its code.
+Another follows it only to give a connection error its code (`goaway`).
 Its last stream id is read in the same hold, so a caller that decided under the
 lock to send it names no stream the reader opened after that decision.
 */

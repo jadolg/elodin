@@ -37,9 +37,10 @@ Fd_Watch :: struct {
 
 @(private)
 Fd_Waiter :: struct {
-	fiber:  ^Fiber,
-	token:  u64,
-	events: Events,
+	fiber:         ^Fiber,
+	token:         u64,
+	events:        Events,
+	interruptible: bool,
 }
 
 /*
@@ -53,8 +54,12 @@ still mean what they did.
 
 Readiness is reported for errors and hang-ups too, whatever `events` asked for,
 since those are what the caller's next read or write is waiting to hear.
+
+Not `interruptible`, `interrupt` neither ends the wait nor spends one kept for
+the fiber: for a wait on `.In` that is not a read, such as a TLS write waiting
+for a record to come in first.
 */
-wait_fd :: proc(fd: linux.Fd, events: Events, deadline: Tick) -> Wait_Result {
+wait_fd :: proc(fd: linux.Fd, events: Events, deadline: Tick, interruptible := true) -> Wait_Result {
 	l := tl_loop
 	if l == nil || l.current == nil {
 		return poll_fd(fd, events, deadline)
@@ -63,7 +68,7 @@ wait_fd :: proc(fd: linux.Fd, events: Events, deadline: Tick) -> Wait_Result {
 	if f.cancelled {
 		return .Cancelled
 	}
-	if f.interrupted && f.interrupt_fd == fd && .In in events {
+	if interruptible && f.interrupted && f.interrupt_fd == fd && .In in events {
 		f.interrupted = false
 		return .Interrupted
 	}
@@ -75,7 +80,7 @@ wait_fd :: proc(fd: linux.Fd, events: Events, deadline: Tick) -> Wait_Result {
 		w.waiters = make([dynamic]Fd_Waiter, 0, 2, l.allocator)
 		l.fds[fd] = w
 	}
-	append(&w.waiters, Fd_Waiter{f, f.token, events})
+	append(&w.waiters, Fd_Waiter{f, f.token, events, interruptible})
 	if !watch_update(l, fd, w) {
 		// Those already parked here are on a registration that may be gone with
 		// the descriptor; woken as `dispatch_event` wakes them for the same failure.

@@ -1401,6 +1401,46 @@ test_interrupt_spares_a_read_of_another_descriptor :: proc(t: ^testing.T) {
 }
 
 /*
+An interrupt that lands on a wait that is not a read (`interruptible` false)
+leaves it to end on readiness, and is kept for the fiber's next read.
+*/
+@(test)
+test_interrupt_spares_a_wait_that_is_not_a_read :: proc(t: ^testing.T) {
+	a, b, r, started := start_with_pair(t)
+	if !started {
+		return
+	}
+	defer finish_with_pair(a, b, r)
+	s := Interrupted_Read {
+		fd = a,
+	}
+	h, spawned := spawn(r.l, proc(data: rawptr) {
+		s := (^Interrupted_Read)(data)
+		// Posted and parked in one turn, so the interrupt finds it in the wait.
+		sema_post(&s.parked)
+		s.first = wait_fd(s.fd, {.In}, time.tick_add(time.tick_now(), WAIT), interruptible = false)
+		s.second = wait_fd(s.fd, {.In}, time.tick_add(time.tick_now(), WAIT))
+		sync.sema_post(&s.done)
+	}, &s)
+	if !testing.expect(t, spawned, "no fiber") {
+		return
+	}
+	testing.expect(t, sema_wait_with_timeout(&s.parked, WAIT), "the waiter never started")
+	interrupt(h, a)
+	marker: Probe
+	_, marked := spawn(r.l, proc(data: rawptr) {
+		sync.sema_post(&(^Probe)(data).done)
+	}, &marker)
+	testing.expect(t, marked, "no marker fiber")
+	testing.expect(t, sync.sema_wait_with_timeout(&marker.done, WAIT), "the marker never ran")
+	_, werr := linux.write(b, transmute([]u8)string("ping"))
+	testing.expect_value(t, werr, linux.Errno.NONE)
+	testing.expect(t, sync.sema_wait_with_timeout(&s.done, WAIT), "the waiter never finished")
+	testing.expect_value(t, s.first, Wait_Result.Ready)
+	testing.expect_value(t, s.second, Wait_Result.Interrupted)
+}
+
+/*
 `interrupts_off` drops an interrupt kept for the fiber and leaves the next one to
 land, while it waits in a read, ending nothing: the read ends on readiness.
 */

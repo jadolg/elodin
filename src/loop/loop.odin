@@ -491,7 +491,7 @@ interrupt_local :: proc(l: ^Loop, f: ^Fiber, incarnation: u64, fd: linux.Fd) {
 	if state == .Parked {
 		if w := l.fds[fd]; w != nil {
 			for waiter in w.waiters {
-				if waiter.fiber == f && waiter.token == f.token && .In in waiter.events {
+				if waiter.fiber == f && waiter.token == f.token && waiter.interruptible && .In in waiter.events {
 					wake_local(f, f.token, .Interrupted)
 					return
 				}

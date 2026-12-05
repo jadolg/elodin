@@ -494,46 +494,57 @@ test_a_drain_leaves_no_open_header_block_on_a_stream_it_refused :: proc(t: ^test
 
 /*
 A connection error in a frame the drain reads is said with a second GOAWAY
-carrying its code, under the last stream id the first named (RFC 9113 5.4.1, 6.8).
+carrying its code, under the last stream id the first named (RFC 9113 5.4.1,
+6.8): one `read_frame` refuses, and one `handle_frame` finds.
 */
 @(test)
 test_a_drain_says_a_connection_error_with_its_code :: proc(t: ^testing.T) {
-	track: mem.Tracking_Allocator
-	allocator := track_allocations(&track)
-	released: Released
-	shut := [6]u8{0, u8(Setting.Initial_Window_Size), 0, 0, 0, 0}
-	head := concat(
-		transmute([]u8)string(PREFACE),
-		frame_bytes(.Settings, 0, 0, shut[:]),
-		frame_bytes(.Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 1, request_block()),
-	)
 	// A frame header announcing more than the frame size this end allows.
 	oversized := [FRAME_HEADER_SIZE]u8{0xff, 0xff, 0xff, u8(Frame_Type.Ping), 0, 0, 0, 0, 0}
-	input := concat(head, oversized[:], allocator = context.allocator)
-	defer delete(input)
-	sh := Stopping_Harness {
-		h       = {in_data = input},
-		stop_at = len(head),
+	cancel := [4]u8{0, 0, 0, u8(Error_Code.Cancel)}
+	Row :: struct {
+		name: string,
+		code: Error_Code,
 	}
-	c := make_conn(IO{user = &sh, read = stopping_read, write = serve_harness_write}, answer_owned, &released, allocator)
-	c.release = count_release
-	c.write_timeout = REGRESSION_WAIT
-	c.stop = &sh.stop
-
-	serve(c)
-
-	goaways := 0
-	pos := 0
-	for fh in next_frame(sh.h.written[:], &pos) {
-		if fh.type == .Goaway {
-			goaways += 1
+	rows := [?]Row{{name = "an oversized frame", code = .Frame_Size_Error}, {name = "RST_STREAM on an idle stream", code = .Protocol_Error}}
+	shut := [6]u8{0, u8(Setting.Initial_Window_Size), 0, 0, 0, 0}
+	for row in rows {
+		track: mem.Tracking_Allocator
+		allocator := track_allocations(&track)
+		released: Released
+		head := concat(
+			transmute([]u8)string(PREFACE),
+			frame_bytes(.Settings, 0, 0, shut[:]),
+			frame_bytes(.Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 1, request_block()),
+		)
+		bad := oversized[:] if row.code == .Frame_Size_Error else frame_bytes(.Rst_Stream, 0, 7, cancel[:])
+		input := concat(head, bad, allocator = context.allocator)
+		sh := Stopping_Harness {
+			h       = {in_data = input},
+			stop_at = len(head),
 		}
+		c := make_conn(IO{user = &sh, read = stopping_read, write = serve_harness_write}, answer_owned, &released, allocator)
+		c.release = count_release
+		c.write_timeout = REGRESSION_WAIT
+		c.stop = &sh.stop
+
+		serve(c)
+
+		goaways := 0
+		pos := 0
+		for fh in next_frame(sh.h.written[:], &pos) {
+			if fh.type == .Goaway {
+				goaways += 1
+			}
+		}
+		testing.expectf(t, goaways == 2, "%s: %d GOAWAYs", row.name, goaways)
+		testing.expectf(t, sh.h.code == row.code, "%s: the last GOAWAY said %v", row.name, sh.h.code)
+		testing.expectf(t, sh.h.last == 1, "%s: the last GOAWAY named stream %d", row.name, sh.h.last)
+		testing.expectf(t, sh.h.in_pos == len(input), "%s: read %d bytes of %d", row.name, sh.h.in_pos, len(input))
+		delete(input)
+		delete(sh.h.written)
+		conn_done(t, c, &track, row.name)
 	}
-	testing.expect_value(t, goaways, 2)
-	testing.expect_value(t, sh.h.code, Error_Code.Frame_Size_Error)
-	testing.expect_value(t, sh.h.last, 1)
-	delete(sh.h.written)
-	conn_done(t, c, &track, "drain refusing a frame")
 }
 
 @(private = "file")

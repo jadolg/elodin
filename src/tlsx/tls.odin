@@ -1240,7 +1240,7 @@ so a wait woken early and found not ready resumes against what is left of it
 rather than starting over. A cancelled fiber's wait ends as a timeout does, and
 so does an interrupted one (`loop.interrupt`) when `op` is a read, a handshake's
 included. A write that waits for a record to come in first is not a read: an
-interrupt ends that wait as a spurious wake, and the write goes on.
+interrupt neither ends that wait nor is spent on it, and is kept for the read.
 
 The deadline is a `Tick` rather than a `Time` because it is a bound on waiting
 rather than a moment anyone reads off a clock: `Time` is the wall clock, and a
@@ -1254,8 +1254,7 @@ wait_ready :: proc(conn: ^Conn, events: loop.Events, op: Op, timeout: time.Durat
 	if timeout > 0 && time.tick_diff(loop.tick_now(), deadline) <= 0 {
 		return false
 	}
-	result := loop.wait_fd(linux.Fd(socket_fd(conn.socket)), events, deadline if timeout > 0 else {})
-	return result == .Ready || result == .Interrupted && op == .Write
+	return loop.wait_fd(linux.Fd(socket_fd(conn.socket)), events, deadline if timeout > 0 else {}, interruptible = op == .Read) == .Ready
 }
 
 read :: proc(conn: ^Conn, buf: []u8) -> (n: int, err: Error) {
