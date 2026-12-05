@@ -161,9 +161,9 @@ Upstream :: struct {
 	epoch:        int,
 	tls_ctx:      ^tlsx.Context,
 	// What `open_stream` dials this upstream's connections with; nil is
-	// `dial_tcp_timeout`. Set by tests, to stand in for a peer that resets a
+	// `dial_tcp_until`. Set by tests, to stand in for a peer that resets a
 	// dial, which a real one does only by the luck of the scheduler.
-	dial:         proc(endpoint: net.Endpoint, timeout: time.Duration) -> (net.TCP_Socket, Error),
+	dial:         proc(endpoint: net.Endpoint, deadline: time.Tick) -> (net.TCP_Socket, Error),
 
 	mu:           sync.Mutex,
 	// HTTP/1.1 only, which is the one transport left that can do nothing but

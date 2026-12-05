@@ -23,7 +23,7 @@ dials are refused at once, so the redial ends there and what `get_h2_conn` does
 is all on the old connection.
 */
 @(private = "file")
-refuse_dial :: proc(endpoint: net.Endpoint, timeout: time.Duration) -> (net.TCP_Socket, Error) {
+refuse_dial :: proc(endpoint: net.Endpoint, deadline: time.Tick) -> (net.TCP_Socket, Error) {
 	return {}, .Dial_Failed
 }
 
@@ -196,7 +196,7 @@ replace_dead_h2 :: proc(t: ^testing.T, reader_gone: bool) {
 		u = u,
 	}
 	th := thread.create_and_start_with_poly_data(&rep, proc(rep: ^Replacement) {
-		rep.conn, _, _ = get_h2_conn(rep.u, 200 * time.Millisecond, 20 * time.Millisecond) // lint:allow what the redial comes to is beside the point: it is refused
+		rep.conn, _, _ = get_h2_conn(rep.u, 200 * time.Millisecond, time.tick_add(time.tick_now(), 20 * time.Millisecond)) // lint:allow what the redial comes to is beside the point: it is refused
 		sync.sema_post(&rep.done)
 	})
 	if !testing.expect(t, th != nil, "cannot start the redial") {
@@ -337,7 +337,7 @@ test_retiring_a_tls_h2_conn_sends_close_notify :: proc(t: ^testing.T) {
 	}
 	defer destroy(u)
 
-	stream, oerr := open_stream(bound, cctx, "", 2 * time.Second)
+	stream, oerr := open_stream(bound, cctx, "", time.tick_add(time.tick_now(), 2 * time.Second))
 	if !testing.expectf(t, oerr == .None, "open_stream: %v", oerr) {
 		return
 	}

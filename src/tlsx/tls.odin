@@ -1069,8 +1069,8 @@ bounded this way - see `transfer`, which takes its deadline once and waits in
 has just made non-blocking.
 
 The deadline is the socket's receive timeout, which is the caller's figure: for
-an accepted connection the per-connection budget, and for a dial the timeout
-`upstream.open_stream` was given. A zero timeout is the caller having set no
+an accepted connection the per-connection budget, and for a dial what was left
+of the deadline `upstream.open_stream` was given. A zero timeout is the caller having set no
 SO_RCVTIMEO, and waits as long as the peer takes, as a blocking handshake on
 such a socket would.
 */

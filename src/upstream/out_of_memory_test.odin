@@ -539,13 +539,13 @@ test_an_h2_dial_without_room_is_closed :: proc(t: ^testing.T) {
 		fail_for = 1,
 	}
 	u.allocator = testkit.fail_nth(&f)
-	_, is_h2, err := get_h2_conn(u, 2 * time.Second, 2 * time.Second)
+	_, is_h2, err := get_h2_conn(u, 2 * time.Second, time.tick_add(time.tick_now(), 2 * time.Second))
 	u.allocator = heap
 	testing.expect_value(t, err, Error.Out_Of_Memory)
 	testing.expect(t, !is_h2 && u.h2 == nil, "a connection without room was kept")
 	testing.expect_value(t, f.seen, 1)
 
-	conn, again, aerr := get_h2_conn(u, 2 * time.Second, 2 * time.Second)
+	conn, again, aerr := get_h2_conn(u, 2 * time.Second, time.tick_add(time.tick_now(), 2 * time.Second))
 	testing.expectf(t, aerr == .None && again, "with room: %v", aerr)
 	if again {
 		h2.client_unref(conn)
@@ -600,7 +600,7 @@ test_a_pipe_dial_without_room_is_closed :: proc(t: ^testing.T) {
 			fail_for = 1,
 		}
 		u.allocator = testkit.fail_nth(&f)
-		c, err := dial_pipe(u, time.Second, time.Second)
+		c, err := dial_pipe(u, time.Second, time.tick_add(time.tick_now(), time.Second))
 		u.allocator = heap
 		testing.expectf(t, c == nil && err == .Out_Of_Memory, "allocation %d refused: %v, %v", at, c, err)
 		testing.expectf(t, f.seen == at, "allocation %d refused after %d", at, f.seen)

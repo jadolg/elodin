@@ -63,9 +63,9 @@ The stream is returned either way: on an HTTP/1.1 result the caller has a
 handshake it would otherwise have to throw away and repeat.
 */
 @(private)
-negotiate_https :: proc(u: ^Upstream, timeout: time.Duration) -> (stream: Stream, proto: Protocol, err: Error) {
+negotiate_https :: proc(u: ^Upstream, deadline: time.Tick) -> (stream: Stream, proto: Protocol, err: Error) {
 	endpoint, epoch := endpoint_of(u) or_return
-	stream, err = open_stream(endpoint, u.tls_ctx, u.spec.hostname, timeout, u, epoch = epoch)
+	stream, err = open_stream(endpoint, u.tls_ctx, u.spec.hostname, deadline, u, epoch = epoch)
 	if err != .None {
 		return {}, .Unknown, err
 	}
@@ -95,14 +95,13 @@ get_h2_conn :: proc(
 	// The upstream's own, which the connection keeps for its life, for the
 	// reason `Pipe_Conn.timeout` gives.
 	timeout: time.Duration,
-	// What this caller has left, which bounds the wait and the dial.
-	budget: time.Duration,
+	// This caller's, which bounds the wait and the dial.
+	deadline: time.Tick,
 ) -> (
 	conn: ^h2.Client,
 	ok: bool,
 	err: Error,
 ) {
-	deadline := time.tick_add(loop.tick_now(), budget)
 	sync.mutex_lock(&u.mu)
 	for {
 		if u.proto == .H1 {
@@ -121,15 +120,14 @@ get_h2_conn :: proc(
 		// dial one after another and the last returns at a multiple of the
 		// budget it was given. Above the break as well as the wait, since a
 		// caller that wakes to a finished dial goes on to start one of its own.
-		remaining := time.tick_diff(loop.tick_now(), deadline)
-		if remaining <= 0 {
+		if time.tick_diff(loop.tick_now(), deadline) <= 0 {
 			sync.mutex_unlock(&u.mu)
 			return nil, false, .Timeout
 		}
 		if !u.connecting {
 			break
 		}
-		loop.cond_wait_with_timeout(&u.conn_cond, &u.mu, remaining)
+		wait_for_dial_locked(u, deadline)
 	}
 	u.connecting = true
 	stale := u.h2
@@ -157,12 +155,11 @@ get_h2_conn :: proc(
 		retire_h2_conn(stale)
 	}
 
-	// What is left of this caller's deadline rather than the whole timeout, so
-	// the caller that came out of the queue does not add a full dial to what it
-	// already spent waiting for the one in front of it. `dial_pipe` splits the
-	// two for the same reason. Floored, so a caller that is only just inside
-	// its deadline still makes one bounded attempt.
-	stream, proto, derr := negotiate_https(u, max(time.tick_diff(loop.tick_now(), deadline), MIN_SOCKET_WAIT))
+	// This caller's deadline rather than the whole timeout, so the caller that
+	// came out of the queue does not add a full dial to what it already spent
+	// waiting for the one in front of it. `dial_pipe` splits the two for the
+	// same reason.
+	stream, proto, derr := negotiate_https(u, deadline)
 
 	/*
 	An h2 connection is built here, before `u.mu` is taken again: building it
@@ -208,8 +205,8 @@ get_h2_conn :: proc(
 		/*
 		Back to the configured timeout before this goes in the pool.
 
-		The dial above was budgeted at what its caller had left, which may be a
-		sliver, and `open_stream` puts that figure on the socket. A pooled
+		The dial above was held to its caller's deadline, which may be a sliver
+		away, and `open_stream` puts what was left of it on the socket. A pooled
 		connection carrying it would give every later request on it a deadline
 		belonging to the query that happened to open it - the same confusion
 		`Pipe_Conn.timeout` exists to avoid. The h2 branch above overrides both

@@ -94,7 +94,7 @@ drain_dials :: proc(t: ^testing.T, listener: net.TCP_Socket) -> (dials: int) {
 @(private = "file")
 queue_once :: proc(u: ^Upstream, budget: time.Duration) -> Error {
 	if u.spec.kind == .HTTPS {
-		conn, ok, err := get_h2_conn(u, 30 * time.Second, budget)
+		conn, ok, err := get_h2_conn(u, 30 * time.Second, time.tick_add(time.tick_now(), budget))
 		if ok {
 			h2.client_unref(conn)
 		}
@@ -113,14 +113,19 @@ Dial_Caller :: struct {
 	err:     Error,
 	started: bool,
 	done:    ^sync.Wait_Group,
+	// When it began, and the waits it made, read off its own thread.
+	start:   time.Tick,
+	waits:   Stream_Waits,
 }
 
 @(private = "file")
 dial_caller :: proc(c: ^Dial_Caller) {
-	start := time.tick_now()
+	stream_waits_reset()
+	c.start = time.tick_now()
 	sync.atomic_store(&c.started, true)
 	c.err = queue_once(c.u, c.budget)
-	c.took = time.tick_since(start)
+	c.took = time.tick_since(c.start)
+	c.waits = stream_waits_taken()
 	sync.wait_group_done(c.done)
 }
 
@@ -187,10 +192,11 @@ callers_queued_behind_a_dial_keep_their_own_budget :: proc(t: ^testing.T, kind: 
 		thread.destroy(th)
 	}
 
-	for w, i in waiters {
+	for &w, i in waiters {
 		testing.expectf(t, w.err == .Timeout, "%v: waiter %d ended as %v, expected a timeout", kind, i, w.err)
 		testing.expectf(t, w.took >= WAIT, "%v: waiter %d with a budget of %v gave up after %v; it never waited", kind, i, WAIT, w.took)
-		testing.expectf(t, w.took < DIAL, "%v: waiter %d with a budget of %v took %v; it waited the dial out", kind, i, WAIT, w.took)
+		// Its wait for the dial, on its own deadline rather than the dial's.
+		expect_waits_share(t, w.waits.kept[:], w.waits.count, "stream", w.start, WAIT, 1, MIN_SOCKET_WAIT, #location())
 	}
 	dials := drain_dials(t, listener)
 	testing.expectf(t, dials == 0, "%v: %d callers queued behind a dial made %d of their own", kind, WAITERS, dials)

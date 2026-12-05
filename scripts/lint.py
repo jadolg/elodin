@@ -61,6 +61,9 @@ TREE = [
     ("stream-wait", r"\.(Receive|Send)_Timeout\b|\btlsx\.set_((read|write)_timeout|timeouts)\(|\bset_socket_timeouts\(",
      lambda p: p.startswith("src/upstream/") and not is_test(p),
      "bound a stream read or write in upstream with stream_set_read_deadline / stream_set_write_deadline, which note it for the tests"),
+    ("dial-wait", r"\bloop\.cond_wait\w*\(\s*&\w+\.conn_cond\b",
+     lambda p: p.startswith("src/upstream/") and not is_test(p),
+     "wait for another caller's dial with wait_for_dial_locked, which notes the deadline for the tests"),
     ("fail-nth-by-hand", r"\btestkit\.fail_nth_proc\b", lambda p: True,
      "a Fail_Nth allocator built by hand has no backing; call testkit.fail_nth(&f)"),
 ]

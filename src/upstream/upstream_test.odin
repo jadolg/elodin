@@ -2095,7 +2095,7 @@ test_https_handshake_reset_by_the_peer_is_retried :: proc(t: ^testing.T) {
 	mock_thread := must_start(t, thread.create_and_start_with_poly_data(&m, tls_reset_once))
 	defer thread.destroy(mock_thread)
 
-	stream, oerr := open_stream(bound, cctx, "", 2 * time.Second)
+	stream, oerr := open_stream(bound, cctx, "", time.tick_add(time.tick_now(), 2 * time.Second))
 	testing.expectf(t, oerr == .None, "open_stream failed: %v", oerr)
 	if oerr == .None {
 		testing.expect(t, stream.tls != nil, "the stream came back without a TLS session")
@@ -3768,7 +3768,7 @@ test_a_silent_tls_peer_is_a_timeout :: proc(t: ^testing.T) {
 		thread.destroy(server)
 	}
 
-	stream, oerr := open_stream(bound, cctx, "doh.invalid", 2 * time.Second)
+	stream, oerr := open_stream(bound, cctx, "doh.invalid", time.tick_add(time.tick_now(), 2 * time.Second))
 	if !testing.expectf(t, oerr == .None, "cannot open the stream: %v", oerr) {
 		return
 	}
@@ -3832,7 +3832,7 @@ expect_write_bounded :: proc(t: ^testing.T, deadline, idle: time.Duration, bound
 		thread.destroy(server)
 	}
 
-	stream, oerr := open_stream(f.bound, f.cctx, "doh.invalid", 3 * time.Second)
+	stream, oerr := open_stream(f.bound, f.cctx, "doh.invalid", time.tick_add(time.tick_now(), 3 * time.Second))
 	if !testing.expectf(t, oerr == .None, "cannot open the stream: %v", oerr) {
 		return
 	}

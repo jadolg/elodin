@@ -20,9 +20,11 @@ the socket to become writable - a park on a loop, `poll` anywhere else.
 The socket stays non-blocking for the rest of the session. Every read and write
 on it goes through `loop`'s socket calls or `tlsx`, both of which wait where a
 blocking socket would have, for as long as its SO_RCVTIMEO or SO_SNDTIMEO says.
+
+The connect waits to `deadline`, through `dial_wait`; a zero `deadline` is none.
 */
 @(private)
-dial_tcp_timeout :: proc(endpoint: net.Endpoint, timeout: time.Duration) -> (socket: net.TCP_Socket, err: Error) {
+dial_tcp_until :: proc(endpoint: net.Endpoint, deadline: time.Tick) -> (socket: net.TCP_Socket, err: Error) {
 	domain: linux.Address_Family
 	switch _ in endpoint.address {
 	case net.IP4_Address:
@@ -52,8 +54,8 @@ dial_tcp_timeout :: proc(endpoint: net.Endpoint, timeout: time.Duration) -> (soc
 		if cerr != .EINPROGRESS {
 			return 0, .Dial_Failed
 		}
-		deadline := time.tick_add(loop.tick_now(), max(timeout, MIN_SOCKET_WAIT))
-		switch loop.wait_fd(linux.Fd(fd), {.Out}, deadline) {
+		_, until := dial_wait(deadline)
+		switch loop.wait_fd(linux.Fd(fd), {.Out}, until) {
 		case .Ready:
 		case .Timeout, .Cancelled, .Interrupted:
 			return 0, .Timeout
@@ -99,6 +101,37 @@ handshake_failure :: proc(terr: tlsx.Error) -> Error {
 		return .Timeout
 	}
 	return .TLS_Failed
+}
+
+/*
+What a dial or a TLS handshake held to `deadline` waits for, and the deadline it
+waits to, from one clock read and noted for the tests (`note_stream_wait`):
+`deadline` itself, or `MIN_SOCKET_WAIT` from now once less than that is left, so
+a step begun with its caller's deadline gone or going still makes one bounded
+attempt rather than handing the socket a zero, which is no timeout at all
+(#499). A zero `deadline` is none: both results are zero.
+*/
+@(private)
+dial_wait :: proc(deadline: time.Tick) -> (wait: time.Duration, until: time.Tick) {
+	if deadline == {} {
+		return 0, {}
+	}
+	now := loop.tick_now()
+	wait = max(time.tick_diff(now, deadline), MIN_SOCKET_WAIT)
+	until = time.tick_add(now, wait)
+	note_stream_wait(now, until)
+	return wait, until
+}
+
+/*
+Wait on `u.conn_cond`, with `u.mu` held, for another caller's dial, until
+`deadline`, noted for the tests as a stream wait is: the wait is part of the
+caller's exchange, and held to the same deadline as the rest of it.
+*/
+@(private)
+wait_for_dial_locked :: proc(u: ^Upstream, deadline: time.Tick) {
+	note_stream_wait(loop.tick_now(), deadline)
+	_ = loop.cond_wait_until_sync(&u.conn_cond, &u.mu, deadline) // lint:allow the wait the rule sends every other one through
 }
 
 // Apply read and write deadlines to a connected socket. A non-zero timeout is

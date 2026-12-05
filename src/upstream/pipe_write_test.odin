@@ -148,7 +148,7 @@ stall_rig :: proc(t: ^testing.T, r: ^Stall_Rig, mode: Stall_Mode, drain_at, time
 		return false
 	}
 	r.u = u
-	c, derr := dial_pipe(u, timeout, timeout)
+	c, derr := dial_pipe(u, timeout, time.tick_add(time.tick_now(), timeout))
 	if derr != .None {
 		testing.expectf(t, false, "cannot dial: %v", derr)
 		return false
@@ -512,7 +512,7 @@ test_a_write_to_a_reset_connection_takes_it_down :: proc(t: ^testing.T) {
 		return
 	}
 	defer destroy(u)
-	c, derr := dial_pipe(u, 5 * time.Second, 5 * time.Second)
+	c, derr := dial_pipe(u, 5 * time.Second, time.tick_add(time.tick_now(), 5 * time.Second))
 	if !testing.expectf(t, derr == .None, "cannot dial: %v", derr) {
 		return
 	}

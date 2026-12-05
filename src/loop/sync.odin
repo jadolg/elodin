@@ -244,11 +244,11 @@ cond_wait_with_timeout :: proc {
 }
 
 cond_wait_sync :: proc(c: ^Cond, m: ^sync.Mutex) {
-	_ = cond_wait_until(c, m, nil, {})
+	_ = cond_block(c, m, nil, {})
 }
 
 cond_wait_loop :: proc(c: ^Cond, m: ^Mutex) {
-	_ = cond_wait_until(c, nil, m, {})
+	_ = cond_block(c, nil, m, {})
 }
 
 // False when `d` passed before a signal arrived.
@@ -256,18 +256,28 @@ cond_wait_with_timeout_sync :: proc(c: ^Cond, m: ^sync.Mutex, d: time.Duration) 
 	if d <= 0 {
 		return false
 	}
-	return cond_wait_until(c, m, nil, time.tick_add(tick_now(), d))
+	return cond_block(c, m, nil, time.tick_add(tick_now(), d))
 }
 
 cond_wait_with_timeout_loop :: proc(c: ^Cond, m: ^Mutex, d: time.Duration) -> bool {
 	if d <= 0 {
 		return false
 	}
-	return cond_wait_until(c, nil, m, time.tick_add(tick_now(), d))
+	return cond_block(c, nil, m, time.tick_add(tick_now(), d))
 }
 
 /*
-The wait behind all four: sign up under the cond's own lock, let the caller's lock
+`cond_wait_with_timeout_sync` to a deadline rather than for a duration, so a
+caller holding one deadline over several waits hands each of them that deadline
+and not one minted again from what was left of it. False when `deadline` passed
+before a signal arrived; a zero `deadline` is none.
+*/
+cond_wait_until_sync :: proc(c: ^Cond, m: ^sync.Mutex, deadline: Tick) -> bool {
+	return cond_block(c, m, nil, deadline)
+}
+
+/*
+The wait behind every one above: sign up under the cond's own lock, let the caller's lock
 go, wait, and take it back.
 
 Signing up before the caller's lock is released is what makes a signal sent by
@@ -275,7 +285,7 @@ anyone who takes that lock after us reach us, the same guarantee `sync.Cond`
 gives.
 */
 @(private)
-cond_wait_until :: proc(c: ^Cond, sm: ^sync.Mutex, lm: ^Mutex, deadline: Tick) -> bool {
+cond_block :: proc(c: ^Cond, sm: ^sync.Mutex, lm: ^Mutex, deadline: Tick) -> bool {
 	w: Waiter
 	waiter_init(&w)
 	sync.mutex_lock(&c.mu)
