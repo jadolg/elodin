@@ -11,7 +11,9 @@ is one a scheduler stall can cross (issue #556). Kept per thread, written only
 in tests, and declared in every build for the same reasons as `udp_waits`. The
 `stream-wait` rule in `scripts/lint.py` keeps every other call in the package
 off the socket and `tlsx` timeout setters, bar the connection-wide figures it
-marks `lint:allow`, so a new wait cannot go round the record unremarked.
+marks `lint:allow`, so a new bound cannot go round the record unremarked. A read
+or write that sets no bound at all runs on whatever the last one left on the
+socket and is not noted; only the tests' counts of waits would miss it.
 */
 @(private, thread_local)
 stream_waits: [16]Noted_Wait

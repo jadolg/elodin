@@ -372,8 +372,10 @@ Writers queued behind a blocked one are each back on their own deadline.
 `wmu` lets one message onto the wire at a time, so while the first writer waits
 on a shut window every other waits for it. What keeps that bounded is that the
 first gives up on its own deadline with nothing sent, and each after it finds
-its own budget gone or nearly so. Measured here because the queue is otherwise
-only an argument in a comment.
+its own budget gone or nearly so. Judged from the record: the writers share one
+deadline, each socket wait any of them makes is held to it, and a writer queued
+on `wmu` waits only while one ahead of it is in such a wait, so the queue ends
+by that deadline too.
 */
 @(test)
 test_writers_queued_behind_a_blocked_one_keep_their_deadlines :: proc(t: ^testing.T) {

@@ -2,8 +2,10 @@ package upstream
 
 import "base:runtime"
 import "core:net"
+import "core:sys/linux"
 import "core:testing"
 import "core:time"
+import "elodin:loop"
 
 // One thread's stream waits, copied off it for a test that reads them on another.
 @(private)
@@ -140,11 +142,12 @@ test_a_floored_stream_wait_meets_every_check :: proc(t: ^testing.T) {
 }
 
 /*
-An idle bound that has run out by the time the read is set still reads what
-has already arrived. It bounds a wait for the peer, so a thread that was itself
-held up past it - here an idle bound shorter than the gap between two clock
-reads - has not waited at all, and a reply sitting in the socket buffer is the
-peer having kept to it.
+An idle bound shorter than the time the thread takes to reach the read still
+reads what has already arrived. It bounds a wait for the peer, so a thread held
+up on its own way to the read - here an idle bound of a nanosecond, shorter
+than the gap between two clock reads - has not waited at all, and a reply
+sitting in the socket buffer is the peer having kept to it. The read is handed
+`MIN_SOCKET_WAIT`, not refused.
 */
 @(test)
 test_an_idle_bound_spent_before_the_read_still_reads :: proc(t: ^testing.T) {
@@ -168,10 +171,26 @@ test_an_idle_bound_spent_before_the_read_still_reads :: proc(t: ^testing.T) {
 	}
 	defer net.close(peer)
 	REPLY :: "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
-	// Blocking, so one send puts all of it in the client's buffer or fails.
 	sent, serr := net.send_tcp(peer, transmute([]u8)string(REPLY))
 	if !testing.expectf(t, serr == nil && sent == len(REPLY), "sent %d of %d bytes of the reply: %v", sent, len(REPLY), serr) {
 		return
+	}
+	// The premise: all of the reply is in the client's buffer before the read.
+	// Loopback may hand delivery to softirq, so a send returning does not say it.
+	waiting := time.tick_add(time.tick_now(), 5 * time.Second)
+	peeked: [len(REPLY)]u8
+	for {
+		n, perr := linux.recv(linux.Fd(socket), peeked[:], {.PEEK})
+		if perr == .NONE && n == len(REPLY) {
+			break
+		}
+		pending := (perr == .NONE || perr == .EAGAIN) && time.tick_diff(time.tick_now(), waiting) > 0
+		if !testing.expectf(t, pending, "%d of %d bytes of the reply reached the client's buffer (%v)", max(n, 0), len(REPLY), perr) {
+			return
+		}
+		if !testing.expect(t, loop.wait_fd(linux.Fd(socket), {.In}, waiting) != .Failed, "cannot wait on the client's socket") {
+			return
+		}
 	}
 
 	resp, err := http_exchange(&stream, Http_Request{method = "GET", path = "/", host = "mock.invalid"}, context.temp_allocator, idle = 1)
