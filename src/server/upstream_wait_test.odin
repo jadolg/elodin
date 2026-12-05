@@ -116,7 +116,9 @@ test_a_wait_on_a_refresh_holds_a_place :: proc(t: ^testing.T) {
 	cfg: config.Config
 	s := stale_server(&cfg, answers, &group)
 	cfg.server.max_pending = 8
-	cfg.cache.stale_timeout = 5 * time.Second
+	// Long, so a client that sat the timer out is told from one served at once
+	// by a margin no loaded runner spends.
+	cfg.cache.stale_timeout = 30 * time.Second
 	tl: Test_Loop
 	if !testing.expect(t, start_test_loop(&tl), "no loop") {
 		return
@@ -131,8 +133,11 @@ test_a_wait_on_a_refresh_holds_a_place :: proc(t: ^testing.T) {
 	for left in 0 ..= 1 {
 		s.upstream_waits = ceiling - left
 		before := s.stats.upstream_shed
+		begun := time.tick_now()
 		_, outcome, ok := handle_query(&s, stale_query(true), .UDP, TEST_CLIENT, context.temp_allocator)
+		waited := time.tick_since(begun)
 		testing.expectf(t, ok && outcome == .Cached, "%d left: the expired entry was not served (%v)", left, outcome)
+		testing.expectf(t, waited < cfg.cache.stale_timeout / 3, "%d left: the client waited %v", left, waited)
 		// None with none left: the client is served as when `start_refresh`
 		// declines, and starts no refresh. Its refresh's, with one.
 		testing.expectf(t, int(s.stats.upstream_shed - before) == left, "%d left: %d turned away, want %d", left, s.stats.upstream_shed - before, left)

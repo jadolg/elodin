@@ -1,5 +1,6 @@
 package server
 
+import "core:log"
 import "core:mem"
 import "core:net"
 import "core:strings"
@@ -409,8 +410,8 @@ superseded_junk :: proc(wire: []u8) -> []u8 {
 }
 
 // One query through `s`, with `serve` answering it from `x` on a thread of its
-// own, joined before this returns. Nothing is asked, and `served` is false, when
-// the thread cannot start.
+// own, joined before this returns. Nothing is asked, `served` is false and the
+// test fails, saying so, when the thread cannot start.
 @(private)
 exchange_with :: proc(
 	s: ^Server,
@@ -426,6 +427,7 @@ exchange_with :: proc(
 ) {
 	mock := thread.create_and_start_with_poly_data(x, serve)
 	if mock == nil {
+		log.error("no mock thread")
 		return
 	}
 	out, outcome, served = handle_query(s, query, proto, client, context.temp_allocator)
@@ -435,8 +437,8 @@ exchange_with :: proc(
 }
 
 // `exchange_with` over several canned mocks, one thread each; a nil mock is a
-// member this query does not serve. Nothing is asked, and `served` is false,
-// when a thread cannot start.
+// member this query does not serve. Nothing is asked, `served` is false and the
+// test fails, saying so, when a thread cannot start.
 @(private)
 exchange_with_mocks :: proc(
 	s: ^Server,
@@ -460,6 +462,10 @@ exchange_with_mocks :: proc(
 		}
 		th := thread.create_and_start_with_poly_data(m, serve_canned)
 		if th == nil {
+			// shortcut: the mocks already started wait out `MOCK_RECV_TIMEOUT`
+			// before the join; only when threads run out, which fails the test
+			// anyway.
+			log.error("no mock thread")
 			return
 		}
 		append(&threads, th)

@@ -2659,6 +2659,7 @@ arm_apex_memo :: proc(
 	what := "",
 	loc := #caller_location,
 ) -> bool {
+	note := fmt.tprintf(" (%s)", what) if what != "" else ""
 	for _ in 0 ..< upstream.FAILURE_THRESHOLD {
 		mocks := make([]Canned_Mock, len(parents) + 1, context.temp_allocator)
 		asked := make([]^Canned_Mock, len(mocks), context.temp_allocator)
@@ -2671,11 +2672,11 @@ arm_apex_memo :: proc(
 			}
 			asked[i] = &m
 		}
-		if _, ok := serve_corp_ds(s, asked); !testing.expectf(t, ok, "nothing came back for a query that writes the memory %s", what, loc = loc) {
+		if _, ok := serve_corp_ds(s, asked); !testing.expectf(t, ok, "nothing came back for a query that writes the memory%s", note, loc = loc) {
 			return false
 		}
 		for m in mocks[:len(parents)] {
-			if !testing.expectf(t, m.got, "the parent's group was not asked while the memory was being written %s", what, loc = loc) {
+			if !testing.expectf(t, m.got, "the parent's group was not asked while the memory was being written%s", note, loc = loc) {
 				return false
 			}
 		}

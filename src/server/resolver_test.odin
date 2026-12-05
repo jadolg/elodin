@@ -48,6 +48,7 @@ test_response_limit_takes_the_smaller_of_the_two :: proc(t: ^testing.T) {
 	// binds.
 	cfg.server.max_udp_response = config.MAX_UDP_RESPONSE
 	testing.expect_value(t, response_limit(&s, query_advertising(2048), .UDP), 2048)
+	testing.expect_value(t, response_limit(&s, query_advertising(dns.MAX_EDNS_UDP_SIZE), .UDP), config.MAX_UDP_RESPONSE)
 	testing.expect_value(t, response_limit(&s, query_advertising(config.DEFAULT_MAX_UDP_RESPONSE), .UDP), config.DEFAULT_MAX_UDP_RESPONSE)
 	free_all(context.temp_allocator)
 }
