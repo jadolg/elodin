@@ -54,6 +54,11 @@ Fiber :: struct {
 	cancelled:    bool,
 	// Whether `cancel` may end the park in progress; see `park`.
 	cancellable:  bool,
+	// An `interrupt` kept for the fiber's next read of `interrupt_fd`. Loop only.
+	interrupted:  bool,
+	interrupt_fd: linux.Fd,
+	// Set by `interrupts_off`: `interrupt` ends nothing of this fiber's. Loop only.
+	no_interrupt: bool,
 	// Whether a park gives back the stack below it; see `set_idle`.
 	idle:         bool,
 	deadline:     Tick,
@@ -89,6 +94,8 @@ Wake_Reason :: enum u8 {
 	Ready,
 	Timeout,
 	Cancelled,
+	// `interrupt` ended a wait to read its descriptor.
+	Interrupted,
 }
 
 /*

@@ -42,6 +42,7 @@ H2_Client :: struct {
 	pings:       int,
 	goaway:      bool,
 	goaway_code: h2.Error_Code,
+	goaway_last: u32,
 	// Leaves the server's SETTINGS unacknowledged, for a connection the
 	// server is expected to close: the ACK would be a write into its reset.
 	no_ack:      bool,
@@ -394,6 +395,7 @@ h2_handle :: proc(c: ^H2_Client, header: h2.Frame_Header, payload: []u8) -> bool
 	case .Goaway:
 		c.goaway = true
 		if len(payload) >= 8 {
+			c.goaway_last = h2.read_u32(payload[:4]) & 0x7fff_ffff
 			c.goaway_code = h2.Error_Code(h2.read_u32(payload[4:]))
 		}
 

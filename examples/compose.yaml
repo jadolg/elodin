@@ -31,11 +31,12 @@ services:
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
-    # A SIGTERM stops the listeners and lets queries in flight finish; an idle
-    # client connection is only noticed when its read times out, up to
-    # `server.client_timeout` (10 s by default). Docker's own default is the
-    # same 10 s, so give it a little longer before SIGKILL.
-    stop_grace_period: 15s
+    # A SIGTERM stops the listeners and lets queries in flight finish; client
+    # connections close once the queries they took up are answered. A query can
+    # wait two `upstream.timeout`s, and a client slow to read its answer up to
+    # two `server.client_timeout`s more (HTTP/2), 30 s in all by default, past
+    # Docker's own 10 s.
+    stop_grace_period: 35s
     # Docker's default of 1,024 descriptors is short of what this configuration
     # can want (512 connections, plus a descriptor for each query in flight),
     # which elodin warns about at startup.

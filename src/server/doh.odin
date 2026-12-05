@@ -884,9 +884,14 @@ serve_doh :: proc(s: ^Server, conn: Conn, client: string) {
 	defer delete(r.buf)
 
 	last_question := loop.tick_now()
+	answered := false
 	// A client pipelining requests the cache answers never lets this fiber park;
 	// its reads and writes step aside between them (`loop.take_turn`).
 	for {
+		if conn_stopping(conn) {
+			doh_wind_down(conn, answered)
+			return
+		}
 		// Nothing to free: the round before this one reset the arena on its way out.
 		if doh_question_overdue(s, last_question, loop.tick_now()) {
 			return
@@ -899,6 +904,13 @@ serve_doh :: proc(s: ^Server, conn: Conn, client: string) {
 		}
 
 		req, status, ok := read_http_request(&r)
+		// A read the shutdown cut short is no request to refuse; a whole request
+		// refused is answered as at any other time.
+		if !ok && status == 0 && conn_stopping(conn) {
+			free_all(context.temp_allocator)
+			doh_wind_down(conn, answered)
+			return
+		}
 		if !ok {
 			// The connection ends either way: `keep_alive` is false, so nothing
 			// further is read off a connection whose next byte this server cannot
@@ -911,6 +923,7 @@ serve_doh :: proc(s: ^Server, conn: Conn, client: string) {
 		closing := req.closing
 		asked := false
 		handled := serve_doh_request(s, conn, req, path, client, &asked)
+		answered = true
 		// After the answer, since `req.body` is a view into the reader's buffer,
 		// and before the next round, so that what the reader carries into it is
 		// the next request and nothing before it.
@@ -931,6 +944,18 @@ serve_doh :: proc(s: ^Server, conn: Conn, client: string) {
 			}
 			return
 		}
+	}
+}
+
+/*
+End an HTTP/1.1 connection the server is shutting down. A request the client
+sent behind the last answer, whole or not, is drained (`http_linger`), so the
+close does not reset the connection and take that answer back.
+*/
+@(private)
+doh_wind_down :: proc(conn: Conn, answered: bool) {
+	if answered {
+		http_linger(conn, STREAM_LINGER_IDLE)
 	}
 }
 
@@ -1458,7 +1483,7 @@ send_http_ok :: proc(
 		strings.write_string(&b, server)
 	}
 	strings.write_string(&b, "\r\nConnection: ")
-	strings.write_string(&b, "keep-alive" if keep_alive else "close")
+	strings.write_string(&b, http_connection_field(conn, keep_alive))
 	strings.write_string(&b, "\r\n\r\n")
 	fields := transmute([]u8)strings.to_string(b)
 	if off_scratch {
@@ -1474,6 +1499,16 @@ send_http_ok :: proc(
 		}
 	}
 	return conn_write_all(conn, fields) && (head || conn_write_all(conn, body))
+}
+
+/*
+The `Connection` field of a response: "close" on a connection the server is
+shutting down, which closes once the response is written: RFC 9112 section 9.6
+defines "close" as the sender's signal that it closes after this response.
+*/
+@(private)
+http_connection_field :: proc(conn: Conn, keep_alive: bool) -> string {
+	return "keep-alive" if keep_alive && !conn_stopping(conn) else "close"
 }
 
 // `who` names the endpoint in the debug line. Both HTTP endpoints this server
@@ -1508,7 +1543,7 @@ send_http_error :: proc(
 	strings.write_string(&b, "\r\nDate: ")
 	strings.write_string(&b, now_http_date(context.temp_allocator))
 	strings.write_string(&b, "\r\nConnection: ")
-	strings.write_string(&b, "keep-alive" if keep_alive else "close")
+	strings.write_string(&b, http_connection_field(conn, keep_alive))
 	if allow != "" {
 		strings.write_string(&b, "\r\nAllow: ")
 		strings.write_string(&b, allow)

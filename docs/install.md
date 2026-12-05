@@ -230,9 +230,10 @@ docker run --rm -v "$PWD/elodin.yaml:/etc/elodin/elodin.yaml:ro" ghcr.io/jadolg/
 
 Certificates for DoT or DoH and `file:` lists are mounted the same way; the
 account has to be able to read them. `docker kill -s HUP elodin` reloads as
-`SIGHUP` does [below](#signals). Allow `docker stop` more than
-`server.client_timeout` (`-t 15`), or an idle connection's wait is cut short by
-SIGKILL.
+`SIGHUP` does [below](#signals). Allow `docker stop` more than two
+`upstream.timeout`s and two `server.client_timeout`s added together (`-t 35`
+with the defaults; see [Signals](#signals)), or SIGKILL may cut a slow stop
+short.
 
 **Ports.** The image runs as uid 65532 from the start, and binds port 53 without
 any capability because Docker lets an unprivileged process bind low ports in a
@@ -429,10 +430,25 @@ any architecture other than x86_64 and arm64.
 
 ## Signals
 
-`SIGTERM` and `SIGINT` stop the listeners and let the queries in flight finish. An idle
-client connection is only noticed when its read times out, so stopping can take
-up to `server.client_timeout` (ten seconds by default). A second signal
-terminates immediately. Blocklists are downloaded and the rule sets built on a
+`SIGTERM` and `SIGINT` stop the listeners and let the queries in flight finish.
+A client connection checks for the signal before it takes up each query, and
+once it has seen it takes up no more, even one it has already received. A TCP or
+DoT connection closes once the queries it took up are answered. A DoH connection
+over HTTP/2 sends `GOAWAY` (`NO_ERROR`) naming the last stream it answers, and
+resets a stream whose request had not arrived whole as `REFUSED_STREAM`. One
+over HTTP/1.1 answers the request in progress with `Connection: close`. TCP, DoT
+and HTTP/2 clients send again what was left unanswered, including a query they
+had only partly sent; an HTTP/1.1 client does not send a `POST` again on its
+own, so its application sees the error.
+Stopping usually takes well under a second. What holds it longer is a query
+still waiting on its upstreams, for up to two `upstream.timeout`s, and then a
+client slow to read its answer. Over TCP, DoT and HTTP/1.1 that is up to
+`server.client_timeout`. Over HTTP/2, an answer waiting on the client's
+flow-control window is given up on at the first frame the client sends after
+`server.client_timeout`, or once it has sent none for another one. That is
+thirty seconds in all with the defaults, and a second or two more to close the
+listeners. A
+second signal terminates immediately. Blocklists are downloaded and the rule sets built on a
 thread of their own, so a signal is acted on at once whatever a download is
 waiting for; a stop does not wait for a rebuild in progress (`blocklists: not
 waiting for the rebuild in progress`), and one during the downloads or the

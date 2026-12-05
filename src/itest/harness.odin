@@ -1791,6 +1791,23 @@ wait_for_handshake :: proc(srv: ^Server, dot_port: int, ca_file, hostname: strin
 	return true
 }
 
+/*
+Wait until nothing listens on TCP `port` any more: a server stopping closes its
+listeners only after it has set `stop`, so a case that needs the stop in effect
+waits on this rather than on the log line, which comes before. Until it is
+closed or `stop_waiting` says to stop, as for `wait_started`.
+*/
+wait_port_closed :: proc(srv: ^Server, port: int) -> bool {
+	hang := wait_on(srv)
+	for tcp_port_open(port) {
+		if stop_waiting(hang) {
+			return false
+		}
+		time.sleep(50 * time.Millisecond) // lint:allow a poll of another process's listener, which raises no event
+	}
+	return true
+}
+
 // One `blocking.lists` entry, fetched from the HTTP mock at `path`; an empty
 // `format` leaves it to be sniffed.
 list_entry :: proc(name: string, http_port: int, path: string, format := "hosts") -> string {

@@ -1,8 +1,12 @@
 package h2
 
 import "core:mem"
+import "core:sync"
+import "core:sys/linux"
 import "core:testing"
+import "core:thread"
 import "core:time"
+import "elodin:loop"
 
 /*
 A body `respond` is given with `Response.owned` and the peer's window has no
@@ -238,6 +242,489 @@ test_a_drain_ended_by_a_left_body_reads_no_further :: proc(t: ^testing.T) {
 	conn_done(t, c, &track, "drain ended by a left body")
 }
 
+@(private = "file")
+Stopping_Harness :: struct {
+	// First, so `serve_harness_write` takes the struct as its own.
+	h:       Serve_Harness,
+	// Set once `stop_at` bytes of the script have been read, as a shutdown would.
+	stop:    bool,
+	stop_at: int,
+	// Unless 0, the one read that fails, as the shutdown's interrupt ends it,
+	// once `fail_at` bytes have been read; it sets `stop` too.
+	fail_at: int,
+	failed:  bool,
+}
+
+@(private = "file")
+stopping_read :: proc(user: rawptr, buf: []u8) -> (n: int, ok: bool) {
+	s := cast(^Stopping_Harness)user
+	buf := buf
+	if s.fail_at > 0 && !s.failed {
+		if s.h.in_pos == s.fail_at {
+			s.failed = true
+			sync.atomic_store(&s.stop, true)
+			return 0, false
+		}
+		buf = buf[:min(len(buf), s.fail_at - s.h.in_pos)]
+	}
+	n, ok = serve_harness_read(&s.h, buf)
+	if s.h.in_pos >= s.stop_at {
+		sync.atomic_store(&s.stop, true)
+	}
+	return
+}
+
+/*
+A stream the shutdown's GOAWAY names may still complete (RFC 9113 6.8): a body
+left on it for the peer's window goes out as the drain reads the peer's credit,
+past a stream the peer opened after the GOAWAY, which is ignored. Once nothing is
+left, nothing more is read.
+*/
+@(test)
+test_a_drain_writes_a_left_body_as_credit_comes :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	allocator := track_allocations(&track)
+	released: Released
+	shut := [6]u8{0, u8(Setting.Initial_Window_Size), 0, 0, 0, 0}
+	increment := [4]u8{0, 0, 1, 0}
+	ping := [8]u8{}
+	head := concat(
+		transmute([]u8)string(PREFACE),
+		frame_bytes(.Settings, 0, 0, shut[:]),
+		frame_bytes(.Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 1, request_block()),
+	)
+	past := frame_bytes(.Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 3, request_block())
+	trailing := frame_bytes(.Ping, 0, 0, ping[:])
+	// Off the temp allocator, which `serve` resets between frames.
+	input := concat(head, past, frame_bytes(.Window_Update, 0, 1, increment[:]), trailing, allocator = context.allocator)
+	defer delete(input)
+	sh := Stopping_Harness {
+		h       = {in_data = input},
+		stop_at = len(head),
+	}
+	c := make_conn(IO{user = &sh, read = stopping_read, write = serve_harness_write}, answer_owned, &released, allocator)
+	c.release = count_release
+	c.write_timeout = REGRESSION_WAIT
+	c.stop = &sh.stop
+
+	serve(c)
+
+	goaway_at, data_at := -1, -1
+	bytes, ended := 0, false
+	pos := 0
+	for fh in next_frame(sh.h.written[:], &pos) {
+		if fh.type == .Goaway && goaway_at < 0 {
+			goaway_at = pos
+		}
+		if fh.type == .Data && fh.stream_id == 1 {
+			data_at = pos
+			bytes += fh.length
+			ended = fh.flags & FLAG_END_STREAM != 0
+		}
+	}
+	testing.expect(t, sh.h.saw_goaway, "no GOAWAY")
+	testing.expect_value(t, sh.h.code, Error_Code.No_Error)
+	testing.expect_value(t, sh.h.last, 1)
+	testing.expectf(t, bytes == ANSWER_SIZE && ended, "%d bytes of DATA, ended %v", bytes, ended)
+	testing.expectf(t, goaway_at >= 0 && data_at > goaway_at, "the body went out before the GOAWAY (at %d, GOAWAY at %d)", data_at, goaway_at)
+	// Stream 3, answered, would have had a second block made and handed back.
+	testing.expect_value(t, released.calls, 1)
+	testing.expectf(
+		t,
+		sh.h.in_pos == len(input) - len(trailing),
+		"read %d bytes of %d: want all but the frame after the body went out",
+		sh.h.in_pos,
+		len(input),
+	)
+	delete(sh.h.written)
+	conn_done(t, c, &track, "drain writing a left body")
+}
+
+/*
+The shutdown's interrupt ends a read where it lands. At a frame's start the drain
+reads on for credit; partway through a frame it reads nothing more, since what
+follows is not a frame's start, and the body left goes unsent.
+*/
+@(test)
+test_a_drain_reads_on_only_from_a_frames_start :: proc(t: ^testing.T) {
+	Row :: struct {
+		name:     string,
+		// Bytes of the WINDOW_UPDATE read before the read that fails.
+		cut_into: int,
+		sent:     bool,
+	}
+	rows := [?]Row {
+		{name = "at a frame's start", sent = true},
+		{name = "partway through a frame header", cut_into = 4},
+		{name = "partway through a payload", cut_into = FRAME_HEADER_SIZE + 2},
+	}
+	shut := [6]u8{0, u8(Setting.Initial_Window_Size), 0, 0, 0, 0}
+	increment := [4]u8{0, 0, 1, 0}
+	ping := [8]u8{}
+	for row in rows {
+		track: mem.Tracking_Allocator
+		allocator := track_allocations(&track)
+		released: Released
+		head := concat(
+			transmute([]u8)string(PREFACE),
+			frame_bytes(.Settings, 0, 0, shut[:]),
+			frame_bytes(.Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 1, request_block()),
+		)
+		trailing_len := FRAME_HEADER_SIZE + len(ping)
+		// Off the temp allocator, which `serve` resets between frames.
+		input := concat(head, frame_bytes(.Window_Update, 0, 1, increment[:]), frame_bytes(.Ping, 0, 0, ping[:]), allocator = context.allocator)
+		sh := Stopping_Harness {
+			h       = {in_data = input},
+			stop_at = len(input) + 1,
+			fail_at = len(head) + row.cut_into,
+		}
+		c := make_conn(IO{user = &sh, read = stopping_read, write = serve_harness_write}, answer_owned, &released, allocator)
+		c.release = count_release
+		c.write_timeout = REGRESSION_WAIT
+		c.stop = &sh.stop
+
+		serve(c)
+
+		bytes, ended := 0, false
+		pos := 0
+		for fh in next_frame(sh.h.written[:], &pos) {
+			if fh.type == .Data && fh.stream_id == 1 {
+				bytes += fh.length
+				ended = fh.flags & FLAG_END_STREAM != 0
+			}
+		}
+		testing.expectf(t, sh.failed, "%s: the read never failed", row.name)
+		testing.expectf(t, sh.h.saw_goaway && sh.h.last == 1, "%s: GOAWAY %v, last %d", row.name, sh.h.saw_goaway, sh.h.last)
+		testing.expectf(t, (bytes == ANSWER_SIZE && ended) == row.sent, "%s: %d bytes of DATA, ended %v", row.name, bytes, ended)
+		want := len(input) - trailing_len if row.sent else sh.fail_at
+		testing.expectf(t, sh.h.in_pos == want, "%s: read %d bytes, want %d", row.name, sh.h.in_pos, want)
+		delete(input)
+		delete(sh.h.written)
+		conn_done(t, c, &track, row.name)
+	}
+}
+
+/*
+A stream whose header block is still open when the drain refuses it is gone
+before its CONTINUATION arrives. The block is still decoded, keeping HPACK in
+step, for no stream, and the drain reads on to the credit for the left body.
+*/
+@(test)
+test_a_drain_decodes_an_open_header_block_for_no_stream :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	allocator := track_allocations(&track)
+	released: Released
+	shut := [6]u8{0, u8(Setting.Initial_Window_Size), 0, 0, 0, 0}
+	increment := [4]u8{0, 0, 1, 0}
+	ping := [8]u8{}
+	block := request_block()
+	half := len(block) / 2
+	head := concat(
+		transmute([]u8)string(PREFACE),
+		frame_bytes(.Settings, 0, 0, shut[:]),
+		frame_bytes(.Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 1, block),
+		frame_bytes(.Headers, FLAG_END_STREAM, 3, block[:half]),
+	)
+	trailing_len := FRAME_HEADER_SIZE + len(ping)
+	// Off the temp allocator, which `serve` resets between frames.
+	input := concat(
+		head,
+		frame_bytes(.Continuation, FLAG_END_HEADERS, 3, block[half:]),
+		frame_bytes(.Window_Update, 0, 1, increment[:]),
+		frame_bytes(.Ping, 0, 0, ping[:]),
+		allocator = context.allocator,
+	)
+	defer delete(input)
+	sh := Stopping_Harness {
+		h       = {in_data = input},
+		stop_at = len(head),
+	}
+	c := make_conn(IO{user = &sh, read = stopping_read, write = serve_harness_write}, answer_owned, &released, allocator)
+	c.release = count_release
+	c.write_timeout = REGRESSION_WAIT
+	c.stop = &sh.stop
+
+	serve(c)
+
+	bytes, ended, refused := 0, false, 0
+	pos := 0
+	for fh in next_frame(sh.h.written[:], &pos) {
+		if fh.type == .Data && fh.stream_id == 1 {
+			bytes += fh.length
+			ended = fh.flags & FLAG_END_STREAM != 0
+		}
+		if fh.type == .Rst_Stream && fh.stream_id == 3 {
+			refused += 1
+		}
+	}
+	testing.expect_value(t, refused, 1)
+	testing.expectf(t, bytes == ANSWER_SIZE && ended, "%d bytes of DATA, ended %v", bytes, ended)
+	testing.expect_value(t, released.calls, 1)
+	testing.expectf(t, sh.h.in_pos == len(input) - trailing_len, "read %d bytes of %d", sh.h.in_pos, len(input))
+	delete(sh.h.written)
+	conn_done(t, c, &track, "drain past an open header block")
+}
+
+// The stream a drain refuses with its header block open is no longer the block's.
+@(test)
+test_a_drain_leaves_no_open_header_block_on_a_stream_it_refused :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	allocator := track_allocations(&track)
+	log: Frame_Log
+	released: Released
+	c := waiting_conn(t, &log, &released, allocator)
+	block := request_block()
+	testing.expect(
+		t,
+		handle_headers(c, Frame_Header{length = len(block) / 2, type = .Headers, flags = FLAG_END_STREAM, stream_id = 3}, block[:len(block) / 2]),
+		"a frame the case builds on was refused",
+	)
+	// The premise: stream 3's block is open, and its stream is the block's.
+	testing.expect_value(t, c.continuation_on, 3)
+	testing.expect(t, c.block_stream != nil && c.block_stream == c.streams[3], "stream 3 is not the open block's")
+
+	drain(c)
+
+	testing.expect_value(t, count_frames(&log, .Rst_Stream, 3), 1)
+	testing.expect(t, c.block_stream == nil, "the open block still names the stream the drain refused")
+	delete(c.header_block)
+	c.header_block = nil
+	conn_done(t, c, &track, "drain refusing an open block", &log)
+}
+
+/*
+A connection error in a frame the drain reads is said with a second GOAWAY
+carrying its code, under the last stream id the first named (RFC 9113 5.4.1,
+6.8): one `read_frame` refuses, and one `handle_frame` finds.
+*/
+@(test)
+test_a_drain_says_a_connection_error_with_its_code :: proc(t: ^testing.T) {
+	// A frame header announcing more than the frame size this end allows.
+	oversized := [FRAME_HEADER_SIZE]u8{0xff, 0xff, 0xff, u8(Frame_Type.Ping), 0, 0, 0, 0, 0}
+	cancel := [4]u8{0, 0, 0, u8(Error_Code.Cancel)}
+	Row :: struct {
+		name: string,
+		code: Error_Code,
+	}
+	rows := [?]Row{{name = "an oversized frame", code = .Frame_Size_Error}, {name = "RST_STREAM on an idle stream", code = .Protocol_Error}}
+	shut := [6]u8{0, u8(Setting.Initial_Window_Size), 0, 0, 0, 0}
+	for row in rows {
+		track: mem.Tracking_Allocator
+		allocator := track_allocations(&track)
+		released: Released
+		head := concat(
+			transmute([]u8)string(PREFACE),
+			frame_bytes(.Settings, 0, 0, shut[:]),
+			frame_bytes(.Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 1, request_block()),
+		)
+		bad := oversized[:] if row.code == .Frame_Size_Error else frame_bytes(.Rst_Stream, 0, 7, cancel[:])
+		input := concat(head, bad, allocator = context.allocator)
+		sh := Stopping_Harness {
+			h       = {in_data = input},
+			stop_at = len(head),
+		}
+		c := make_conn(IO{user = &sh, read = stopping_read, write = serve_harness_write}, answer_owned, &released, allocator)
+		c.release = count_release
+		c.write_timeout = REGRESSION_WAIT
+		c.stop = &sh.stop
+
+		serve(c)
+
+		goaways := 0
+		pos := 0
+		for fh in next_frame(sh.h.written[:], &pos) {
+			if fh.type == .Goaway {
+				goaways += 1
+			}
+		}
+		testing.expectf(t, goaways == 2, "%s: %d GOAWAYs", row.name, goaways)
+		testing.expectf(t, sh.h.code == row.code, "%s: the last GOAWAY said %v", row.name, sh.h.code)
+		testing.expectf(t, sh.h.last == 1, "%s: the last GOAWAY named stream %d", row.name, sh.h.last)
+		testing.expectf(t, sh.h.in_pos == len(input), "%s: read %d bytes of %d", row.name, sh.h.in_pos, len(input))
+		delete(input)
+		delete(sh.h.written)
+		conn_done(t, c, &track, row.name)
+	}
+}
+
+@(private = "file")
+Socket_Serve :: struct {
+	c:       ^Conn,
+	fd:      linux.Fd,
+	self:    loop.Handle,
+	go_on:   loop.Sema,
+	done:    sync.Sema,
+	read:    int,
+	// Set, with the shutdown's interrupt sent to the reader while it is busy,
+	// once `stop_at` bytes have been read.
+	stop:    bool,
+	stop_at: int,
+}
+
+// Reads the socket on the reader's loop, as the server's transports do.
+@(private = "file")
+socket_serve_read :: proc(user: rawptr, buf: []u8) -> (n: int, ok: bool) {
+	s := cast(^Socket_Serve)user
+	for {
+		got, err := linux.read(s.fd, buf)
+		if err == .NONE && got > 0 {
+			n = got
+			break
+		}
+		if err != .EAGAIN || loop.wait_fd(s.fd, {.In}, time.tick_add(loop.tick_now(), REGRESSION_WAIT)) != .Ready {
+			return 0, false
+		}
+	}
+	s.read += n
+	if s.read >= s.stop_at && !sync.atomic_load(&s.stop) {
+		sync.atomic_store(&s.stop, true)
+		loop.interrupt(s.self, s.fd)
+	}
+	return n, true
+}
+
+@(private = "file")
+socket_serve_write :: proc(user: rawptr, buf: []u8) -> bool {
+	s := cast(^Socket_Serve)user
+	for sent := 0; sent < len(buf); {
+		n, err := linux.write(s.fd, buf[sent:])
+		if err != .NONE {
+			return false
+		}
+		sent += n
+	}
+	return true
+}
+
+/*
+Reads `fd` into `got` until a frame of type `until` is among what it holds, or
+with none, to the end of the stream. False short of that: at the end of the
+stream, a failed read, or once `REGRESSION_WAIT` has run out.
+*/
+@(private = "file")
+read_frames :: proc(fd: linux.Fd, got: ^[dynamic]u8, until: Maybe(Frame_Type) = nil) -> bool {
+	deadline := time.tick_add(time.tick_now(), REGRESSION_WAIT)
+	type, wanted := until.?
+	for {
+		pos := 0
+		for fh in next_frame(got[:], &pos) {
+			if wanted && fh.type == type {
+				return true
+			}
+		}
+		if loop.wait_fd(fd, {.In}, deadline) != .Ready {
+			return false
+		}
+		buf: [256]u8
+		n, err := linux.read(fd, buf[:])
+		if err != .NONE {
+			return false
+		}
+		if n == 0 {
+			return !wanted
+		}
+		append(got, ..buf[:n])
+	}
+}
+
+/*
+The shutdown's interrupt is for the read that brought the stop, and ends none of
+the drain's: with one kept for a reader that saw the stop while busy, the drain
+still waits for the peer's credit and writes the left body.
+*/
+@(test)
+test_a_drain_reads_credit_past_the_shutdown_interrupt :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	allocator := track_allocations(&track)
+	fds: [2]linux.Fd
+	if !testing.expect(t, linux.socketpair(.UNIX, .STREAM, .HOPOPT, &fds) == .NONE, "no socket pair") {
+		return
+	}
+	defer linux.close(fds[0])
+	defer linux.close(fds[1])
+	flags, ferr := linux.fcntl(fds[0], linux.F_GETFL)
+	if !testing.expect_value(t, ferr, linux.Errno.NONE) || !testing.expect_value(t, linux.fcntl(fds[0], linux.F_SETFL, flags + {.NONBLOCK}), linux.Errno.NONE) {
+		return
+	}
+	shut := [6]u8{0, u8(Setting.Initial_Window_Size), 0, 0, 0, 0}
+	increment := [4]u8{0, 0, 1, 0}
+	head := concat(
+		transmute([]u8)string(PREFACE),
+		frame_bytes(.Settings, 0, 0, shut[:]),
+		frame_bytes(.Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 1, request_block()),
+		allocator = context.allocator,
+	)
+	defer delete(head)
+	if !testing.expect(t, socket_serve_write(&Socket_Serve{fd = fds[1]}, head), "cannot send the request") {
+		return
+	}
+
+	l, made := loop.make_loop()
+	if !testing.expect(t, made, "no loop") {
+		return
+	}
+	th := loop.spawn_thread(l, loop.run, context)
+	if !testing.expect(t, th != nil, "no loop thread") {
+		loop.destroy(l)
+		return
+	}
+	defer {
+		loop.stop(l)
+		thread.join(th)
+		thread.destroy(th)
+		loop.destroy(l)
+	}
+
+	released: Released
+	s := Socket_Serve {
+		fd      = fds[0],
+		stop_at = len(head),
+	}
+	c := make_conn(IO{user = &s, read = socket_serve_read, write = socket_serve_write}, answer_owned, &released, allocator)
+	c.release = count_release
+	c.write_timeout = REGRESSION_WAIT
+	c.stop = &s.stop
+	s.c = c
+	h, spawned := loop.spawn(l, proc(data: rawptr) {
+		s := (^Socket_Serve)(data)
+		// Its handle known before it reads, for the interrupt.
+		if loop.sema_wait_with_timeout(&s.go_on, REGRESSION_WAIT) {
+			serve(s.c)
+		}
+		sync.sema_post(&s.done)
+	}, &s)
+	if !testing.expect(t, spawned, "no fiber") {
+		conn_done(t, c, &track, "drain past the interrupt")
+		return
+	}
+	s.self = h
+	loop.sema_post(&s.go_on)
+
+	got := make([dynamic]u8, allocator)
+	if testing.expect(t, read_frames(fds[1], &got, Frame_Type.Goaway), "no GOAWAY") {
+		credit := frame_bytes(.Window_Update, 0, 1, increment[:])
+		testing.expect(t, socket_serve_write(&Socket_Serve{fd = fds[1]}, credit), "cannot send the credit")
+	}
+	if !testing.expect(t, sync.sema_wait_with_timeout(&s.done, REGRESSION_WAIT), "serve never returned") {
+		// Still the fiber's, so neither is given back.
+		return
+	}
+	// Everything `serve` wrote, to the end of the stream.
+	testing.expect_value(t, linux.shutdown(fds[0], .WR), linux.Errno.NONE)
+	testing.expect(t, read_frames(fds[1], &got), "cannot read what serve wrote")
+	bytes, ended := 0, false
+	pos := 0
+	for fh in next_frame(got[:], &pos) {
+		if fh.type == .Data && fh.stream_id == 1 {
+			bytes += fh.length
+			ended = fh.flags & FLAG_END_STREAM != 0
+		}
+	}
+	testing.expectf(t, bytes == ANSWER_SIZE && ended, "%d bytes of DATA, ended %v", bytes, ended)
+	delete(got)
+	conn_done(t, c, &track, "drain past the interrupt")
+}
+
 // `parts` end to end.
 @(private = "file")
 concat :: proc(parts: ..[]u8, allocator := context.temp_allocator) -> []u8 {
@@ -394,4 +881,32 @@ test_a_left_body_holds_the_drain_until_it_is_written :: proc(t: ^testing.T) {
 	testing.expect_value(t, released.calls, 1)
 
 	conn_done(t, c, &track, "drain behind a left body", &log)
+}
+
+/*
+A shutdown's drain refuses only streams no handler was given. One whose answer
+went out with its body left on the stream was acted on: it is named by the
+GOAWAY and is not reset as REFUSED_STREAM, which RFC 9113 8.7 keeps for a
+stream not processed at all.
+*/
+@(test)
+test_a_drain_refuses_no_stream_with_its_body_left :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	allocator := track_allocations(&track)
+	log: Frame_Log
+	released: Released
+	c := waiting_conn(t, &log, &released, allocator)
+	c.write_timeout = REGRESSION_WAIT
+	testing.expect(t, respond_owned(t, c, 10), "respond failed")
+	// The premise: the body is left on the stream, which is no longer marked as
+	// its handler's.
+	testing.expect_value(t, c.deferred, 1)
+
+	drain(c)
+
+	testing.expect_value(t, count_frames(&log, .Goaway, 0), 1)
+	testing.expect_value(t, log.goaway_code, Error_Code.No_Error)
+	testing.expect_value(t, log.goaway_last, 1)
+	testing.expect_value(t, count_frames(&log, .Rst_Stream, 1), 0)
+	conn_done(t, c, &track, "drain with a left body", &log)
 }

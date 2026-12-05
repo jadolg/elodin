@@ -931,8 +931,9 @@ run :: proc(cfg: ^config.Config, opts: Options, service: privdrop.Identity) {
 
 	Metrics is stopped right after `stop_listeners`, not merged into it and not
 	left running past the loops. `stop_listeners` is the slow, client-facing
-	part: a DoT or DoH connection can hold out for `server.client_timeout`, and
-	an operator scraping through that wait wants to see it happening rather than
+	part: a query waits on its upstreams, a client slow to read its answers can
+	hold out for `server.client_timeout`, and an operator scraping
+	through that wait wants to see it happening rather than
 	find the port already closed. The loops are a different hazard: the endpoint
 	reads them, and `stop_loops` frees them.
 

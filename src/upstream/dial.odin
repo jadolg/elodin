@@ -55,7 +55,7 @@ dial_tcp_timeout :: proc(endpoint: net.Endpoint, timeout: time.Duration) -> (soc
 		deadline := time.tick_add(loop.tick_now(), max(timeout, time.Millisecond))
 		switch loop.wait_fd(linux.Fd(fd), {.Out}, deadline) {
 		case .Ready:
-		case .Timeout, .Cancelled:
+		case .Timeout, .Cancelled, .Interrupted:
 			return 0, .Timeout
 		case .Failed:
 			return 0, .Dial_Failed

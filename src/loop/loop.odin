@@ -101,13 +101,16 @@ Post_Kind :: enum u8 {
 	Wake,
 	Cancel,
 	Cancel_All,
+	Interrupt,
 }
 
 @(private)
 Post :: struct {
 	kind:  Post_Kind,
+	// The descriptor for `.Interrupt`.
+	fd:    linux.Fd,
 	fiber: ^Fiber,
-	// The park token for `.Wake`, the incarnation for `.Cancel`.
+	// The park token for `.Wake`, the incarnation for `.Cancel` and `.Interrupt`.
 	value: u64,
 }
 
@@ -380,6 +383,8 @@ spawn :: proc(l: ^Loop, fn: proc(data: rawptr), data: rawptr) -> (h: Handle, ok:
 	f.fn = fn
 	f.data = data
 	f.cancelled = false
+	f.interrupted = false
+	f.no_interrupt = false
 	f.wake_reason = .None
 	f.idle = false
 	// A job starts from the zero values a fresh thread would, whatever the last
@@ -439,6 +444,64 @@ cancel_local :: proc(l: ^Loop, f: ^Fiber, incarnation: u64) {
 	}
 }
 
+/*
+End one wait of the fiber `h` names to read `fd`, if it is still that fiber: the
+one it is making now, or else its next. That wait returns `.Interrupted`, and
+the read fails as one that timed out does. From any thread.
+
+Nothing else: unlike `cancel` it ends no other wait - a write, a lock, a read of
+another descriptor - and the read after the one it ends is an ordinary one.
+Kept rather than dropped when the fiber is not reading `fd` as it lands, so a
+fiber not yet started, woken and not yet run, or busy elsewhere is not missed.
+None reaches a fiber that has called `interrupts_off`.
+*/
+interrupt :: proc(h: Handle, fd: linux.Fd) {
+	if h.fiber == nil {
+		return
+	}
+	l := h.fiber.loop
+	if tl_loop == l {
+		interrupt_local(l, h.fiber, h.incarnation, fd)
+		return
+	}
+	post(l, Post{kind = .Interrupt, fiber = h.fiber, value = h.incarnation, fd = fd})
+}
+
+/*
+End the current fiber's interrupts: one kept for it is dropped, and `interrupt`
+ends none of its waits from here on. For a fiber that has acted on the stop an
+interrupt brings and reads on. Nothing off a fiber.
+*/
+interrupts_off :: proc() {
+	l := tl_loop
+	if l == nil || l.current == nil {
+		return
+	}
+	l.current.no_interrupt = true
+	l.current.interrupted = false
+}
+
+@(private)
+interrupt_local :: proc(l: ^Loop, f: ^Fiber, incarnation: u64, fd: linux.Fd) {
+	// The state before the incarnation, as in `cancel_local`.
+	state := sync.atomic_load(&f.state)
+	if state == .Free || state == .Done || sync.atomic_load(&f.incarnation) != incarnation || f.no_interrupt {
+		return
+	}
+	if state == .Parked {
+		if w := l.fds[fd]; w != nil {
+			for waiter in w.waiters {
+				if waiter.fiber == f && waiter.token == f.token && waiter.interruptible && .In in waiter.events {
+					wake_local(f, f.token, .Interrupted)
+					return
+				}
+			}
+		}
+	}
+	f.interrupted = true
+	f.interrupt_fd = fd
+}
+
 @(private)
 post :: proc(l: ^Loop, p: Post) {
 	sync.mutex_lock(&l.mu)
@@ -480,6 +543,8 @@ drain_posts :: proc(l: ^Loop) {
 			wake_local(p.fiber, p.value, .Ready)
 		case .Cancel:
 			cancel_local(l, p.fiber, p.value)
+		case .Interrupt:
+			interrupt_local(l, p.fiber, p.value, p.fd)
 		case .Cancel_All:
 			l.cancelled_all = true
 			for f := l.live; f != nil; f = f.next {
