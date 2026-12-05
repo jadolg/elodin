@@ -1318,7 +1318,7 @@ test_one_send_costs_one_timeout :: proc(t: ^testing.T) {
 
 	testing.expectf(t, quiet.err == .Timeout, "the query to the quiet connection ended as %v", quiet.err)
 	// The send and the read, and no stage after them on a clock of its own.
-	expect_waits_share(t, quiet.waits.kept[:], quiet.waits.count, "stream", quiet.started, BUDGET, 2, #location())
+	expect_waits_share(t, quiet.waits.kept[:], quiet.waits.count, "stream", quiet.started, BUDGET, 2, MIN_SOCKET_WAIT, #location())
 }
 
 /*

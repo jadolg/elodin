@@ -693,9 +693,9 @@ dial_pipe :: proc(u: ^Upstream, timeout, budget: time.Duration) -> (c: ^Pipe_Con
 	// `open_stream` left the stream on the dial's budget; what it carries from
 	// here is the connection's.
 	if stream.tls != nil {
-		tlsx.set_timeouts(stream.tls, timeout, timeout)
+		tlsx.set_timeouts(stream.tls, timeout, timeout) // lint:allow the connection's own figure, which per-wait deadlines override
 	} else {
-		set_socket_timeouts(stream.socket, timeout)
+		set_socket_timeouts(stream.socket, timeout) // lint:allow the connection's own figure, which per-wait deadlines override
 	}
 
 	c = new(Pipe_Conn, u.allocator)
@@ -1294,8 +1294,9 @@ sequence of messages and the connection is finished.
 
 The reads are bounded differently on purpose, and `PIPE_FRAMING_GRACE` says why:
 until a byte of the message has been taken, this caller - whose deadline is
-`mine` - is free to give up and hand the reading to somebody else; from the first byte on, the message has to
-be finished or the connection is no longer readable at all.
+`mine` - is free to give up and hand the reading to somebody else; from the
+first byte on, the message has to be finished or the connection is no longer
+readable at all.
 */
 @(private)
 pipe_read_one :: proc(c: ^Pipe_Conn, mine: time.Tick) -> Error {

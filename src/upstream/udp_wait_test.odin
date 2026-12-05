@@ -19,10 +19,14 @@ it had, by however long those took.
 */
 @(private)
 expect_udp_waits_share :: proc(t: ^testing.T, started: time.Tick, timeout: time.Duration, at_least: int, loc := #caller_location) {
-	expect_waits_share(t, udp_waits[:], udp_wait_count, "UDP", started, timeout, at_least, loc)
+	expect_waits_share(t, udp_waits[:], udp_wait_count, "UDP", started, timeout, at_least, 0, loc)
 }
 
-// `expect_udp_waits_share` over `kept`, which holds the first of `n` waits.
+/*
+`expect_udp_waits_share` over `kept`, which holds the first of `n` waits. A wait
+handed exactly `floor`, when it is set, is let through: one that found less
+than that left and was handed the floor instead.
+*/
 @(private)
 expect_waits_share :: proc(
 	t: ^testing.T,
@@ -32,17 +36,29 @@ expect_waits_share :: proc(
 	started: time.Tick,
 	timeout: time.Duration,
 	at_least: int,
+	floor: time.Duration,
 	loc: runtime.Source_Code_Location,
 ) {
 	if !testing.expectf(t, at_least <= n && n <= len(kept), "%d %s waits, where %d to %d were expected", n, kind, at_least, len(kept), loc = loc) {
 		return
 	}
-	first := kept[0].deadline
+	head := -1
 	for w, i in kept[:n] {
-		testing.expectf(t, w.deadline == first, "wait %d of %d ran %v past the first's deadline", i + 1, n, time.tick_diff(first, w.deadline), loc = loc)
+		if floor > 0 && time.tick_diff(w.at, w.deadline) == floor {
+			continue
+		}
+		if head < 0 {
+			head = i
+			continue
+		}
+		testing.expectf(t, w.deadline == kept[head].deadline, "wait %d of %d ran %v past the first's deadline", i + 1, n, time.tick_diff(kept[head].deadline, w.deadline), loc = loc)
 	}
+	if head < 0 {
+		return
+	}
+	first := kept[head].deadline
 	earliest := time.tick_add(started, timeout)
-	latest := time.tick_add(kept[0].at, timeout)
+	latest := time.tick_add(kept[head].at, timeout)
 	testing.expectf(
 		t,
 		time.tick_diff(earliest, first) >= 0 && time.tick_diff(first, latest) >= 0,

@@ -1,6 +1,7 @@
 package upstream
 
 import "base:runtime"
+import "core:net"
 import "core:testing"
 import "core:time"
 
@@ -58,7 +59,7 @@ expect_waits_by :: proc(t: ^testing.T, w: ^Stream_Waits, at_least: int, by: time
 // `expect_udp_waits_share` for the stream waits.
 @(private)
 expect_stream_waits_share :: proc(t: ^testing.T, started: time.Tick, timeout: time.Duration, at_least: int, loc := #caller_location) {
-	expect_waits_share(t, stream_waits[:], stream_wait_count, "stream", started, timeout, at_least, loc)
+	expect_waits_share(t, stream_waits[:], stream_wait_count, "stream", started, timeout, at_least, MIN_SOCKET_WAIT, loc)
 }
 
 /*
@@ -105,4 +106,75 @@ expect_waits_framed :: proc(
 		testing.expectf(t, v.deadline == framing, "wait %d of %d ran %v past the framing deadline", i + 1, n, time.tick_diff(framing, v.deadline), loc = loc)
 	}
 	return framing != {}
+}
+
+/*
+A wait that found less than `MIN_SOCKET_WAIT` left and was handed the floor
+meets every check: a read begun a hair before its exchange's deadline is the
+code under test working, not running past it.
+*/
+@(test)
+test_a_floored_stream_wait_meets_every_check :: proc(t: ^testing.T) {
+	TIMEOUT :: 500 * time.Millisecond
+	started := time.tick_now()
+	deadline := time.tick_add(started, TIMEOUT)
+	sliver := time.tick_add(deadline, -MIN_SOCKET_WAIT / 2)
+	floored := Noted_Wait{sliver, time.tick_add(sliver, MIN_SOCKET_WAIT)}
+
+	// Shared: a wait on the deadline, then one on the floor.
+	shared := Stream_Waits {
+		count = 2,
+	}
+	shared.kept[0] = {started, deadline}
+	shared.kept[1] = floored
+	expect_waits_share(t, shared.kept[:], shared.count, "stream", started, TIMEOUT, 2, MIN_SOCKET_WAIT, #location())
+
+	// Framed: the first wait on the floor, then the framing budget.
+	framed := Stream_Waits {
+		count = 2,
+	}
+	framed.kept[0] = floored
+	framed.kept[1] = {floored.deadline, time.tick_add(floored.deadline, PIPE_FRAMING_GRACE)}
+	committed := expect_waits_framed(t, &framed, 2, started, TIMEOUT, PIPE_FRAMING_GRACE)
+	testing.expect(t, committed, "a framing deadline after a floored wait was not counted as one")
+}
+
+/*
+An idle bound that has run out by the time the read is set still reads what
+has already arrived. It bounds a wait for the peer, so a thread that was itself
+held up past it - here an idle bound shorter than the gap between two clock
+reads - has not waited at all, and a reply sitting in the socket buffer is the
+peer having kept to it.
+*/
+@(test)
+test_an_idle_bound_spent_before_the_read_still_reads :: proc(t: ^testing.T) {
+	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
+	if !testing.expectf(t, lerr == nil, "cannot listen: %v", lerr) {
+		return
+	}
+	defer net.close(listener)
+	bound := endpoint_or_fail(t, listener)
+	socket, derr := dial_tcp_timeout(bound, time.Second)
+	if !testing.expectf(t, derr == .None, "cannot dial: %v", derr) {
+		return
+	}
+	stream := Stream {
+		socket = socket,
+	}
+	defer stream_close(&stream)
+	peer, _, aerr := net.accept_tcp(listener)
+	if !testing.expectf(t, aerr == nil, "cannot accept: %v", aerr) {
+		return
+	}
+	defer net.close(peer)
+	REPLY :: "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+	// Blocking, so one send puts all of it in the client's buffer or fails.
+	sent, serr := net.send_tcp(peer, transmute([]u8)string(REPLY))
+	if !testing.expectf(t, serr == nil && sent == len(REPLY), "sent %d of %d bytes of the reply: %v", sent, len(REPLY), serr) {
+		return
+	}
+
+	resp, err := http_exchange(&stream, Http_Request{method = "GET", path = "/", host = "mock.invalid"}, context.temp_allocator, idle = 1)
+	testing.expectf(t, err == .None && resp.status == 200 && string(resp.body) == "ok", "a reply already in the buffer was %v, status %d, body %q", err, resp.status, resp.body)
+	free_all(context.temp_allocator)
 }

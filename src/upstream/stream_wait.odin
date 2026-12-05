@@ -9,8 +9,9 @@ tests, as `note_udp_wait` keeps for UDP: `stream_wait_left` notes every bound
 test compares deadlines where judging how long an exchange took against a margin
 is one a scheduler stall can cross (issue #556). Kept per thread, written only
 in tests, and declared in every build for the same reasons as `udp_waits`. The
-`stream-wait` rule in `scripts/lint.py` keeps the package's other files off the
-socket and `tlsx` timeout setters, so a new wait cannot go round the record.
+`stream-wait` rule in `scripts/lint.py` keeps every other call in the package
+off the socket and `tlsx` timeout setters, bar the connection-wide figures it
+marks `lint:allow`, so a new wait cannot go round the record unremarked.
 */
 @(private, thread_local)
 stream_waits: [16]Noted_Wait

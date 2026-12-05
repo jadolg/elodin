@@ -181,7 +181,7 @@ get_h2_conn :: proc(
 			// handshake is done - it waits outside the lock rather than in the
 			// kernel, so that a reader between queries does not hold the lock a
 			// writer needs - and has to be told separately.
-			tlsx.set_timeouts(stream.tls, H2_POLL_INTERVAL, timeout)
+			tlsx.set_timeouts(stream.tls, H2_POLL_INTERVAL, timeout) // lint:allow a poll interval and the connection's figure, not a deadline
 		}
 		hc = make_h2_conn(u, stream)
 		if hc == nil {
@@ -215,9 +215,9 @@ get_h2_conn :: proc(
 		`Pipe_Conn.timeout` exists to avoid. The h2 branch above overrides both
 		already, for its own reasons.
 		*/
-		set_socket_timeouts(stream.socket, timeout)
+		set_socket_timeouts(stream.socket, timeout) // lint:allow the connection's own figure, which per-wait deadlines override
 		if stream.tls != nil {
-			tlsx.set_timeouts(stream.tls, timeout, timeout)
+			tlsx.set_timeouts(stream.tls, timeout, timeout) // lint:allow the connection's own figure, which per-wait deadlines override
 		}
 		put_idle(u, stream)
 		return nil, false, .None
