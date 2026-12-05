@@ -695,7 +695,8 @@ wedge_conn_loop :: proc(conn: ^Wedge_Conn) {
 			// Read and dropped, with the connection left open.
 			continue
 		}
-		framed := frame_tcp(q)
+		framed := frame_tcp(q, context.allocator)
+		defer delete(framed)
 		framed[4] |= 0x80
 		if write_all_tcp(conn.socket, framed) != .None {
 			return
@@ -2327,6 +2328,6 @@ test_a_cancelled_reader_does_not_spin_on_its_loop :: proc(t: ^testing.T) {
 
 	// Well short of the caller's ten seconds, and well past what a loop with
 	// nothing to spin on takes to stop.
-	testing.expect(t, stop_loop_within(l, th, 3 * time.Second), "the loop did not stop: the cancelled caller is still reading")
+	testing.expect(t, stop_loop_within(t, l, th, 3 * time.Second), "the loop did not stop: the cancelled caller is still reading")
 	testing.expectf(t, leg.err == .Timeout, "the cancelled caller ended as %v, expected a timeout", leg.err)
 }

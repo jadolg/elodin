@@ -559,9 +559,10 @@ test_a_quiet_bootstrap_does_not_cost_a_query_its_answer :: proc(t: ^testing.T) {
 	response, err := exchange(u, wire, TIMEOUT, context.temp_allocator)
 	testing.expectf(t, err == .None && response != nil, "the query failed on a quiet bootstrap: %v", err)
 	testing.expect(t, ttl_mock_asked(&boot) > 1, "the premise: the bootstrap was asked again")
-	// The refresh's waits come first; the query's follow.
-	n := udp_wait_count
-	if testing.expectf(t, 2 <= n && n <= len(udp_waits), "%d UDP waits, where the refresh's and the query's were expected", n) {
+	// The refresh's waits come first, sharing one deadline; the query's follow,
+	// sharing another, and none is handed more than the timeout.
+	exchanges := udp_exchanges_within(t, TIMEOUT)
+	if testing.expectf(t, exchanges == 2, "%d deadlines among the UDP waits, where the refresh's and the query's were expected", exchanges) {
 		SHARE :: TIMEOUT / REFRESH_SHARE
 		refresh := udp_waits[0].deadline
 		earliest := time.tick_add(started, SHARE)

@@ -426,7 +426,7 @@ test_a_cancelled_h2_reader_leaves_its_loop :: proc(t: ^testing.T) {
 	// The premise: a reader on the loop, waiting in its read.
 	testing.expect(t, h2_readers_running(u) == 1, "no reader is running on the loop")
 
-	if !testing.expect(t, stop_loop_within(l, th, 5 * time.Second), "the loop never stopped: its reader is still running") {
+	if !testing.expect(t, stop_loop_within(t, l, th, 5 * time.Second), "the loop never stopped: its reader is still running") {
 		return
 	}
 	testing.expect_value(t, h2_readers_running(u), 0)

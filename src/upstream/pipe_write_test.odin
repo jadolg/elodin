@@ -470,7 +470,7 @@ test_a_cancelled_writer_does_not_spin_on_its_loop :: proc(t: ^testing.T) {
 
 	// Well short of the ten seconds, and well past what a loop with nothing to
 	// spin on takes to stop.
-	testing.expect(t, stop_loop_within(l, th, 3 * time.Second), "the loop did not stop: the cancelled writer is still sending")
+	testing.expect(t, stop_loop_within(t, l, th, 3 * time.Second), "the loop did not stop: the cancelled writer is still sending")
 	werr, dead := pipe_dead(r.c)
 	testing.expectf(t, w.err == .Timeout, "the cancelled writer ended as %v, expected a timeout", w.err)
 	testing.expectf(t, dead && werr == .Timeout, "a message left half written did not take the connection down (%v)", werr)

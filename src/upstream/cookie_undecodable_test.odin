@@ -416,6 +416,8 @@ test_upstream_cookie_undecodable_forgery_is_not_taken_as_an_answer :: proc(t: ^t
 	if !ok {
 		return
 	}
+	// `forged` is on the temporary allocator: freed only once the mock is stopped.
+	defer free_all(context.temp_allocator)
 	defer stop_udp_mock(&m, worker, u)
 
 	_, err := exchange(u, probe_query(), time.Second, context.temp_allocator)
@@ -431,7 +433,6 @@ test_upstream_cookie_undecodable_forgery_is_not_taken_as_an_answer :: proc(t: ^t
 
 	// It really did answer; the datagram was passed over rather than never sent.
 	testing.expect(t, mock_queries(&m) > 1, "the responder never saw the second query")
-	free_all(context.temp_allocator)
 }
 
 /*
@@ -454,6 +455,8 @@ test_upstream_cookie_undecodable_reply_is_accepted_when_none_is_owed :: proc(t: 
 	if !ok {
 		return
 	}
+	// `forged` is on the temporary allocator: freed only once the mock is stopped.
+	defer free_all(context.temp_allocator)
 	defer stop_udp_mock(&m, worker, u)
 
 	response, err := exchange(u, probe_query(), time.Second, context.temp_allocator)
@@ -462,7 +465,6 @@ test_upstream_cookie_undecodable_reply_is_accepted_when_none_is_owed :: proc(t: 
 	if response != nil {
 		testing.expect(t, mem.compare(response[2:], forged[2:]) == 0, "the bytes that came back are not the ones sent")
 	}
-	free_all(context.temp_allocator)
 }
 
 /*

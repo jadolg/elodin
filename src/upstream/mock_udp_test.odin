@@ -208,9 +208,10 @@ hold_until_stop :: proc(stop: ^bool) {
 
 /*
 The next connection on `listener`, or false once `stop` is set or `accept`
-fails other than by the listener's receive timeout. That timeout bounds each
-`accept` only so that `stop` is seen: a connect slower than it, which a loaded
-machine makes, is waited for rather than taken for no connection at all.
+fails other than by the listener's receive timeout, a signal, or a connection
+reset while it queued. That timeout bounds each `accept` only so that `stop` is
+seen: a connect slower than it, which a loaded machine makes, is waited for
+rather than taken for no connection at all.
 */
 @(private)
 accept_until_stop :: proc(listener: net.TCP_Socket, stop: ^bool) -> (net.TCP_Socket, bool) {
@@ -219,7 +220,7 @@ accept_until_stop :: proc(listener: net.TCP_Socket, stop: ^bool) -> (net.TCP_Soc
 		if err == nil {
 			return client, true
 		}
-		if !netx.timed_out(err) {
+		if !netx.timed_out(err) && err != .Aborted && err != .Interrupted {
 			return {}, false
 		}
 	}
@@ -516,11 +517,12 @@ h2_test_conn :: proc(t: ^testing.T, u: ^Upstream, port: int, poll: time.Duration
 Stop loop `l`, run on thread `th`, the way the server does (`loop.stop`, then
 `loop.cancel_all`), and destroy both. True when `th` ended within `within`.
 When it did not, it gets `STOP_GRACE` more before the loop is freed, so a
-failing run reports rather than hangs; past that the loop and thread are left
-as they are, since a fiber may still be using them.
+failing run reports rather than hangs. Past that the test fails and ends there
+(`testing.fail_now`): a fiber may still be using the loop, the thread and the
+caller's fixtures, and the runner keeps a stopped test's memory for it.
 */
 @(private)
-stop_loop_within :: proc(l: ^loop.Loop, th: ^thread.Thread, within: time.Duration) -> (stopped: bool) {
+stop_loop_within :: proc(t: ^testing.T, l: ^loop.Loop, th: ^thread.Thread, within: time.Duration, loc := #caller_location) -> (stopped: bool) {
 	STOP_GRACE :: 15 * time.Second
 	Stopper :: struct {
 		l:    ^loop.Loop,
@@ -530,7 +532,7 @@ stop_loop_within :: proc(l: ^loop.Loop, th: ^thread.Thread, within: time.Duratio
 	// On the heap: a waiter still blocked on `th` keeps using it after a return.
 	s := new(Stopper)
 	if s == nil {
-		return false
+		testing.fail_now(t, "no room to stop the loop", loc)
 	}
 	s.l, s.th = l, th
 	waiter := thread.create_and_start_with_poly_data(s, proc(s: ^Stopper) {
@@ -540,12 +542,11 @@ stop_loop_within :: proc(l: ^loop.Loop, th: ^thread.Thread, within: time.Duratio
 		sync.sema_post(&s.done)
 	})
 	if waiter == nil {
-		free(s)
-		return false
+		testing.fail_now(t, "cannot start the thread that stops the loop", loc)
 	}
 	stopped = sync.sema_wait_with_timeout(&s.done, within)
 	if !stopped && !sync.sema_wait_with_timeout(&s.done, STOP_GRACE) {
-		return false
+		testing.fail_now(t, "the loop never stopped: a fiber is still running on it", loc)
 	}
 	thread.join(waiter)
 	thread.destroy(waiter)
