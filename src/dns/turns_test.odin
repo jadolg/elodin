@@ -63,15 +63,18 @@ test_decoding_gives_the_loop_turns :: proc(t: ^testing.T) {
 		// One byte short of the step, then the byte that crosses it.
 		beside(s)
 		spent := 0
-		s.charged &&= charge_against(&h, &spent, DECODE_BYTES_PER_TURN - 1)
+		// Every charge is made: `&&=` would skip the rest after a refusal.
+		short_ok := charge_against(&h, &spent, DECODE_BYTES_PER_TURN - 1)
 		s.short_of_a_turn = s.other_ran
-		s.charged &&= charge_against(&h, &spent, 1)
+		crossing_ok := charge_against(&h, &spent, 1)
+		s.charged = short_ok && crossing_ok
 		s.at_a_turn = s.other_ran
 		release_against(&h, &spent)
 
 		// A reading nobody counts is not a request, and takes no turns.
 		beside(s)
-		s.charged &&= charge_against(&h, nil, 4 * DECODE_BYTES_PER_TURN)
+		uncounted_ok := charge_against(&h, nil, 4 * DECODE_BYTES_PER_TURN)
+		s.charged = s.charged && uncounted_ok
 		s.uncounted = s.other_ran
 
 		// An ordinary answer decodes without a turn.

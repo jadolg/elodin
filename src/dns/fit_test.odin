@@ -35,7 +35,9 @@ ns_at :: proc(zone, target: string) -> Record {
 a_run :: proc(name: string, n: int) -> []Record {
 	out := make([]Record, n, context.temp_allocator)
 	for i in 0 ..< n {
-		out[i] = a_answer(name, 300, u8(i))
+		// Two octets of address, so a run of thousands holds no record twice
+		// (RFC 2181 section 5).
+		out[i] = Record{name = name, type = .A, class = .IN, ttl = 300, data = Rdata_A{addr = {10, 0, u8(i >> 8), u8(i)}}}
 	}
 	return out
 }

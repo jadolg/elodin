@@ -201,7 +201,7 @@ test_ensure_opt_leaves_an_existing_record_alone :: proc(t: ^testing.T) {
 	}
 	wire := answer_with(one_opt(options))
 
-	out, ok := ensure_opt(wire, 4096, context.temp_allocator)
+	out, ok := ensure_opt(wire, MAX_EDNS_UDP_SIZE, context.temp_allocator)
 	testing.expect(t, ok, "ensure_opt failed")
 	// As `remove_opt` on a message with none: the answer comes straight back.
 	testing.expect(t, raw_data(out) == raw_data(wire), "a copy was made of a message that already had one")
@@ -246,7 +246,7 @@ test_ensure_opt_and_remove_opt_round_trip :: proc(t: ^testing.T) {
 @(test)
 test_peek_opt_unreadable_names_each_shape :: proc(t: ^testing.T) {
 	a := Record{name = "www.example.com.", type = .A, class = .IN, ttl = 300, data = Rdata_A{addr = {192, 0, 2, 1}}}
-	opt := make_opt(4096, false)
+	opt := make_opt(MAX_EDNS_UDP_SIZE, false)
 	owned := opt
 	owned.name = "example."
 	with_option := opt

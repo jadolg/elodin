@@ -244,7 +244,7 @@ test_ensure_edns_option_uses_an_existing_opt_record :: proc(t: ^testing.T) {
 	wire := opt_query(existing)
 
 	cookie := []u8{1, 2, 3, 4, 5, 6, 7, 8}
-	out, ok := ensure_edns_option(wire, .Cookie, cookie, 4096, context.temp_allocator)
+	out, ok := ensure_edns_option(wire, .Cookie, cookie, MAX_EDNS_UDP_SIZE, context.temp_allocator)
 	testing.expect(t, ok, "ensure_edns_option failed")
 	testing.expect_value(t, len(out), len(wire) + 4 + len(cookie))
 
@@ -347,8 +347,8 @@ test_set_edns_udp_size_rewrites_the_opt_class :: proc(t: ^testing.T) {
 	testing.expect_value(t, int(edns_udp_size(m)), 512)
 
 	// And it is a plain assignment, not a ceiling: raising it works too.
-	testing.expect(t, set_edns_udp_size(wire, 4096), "set_edns_udp_size failed on the way up")
-	testing.expect_value(t, int(peek_udp_size(wire)), 4096)
+	testing.expect(t, set_edns_udp_size(wire, MAX_EDNS_UDP_SIZE), "set_edns_udp_size failed on the way up")
+	testing.expect_value(t, int(peek_udp_size(wire)), MAX_EDNS_UDP_SIZE)
 
 	free_all(context.temp_allocator)
 }
@@ -569,7 +569,7 @@ raw_opt :: proc(options: ..[]u8) -> []u8 {
 	b := make([dynamic]u8, 0, 32, context.temp_allocator)
 	append(&b, 0)                      // root owner name
 	append(&b, 0x00, 0x29)             // OPT
-	append(&b, 0x04, 0xd0)             // 1232
+	append_u16(&b, EDNS_UDP_SIZE)
 	append(&b, 0x00, 0x00, 0x00, 0x00) // extended rcode, version, flags
 	n := 0
 	for part in options {

@@ -140,7 +140,7 @@ test_ensure_opt_decodes_nothing :: proc(t: ^testing.T) {
 	out, ok := ensure_opt(wire, EDNS_UDP_SIZE, context.temp_allocator, &spent)
 	testing.expect(t, ok, "ensure_opt failed")
 	testing.expect_value(t, spent, 0)
-	testing.expect_value(t, len(out), len(wire) + 11)
+	testing.expect_value(t, len(out), len(wire) + EMPTY_OPT_SIZE)
 	free_all(context.temp_allocator)
 }
 
@@ -218,7 +218,7 @@ one_minted_opt :: proc() -> []Record {
 @(test)
 test_add_opt_record_appends_past_an_opt_typed_answer :: proc(t: ^testing.T) {
 	wire := append_fixture()
-	answer_opt := make([]u8, len(wire) + 11, context.temp_allocator)
+	answer_opt := make([]u8, len(wire) + EMPTY_OPT_SIZE, context.temp_allocator)
 	copy(answer_opt, wire)
 	// A root-owned OPT record with an empty RDATA, counted in ANCOUNT.
 	answer_opt[len(wire) + 2] = u8(Type.OPT)
@@ -227,6 +227,6 @@ test_add_opt_record_appends_past_an_opt_typed_answer :: proc(t: ^testing.T) {
 	out, ok := add_opt_record(answer_opt, EDNS_UDP_SIZE, nil, context.temp_allocator, &spent)
 	testing.expect(t, ok, "an OPT-typed answer record stopped the mint")
 	testing.expect_value(t, spent, 0)
-	testing.expect_value(t, len(out), len(answer_opt) + 11)
+	testing.expect_value(t, len(out), len(answer_opt) + EMPTY_OPT_SIZE)
 	free_all(context.temp_allocator)
 }

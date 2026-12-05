@@ -36,9 +36,8 @@ caller patching fields at offsets into `msg` patches those below it. `msg`
 itself comes back, and `kept` is its length, where it holds no more records than
 a cut does, where it cannot be walked or a name it reads cannot be (the decode
 that follows meets the same fault), and where `allocator` runs dry. Allocates
-the result from
-`allocator`, and the authority section of a referral cut in its additional
-section, against `spent` (see `REQUEST_DECODE_BUDGET`).
+the result from `allocator`, and the authority section of a referral cut in its
+additional section, against `spent` (see `REQUEST_DECODE_BUDGET`).
 */
 cut_to_fit :: proc(
 	msg: []u8,

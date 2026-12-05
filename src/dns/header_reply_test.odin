@@ -68,7 +68,7 @@ test_slipped_reply_carries_opt_when_the_query_did :: proc(t: ^testing.T) {
 	CASES := []Case {
 		{what = "no OPT", opts = nil},
 		{what = "OPT, DO clear", opts = {make_opt(EDNS_UDP_SIZE, false)}, want_opt = true},
-		{what = "OPT, DO set", opts = {make_opt(4096, true)}, want_opt = true, want_do = true},
+		{what = "OPT, DO set", opts = {make_opt(MAX_EDNS_UDP_SIZE, true)}, want_opt = true, want_do = true},
 		{what = "OPT in version 1", opts = {v1}},
 		{what = "OPT owned by a name other than the root", opts = {not_root}},
 	}

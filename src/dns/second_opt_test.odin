@@ -31,7 +31,7 @@ two_opts :: proc(first_options: int) -> Message {
 		}
 		first.data = Rdata_OPT{options = options}
 	}
-	second := make_opt(4096, false)
+	second := make_opt(MAX_EDNS_UDP_SIZE, false)
 	additional := make([]Record, 2, context.temp_allocator)
 	additional[0] = first
 	additional[1] = second

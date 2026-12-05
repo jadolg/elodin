@@ -540,15 +540,15 @@ test_peek_udp_size_reads_no_opt_that_overruns :: proc(t: ^testing.T) {
 	m := Message {
 		id         = 1,
 		question   = []Question{{name = "example.com.", type = .A, class = .IN}},
-		additional = []Record{make_opt(4096, false)},
+		additional = []Record{make_opt(MAX_EDNS_UDP_SIZE, false)},
 	}
 	wire, _, err := encode_message(m, context.temp_allocator)
 	defer free_all(context.temp_allocator)
 	if !testing.expect_value(t, err, Encode_Error.None) {
 		return
 	}
-	// The premise: as encoded, the record states 4096.
-	testing.expect_value(t, peek_udp_size(wire), u16(4096))
+	// The premise: as encoded, the record states it.
+	testing.expect_value(t, peek_udp_size(wire), u16(MAX_EDNS_UDP_SIZE))
 	// The last two bytes are its RDLENGTH, zero; one is a byte the message lacks.
 	wire[len(wire) - 1] = 1
 	testing.expect_value(t, peek_udp_size(wire), u16(MAX_UDP_SIZE))
