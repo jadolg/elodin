@@ -1100,10 +1100,11 @@ Refused :: struct {
 /*
 One request for another path on a connection with `charged` bytes of answers
 already waiting, on a server whose `answer_pool` is full with `pool_full`, on a
-loop whose fibers cannot allocate `refuse` bytes; zero refuses nothing.
+loop whose fibers cannot allocate `refuse` bytes; zero refuses nothing. The peer
+stays until `await` is written: an answer's body can go out after its headers.
 */
 @(private = "file")
-refused_answer :: proc(t: ^testing.T, charged: int, pool_full := false, refuse := 0) -> (r: Refused) {
+refused_answer :: proc(t: ^testing.T, charged: int, pool_full := false, refuse := 0, await := "GMT") -> (r: Refused) {
 	cfg := doh2_config(STREAM_MAX_IN_FLIGHT)
 	refusing := Refusing_Allocator {
 		size = refuse,
@@ -1121,9 +1122,8 @@ refused_answer :: proc(t: ^testing.T, charged: int, pool_full := false, refuse :
 		run.s.answer_pool = pool
 	}
 	run.ctx.answer_bytes = charged
-	// The peer stays until a reply is out: a 404 is a table index on the wire,
-	// but every reply's `date` ends in GMT.
-	h2_run_serve(&run, "/not-the-endpoint", await = "GMT")
+	// A 404 is a table index on the wire, but every reply's `date` ends in GMT.
+	h2_run_serve(&run, "/not-the-endpoint", await = await)
 	defer delete(run.script.output)
 	return Refused {
 		status = strings.clone(first_status(run.script.output[:]), context.temp_allocator),
@@ -1160,7 +1160,8 @@ with the connection's.
 */
 @(test)
 test_doh2_an_answer_past_the_connection_budget_waits_in_the_pool :: proc(t: ^testing.T) {
-	got := refused_answer(t, charged = STREAM_MAX_ANSWER_BYTES)
+	// The body, written from the pool after the headers.
+	got := refused_answer(t, charged = STREAM_MAX_ANSWER_BYTES, await = NOT_FOUND_BODY)
 	testing.expect_value(t, got.status, "404")
 	testing.expect(t, got.body, "the answer went without its body")
 	testing.expect_value(t, got.pending, 0)
