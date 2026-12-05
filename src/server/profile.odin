@@ -389,7 +389,7 @@ profile_servable_port :: proc(p: ^Profile_Signer, port: string) -> bool {
 		return false
 	}
 	n, ok := netx.parse_decimal(port, 65535)
-	return ok && (n == 443 || int(n) == p.doh_port)
+	return ok && (n == dns.DOH_DEFAULT_PORT || int(n) == p.doh_port)
 }
 
 @(private)

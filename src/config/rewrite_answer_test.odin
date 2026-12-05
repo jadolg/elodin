@@ -567,3 +567,16 @@ test_a_wildcard_on_the_root_is_refused :: proc(t: ^testing.T) {
 	)
 	free_all(context.temp_allocator)
 }
+
+// `*` alone names what `*.` does, and is refused the same way.
+@(test)
+test_a_bare_star_rewrite_is_refused_as_the_root :: proc(t: ^testing.T) {
+	expect_refused(
+		t,
+		MINIMAL + "rewrites:\n  - domain: \"*\"\n    answer: 192.168.1.50\n",
+		"rewrites[0].domain: \"*.\" rewrites every name; write the zone the rule is for, such as *.lan",
+		exact = true,
+		count = 1,
+	)
+	free_all(context.temp_allocator)
+}
