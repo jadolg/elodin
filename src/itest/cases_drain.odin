@@ -88,12 +88,12 @@ run_drain_cases :: proc(r: ^Runner) {
 	if !check(r, tcp_ok, "cannot connect over TCP") {
 		return
 	}
-	defer close_tls(&tcp)
+	defer close_conn(&tcp)
 	dot, dot_ok := dial_tls(dot_port)
 	if !check(r, dot_ok, "cannot connect over DoT") {
 		return
 	}
-	defer close_tls(&dot)
+	defer close_conn(&dot)
 	h2c, h2_ok := h2_connect(doh_port)
 	if !check(r, h2_ok, "cannot connect over DoH/2") {
 		return
@@ -103,7 +103,7 @@ run_drain_cases :: proc(r: ^Runner) {
 	if !check(r, h1_ok, "cannot connect over DoH/1.1") {
 		return
 	}
-	defer close_tls(&h1)
+	defer close_conn(&h1)
 
 	a := u16(dns.Type.A)
 	mock_hold_until(mock, DRAIN_TRANSPORTS + 1)
@@ -141,9 +141,8 @@ run_drain_cases :: proc(r: ^Runner) {
 	}
 
 	h2_collect(h2c, {1}, DRAIN_CLIENT_TIMEOUT)
-	if res, found := h2_finished(r, h2c, 1); found {
-		check(r, res.done && res.status == 200, "the stream in flight over DoH/2 ended with status %d (done %v)", res.status, res.done)
-	}
+	res := stream_result(r, h2c, 1)
+	check(r, res.done && res.status == 200, "the stream in flight over DoH/2 ended with status %d (done %v)", res.status, res.done)
 	// RFC 9113 section 6.8: GOAWAY(NO_ERROR) naming the stream that was answered.
 	if check(r, h2c.goaway, "no GOAWAY over DoH/2") {
 		check(r, h2c.goaway_code == h2.Error_Code.No_Error, "GOAWAY code %v", h2c.goaway_code)
