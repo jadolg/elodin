@@ -214,7 +214,9 @@ test_a_signer_read_without_memory_is_not_a_bad_name :: proc(t: ^testing.T) {
 			return
 		}
 		sig, perr := parse_rrsig(rdata, context.temp_allocator)
-		testing.expect_value(t, perr, Parse_Error.None)
+		if !testing.expect_value(t, perr, Parse_Error.None) {
+			return
+		}
 		testing.expect(t, sig.signer != "", "the captured RRSIG names no signer")
 		_, dry_err := parse_rrsig(rdata, mem.nil_allocator())
 		testing.expect_value(t, dry_err, Parse_Error.Out_Of_Memory)

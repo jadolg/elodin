@@ -107,7 +107,9 @@ test_a_signed_cut_below_the_ceiling_is_judged_on_its_own_keys :: proc(t: ^testin
 	// The same answer stripped of its signature is a forgery in a zone this
 	// walk read, and is called one rather than blamed on the ceiling above.
 	msg, err := dns.decode_message(scenario_fixture(C3_FIXTURES, "c3_answer"), context.temp_allocator)
-	testing.expect(t, err == .None, "the fixture should decode")
+	if !testing.expect(t, err == .None, "the fixture should decode") {
+		return
+	}
 	unsigned := make([dynamic]dns.Record, context.temp_allocator)
 	for rr in msg.answer {
 		if rr.type != .RRSIG {
@@ -116,7 +118,9 @@ test_a_signed_cut_below_the_ceiling_is_judged_on_its_own_keys :: proc(t: ^testin
 	}
 	msg.answer = unsigned[:]
 	wire, _, encode_err := dns.encode_message(msg, context.temp_allocator)
-	testing.expect_value(t, encode_err, dns.Encode_Error.None)
+	if !testing.expect_value(t, encode_err, dns.Encode_Error.None) {
+		return
+	}
 
 	fresh := make_validator(scenario_query, &C3_FIXTURES, Options{anchors = anchors, max_nsec3_iterations = 5})
 	defer destroy_validator(fresh)

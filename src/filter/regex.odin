@@ -10,6 +10,7 @@ import "core:text/regex/compiler"
 import "core:text/regex/parser"
 import "core:text/regex/virtual_machine"
 import "elodin:dns"
+import "elodin:netx"
 
 /*
 Adblock regex rules: `/ads[0-9]+\.example\./`.
@@ -211,9 +212,8 @@ BROAD_PROBES :: [2]string{"x.invalid", "0.test"}
 @(private)
 matches_probes :: proc(re: regex.Regular_Expression, shortcut: string, temp: mem.Allocator) -> bool {
 	url_buf: [len(URL_PREFIX) + MAX_REGEX_NAME]u8
-	copy(url_buf[:], URL_PREFIX)
 	for probe in BROAD_PROBES {
-		url := string(url_buf[:len(URL_PREFIX) + copy(url_buf[len(URL_PREFIX):], probe)])
+		url := url_of(url_buf[:], probe)
 		if !strings.contains(url, shortcut) {
 			return false
 		}
@@ -303,7 +303,7 @@ regex_parses :: proc(s: ^Set, pattern: string) -> bool {
 What one pattern's parse, compile and trial match may take, committed whole
 when the scratch arena is made: neither the parser nor the compiler checks an
 allocation, so one refused partway would leave a node or an instruction out.
-A pattern MAX_REGEX_PATTERN long takes about a tenth of it
+A pattern MAX_REGEX_PATTERN long takes under a tenth of it
 (`test_every_pattern_fits_the_regex_scratch`).
 */
 @(private)
@@ -374,11 +374,8 @@ regex_lookup :: proc(s: ^Set, normalised: string, qtype: dns.Type, some_type := 
 	arena: mem.Arena
 	mem.arena_init(&arena, buf[:])
 	scratch := mem.arena_allocator(&arena)
-	// The URL urlfilter builds for a name, which a rule's shortcut is looked for in.
 	url_buf: [len(URL_PREFIX) + MAX_REGEX_NAME]u8
-	copy(url_buf[:], URL_PREFIX)
-	copy(url_buf[len(URL_PREFIX):], subject)
-	url := string(url_buf[:len(URL_PREFIX) + len(subject)])
+	url := url_of(url_buf[:], subject)
 	for r in s.regexes {
 		any_type := type_is_any(r.types^)
 		wanted := !any_type if some_type else type_matches(r.types^, qtype)
@@ -423,8 +420,8 @@ regex_subject :: proc(name: string, buf: []u8) -> (subject: string, fits: bool) 
 		c := name[i]
 		switch c {
 		case '\\':
-			if i + 3 < len(name) && is_digit(name[i + 1]) && is_digit(name[i + 2]) && is_digit(name[i + 3]) {
-				b := int(name[i + 1] - '0') * 100 + int(name[i + 2] - '0') * 10 + int(name[i + 3] - '0')
+			digits := name[i + 1:min(i + 4, len(name))]
+			if b, ok := netx.parse_decimal(digits, 255); ok && len(digits) == 3 {
 				if b == '.' || b == '\\' || b == ' ' {
 					put(buf, &n, '\\', u8(b)) or_return
 				} else {
@@ -442,12 +439,15 @@ regex_subject :: proc(name: string, buf: []u8) -> (subject: string, fits: bool) 
 }
 
 @(private)
-is_digit :: proc(c: u8) -> bool {
-	return c >= '0' && c <= '9'
-}
-
-@(private)
 URL_PREFIX :: "http://"
+
+// The URL urlfilter builds for `name`, written into `buf`: what a rule's
+// shortcut is looked for in. `buf` holds `URL_PREFIX` and the longest name.
+@(private)
+url_of :: proc(buf: []u8, name: string) -> string {
+	n := copy(buf, URL_PREFIX)
+	return string(buf[:n + copy(buf[n:], name)])
+}
 
 /*
 urlfilter's `findRegexpShortcut`: the longest run of the pattern holding no

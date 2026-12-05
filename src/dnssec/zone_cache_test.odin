@@ -11,16 +11,22 @@ Issue #336: the zone-key cache is bounded by bytes as well as entries, keeps
 only the keys that can sign, and evicts one cold entry when it fills.
 
 Each is a way for one client's names to cost everybody else. A count bound says
-nothing about size, so a zone that publishes sixty-four RSA keys would occupy as
-much room as `MAX_KEYS_PER_ZONE` times the largest key the parser will read;
-copying every parsed key would keep ones that cannot sign anything; and a full
-cache that threw away every zone in it would let a flood of fresh names take the
-root and the TLDs with it and leave every client re-walking from the top.
+nothing about size, so a zone that publishes `MAX_KEYS_PER_ZONE` keys could
+occupy as much room as that many times whatever a DNS message carries; copying
+every parsed key would keep ones that cannot sign anything; and a full cache
+that threw away every zone in it would let a flood of fresh names take the root
+and the TLDs with it and leave every client re-walking from the top.
 */
 
 // These tests never reach an upstream (`counting_query` with no counter
 // refuses): what they exercise is the cache itself, reached through `cache_put`
 // and `cache_get` directly.
+
+// The RDATA of the largest RSA key `rsa_spki` will verify with: flags, protocol
+// and algorithm, then the three-octet exponent length RFC 3110 section 2 allows,
+// the longest exponent and the longest modulus.
+@(private = "file")
+LARGEST_RSA_RDATA :: 4 + 3 + MAX_EXPONENT_BYTES + MAX_MODULUS_BYTES
 
 // As many keys as a zone may publish, each the largest RSA key `rsa_spki` will
 // verify with: several times `MAX_CACHED_ZONE_KEY_BYTES` together.
@@ -28,9 +34,28 @@ root and the TLDs with it and leave every client re-walking from the top.
 huge_key_set :: proc() -> []Dnskey {
 	huge := make([]Dnskey, MAX_KEYS_PER_ZONE, context.temp_allocator)
 	for &key in huge {
-		key = sized_key(4 + MAX_MODULUS_BYTES + MAX_EXPONENT_BYTES)
+		key = sized_key(LARGEST_RSA_RDATA)
 	}
 	return huge
+}
+
+// `LARGEST_RSA_RDATA` is a key `rsa_spki` reads, and one octet more of modulus
+// is not.
+@(test)
+test_the_largest_rsa_key_is_one_rsa_spki_reads :: proc(t: ^testing.T) {
+	// The key field, past the four octets before it, one octet over.
+	key := make([]u8, LARGEST_RSA_RDATA - 4 + 1, context.temp_allocator)
+	key[2] = MAX_EXPONENT_BYTES
+	// `MAX_EXPONENT`, 2^32 + 1.
+	key[3], key[3 + MAX_EXPONENT_BYTES - 1] = 1, 1
+	for &b in key[3 + MAX_EXPONENT_BYTES:] {
+		b = 0xff
+	}
+	_, fits := rsa_spki(key[:len(key) - 1], context.temp_allocator)
+	testing.expect(t, fits, "the largest key was refused")
+	_, over := rsa_spki(key, context.temp_allocator)
+	testing.expect(t, !over, "a key one octet over the largest was read")
+	free_all(context.temp_allocator)
 }
 
 // The entries on the eviction list, walked no further than `limit + 1`, so a
@@ -84,9 +109,9 @@ One zone cannot take an unbounded share of the cache.
 
 `fetch_keys` admits `MAX_KEYS_PER_ZONE` records and `parse_dnskey` bounds none
 of them, so without a byte bound what a single apex could hand the cache would
-be bounded only by what fits in a DNS message. Multiply
-that by `DEFAULT_MAX_CACHED_ZONES` and the cache alone is larger than the
-machines this runs on.
+be bounded only by what fits in a DNS message. Multiply that by
+`DEFAULT_MAX_CACHED_ZONES` and the cache alone is larger than the machines this
+runs on.
 */
 @(test)
 test_one_zone_cannot_fill_the_cache_by_itself :: proc(t: ^testing.T) {

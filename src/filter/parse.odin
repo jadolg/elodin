@@ -14,7 +14,7 @@ Format :: enum u8 {
 
 // Entries a hosts-format blocklist carries for its own housekeeping.
 @(private)
-LOCALHOST_NAMES := []string {
+LOCALHOST_NAMES :: [?]string {
 	"localhost",
 	"localhost.localdomain",
 	"local",

@@ -154,6 +154,9 @@ type_union :: proc(a, b: Type_Filter, buf: []u16) -> (out: Type_Filter, ok: bool
 	return {buf[:n], a.negated || b.negated}, n <= MAX_RULE_TYPES
 }
 
+// The type filters a set keeps at most: see `type_intern`.
+MAX_TYPE_FILTERS :: 4096
+
 /*
 The id of `f` among the set's filters, added if it is new. Id 0 is the filter
 that matches nothing, which a name's anchor without a `$dnstype` rule has.
@@ -165,8 +168,6 @@ rule, which bounds what a list built to make every step distinct can make this
 hold, at about 300 bytes each, where lists in use narrow names to a few. False
 too, setting `out_of_memory`, when there is no memory to keep `f`.
 */
-MAX_TYPE_FILTERS :: 4096
-
 @(private)
 type_intern :: proc(s: ^Set, f: Type_Filter) -> (id: u32, ok: bool) {
 	key_buf: [1 + 2 * MAX_RULE_TYPES]u8

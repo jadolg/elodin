@@ -126,7 +126,9 @@ test_an_nsec3_name_error_validates_and_says_what_it_hashed :: proc(t: ^testing.T
 	defer destroy_validator(v)
 
 	msg, err := dns.decode_message(scenario_fixture(N3_FIXTURES, "n3_nx"), context.temp_allocator)
-	testing.expect(t, err == .None, "the fixture should decode")
+	if !testing.expect(t, err == .None, "the fixture should decode") {
+		return
+	}
 
 	budget := query_budget(v)
 	result := validate_denial(v, &budget, msg, N3_QNAME, .A, .IN, u32(FIXTURE_TIME), fixture_now(), context.temp_allocator)
@@ -153,7 +155,9 @@ test_an_nsec3_name_error_on_unknown_flags_is_bogus :: proc(t: ^testing.T) {
 	defer destroy_validator(v)
 
 	msg, err := dns.decode_message(scenario_fixture(N3_FIXTURES, "n3_nx_unknown_flags"), context.temp_allocator)
-	testing.expect(t, err == .None, "the fixture should decode")
+	if !testing.expect(t, err == .None, "the fixture should decode") {
+		return
+	}
 
 	saw_flags := false
 	for rr in msg.authority {
@@ -186,7 +190,9 @@ test_an_nsec3_name_error_that_runs_out_of_hashing_is_indeterminate :: proc(t: ^t
 	defer destroy_validator(measure_v)
 
 	msg, err := dns.decode_message(scenario_fixture(N3_FIXTURES, "n3_nx"), context.temp_allocator)
-	testing.expect(t, err == .None, "the fixture should decode")
+	if !testing.expect(t, err == .None, "the fixture should decode") {
+		return
+	}
 
 	whole := query_budget(measure_v)
 	validate_denial(measure_v, &whole, msg, N3_QNAME, .A, .IN, u32(FIXTURE_TIME), fixture_now(), context.temp_allocator)
@@ -255,7 +261,9 @@ BIND and Knot do - rather than SERVFAIL for every name under it. Issue #331.
 @(test)
 test_the_configured_iteration_ceiling_reaches_the_proof :: proc(t: ^testing.T) {
 	msg, err := dns.decode_message(scenario_fixture(N3_FIXTURES, "n3_nx"), context.temp_allocator)
-	testing.expect(t, err == .None, "the fixture should decode")
+	if !testing.expect(t, err == .None, "the fixture should decode") {
+		return
+	}
 
 	anchors := fixture_anchors(N3_ANCHOR)
 
@@ -335,7 +343,9 @@ in those words, rather than the same sentence about a chain every
 @(test)
 test_a_walk_that_ran_out_of_lookups_does_not_blame_the_hashing :: proc(t: ^testing.T) {
 	msg, err := dns.decode_message(scenario_fixture(N3_FIXTURES, "n3_nx"), context.temp_allocator)
-	testing.expect(t, err == .None, "the fixture should decode")
+	if !testing.expect(t, err == .None, "the fixture should decode") {
+		return
+	}
 
 	v := scenario_validator(&N3_FIXTURES, N3_ANCHOR)
 	defer destroy_validator(v)
@@ -360,7 +370,9 @@ test_a_walk_that_ran_out_of_lookups_does_not_blame_the_hashing :: proc(t: ^testi
 @(test)
 test_a_walk_out_of_lookups_at_the_keys_says_so :: proc(t: ^testing.T) {
 	msg, err := dns.decode_message(scenario_fixture(N3_FIXTURES, "n3_nx"), context.temp_allocator)
-	testing.expect(t, err == .None, "the fixture should decode")
+	if !testing.expect(t, err == .None, "the fixture should decode") {
+		return
+	}
 
 	v := scenario_validator(&N3_FIXTURES, N3_ANCHOR)
 	defer destroy_validator(v)
@@ -391,7 +403,9 @@ test_a_forged_unsigned_answer_past_the_ceiling_is_not_served :: proc(t: ^testing
 	anchors := fixture_anchors(N3_ANCHOR)
 
 	msg, err := dns.decode_message(scenario_fixture(N3_FIXTURES, "n3_nx"), context.temp_allocator)
-	testing.expect(t, err == .None, "the fixture should decode")
+	if !testing.expect(t, err == .None, "the fixture should decode") {
+		return
+	}
 	msg.flags.rcode = u8(dns.Rcode.No_Error)
 	msg.authority = nil
 	answer := make([]dns.Record, 1, context.temp_allocator)
@@ -429,7 +443,9 @@ test_an_unsigned_denial_past_the_ceiling_is_not_called_forged :: proc(t: ^testin
 	anchors := fixture_anchors(N3_ANCHOR)
 	for rc in ([]dns.Rcode{.No_Error, .NX_Domain}) {
 		msg, err := dns.decode_message(scenario_fixture(N3_FIXTURES, "n3_nx"), context.temp_allocator)
-		testing.expect(t, err == .None, "the fixture should decode")
+		if !testing.expect(t, err == .None, "the fixture should decode") {
+			return
+		}
 		msg.flags.rcode = u8(rc)
 		msg.authority = nil
 		msg.answer = nil
