@@ -107,10 +107,10 @@ test_a_race_starts_only_the_legs_its_budget_has_room_for :: proc(t: ^testing.T) 
 		testing.expectf(t, err == .None, "%s: the race was not answered: %v", c.name, err)
 		// Every leg has let go of the group once it is not busy, and a leg that
 		// has let go has had its answer.
-		if !testing.expectf(t, testkit.wait_until(g, legs_done, 5 * time.Second), "%s: a leg never finished", c.name) {
-			// Destroyed under a leg still holding it would be a use after free.
-			free_all(context.temp_allocator)
-			return
+		if !testkit.wait_until(g, legs_done, 5 * time.Second) {
+			// A leg still holds the group and this frame's budgets: the test
+			// ends where it stands, which the runner keeps (see `stop_loop_within`).
+			testing.fail_now(t, fmt.tprintf("%s: a leg never finished", c.name))
 		}
 		testing.expectf(
 			t,
@@ -150,10 +150,10 @@ test_a_race_answer_that_cannot_be_copied_is_not_an_empty_answer :: proc(t: ^test
 	resp, _, err := resolve_race(g, wire, 2 * time.Second, mem.nil_allocator())
 	testing.expect_value(t, err, Error.Out_Of_Memory)
 	testing.expect_value(t, len(resp), 0)
-	if !testing.expect(t, testkit.wait_until(g, legs_done, 5 * time.Second), "a leg never finished") {
-		// Destroyed under a leg still holding it would be a use after free.
-		free_all(context.temp_allocator)
-		return
+	if !testkit.wait_until(g, legs_done, 5 * time.Second) {
+		// A leg still holds the group: the test ends where it stands, which the
+		// runner keeps (see `stop_loop_within`).
+		testing.fail_now(t, "a leg never finished")
 	}
 	destroy_group(g)
 	free_all(context.temp_allocator)

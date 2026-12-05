@@ -486,7 +486,12 @@ handoff_await :: proc(u: ^Upstream, ready: proc(c: ^Pipe_Conn) -> bool, also: ^b
 		also:  ^bool,
 		found: ^Pipe_Conn,
 	}
+	// Kept once found: `testkit.wait_until` asks again after it holds, and the
+	// state it saw may have moved on by then.
 	found :: proc(a: ^Await) -> bool {
+		if a.found != nil {
+			return true
+		}
 		if a.also != nil && !sync.atomic_load(a.also) {
 			return false
 		}
@@ -499,7 +504,9 @@ handoff_await :: proc(u: ^Upstream, ready: proc(c: ^Pipe_Conn) -> bool, also: ^b
 		sync.mutex_lock(&c.mu)
 		ok := a.ready(c)
 		sync.mutex_unlock(&c.mu)
-		a.found = c if ok else nil
+		if ok {
+			a.found = c
+		}
 		return ok
 	}
 	a := Await {
