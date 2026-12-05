@@ -1,5 +1,6 @@
 package h2
 
+import "core:bytes"
 import "core:mem"
 import "core:slice"
 import "core:sync"
@@ -7,27 +8,6 @@ import "core:testing"
 import "core:thread"
 import "core:time"
 import "elodin:loop"
-
-// A GOAWAY payload: the last stream id and `code`.
-@(private = "file")
-goaway_payload :: proc(last: u32, code := Error_Code.No_Error) -> []u8 {
-	p := make([]u8, GOAWAY_FIXED_SIZE, context.temp_allocator)
-	put_u32(p, last)
-	put_u32(p[4:], u32(code))
-	return p
-}
-
-// How many PING ACKs `written` holds: what a reader still reading answers.
-@(private = "file")
-ping_acks :: proc(written: []u8) -> int {
-	n, pos := 0, 0
-	for h in next_frame(written, &pos) {
-		if h.type == .Ping && h.flags & FLAG_ACK != 0 {
-			n += 1
-		}
-	}
-	return n
-}
 
 /*
 RFC 9113 6.8: a client's GOAWAY does not cancel the requests it already sent.
@@ -40,10 +20,11 @@ test_a_peer_goaway_lets_the_open_stream_be_answered :: proc(t: ^testing.T) {
 	allocator := track_allocations(&track)
 	log: Frame_Log
 	c := logged_conn(&log, destroying_handler, allocator)
+	defer conn_done(t, c, &track, "peer goaway, one stream open", &log)
 
-	block := request_block()
-	opened := handle_headers(c, Frame_Header{length = len(block), type = .Headers, flags = FLAG_END_HEADERS | FLAG_END_STREAM, stream_id = 1}, block)
-	testing.expect(t, opened, "handle_headers failed")
+	if !open_request(t, c, 1, flags = FLAG_END_HEADERS | FLAG_END_STREAM) {
+		return
+	}
 	payload := goaway_payload(0)
 	reading := handle_frame(c, Frame_Header{length = len(payload), type = .Goaway}, payload)
 	testing.expect(t, reading, "the connection stopped being read with a stream still to answer")
@@ -55,8 +36,6 @@ test_a_peer_goaway_lets_the_open_stream_be_answered :: proc(t: ^testing.T) {
 	testing.expect(t, len(log.frames) > 0 && log.frames[len(log.frames) - 1].type == .Goaway, "no GOAWAY followed the last answer")
 	testing.expect_value(t, log.goaway_code, Error_Code.No_Error)
 	testing.expect_value(t, log.goaway_last, 1)
-
-	conn_done(t, c, &track, "peer goaway, one stream open", &log)
 }
 
 // With nothing open, the peer's GOAWAY is answered with this end's at once.
@@ -86,33 +65,26 @@ test_serve_stops_reading_after_the_goaway_a_drain_sends :: proc(t: ^testing.T) {
 	track: mem.Tracking_Allocator
 	allocator := track_allocations(&track)
 
-	block := request_block()
-	input := make([dynamic]u8, 0, 256, context.temp_allocator)
-	append(&input, ..transmute([]u8)string(PREFACE))
-	append(&input, ..frame_bytes(.Settings, 0, 0, nil))
-	append(&input, ..frame_bytes(.Headers, FLAG_END_HEADERS, 1, block))
-	append(&input, ..frame_bytes(.Goaway, 0, 0, goaway_payload(0)))
-	cancel := []u8{0, 0, 0, u8(Error_Code.Cancel)}
-	append(&input, ..frame_bytes(.Rst_Stream, 0, 1, cancel))
-	append(&input, ..frame_bytes(.Ping, 0, 0, make([]u8, 8, context.temp_allocator)))
-
-	// Off the temp allocator, which the reader frees after every frame.
-	script := slice.clone(input[:])
+	cancel := RST_CANCEL
+	script := serve_input(
+		frame_bytes(.Settings, 0, 0, nil),
+		frame_bytes(.Headers, FLAG_END_HEADERS, 1, request_block()),
+		frame_bytes(.Goaway, 0, 0, goaway_payload(0)),
+		frame_bytes(.Rst_Stream, 0, 1, cancel[:]),
+		frame_bytes(.Ping, 0, 0, make([]u8, PING_SIZE, context.temp_allocator)),
+	)
 	defer delete(script)
-	h := Serve_Harness {
-		in_data = script,
-		written = make([dynamic]u8, 0, 256, allocator),
-	}
-	c := make_conn(IO{user = &h, read = serve_harness_read, write = serve_harness_write}, destroying_handler, nil, allocator)
+	h := serve_harness(script)
+	defer serve_harness_destroy(&h)
+	c := make_conn(IO{user = &h, read = wire_read, write = serve_harness_write}, destroying_handler, nil, allocator)
+	defer conn_done(t, c, &track, "serve after drain")
 	serve(c)
 
-	testing.expect(t, h.saw_goaway, "the drained connection sent no GOAWAY")
-	testing.expect_value(t, h.code, Error_Code.No_Error)
-	testing.expect_value(t, h.last, 1)
-	testing.expectf(t, ping_acks(h.written[:]) == 0, "%d PINGs were answered after this end's GOAWAY", ping_acks(h.written[:]))
-
-	delete(h.written)
-	conn_done(t, c, &track, "serve after drain")
+	testing.expect(t, saw_frame(&h, .Goaway), "the drained connection sent no GOAWAY")
+	testing.expect_value(t, h.goaway_code, Error_Code.No_Error)
+	testing.expect_value(t, h.goaway_last, 1)
+	acks := count_frames(&h, .Ping, flags = FLAG_ACK)
+	testing.expectf(t, acks == 0, "%d PINGs were answered after this end's GOAWAY", acks)
 }
 
 /*
@@ -126,24 +98,21 @@ test_a_server_goaway_lets_streams_it_names_finish :: proc(t: ^testing.T) {
 	track: mem.Tracking_Allocator
 	allocator := track_allocations(&track)
 
-	input := make([dynamic]u8, 0, 256, context.temp_allocator)
-	append(&input, ..frame_bytes(.Settings, 0, 0, nil))
-	append(&input, ..frame_bytes(.Goaway, 0, 0, goaway_payload(1)))
-	// `:status: 200`, static table index 8.
-	append(&input, ..frame_bytes(.Headers, FLAG_END_HEADERS, 1, []u8{0x88}))
-	append(&input, ..frame_bytes(.Data, FLAG_END_STREAM, 1, []u8{'o', 'k'}))
-	append(&input, ..frame_bytes(.Ping, 0, 0, make([]u8, 8, context.temp_allocator)))
-
 	// Off the temp allocator, which the reader frees after every frame.
-	script := slice.clone(input[:])
+	script := bytes.concatenate(
+		{
+			frame_bytes(.Settings, 0, 0, nil),
+			frame_bytes(.Goaway, 0, 0, goaway_payload(1)),
+			// `:status: 200`, static table index 8.
+			frame_bytes(.Headers, FLAG_END_HEADERS, 1, []u8{0x88}),
+			frame_bytes(.Data, FLAG_END_STREAM, 1, []u8{'o', 'k'}),
+			frame_bytes(.Ping, 0, 0, make([]u8, PING_SIZE, context.temp_allocator)),
+		},
+	)
 	defer delete(script)
-	h := Serve_Harness {
-		in_data = script,
-		written = make([dynamic]u8, 0, 256, allocator),
-	}
-	c := client_make(IO{user = &h, read = serve_harness_read, write = serve_harness_write}, allocator)
-	// The preface is not a frame, and the harness reads frames from the start.
-	clear(&h.written)
+	h := serve_harness(script)
+	defer serve_harness_destroy(&h)
+	c := client_make(IO{user = &h, read = wire_read, write = serve_harness_write}, allocator)
 	named := open_test_stream(c, 1, allocator)
 	above := open_test_stream(c, 3, allocator)
 	client_serve(c)
@@ -151,15 +120,15 @@ test_a_server_goaway_lets_streams_it_names_finish :: proc(t: ^testing.T) {
 	testing.expect(t, named.done && string(named.body[:]) == "ok", "the stream the GOAWAY named did not finish")
 	testing.expect(t, above.reset && above.refused, "the stream above the GOAWAY's last id was not refused")
 	testing.expect(t, client_going_away(c), "the connection does not say it is going away")
-	testing.expect(t, h.saw_goaway, "the client sent no GOAWAY once the named stream finished")
-	testing.expect_value(t, h.code, Error_Code.No_Error)
-	testing.expectf(t, ping_acks(h.written[:]) == 0, "%d PINGs were answered after the drain", ping_acks(h.written[:]))
+	testing.expect(t, saw_frame(&h, .Goaway), "the client sent no GOAWAY once the named stream finished")
+	testing.expect_value(t, h.goaway_code, Error_Code.No_Error)
+	acks := count_frames(&h, .Ping, flags = FLAG_ACK)
+	testing.expectf(t, acks == 0, "%d PINGs were answered after the drain", acks)
 
 	delete_key(&c.streams, 1)
 	delete_key(&c.streams, 3)
 	client_stream_destroy(c, named)
 	client_stream_destroy(c, above)
-	delete(h.written)
 	client_done(t, c, &track, "server goaway")
 }
 
@@ -186,25 +155,23 @@ test_no_request_goes_out_after_a_server_goaway :: proc(t: ^testing.T) {
 // own fiber - the moment the reader asks for the bytes at `answer_at`.
 @(private = "file")
 Answering_Harness :: struct {
+	// First, so `serve_harness_write` takes the struct for its harness.
 	using h:   Serve_Harness,
 	conn:      ^Conn,
 	answer_at: int,
 	answered:  bool,
+	// What `respond` said of the answer.
+	responded: bool,
 }
 
 @(private = "file")
 answering_read :: proc(user: rawptr, buf: []u8) -> (n: int, ok: bool) {
 	a := cast(^Answering_Harness)user
-	if !a.answered && a.in_pos == a.answer_at {
+	if !a.answered && a.pos == a.answer_at {
 		a.answered = true
-		respond(a.conn, 1, Response{status = 200, body = []u8{1}})
+		a.responded = respond(a.conn, 1, Response{status = 200, body = []u8{1}})
 	}
-	return serve_harness_read(&a.h, buf)
-}
-
-@(private = "file")
-answering_write :: proc(user: rawptr, buf: []u8) -> bool {
-	return serve_harness_write(&(cast(^Answering_Harness)user).h, buf)
+	return wire_read(&a.h, buf)
 }
 
 /*
@@ -219,34 +186,38 @@ test_serve_acts_on_no_frame_read_after_a_goaway_sent_from_another_fiber :: proc(
 	allocator := track_allocations(&track)
 
 	block := request_block()
-	input := make([dynamic]u8, 0, 256, context.temp_allocator)
-	append(&input, ..transmute([]u8)string(PREFACE))
-	append(&input, ..frame_bytes(.Settings, 0, 0, nil))
-	append(&input, ..frame_bytes(.Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 1, block))
-	append(&input, ..frame_bytes(.Goaway, 0, 0, goaway_payload(0)))
-	answer_at := len(input)
-	append(&input, ..frame_bytes(.Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 3, block))
-	append(&input, ..frame_bytes(.Ping, 0, 0, make([]u8, 8, context.temp_allocator)))
-	script := slice.clone(input[:])
+	head := serve_input(
+		frame_bytes(.Settings, 0, 0, nil),
+		frame_bytes(.Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 1, block),
+		frame_bytes(.Goaway, 0, 0, goaway_payload(0)),
+		allocator = context.temp_allocator,
+	)
+	script := bytes.concatenate(
+		{
+			head,
+			frame_bytes(.Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 3, block),
+			frame_bytes(.Ping, 0, 0, make([]u8, PING_SIZE, context.temp_allocator)),
+		},
+	)
 	defer delete(script)
 
 	log: Request_Log
 	a := Answering_Harness {
-		h = {in_data = script, written = make([dynamic]u8, 0, 256, allocator)},
-		answer_at = answer_at,
+		h         = serve_harness(script),
+		answer_at = len(head),
 	}
-	c := make_conn(IO{user = &a, read = answering_read, write = answering_write}, counting_handler, &log, allocator)
+	defer serve_harness_destroy(&a)
+	c := make_conn(IO{user = &a, read = answering_read, write = serve_harness_write}, counting_handler, &log, allocator)
+	defer conn_done(t, c, &track, "goaway from another fiber")
 	// Stream 1 is left to the "fiber": the handler counts it and answers nothing.
 	a.conn = c
 	serve(c)
 
-	testing.expect(t, a.answered, "the premise: stream 1 was answered while the reader waited")
-	testing.expect(t, a.saw_goaway && a.code == .No_Error && a.last == 1, "the drain sent no GOAWAY(NO_ERROR) naming stream 1")
+	testing.expect(t, a.answered && a.responded, "the premise: stream 1 was answered while the reader waited")
+	testing.expect(t, saw_frame(&a, .Goaway) && a.goaway_code == .No_Error && a.goaway_last == 1, "the drain sent no GOAWAY(NO_ERROR) naming stream 1")
 	testing.expect_value(t, log.dispatched, 1)
-	testing.expectf(t, ping_acks(a.written[:]) == 0, "%d PINGs were answered after this end's GOAWAY", ping_acks(a.written[:]))
-
-	delete(a.written)
-	conn_done(t, c, &track, "goaway from another fiber")
+	acks := count_frames(&a, .Ping, flags = FLAG_ACK)
+	testing.expectf(t, acks == 0, "%d PINGs were answered after this end's GOAWAY", acks)
 }
 
 /*
@@ -261,14 +232,14 @@ test_a_goaway_with_an_error_code_ends_the_connection_at_once :: proc(t: ^testing
 		allocator := track_allocations(&track)
 		log: Frame_Log
 		c := logged_conn(&log, destroying_handler, allocator)
-		block := request_block()
-		opened := handle_headers(c, Frame_Header{length = len(block), type = .Headers, flags = FLAG_END_HEADERS | FLAG_END_STREAM, stream_id = 1}, block)
-		testing.expect(t, opened, "handle_headers failed")
+		defer conn_done(t, c, &track, "server, error goaway", &log)
+		if !open_request(t, c, 1, flags = FLAG_END_HEADERS | FLAG_END_STREAM) {
+			return
+		}
 		payload := goaway_payload(1, .Protocol_Error)
 		reading := handle_frame(c, Frame_Header{length = len(payload), type = .Goaway}, payload)
 		testing.expect(t, !reading, "the server kept reading after a GOAWAY with an error code")
 		testing.expect(t, saw_frame(&log, .Goaway) && log.goaway_code == .No_Error, "the server did not answer the GOAWAY")
-		conn_done(t, c, &track, "server, error goaway", &log)
 	}
 	{
 		track: mem.Tracking_Allocator
@@ -345,16 +316,12 @@ test_serve_waits_for_a_goaway_claimed_elsewhere_before_closing :: proc(t: ^testi
 	track: mem.Tracking_Allocator
 	allocator := track_allocations(&track)
 
-	input := make([dynamic]u8, 0, 64, context.temp_allocator)
-	append(&input, ..transmute([]u8)string(PREFACE))
-	append(&input, ..frame_bytes(.Settings, 0, 0, nil))
-	script := slice.clone(input[:])
+	script := serve_input(frame_bytes(.Settings, 0, 0, nil))
 	defer delete(script)
-	h := Serve_Harness {
-		in_data = script,
-		written = make([dynamic]u8, 0, 128, allocator),
-	}
-	c := make_conn(IO{user = &h, read = serve_harness_read, write = serve_harness_write}, ignore_request, nil, allocator)
+	h := serve_harness(script)
+	defer serve_harness_destroy(&h)
+	c := make_conn(IO{user = &h, read = wire_read, write = serve_harness_write}, ignore_request, nil, allocator)
+	defer conn_done(t, c, &track, "goaway claimed elsewhere")
 	c.write_timeout = 5 * time.Second
 	loop.lock(&c.mu)
 	_, claimed := goaway_claim_locked(c, .No_Error)
@@ -370,9 +337,7 @@ test_serve_waits_for_a_goaway_claimed_elsewhere_before_closing :: proc(t: ^testi
 	thread.destroy(writer)
 
 	testing.expect(t, l.ok, "serve did not wait for the claimed GOAWAY")
-	testing.expect(t, h.saw_goaway && h.code == .No_Error, "the claimed GOAWAY was refused by the close")
-	delete(h.written)
-	conn_done(t, c, &track, "goaway claimed elsewhere")
+	testing.expect(t, saw_frame(&h, .Goaway) && h.goaway_code == .No_Error, "the claimed GOAWAY was refused by the close")
 }
 
 @(private = "file")
@@ -400,8 +365,8 @@ Drain_Answer :: struct {
 @(private = "file")
 serve_harness_read_drain :: proc(user: rawptr, buf: []u8) -> (n: int, ok: bool) {
 	d := cast(^Drain_Answer)user
-	n, ok = serve_harness_read(&d.h, buf)
-	if !ok || d.stop_at > 0 && d.h.in_pos >= d.stop_at {
+	n, ok = wire_read(&d.h, buf)
+	if !ok || d.stop_at > 0 && d.h.pos >= d.stop_at {
 		sync.atomic_store(&d.stop, true)
 	}
 	return
@@ -410,12 +375,12 @@ serve_harness_read_drain :: proc(user: rawptr, buf: []u8) -> (n: int, ok: bool) 
 @(private = "file")
 drain_answer_write :: proc(user: rawptr, buf: []u8) -> bool {
 	d := cast(^Drain_Answer)user
-	seen := d.h.saw_goaway
-	serve_harness_write(&d.h, buf)
-	if !seen && d.h.saw_goaway {
+	seen := saw_frame(&d.h, .Goaway)
+	written := serve_harness_write(&d.h, buf)
+	if !seen && saw_frame(&d.h, .Goaway) {
 		sync.sema_post(&d.goaway_seen)
 	}
-	return true
+	return written
 }
 
 // With `answer` set, holds the request as a handler fiber of the server's would,
@@ -451,24 +416,24 @@ test_a_stopping_serve_answers_what_it_handed_on :: proc(t: ^testing.T) {
 	allocator := track_allocations(&track)
 
 	block := request_block()
-	input := make([dynamic]u8, 0, 256, context.temp_allocator)
-	append(&input, ..transmute([]u8)string(PREFACE))
-	append(&input, ..frame_bytes(.Settings, 0, 0, nil))
-	append(&input, ..frame_bytes(.Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 1, block))
-	// Its body is still to come when the stop lands.
-	append(&input, ..frame_bytes(.Headers, FLAG_END_HEADERS, 3, block))
-	script := slice.clone(input[:])
+	script := serve_input(
+		frame_bytes(.Settings, 0, 0, nil),
+		frame_bytes(.Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 1, block),
+		// Its body is still to come when the stop lands.
+		frame_bytes(.Headers, FLAG_END_HEADERS, 3, block),
+	)
 	defer delete(script)
 
 	d := Drain_Answer {
-		h = {in_data = script, written = make([dynamic]u8, 0, 256, allocator)},
+		h      = serve_harness(script),
 		answer = true,
 	}
+	defer serve_harness_destroy(&d.h)
 	c := make_conn(IO{user = &d, read = serve_harness_read_drain, write = drain_answer_write}, drain_answer_handler, &d, allocator)
 	if !testing.expect(t, c != nil, "no connection") {
-		delete(d.h.written)
 		return
 	}
+	defer conn_done(t, c, &track, "serve after a stop")
 	d.c = c
 	c.stop = &d.stop
 	// The wait is not cut short at it: what is named in the GOAWAY is answered.
@@ -481,30 +446,15 @@ test_a_stopping_serve_answers_what_it_handed_on :: proc(t: ^testing.T) {
 	testing.expect(t, d.waited, "the GOAWAY never went out")
 	testing.expect(t, d.responded, "the answer was refused")
 
-	testing.expect(t, d.h.saw_goaway, "no GOAWAY")
-	testing.expect_value(t, d.h.code, Error_Code.No_Error)
-	testing.expect_value(t, d.h.last, 1)
-	goaway_at, headers_at, refused_code := -1, -1, Error_Code.No_Error
-	pos := 0
-	for fh, body in next_frame(d.h.written[:], &pos) {
-		#partial switch fh.type {
-		case .Goaway:
-			goaway_at = pos
-		case .Headers:
-			if fh.stream_id == 1 {
-				headers_at = pos
-			}
-		case .Rst_Stream:
-			if fh.stream_id == 3 && len(body) >= RST_STREAM_SIZE {
-				refused_code = Error_Code(read_u32(body))
-			}
-		}
-	}
-	testing.expect(t, headers_at > goaway_at && goaway_at >= 0, "stream 1 was not answered after the GOAWAY")
-	testing.expect_value(t, refused_code, Error_Code.Refused_Stream)
-
-	delete(d.h.written)
-	conn_done(t, c, &track, "serve after a stop")
+	testing.expect(t, saw_frame(&d.h, .Goaway), "no GOAWAY")
+	testing.expect_value(t, d.h.goaway_code, Error_Code.No_Error)
+	testing.expect_value(t, d.h.goaway_last, 1)
+	goaway_at := frame_index(&d.h, .Goaway)
+	testing.expect(t, goaway_at >= 0 && frame_index(&d.h, .Headers, 1) > goaway_at, "stream 1 was not answered after the GOAWAY")
+	// Stream 3's is the only reset, so the last code written is its.
+	testing.expect_value(t, count_frames(&d.h, .Rst_Stream), 1)
+	testing.expect_value(t, count_frames(&d.h, .Rst_Stream, 3), 1)
+	testing.expect_value(t, d.h.rst_code, Error_Code.Refused_Stream)
 }
 
 // A stop set while a frame is handled ends the connection before the next is read.
@@ -513,34 +463,29 @@ test_a_stopping_serve_reads_no_further_frame :: proc(t: ^testing.T) {
 	track: mem.Tracking_Allocator
 	allocator := track_allocations(&track)
 
-	input := make([dynamic]u8, 0, 256, context.temp_allocator)
-	append(&input, ..transmute([]u8)string(PREFACE))
-	append(&input, ..frame_bytes(.Settings, 0, 0, nil))
-	settings_end := len(input)
-	append(&input, ..frame_bytes(.Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 1, request_block()))
-	script := slice.clone(input[:])
+	settings := serve_input(frame_bytes(.Settings, 0, 0, nil), allocator = context.temp_allocator)
+	script := bytes.concatenate({settings, frame_bytes(.Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 1, request_block())})
 	defer delete(script)
 
 	d := Drain_Answer {
-		h = {in_data = script, written = make([dynamic]u8, 0, 256, allocator)},
-		stop_at = settings_end,
+		h       = serve_harness(script),
+		stop_at = len(settings),
 	}
+	defer serve_harness_destroy(&d.h)
 	c := make_conn(IO{user = &d, read = serve_harness_read_drain, write = drain_answer_write}, drain_answer_handler, &d, allocator)
 	if !testing.expect(t, c != nil, "no connection") {
-		delete(d.h.written)
 		return
 	}
+	defer conn_done(t, c, &track, "serve stopped before a frame")
 	d.c = c
 	c.stop = &d.stop
 	serve(c)
 
-	testing.expect(t, d.h.saw_goaway, "no GOAWAY")
-	testing.expect_value(t, d.h.code, Error_Code.No_Error)
-	testing.expect_value(t, d.h.last, 0)
+	testing.expect(t, saw_frame(&d.h, .Goaway), "no GOAWAY")
+	testing.expect_value(t, d.h.goaway_code, Error_Code.No_Error)
+	testing.expect_value(t, d.h.goaway_last, 0)
 	testing.expect(t, !d.handed_on, "a request read after the stop was handed on")
-	testing.expect_value(t, d.h.in_pos, settings_end)
-	delete(d.h.written)
-	conn_done(t, c, &track, "serve stopped before a frame")
+	testing.expect_value(t, d.h.pos, len(settings))
 }
 
 /*
@@ -563,29 +508,25 @@ test_a_stopping_serve_tells_a_client_before_its_preface :: proc(t: ^testing.T) {
 		allocator := track_allocations(&track)
 		preface := PREFACE
 		script := slice.clone(transmute([]u8)preface[:row.sent])
+		defer delete(script)
 		d := Drain_Answer {
-			h = {in_data = script, written = make([dynamic]u8, 0, 256, allocator)},
+			h    = serve_harness(script),
 			stop = row.before,
 		}
+		defer serve_harness_destroy(&d.h)
 		c := make_conn(IO{user = &d, read = serve_harness_read_drain, write = drain_answer_write}, drain_answer_handler, &d, allocator)
 		if !testing.expectf(t, c != nil, "%s: no connection", row.name) {
-			delete(d.h.written)
-			delete(script)
 			return
 		}
+		defer conn_done(t, c, &track, row.name)
 		d.c = c
 		c.stop = &d.stop
 		serve(c)
 
-		testing.expectf(t, d.h.in_pos == (0 if row.before else row.sent), "%s: read %d bytes", row.name, d.h.in_pos)
-		pos := 0
-		first, _, framed := next_frame(d.h.written[:], &pos)
-		testing.expectf(t, framed && first.type == .Settings, "%s: SETTINGS was not the first frame written (framed %v, %v)", row.name, framed, first.type)
-		testing.expectf(t, d.h.saw_goaway, "%s: no GOAWAY", row.name)
-		testing.expectf(t, d.h.code == .No_Error, "%s: GOAWAY %v", row.name, d.h.code)
-		testing.expectf(t, d.h.last == 0, "%s: GOAWAY named stream %d", row.name, d.h.last)
-		delete(d.h.written)
-		delete(script)
-		conn_done(t, c, &track, row.name)
+		testing.expectf(t, d.h.pos == (0 if row.before else row.sent), "%s: read %d bytes", row.name, d.h.pos)
+		testing.expectf(t, len(d.h.frames) > 0 && d.h.frames[0].type == .Settings, "%s: SETTINGS was not the first frame written (%v)", row.name, d.h.frames[:])
+		testing.expectf(t, saw_frame(&d.h, .Goaway), "%s: no GOAWAY", row.name)
+		testing.expectf(t, d.h.goaway_code == .No_Error, "%s: GOAWAY %v", row.name, d.h.goaway_code)
+		testing.expectf(t, d.h.goaway_last == 0, "%s: GOAWAY named stream %d", row.name, d.h.goaway_last)
 	}
 }

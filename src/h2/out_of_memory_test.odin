@@ -427,7 +427,6 @@ test_a_request_body_without_room_is_refused :: proc(t: ^testing.T) {
 	track: mem.Tracking_Allocator
 	allocator := track_allocations(&track)
 	defer free_all(context.temp_allocator)
-	block := request_block()
 	body := make([]u8, CREDIT_BATCH, context.temp_allocator)
 
 	for refuse in ([]bool{false, true}) {
@@ -436,14 +435,16 @@ test_a_request_body_without_room_is_refused :: proc(t: ^testing.T) {
 		}
 		log: Frame_Log
 		log.frames = make([dynamic]Frame_Header, 0, 8, allocator)
+		defer delete(log.frames)
 		seen: Seen_Requests
 		c := make_conn(IO{user = &log, read = no_read, write = log_write}, check_request, &seen, testkit.fail_nth(&f))
 		if !testing.expect(t, c != nil, "cannot make the connection") {
-			delete(log.frames)
 			return
 		}
-		headers_ok := handle_headers(c, Frame_Header{length = len(block), type = .Headers, flags = FLAG_END_HEADERS, stream_id = 1}, block)
-		testing.expect(t, headers_ok, "the request's headers were refused")
+		defer conn_unref(c)
+		if !open_request(t, c, 1) {
+			return
+		}
 		if refuse {
 			arm(&f, 1, 1)
 		}
@@ -460,22 +461,8 @@ test_a_request_body_without_room_is_refused :: proc(t: ^testing.T) {
 			testing.expect(t, !saw_frame(&log, .Rst_Stream), "a body with room was reset")
 		}
 		testing.expect_value(t, log.credit, CREDIT_BATCH)
-		conn_unref(c)
-		delete(log.frames)
 	}
 	testkit.expect_no_leaks(t, &track, "request body without room")
-}
-
-// The frames a response wrote, in order.
-@(private = "file")
-written_frames :: proc(h: ^Serve_Harness) -> (frames: [dynamic]Frame_Header, ok: bool) {
-	frames = make([dynamic]Frame_Header, 0, 4, context.allocator)
-	pos := 0
-	for pos < len(h.written) {
-		fh, _ := next_frame(h.written[:], &pos) or_return // lint:allow only the headers are kept
-		append(&frames, fh)
-	}
-	return frames, true
 }
 
 /*
@@ -489,7 +476,6 @@ test_a_response_without_room_is_reset_not_cut_short :: proc(t: ^testing.T) {
 	track: mem.Tracking_Allocator
 	allocator := track_allocations(&track)
 	defer free_all(context.temp_allocator)
-	block := request_block()
 	body := make([]u8, 2 * DEFAULT_MAX_FRAME, context.temp_allocator)
 	resp := Response {
 		status       = 200,
@@ -502,21 +488,17 @@ test_a_response_without_room_is_reset_not_cut_short :: proc(t: ^testing.T) {
 	resets := 0
 	for run in RUNS {
 		for at in 0 ..= MAX_SWEEP {
-			h := Serve_Harness {
-				written = make([dynamic]u8, 0, 64, allocator),
-			}
+			h := serve_harness(nil)
+			defer serve_harness_destroy(&h)
 			c := make_conn(IO{user = &h, read = no_read, write = serve_harness_write}, destroying_handler, nil, allocator)
 			if !testing.expect(t, c != nil, "cannot make the connection") {
-				delete(h.written)
 				return
 			}
-			opened := handle_headers(c, Frame_Header{length = len(block), type = .Headers, flags = FLAG_END_HEADERS | FLAG_END_STREAM, stream_id = 1}, block)
-			if !testing.expect(t, opened, "cannot open the stream") {
-				conn_unref(c)
-				delete(h.written)
+			defer conn_unref(c)
+			if !open_request(t, c, 1, flags = FLAG_END_HEADERS | FLAG_END_STREAM) {
 				return
 			}
-			clear(&h.written)
+			clear(&h.frames)
 			// `respond` builds what it writes on the heap.
 			f := testkit.Fail_Nth {
 				backing = context.allocator,
@@ -527,8 +509,8 @@ test_a_response_without_room_is_reset_not_cut_short :: proc(t: ^testing.T) {
 				context.allocator = testkit.fail_nth(&f)
 				sent = respond(c, 1, resp)
 			}
-			frames, parsed := written_frames(&h)
-			testing.expectf(t, parsed, "run %d at %d: a frame was cut short", run, at)
+			frames := h.frames[:]
+			testing.expectf(t, h.logged == len(h.written), "run %d at %d: a frame was cut short", run, at)
 			// Only DATA written spends the window (RFC 9113 6.9.1).
 			spent := 0
 			for fh in frames {
@@ -547,9 +529,7 @@ test_a_response_without_room_is_reset_not_cut_short :: proc(t: ^testing.T) {
 				if reset {
 					resets += 1
 					n -= 1
-					// The last frame, so its code ends what was written.
-					code := Error_Code(read_u32(h.written[len(h.written) - 4:]))
-					testing.expectf(t, code == .Internal_Error, "run %d at %d: reset with %v", run, at, code)
+					testing.expectf(t, h.rst_code == .Internal_Error, "run %d at %d: reset with %v", run, at, h.rst_code)
 				}
 				// A single refusal leaves room for the reset.
 				testing.expectf(t, reset || run > 1, "run %d at %d: stopped without a reset", run, at)
@@ -558,9 +538,6 @@ test_a_response_without_room_is_reset_not_cut_short :: proc(t: ^testing.T) {
 					testing.expectf(t, frames[i] == reference[i], "run %d at %d: frame %d is %v, not %v", run, at, i, frames[i], reference[i])
 				}
 			}
-			delete(frames)
-			conn_unref(c)
-			delete(h.written)
 			if at > 0 && !refused_any(&f) {
 				break
 			}
@@ -582,22 +559,18 @@ test_a_response_needs_nothing_from_the_scratch :: proc(t: ^testing.T) {
 	track: mem.Tracking_Allocator
 	allocator := track_allocations(&track)
 	defer free_all(context.temp_allocator)
-	block := request_block()
 	body := [2 * DEFAULT_MAX_FRAME]u8{}
-	h := Serve_Harness {
-		written = make([dynamic]u8, 0, 64, allocator),
-	}
-	defer delete(h.written)
+	h := serve_harness(nil)
+	defer serve_harness_destroy(&h)
 	c := make_conn(IO{user = &h, read = no_read, write = serve_harness_write}, destroying_handler, nil, allocator)
 	if !testing.expect(t, c != nil, "cannot make the connection") {
 		return
 	}
 	defer conn_unref(c)
-	opened := handle_headers(c, Frame_Header{length = len(block), type = .Headers, flags = FLAG_END_HEADERS | FLAG_END_STREAM, stream_id = 1}, block)
-	if !testing.expect(t, opened, "cannot open the stream") {
+	if !open_request(t, c, 1, flags = FLAG_END_HEADERS | FLAG_END_STREAM) {
 		return
 	}
-	clear(&h.written)
+	clear(&h.frames)
 	f := testkit.Fail_Nth {
 		backing = context.temp_allocator,
 	}
@@ -609,9 +582,8 @@ test_a_response_needs_nothing_from_the_scratch :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, sent, "a response with no scratch was not sent")
 	testing.expectf(t, f.seen == 0, "the response asked the scratch for %d allocations", f.seen)
-	frames, parsed := written_frames(&h)
-	defer delete(frames)
-	testing.expect(t, parsed, "a frame was cut short")
+	frames := h.frames[:]
+	testing.expect(t, h.logged == len(h.written), "a frame was cut short")
 	// HEADERS and the body's two DATA frames.
 	testing.expectf(t, len(frames) == 3 && frames[0].type == .Headers && frames[2].type == .Data && frames[2].flags & FLAG_END_STREAM != 0, "wrote %v", frames[:])
 }
@@ -1007,16 +979,20 @@ test_a_header_block_continued_without_room_can_be_retried :: proc(t: ^testing.T)
 		}
 		log: Frame_Log
 		log.frames = make([dynamic]Frame_Header, 0, 8, allocator)
+		defer delete(log.frames)
 		seen: Seen_Requests
 		c := make_conn(IO{user = &log, read = no_read, write = log_write}, check_request, &seen, testkit.fail_nth(&f))
 		if !testing.expect(t, c != nil, "cannot make the connection") {
-			delete(log.frames)
 			return
 		}
-		served := handle_headers(c, Frame_Header{length = len(block), type = .Headers, flags = FLAG_END_HEADERS | FLAG_END_STREAM, stream_id = 1}, block)
-		testing.expect(t, served && seen.whole == 1, "the first request was not served")
+		defer conn_unref(c)
+		if !open_request(t, c, 1, flags = FLAG_END_HEADERS | FLAG_END_STREAM) || !testing.expect_value(t, seen.whole, 1) {
+			return
+		}
 		opened := handle_headers(c, Frame_Header{length = half, type = .Headers, flags = FLAG_END_STREAM, stream_id = 3}, block[:half])
-		testing.expect(t, opened, "the block was not opened")
+		if !testing.expect(t, opened, "the block was not opened") {
+			return
+		}
 		if refuse {
 			// The held block grows to take the rest.
 			arm(&f, 1, 1)
@@ -1031,8 +1007,6 @@ test_a_header_block_continued_without_room_can_be_retried :: proc(t: ^testing.T)
 			testing.expect(t, ok, "a CONTINUATION with room was refused")
 			testing.expect_value(t, seen.whole, 2)
 		}
-		conn_unref(c)
-		delete(log.frames)
 	}
 	testkit.expect_no_leaks(t, &track, "continuation without room")
 }
@@ -1051,28 +1025,22 @@ test_a_frame_the_server_has_no_room_to_read_leaves_its_request_retryable :: proc
 	defer free_all(context.temp_allocator)
 	block := request_block()
 	half := len(block) / 2
-	// Not in the temp arena, which `serve` frees after every frame.
-	input := make([dynamic]u8, 0, 128, allocator)
-	// The preface ends with the client's SETTINGS (RFC 9113 3.4).
-	append(&input, PREFACE)
-	write_frame_header(&input, 0, .Settings, 0, 0)
-	write_frame_header(&input, half, .Headers, FLAG_END_STREAM, 1)
-	append(&input, ..block[:half])
-	write_frame_header(&input, len(block) - half, .Continuation, FLAG_END_HEADERS, 1)
-	append(&input, ..block[half:])
+	input := serve_input(
+		// The preface ends with the client's SETTINGS (RFC 9113 3.4).
+		frame_bytes(.Settings, 0, 0, nil),
+		frame_bytes(.Headers, FLAG_END_STREAM, 1, block[:half]),
+		frame_bytes(.Continuation, FLAG_END_HEADERS, 1, block[half:]),
+	)
+	defer delete(input)
 
 	ended := 0
 	for run in RUNS {
 		for at in 1 ..= MAX_SWEEP {
-			h := Serve_Harness {
-				in_data = input[:],
-				written = make([dynamic]u8, 0, 64, allocator),
-			}
+			h := serve_harness(input)
+			defer serve_harness_destroy(&h)
 			seen: Seen_Requests
-			c := make_conn(IO{user = &h, read = serve_harness_read, write = serve_harness_write}, check_request, &seen, allocator)
+			c := make_conn(IO{user = &h, read = wire_read, write = serve_harness_write}, check_request, &seen, allocator)
 			if !testing.expect(t, c != nil, "cannot make the connection") {
-				delete(h.written)
-				delete(input)
 				return
 			}
 			f := testkit.Fail_Nth {
@@ -1085,20 +1053,18 @@ test_a_frame_the_server_has_no_room_to_read_leaves_its_request_retryable :: proc
 			}
 			refused := refused_any(&f)
 			conn_unref(c)
-			delete(h.written)
 			if !refused {
-				testing.expectf(t, seen.whole == 1, "with room: %d served, GOAWAY %v %v, %d allocations", seen.whole, h.saw_goaway, h.code, f.seen)
+				testing.expectf(t, seen.whole == 1, "with room: %d served, GOAWAY %v %v, %d allocations", seen.whole, saw_frame(&h, .Goaway), h.goaway_code, f.seen)
 				break
 			}
-			if h.saw_goaway && h.code == .Internal_Error {
+			if saw_frame(&h, .Goaway) && h.goaway_code == .Internal_Error {
 				ended += 1
-				testing.expectf(t, h.last == 0, "run %d at %d: GOAWAY names stream %d, which nothing acted on", run, at, h.last)
+				testing.expectf(t, h.goaway_last == 0, "run %d at %d: GOAWAY names stream %d, which nothing acted on", run, at, h.goaway_last)
 			}
 			testing.expect_value(t, seen.dispatched, 0)
 		}
 	}
 	testing.expectf(t, ended > 0, "no refusal ended the connection")
-	delete(input)
 	testkit.expect_no_leaks(t, &track, "frame without room to read")
 }
 
@@ -1155,10 +1121,11 @@ test_credit_a_response_had_no_room_to_send_wakes_the_next :: proc(t: ^testing.T)
 	if !testing.expect(t, c != nil, "cannot make the connection") {
 		return
 	}
-	block := request_block()
 	for id in ([]u32{1, 3}) {
-		opened := handle_headers(c, Frame_Header{length = len(block), type = .Headers, flags = FLAG_END_HEADERS | FLAG_END_STREAM, stream_id = id}, block)
-		testing.expectf(t, opened, "stream %d was not opened", id)
+		if !open_request(t, c, id, flags = FLAG_END_HEADERS | FLAG_END_STREAM) {
+			conn_unref(c)
+			return
+		}
 	}
 	// Room on the connection for one three-byte body.
 	c.send_window = 3
