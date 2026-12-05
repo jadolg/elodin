@@ -65,6 +65,7 @@ fuzz_one :: proc "c" (data: [^]u8, size: uint) -> i32 {
 		// client frees it with the rest of its table.
 		s := new(h2.Client_Stream, heap)
 		if s == nil {
+			h2.client_unref(c)
 			return 0
 		}
 		s.id = 1

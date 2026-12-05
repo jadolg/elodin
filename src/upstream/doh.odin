@@ -3,6 +3,7 @@ package upstream
 import "core:fmt"
 import "core:mem"
 import "core:net"
+import "core:strings"
 import "core:sync"
 import "core:time"
 import "elodin:config"
@@ -545,22 +546,27 @@ doh_authority :: proc(hostname, url: string, allocator := context.temp_allocator
 	_, url_host, _, split := netx.split_url(url)
 	_, port, ported := netx.split_port(url_host)
 	bare := !split || !ported || port == 443 || port == 0
-	// Sized once for the longest: the brackets and a port `split_port` keeps
-	// within 65535. A builder that grows could be refused partway and hand back
-	// a prefix.
-	buf, err := make([]u8, len(hostname) + len("[]:65535"), allocator)
+	// Formatted into scratch sized once for the longest - the brackets and a
+	// port `split_port` keeps within 65535 - and then copied whole: a builder
+	// that grows could be refused partway and hand back a prefix.
+	buf, err := make([]u8, len(hostname) + len("[]:65535"), context.temp_allocator)
 	if err != nil {
 		return "", false
 	}
+	text: string
 	switch {
 	case is6 && bare:
-		return fmt.bprintf(buf, "[%s]", hostname), true
+		text = fmt.bprintf(buf, "[%s]", hostname)
 	case is6:
-		return fmt.bprintf(buf, "[%s]:%d", hostname, port), true
+		text = fmt.bprintf(buf, "[%s]:%d", hostname, port)
 	case bare:
-		return fmt.bprintf(buf, "%s", hostname), true
+		text = fmt.bprintf(buf, "%s", hostname)
+	case:
+		text = fmt.bprintf(buf, "%s:%d", hostname, port)
 	}
-	return fmt.bprintf(buf, "%s:%d", hostname, port), true
+	cerr: mem.Allocator_Error
+	authority, cerr = strings.clone(text, allocator)
+	return authority, cerr == nil
 }
 
 /*

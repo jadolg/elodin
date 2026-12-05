@@ -637,6 +637,19 @@ test_a_pipe_dial_without_room_is_closed :: proc(t: ^testing.T) {
 		u.allocator = heap
 		testing.expectf(t, c == nil && err == .Out_Of_Memory, "allocation %d refused: %v, %v", at, c, err)
 		testing.expectf(t, f.seen == at, "allocation %d refused after %d", at, f.seen)
+		// The dial connected before the allocation, so its connection is
+		// waiting to be accepted; closed, it reads as the end of the stream.
+		peer, _, aerr := net.accept_tcp(listener)
+		if !testing.expectf(t, aerr == nil, "the dial with allocation %d refused was not accepted: %v", at, aerr) {
+			continue
+		}
+		defer net.close(peer)
+		if !testing.expect_value(t, net.set_option(peer, .Receive_Timeout, 2 * time.Second), nil) {
+			continue
+		}
+		buf: [1]u8
+		n, rerr := net.recv_tcp(peer, buf[:])
+		testing.expectf(t, n == 0 && rerr == nil, "the dial with allocation %d refused left its stream open (%d, %v)", at, n, rerr)
 	}
 	testkit.expect_no_leaks(t, &track, "a dial refused an allocation")
 }
