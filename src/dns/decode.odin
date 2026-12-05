@@ -842,8 +842,7 @@ peek_is_response :: proc(msg: []u8) -> bool {
 
 set_id_in_place :: proc(msg: []u8, id: u16) {
 	if len(msg) >= 2 {
-		msg[0] = u8(id >> 8)
-		msg[1] = u8(id)
+		put_be16(msg, 0, id)
 	}
 }
 

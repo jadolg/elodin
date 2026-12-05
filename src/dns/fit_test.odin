@@ -1,6 +1,7 @@
 package dns
 
 import "core:bytes"
+import "core:mem"
 import "core:strings"
 import "core:testing"
 
@@ -11,11 +12,7 @@ there gives, while reading no more records than the limit can hold.
 */
 
 @(private = "file")
-FIT_LIMITS :: [?]int{MAX_UDP_SIZE, EDNS_LIMIT, 4096}
-
-// The limit most EDNS clients ask for.
-@(private = "file")
-EDNS_LIMIT :: 1232
+FIT_LIMITS :: [?]int{MAX_UDP_SIZE, EDNS_UDP_SIZE, MAX_EDNS_UDP_SIZE}
 
 // `msg` decoded whole and encoded at `limit`: the fit as it reads every record.
 @(private = "file")
@@ -30,11 +27,6 @@ fit_whole :: proc(t: ^testing.T, msg: []u8, limit: int, loc := #caller_location)
 }
 
 @(private = "file")
-a_at :: proc(name: string, i: int) -> Record {
-	return Record{name = name, type = .A, class = .IN, ttl = 300, data = Rdata_A{addr = {10, 0, u8(i >> 8), u8(i)}}}
-}
-
-@(private = "file")
 ns_at :: proc(zone, target: string) -> Record {
 	return Record{name = zone, type = .NS, class = .IN, ttl = 300, data = Rdata_Name{name = target}}
 }
@@ -43,26 +35,18 @@ ns_at :: proc(zone, target: string) -> Record {
 a_run :: proc(name: string, n: int) -> []Record {
 	out := make([]Record, n, context.temp_allocator)
 	for i in 0 ..< n {
-		out[i] = a_at(name, i)
+		// Two octets of address, so a run of thousands holds no record twice
+		// (RFC 2181 section 5).
+		out[i] = Record{name = name, type = .A, class = .IN, ttl = 300, data = Rdata_A{addr = {10, 0, u8(i >> 8), u8(i)}}}
 	}
 	return out
-}
-
-@(private = "file")
-fit_message :: proc(qname: string, answer, authority, additional: []Record) -> Message {
-	question := make([]Question, 1, context.temp_allocator)
-	question[0] = {name = qname, type = .A, class = .IN}
-	m := Message{id = 0x797, question = question, answer = answer, authority = authority, additional = additional}
-	m.flags.qr = true
-	m.flags.ra = true
-	return m
 }
 
 @(private = "file")
 with_opt :: proc(records: []Record, at: int, ext_rcode: u8 = 0) -> []Record {
 	out := make([]Record, len(records) + 1, context.temp_allocator)
 	copy(out, records[:at])
-	out[at] = make_opt(4096, true, ext_rcode)
+	out[at] = make_opt(MAX_EDNS_UDP_SIZE, true, ext_rcode)
 	copy(out[at + 1:], records[at:])
 	return out
 }
@@ -77,13 +61,13 @@ test_cut_to_fit_fits_as_the_whole_message_does :: proc(t: ^testing.T) {
 		msg:   Message,
 	}
 	shapes := [?]Shape {
-		{"answer", fit_message("example.com.", a_run("example.com.", 4000), nil, with_opt(nil, 0))},
-		{"answer under a long name", fit_message(long, a_run(long, 2400), nil, with_opt(nil, 0))},
-		{"authority", fit_message("example.com.", a_run("example.com.", 3), a_run("example.net.", 2000), with_opt(nil, 0))},
-		{"additional", fit_message("example.com.", a_run("example.com.", 1), nil, with_opt(a_run("x.example.com.", 3000), 3000))},
-		{"OPT first in the additional section", fit_message("example.com.", a_run("example.com.", 1), nil, with_opt(a_run("x.example.com.", 3000), 0))},
-		{"no OPT", fit_message("example.com.", a_run("example.com.", 4000), nil, nil)},
-		{"extended rcode", fit_message("example.com.", a_run("example.com.", 4000), nil, with_opt(nil, 0, ext_rcode = 1))},
+		{"answer", response_to("example.com.", a_run("example.com.", 4000), nil, with_opt(nil, 0))},
+		{"answer under a long name", response_to(long, a_run(long, 2400), nil, with_opt(nil, 0))},
+		{"authority", response_to("example.com.", a_run("example.com.", 3), a_run("example.net.", 2000), with_opt(nil, 0))},
+		{"additional", response_to("example.com.", a_run("example.com.", 1), nil, with_opt(a_run("x.example.com.", 3000), 3000))},
+		{"OPT first in the additional section", response_to("example.com.", a_run("example.com.", 1), nil, with_opt(a_run("x.example.com.", 3000), 0))},
+		{"no OPT", response_to("example.com.", a_run("example.com.", 4000), nil, nil)},
+		{"extended rcode", response_to("example.com.", a_run("example.com.", 4000), nil, with_opt(nil, 0, ext_rcode = 1))},
 	}
 	for shape in shapes {
 		msg := test_wire(shape.msg)
@@ -109,13 +93,13 @@ test_cut_to_fit_fits_as_the_whole_message_does :: proc(t: ^testing.T) {
 @(test)
 test_cut_to_fit_reads_what_the_limit_holds :: proc(t: ^testing.T) {
 	for n in ([?]int{1000, 4000}) {
-		msg := test_wire(fit_message("example.com.", a_run("example.com.", n), nil, with_opt(nil, 0)))
-		cut, kept := cut_to_fit(msg, EDNS_LIMIT, context.temp_allocator)
+		msg := test_wire(response_to("example.com.", a_run("example.com.", n), nil, with_opt(nil, 0)))
+		cut, kept := cut_to_fit(msg, EDNS_UDP_SIZE, context.temp_allocator)
 		testing.expectf(t, kept < len(msg), "%d records: nothing was cut", n)
 		_, total, sections, walked := records_start(cut)
-		testing.expectf(t, walked && total == fit_records(EDNS_LIMIT) + 1, "%d records cut to %d, not %d", n, total, fit_records(EDNS_LIMIT) + 1)
+		testing.expectf(t, walked && total == fit_records(EDNS_UDP_SIZE) + 1, "%d records cut to %d, not %d", n, total, fit_records(EDNS_UDP_SIZE) + 1)
 		testing.expectf(t, sections.additional == 1, "the cut of %d records holds %d additional records, not its OPT record", n, sections.additional)
-		again, again_kept := cut_to_fit(cut, EDNS_LIMIT, context.temp_allocator)
+		again, again_kept := cut_to_fit(cut, EDNS_UDP_SIZE, context.temp_allocator)
 		testing.expectf(t, raw_data(again) == raw_data(cut) && again_kept == len(cut), "the cut of %d records was cut again", n)
 		free_all(context.temp_allocator)
 	}
@@ -124,16 +108,16 @@ test_cut_to_fit_reads_what_the_limit_holds :: proc(t: ^testing.T) {
 // A message no larger than the limit holds is handed back as it is.
 @(test)
 test_cut_to_fit_leaves_what_it_cannot_shorten :: proc(t: ^testing.T) {
-	msg := test_wire(fit_message("example.com.", a_run("example.com.", 20), nil, with_opt(nil, 0)))
+	defer free_all(context.temp_allocator)
+	msg := test_wire(response_to("example.com.", a_run("example.com.", 20), nil, with_opt(nil, 0)))
 	cut, kept := cut_to_fit(msg, MAX_UDP_SIZE, context.temp_allocator)
 	testing.expect(t, raw_data(cut) == raw_data(msg) && kept == len(msg), "a message within the record bound was copied")
 
 	// And one it cannot walk: the last record runs off the end.
-	long := test_wire(fit_message("example.com.", a_run("example.com.", 200), nil, nil))
+	long := test_wire(response_to("example.com.", a_run("example.com.", 200), nil, nil))
 	short := long[:len(long) - 2]
 	cut, kept = cut_to_fit(short, MAX_UDP_SIZE, context.temp_allocator)
 	testing.expect(t, raw_data(cut) == raw_data(short) && kept == len(short), "a message that cannot be walked was cut")
-	free_all(context.temp_allocator)
 }
 
 /*
@@ -143,10 +127,11 @@ would aim past the cut's end, or at bytes the cut put elsewhere.
 */
 @(test)
 test_cut_to_fit_writes_out_the_opt_owner :: proc(t: ^testing.T) {
-	m := fit_message("example.com.", a_run("example.com.", 300), nil, nil)
+	defer free_all(context.temp_allocator)
+	m := response_to("example.com.", a_run("example.com.", 300), nil, nil)
 	plain := test_wire(m)
-	// The last A record's RDATA ends 10.0.1.43, so point at a zero in its second
-	// octet: 10.0.x.y has a zero at RDATA offset 1.
+	// The last A record's RDATA is 192.0.2.y, so point at the zero in its second
+	// octet, at RDATA offset 1.
 	zero := len(plain) - 3
 	if !testing.expect(t, plain[zero] == 0, "the fixture has no zero octet where the pointer aims") {
 		return
@@ -171,7 +156,6 @@ test_cut_to_fit_writes_out_the_opt_owner :: proc(t: ^testing.T) {
 	if got_ok {
 		testing.expectf(t, bytes.equal(got, want), "the cut fits to %d bytes, the whole message to %d", len(got), len(want))
 	}
-	free_all(context.temp_allocator)
 }
 
 /*
@@ -182,6 +166,7 @@ writes it. And only for an in-domain server, whose address nothing else gives.
 */
 @(test)
 test_cut_to_fit_marks_unread_glue :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
 	Case :: struct {
 		label:     string,
 		ns_target: string,
@@ -204,10 +189,10 @@ test_cut_to_fit_marks_unread_glue :: proc(t: ^testing.T) {
 		additional := make([]Record, len(filler) + c.glue + 1, context.temp_allocator)
 		copy(additional, filler)
 		for i in 0 ..< c.glue {
-			additional[len(filler) + i] = a_at(c.ns_target, i)
+			additional[len(filler) + i] = a_answer(c.ns_target, 300, u8(i))
 		}
-		additional[len(filler) + c.glue] = make_opt(4096, false)
-		m := fit_message("www.zone.example.", nil, authority, additional)
+		additional[len(filler) + c.glue] = make_opt(MAX_EDNS_UDP_SIZE, false)
+		m := response_to("www.zone.example.", nil, authority, additional)
 		msg := test_wire(m)
 
 		whole_out, whole_ok := fit_whole(t, msg, MAX_UDP_SIZE)
@@ -232,7 +217,6 @@ test_cut_to_fit_marks_unread_glue :: proc(t: ^testing.T) {
 		}
 		testing.expectf(t, !holds_a(fitted, c.ns_target), "%s: the name server's address was not behind the cut", c.label)
 		testing.expectf(t, fitted.flags.tc == c.tc, "%s: TC is %v", c.label, fitted.flags.tc)
-		free_all(context.temp_allocator)
 	}
 }
 
@@ -257,10 +241,10 @@ test_cut_to_fit_leaves_other_addresses_untruncated :: proc(t: ^testing.T) {
 	ns := "ns1.zone.example."
 	filler := a_run("www.example.net.", fit_records(MAX_UDP_SIZE))
 	additional := make([]Record, len(filler) + 2, context.temp_allocator)
-	additional[0] = a_at(ns, 1)
+	additional[0] = a_answer(ns, 300, 1)
 	copy(additional[1:], filler)
-	additional[len(additional) - 1] = make_opt(4096, false)
-	msg := test_wire(fit_message("www.zone.example.", nil, []Record{ns_at("zone.example.", ns)}, additional))
+	additional[len(additional) - 1] = make_opt(MAX_EDNS_UDP_SIZE, false)
+	msg := test_wire(response_to("www.zone.example.", nil, []Record{ns_at("zone.example.", ns)}, additional))
 
 	whole_out, whole_ok := fit_whole(t, msg, MAX_UDP_SIZE)
 	if !whole_ok {
@@ -299,8 +283,8 @@ test_cut_to_fit_keeps_additional_rrsets_whole :: proc(t: ^testing.T) {
 	additional := make([]Record, big + z + 1, context.temp_allocator)
 	copy(additional, a_run("y.example.com.", big))
 	copy(additional[big:], a_run("z.example.com.", z))
-	additional[big + z] = make_opt(4096, false)
-	msg := test_wire(fit_message("example.com.", a_run("example.com.", 1), nil, additional))
+	additional[big + z] = make_opt(MAX_EDNS_UDP_SIZE, false)
+	msg := test_wire(response_to("example.com.", a_run("example.com.", 1), nil, additional))
 
 	count_z :: proc(t: ^testing.T, wire: []u8) -> (n: int, tc: bool, ok: bool) {
 		m, err := decode_message(wire, context.temp_allocator)
@@ -351,12 +335,87 @@ test_cut_to_fit_reads_left_out_addresses_up_to_the_bound :: proc(t: ^testing.T) 
 		n := 2 * keep - 1 + extra
 		additional := make([]Record, n + 1, context.temp_allocator)
 		for i in 0 ..< n {
-			additional[i] = a_at(strings.concatenate({"h", strings.repeat("x", i % 50 + 1, context.temp_allocator), ".example.net."}, context.temp_allocator), i)
+			additional[i] = a_answer(strings.concatenate({"h", strings.repeat("x", i % 50 + 1, context.temp_allocator), ".example.net."}, context.temp_allocator), 300, u8(i))
 		}
-		additional[n] = make_opt(4096, false)
-		msg := test_wire(fit_message("www.zone.example.", nil, authority, additional))
+		additional[n] = make_opt(MAX_EDNS_UDP_SIZE, false)
+		msg := test_wire(response_to("www.zone.example.", nil, authority, additional))
 		cut, kept := cut_to_fit(msg, MAX_UDP_SIZE, context.temp_allocator)
 		got := len(cut) > 2 && cut[2] & 0x02 != 0
 		testing.expectf(t, kept < len(msg) && got == tc, "%d addresses left out: TC %v, want %v", n - keep + 1, got, tc)
 	}
+}
+
+/*
+A cut through an additional RRset whose owner is written once and then as
+pointers to it, as compression writes it, still cuts when that owner is long:
+comparing the run's owners, then reading them again for glue, costs two names'
+room beside the one held however many records the run holds.
+*/
+@(test)
+test_cut_to_fit_cuts_through_a_long_compressed_owner :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	label := strings.repeat("\\000", 63, context.temp_allocator)
+	last := strings.repeat("\\000", 61, context.temp_allocator)
+	// MAX_NAME_WIRE octets, each written as four characters.
+	long := strings.concatenate({label, ".", label, ".", label, ".", last, "."}, context.temp_allocator)
+	Row :: struct {
+		label: string,
+		owner: string,
+	}
+	rows := [?]Row{{"short owner", "host.example.net."}, {"longest owner", long}}
+	authority := []Record{ns_at("zone.example.", "ns1.zone.example.")}
+	for row in rows {
+		msg := test_wire(response_to("www.zone.example.", nil, authority, a_run(row.owner, 60)))
+		_, total, _, walked := records_start(msg)
+		if !testing.expectf(t, walked && total > fit_records(MAX_UDP_SIZE) + 1, "%s: the fixture holds %d records, which a cut does not shorten", row.label, total) {
+			continue
+		}
+		cut, kept := cut_to_fit(msg, MAX_UDP_SIZE, context.temp_allocator)
+		testing.expectf(t, kept < len(msg) && len(cut) < len(msg), "%s: nothing was cut (%d of %d bytes kept)", row.label, kept, len(msg))
+	}
+}
+
+/*
+A referral the cut cannot judge for glue, for want of room to list its name
+servers, is handed back whole rather than cut without TC: a referral short its
+in-domain glue with nobody told is what RFC 9471 section 3.3 rules out.
+*/
+@(test)
+test_cut_to_fit_without_room_for_glue_does_not_drop_tc :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	keep := fit_records(MAX_UDP_SIZE)
+	// One glue RRset the cut runs through from its first record, so the cut
+	// ends where the additional section starts and needs less room than the
+	// glue list does.
+	additional := make([]Record, keep + 6, context.temp_allocator)
+	copy(additional, a_run("ns1.zone.example.", keep + 5))
+	additional[keep + 5] = make_opt(MAX_EDNS_UDP_SIZE, false)
+	msg := test_wire(response_to("www.zone.example.", nil, []Record{ns_at("zone.example.", "ns1.zone.example.")}, additional))
+
+	// The premise: with room to spare the cut leaves the glue out and says so.
+	roomy, roomy_kept := cut_to_fit(msg, MAX_UDP_SIZE, context.temp_allocator)
+	if !testing.expect(t, roomy_kept < len(msg) && roomy[2] & 0x02 != 0, "with room to spare the cut does not carry TC") {
+		return
+	}
+	// Past what the cut and its glue list take, so some sizes cut.
+	backing := make([]u8, 16 * mem.Kilobyte)
+	defer delete(backing)
+	cuts, untruncated, first_bad := 0, 0, -1
+	for size in 0 ..= len(backing) {
+		arena: mem.Arena
+		mem.arena_init(&arena, backing[:size])
+		cut, kept := cut_to_fit(msg, MAX_UDP_SIZE, mem.arena_allocator(&arena))
+		if kept == len(msg) {
+			continue
+		}
+		cuts += 1
+		if cut[2] & 0x02 == 0 {
+			untruncated += 1
+			if first_bad < 0 {
+				first_bad = size
+			}
+		}
+	}
+	testing.expect(t, cuts > 0, "no arena was large enough to cut")
+	testing.expectf(t, untruncated == 0, "%d of %d arena sizes cut the referral without TC, the first at %d bytes", untruncated, cuts, first_bad)
 }

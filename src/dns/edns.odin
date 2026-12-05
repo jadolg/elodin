@@ -250,28 +250,20 @@ append_opt :: proc(
 	for o in options {
 		rdlen += 4 + len(o.data)
 	}
-	// Root owner, TYPE, CLASS, TTL, RDLENGTH.
-	size := len(msg) + 11 + rdlen
+	size := len(msg) + EMPTY_OPT_SIZE + rdlen
 	if end != len(msg) || size > MAX_MESSAGE {
 		return rebuild_with_opt(msg, udp_size, options, allocator, spent)
 	}
 
 	out = alloc_slice([]u8, size, allocator) or_return
 	copy(out, msg)
-	arcount := int(be16(msg, 10)) + 1
-	out[10] = u8(arcount >> 8)
-	out[11] = u8(arcount)
+	put_be16(out, 10, be16(msg, 10) + 1)
 
 	p := len(msg)
-	// The root owner, then TYPE 41. CLASS is the payload size and the TTL -
-	// extended rcode, version and flags - is all zero, which is `make_opt`'s
-	// record with DO clear; `out` is zeroed, so only the set bytes are written.
-	out[p + 2] = u8(Type.OPT)
-	out[p + 3] = u8(udp_size >> 8)
-	out[p + 4] = u8(udp_size)
-	out[p + 9] = u8(rdlen >> 8)
-	out[p + 10] = u8(rdlen)
-	p += 11
+	// A TTL of zero - extended rcode, version and flags - is `make_opt`'s
+	// record with DO clear.
+	put_opt_header(out, p, udp_size, 0, rdlen)
+	p += EMPTY_OPT_SIZE
 	for o in options {
 		p = put_option(out, p, o.code, o.data)
 	}
@@ -282,10 +274,8 @@ append_opt :: proc(
 // next one starts. The caller has made the room and bounded `len(data)`.
 @(private)
 put_option :: proc(out: []u8, p: int, code: u16, data: []u8) -> int {
-	out[p] = u8(code >> 8)
-	out[p + 1] = u8(code)
-	out[p + 2] = u8(len(data) >> 8)
-	out[p + 3] = u8(len(data))
+	put_be16(out, p, code)
+	put_be16(out, p + 2, u16(len(data)))
 	copy(out[p + 4:], data)
 	return p + 4 + len(data)
 }
@@ -429,8 +419,7 @@ remove_opt :: proc(
 	arcount -= 1
 	out = alloc_slice([]u8, span.rec_start, allocator) or_return
 	copy(out, msg[:span.rec_start])
-	out[10] = u8(arcount >> 8)
-	out[11] = u8(arcount)
+	put_be16(out, 10, u16(arcount))
 	return out, true
 }
 
@@ -504,8 +493,7 @@ set_edns_udp_size :: proc(msg: []u8, size: u16) -> bool {
 	// TYPE, CLASS, TTL, RDLENGTH: the class, which an OPT record uses for the
 	// payload size, starts six bytes before the length.
 	class_pos := span.rdlen_pos - 6
-	msg[class_pos] = u8(size >> 8)
-	msg[class_pos + 1] = u8(size)
+	put_be16(msg, class_pos, size)
 	return true
 }
 
@@ -707,8 +695,7 @@ rewrite_edns_option :: proc(
 	}
 	copy(out[p:], msg[cut_end:])
 
-	out[span.rdlen_pos] = u8(rdlen >> 8)
-	out[span.rdlen_pos + 1] = u8(rdlen)
+	put_be16(out, span.rdlen_pos, u16(rdlen))
 	return out, true
 }
 
@@ -1040,9 +1027,7 @@ encode_with_every_opt :: proc(
 	}
 	copy(out, wire)
 	copy(out[len(wire):], extra[:])
-	arcount := int(be16(wire, 10)) + extras
-	out[10] = u8(arcount >> 8)
-	out[11] = u8(arcount)
+	put_be16(out, 10, be16(wire, 10) + u16(extras))
 	return out, truncated, .None
 }
 

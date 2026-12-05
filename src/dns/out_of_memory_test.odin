@@ -83,7 +83,7 @@ OOM_ADDITIONAL := [2]Record {
 	{
 		name = ".",
 		type = .OPT,
-		class = Class(1232),
+		class = Class(EDNS_UDP_SIZE),
 		ttl = 0x8000,
 		data = Rdata_OPT{options = []EDNS_Option{{code = u16(EDNS_Option_Code.Cookie), data = OOM_COOKIE[:]}}},
 	},
@@ -343,7 +343,7 @@ test_error_responses_at_every_budget :: proc(t: ^testing.T) {
 		id         = 0x1234,
 		flags      = {rd = true},
 		question   = []Question{{name = "example.com.", type = .A, class = .IN}},
-		additional = []Record{make_opt(1232, false)},
+		additional = []Record{make_opt(EDNS_UDP_SIZE, false)},
 	}
 	w, _, err := encode_message(q, context.allocator)
 	if !testing.expect_value(t, err, Encode_Error.None) {
@@ -412,7 +412,7 @@ test_an_extended_rcode_is_not_answered_with_the_header_alone :: proc(t: ^testing
 	q := Message {
 		id         = 0x4321,
 		question   = []Question{{name = "example.com.", type = .A, class = .IN}},
-		additional = []Record{make_opt(1232, false)},
+		additional = []Record{make_opt(EDNS_UDP_SIZE, false)},
 	}
 	query, _, err := encode_message(q, context.temp_allocator)
 	if !testing.expect_value(t, err, Encode_Error.None) {
@@ -454,7 +454,7 @@ test_make_response_with_no_memory :: proc(t: ^testing.T) {
 	query := Message {
 		id         = 9,
 		question   = []Question{{name = "example.com.", type = .A, class = .IN}},
-		additional = []Record{make_opt(1232, false)},
+		additional = []Record{make_opt(EDNS_UDP_SIZE, false)},
 	}
 	resp, err := make_response(query, .Bad_Vers, mem.nil_allocator())
 	testing.expect_value(t, err, mem.Allocator_Error.Out_Of_Memory)
@@ -522,9 +522,9 @@ test_edns_rewrites_at_every_budget :: proc(t: ^testing.T) {
 		{"set_edns_option last", proc(a: mem.Allocator) -> ([]u8, bool) {return set_edns_option(last, .Ext_Error, value[:], a)}},
 		{"set_edns_option inner", proc(a: mem.Allocator) -> ([]u8, bool) {return set_edns_option(inner, .Ext_Error, value[:], a)}},
 		{"set_edns_option two", proc(a: mem.Allocator) -> ([]u8, bool) {return set_edns_option(two_opts, .Ext_Error, value[:], a)}},
-		{"ensure_edns_option bare", proc(a: mem.Allocator) -> ([]u8, bool) {return ensure_edns_option(bare, .Ext_Error, value[:], 1232, a)}},
-		{"ensure_opt bare", proc(a: mem.Allocator) -> ([]u8, bool) {return ensure_opt(bare, 1232, a)}},
-		{"ensure_opt_compressed bare", proc(a: mem.Allocator) -> ([]u8, bool) {return ensure_opt_compressed(bare, 1232, a)}},
+		{"ensure_edns_option bare", proc(a: mem.Allocator) -> ([]u8, bool) {return ensure_edns_option(bare, .Ext_Error, value[:], EDNS_UDP_SIZE, a)}},
+		{"ensure_opt bare", proc(a: mem.Allocator) -> ([]u8, bool) {return ensure_opt(bare, EDNS_UDP_SIZE, a)}},
+		{"ensure_opt_compressed bare", proc(a: mem.Allocator) -> ([]u8, bool) {return ensure_opt_compressed(bare, EDNS_UDP_SIZE, a)}},
 		{"remove_opt last", proc(a: mem.Allocator) -> ([]u8, bool) {return remove_opt(last, a)}},
 		{"remove_opt inner", proc(a: mem.Allocator) -> ([]u8, bool) {return remove_opt(inner, a)}},
 		{"remove_edns_option last", proc(a: mem.Allocator) -> ([]u8, bool) {return remove_edns_option(last, .Cookie, a)}},

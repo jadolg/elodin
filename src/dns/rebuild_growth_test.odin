@@ -87,7 +87,7 @@ test_every_rebuild_refuses_a_reencode_that_outgrew_the_message :: proc(t: ^testi
 	out, ok = strip_edns_options(with_nsid, context.temp_allocator)
 	expect_whole_or_refused(t, out, ok, "strip_edns_options")
 
-	out, ok = ensure_opt_compressed(bare, 1232, context.temp_allocator)
+	out, ok = ensure_opt_compressed(bare, EDNS_UDP_SIZE, context.temp_allocator)
 	expect_whole_or_refused(t, out, ok, "ensure_opt_compressed")
 }
 

@@ -50,18 +50,12 @@ txt_rrsets_past_the_bound :: proc(suffix: string) -> [dynamic]Record {
 @(private = "file")
 rrsig_over :: proc(covered: Type, size := 20) -> Record {
 	rdata := make([]u8, size, context.temp_allocator)
-	rdata[0], rdata[1] = u8(u16(covered) >> 8), u8(covered)
+	put_be16(rdata, 0, u16(covered))
 	return Record{name = QNAME, type = .RRSIG, class = .IN, ttl = 300, data = Rdata_Raw{data = rdata}}
 }
 
 @(private = "file")
 message_with :: proc(additional: []Record) -> Message {
-	question := make([]Question, 1, context.temp_allocator)
-	question[0] = Question {
-		name  = QNAME,
-		type  = .A,
-		class = .IN,
-	}
 	answer := make([]Record, 2, context.temp_allocator)
 	answer[0] = a_answer(QNAME, 300, 1)
 	answer[1] = a_answer(QNAME, 300, 2)
@@ -74,14 +68,8 @@ message_with :: proc(additional: []Record) -> Message {
 		data = Rdata_Name{name = "ns1.example.com."},
 	}
 
-	m := Message {
-		id         = 0x1234,
-		question   = question,
-		answer     = answer,
-		authority  = authority,
-		additional = additional,
-	}
-	m.flags.qr = true
+	m := response_to(QNAME, answer, authority, additional)
+	m.id = 0x1234
 	m.flags.ra = true
 	return m
 }
@@ -90,7 +78,7 @@ message_with :: proc(additional: []Record) -> Message {
 opt_records :: proc(before: []Record = nil, after: []Record = nil) -> []Record {
 	out := make([dynamic]Record, 0, len(before) + len(after) + 1, context.temp_allocator)
 	append(&out, ..before)
-	append(&out, make_opt(1232, false))
+	append(&out, make_opt(EDNS_UDP_SIZE, false))
 	append(&out, ..after)
 	return out[:]
 }
@@ -211,7 +199,7 @@ test_an_answer_record_that_will_not_fit_still_sets_tc :: proc(t: ^testing.T) {
 	needs sixteen, so the cut lands in the answer section, and an OPT record is
 	eleven, so the re-add behind the cut fits exactly.
 	*/
-	room := encoded_size(one_answer()) + 11
+	room := encoded_size(one_answer()) + EMPTY_OPT_SIZE
 
 	got, truncated, ok := encode_within(t, whole, room)
 	if !ok {
@@ -306,7 +294,7 @@ trying to improve, so no room is kept for one at all.
 @(test)
 test_a_non_root_opt_owner_keeps_no_room :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
-	named := make_opt(1232, false)
+	named := make_opt(EDNS_UDP_SIZE, false)
 	named.name = QNAME
 	additional := make([]Record, 1, context.temp_allocator)
 	additional[0] = named
@@ -339,7 +327,7 @@ declined to use, and the client would get neither the records nor the record.
 test_an_opt_in_the_answer_section_is_not_the_messages_own :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 	answer := make([]Record, 3, context.temp_allocator)
-	answer[0] = make_opt(1232, false)
+	answer[0] = make_opt(EDNS_UDP_SIZE, false)
 	answer[1] = a_answer(QNAME, 300, 1)
 	answer[2] = a_answer(QNAME, 300, 2)
 	whole := message_with(opt_records())
@@ -352,7 +340,7 @@ test_an_opt_in_the_answer_section_is_not_the_messages_own :: proc(t: ^testing.T)
 	head.answer = answer[:2]
 	head.authority = nil
 	head.additional = nil
-	room := encoded_size(head) + 11
+	room := encoded_size(head) + EMPTY_OPT_SIZE
 
 	got, truncated, ok := encode_within(t, whole, room)
 	if !ok {
@@ -380,20 +368,14 @@ test_an_extended_rcode_is_not_dropped_quietly :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 	// BADVERS: rcode 16, so the header's four bits are zero and the extended
 	// byte in the TTL is one.
-	badvers := make_opt(1232, false)
+	badvers := make_opt(EDNS_UDP_SIZE, false)
 	badvers.ttl = 1 << 24
 	additional := make([]Record, 1, context.temp_allocator)
 	additional[0] = badvers
 
-	question := make([]Question, 1, context.temp_allocator)
-	question[0] = Question {
-		name  = QNAME,
-		type  = .A,
-		class = .IN,
-	}
 	m := Message {
 		id         = 0x1234,
-		question   = question,
+		question   = []Question{{name = QNAME, type = .A, class = .IN}},
 		additional = additional,
 	}
 	m.flags.qr = true
@@ -413,7 +395,7 @@ test_an_extended_rcode_is_not_dropped_quietly :: proc(t: ^testing.T) {
 	// which is the case either side of this one.
 	plain := m
 	plain_opt := make([]Record, 1, context.temp_allocator)
-	plain_opt[0] = make_opt(1232, false)
+	plain_opt[0] = make_opt(EDNS_UDP_SIZE, false)
 	plain.additional = plain_opt
 	_, plain_truncated, plain_err := encode_message(plain, context.temp_allocator, room)
 	testing.expect_value(t, plain_err, Encode_Error.None)
@@ -479,7 +461,7 @@ sections fit and only the OPT record does not.
 test_an_extended_rcode_is_kept_at_the_cost_of_a_record :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 	// BADVERS: rcode 16, four zero bits in the header and a one in the TTL.
-	badvers := make_opt(1232, false)
+	badvers := make_opt(EDNS_UDP_SIZE, false)
 	badvers.ttl = 1 << 24
 	additional := make([]Record, 1, context.temp_allocator)
 	additional[0] = badvers
@@ -558,12 +540,6 @@ general reading of TC would otherwise reintroduce.
 */
 @(private = "file")
 referral :: proc(glue: []Record) -> Message {
-	question := make([]Question, 1, context.temp_allocator)
-	question[0] = Question {
-		name  = "www.sub.example.com.",
-		type  = .A,
-		class = .IN,
-	}
 	authority := make([]Record, 1, context.temp_allocator)
 	authority[0] = Record {
 		name = "sub.example.com.",
@@ -576,15 +552,10 @@ referral :: proc(glue: []Record) -> Message {
 
 	additional := make([dynamic]Record, 0, len(glue) + 1, context.temp_allocator)
 	append(&additional, ..glue)
-	append(&additional, make_opt(1232, false))
+	append(&additional, make_opt(EDNS_UDP_SIZE, false))
 
-	m := Message {
-		id         = 0x1234,
-		question   = question,
-		authority  = authority,
-		additional = additional[:],
-	}
-	m.flags.qr = true
+	m := response_to("www.sub.example.com.", nil, authority, additional[:])
+	m.id = 0x1234
 	return m
 }
 

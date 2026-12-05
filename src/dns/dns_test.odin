@@ -23,6 +23,19 @@ a_answer :: proc(name: string, ttl: u32, last: u8 = 1) -> Record {
 	return Record{name = name, type = .A, class = .IN, ttl = ttl, data = Rdata_A{addr = {192, 0, 2, last}}}
 }
 
+/*
+A response to "`qname` `qtype` IN" with QR set and the given sections. The
+question is on the temporary allocator, since the message outlives this call.
+*/
+@(private)
+response_to :: proc(qname: string, answer, authority, additional: []Record, qtype := Type.A) -> Message {
+	question := make([]Question, 1, context.temp_allocator)
+	question[0] = {name = qname, type = qtype, class = .IN}
+	m := Message{question = question, answer = answer, authority = authority, additional = additional}
+	m.flags.qr = true
+	return m
+}
+
 // Fails `t` for every allocation `track` still holds and for any bad free.
 // `testkit.expect_no_leaks` is the other packages' copy; `testkit` imports
 // this package, so its tests cannot import it.
@@ -281,14 +294,14 @@ test_edns_opt :: proc(t: ^testing.T) {
 	q := Message {
 		id         = 1,
 		question   = []Question{{name = "example.com.", type = .A, class = .IN}},
-		additional = []Record{make_opt(1232, true)},
+		additional = []Record{make_opt(EDNS_UDP_SIZE, true)},
 	}
 	wire, _, err := encode_message(q, context.temp_allocator)
 	testing.expect_value(t, err, Encode_Error.None)
 
 	got, derr := decode_message(wire, context.temp_allocator)
 	testing.expect_value(t, derr, Decode_Error.None)
-	testing.expect_value(t, edns_udp_size(got), u16(1232))
+	testing.expect_value(t, edns_udp_size(got), u16(EDNS_UDP_SIZE))
 	testing.expect(t, edns_do(got), "DO bit lost")
 	free_all(context.temp_allocator)
 }
@@ -302,7 +315,7 @@ test_ttl_scan_and_patch :: proc(t: ^testing.T) {
 			{name = "example.com.", type = .A, class = .IN, ttl = 300, data = Rdata_A{addr = {1, 2, 3, 4}}},
 			{name = "example.com.", type = .A, class = .IN, ttl = 100, data = Rdata_A{addr = {5, 6, 7, 8}}},
 		},
-		additional = []Record{make_opt(1232, false)},
+		additional = []Record{make_opt(EDNS_UDP_SIZE, false)},
 	}
 	m.flags.qr = true
 	wire, _, err := encode_message(m, context.temp_allocator)
@@ -323,7 +336,7 @@ test_ttl_scan_and_patch :: proc(t: ^testing.T) {
 	testing.expect_value(t, got.answer[0].ttl, u32(180))
 	testing.expect_value(t, got.answer[1].ttl, u32(0))
 	// OPT flags survived untouched.
-	testing.expect_value(t, edns_udp_size(got), u16(1232))
+	testing.expect_value(t, edns_udp_size(got), u16(EDNS_UDP_SIZE))
 	free_all(context.temp_allocator)
 }
 
@@ -527,19 +540,19 @@ test_peek_udp_size_reads_no_opt_that_overruns :: proc(t: ^testing.T) {
 	m := Message {
 		id         = 1,
 		question   = []Question{{name = "example.com.", type = .A, class = .IN}},
-		additional = []Record{make_opt(4096, false)},
+		additional = []Record{make_opt(MAX_EDNS_UDP_SIZE, false)},
 	}
 	wire, _, err := encode_message(m, context.temp_allocator)
 	defer free_all(context.temp_allocator)
 	if !testing.expect_value(t, err, Encode_Error.None) {
 		return
 	}
-	// The premise: as encoded, the record states 4096.
-	testing.expect_value(t, peek_udp_size(wire), u16(4096))
+	// The premise: as encoded, the record states it.
+	testing.expect_value(t, peek_udp_size(wire), u16(MAX_EDNS_UDP_SIZE))
 	// The last two bytes are its RDLENGTH, zero; one is a byte the message lacks.
 	wire[len(wire) - 1] = 1
 	testing.expect_value(t, peek_udp_size(wire), u16(MAX_UDP_SIZE))
-	testing.expect(t, !set_edns_udp_size(wire, 1232), "a size was written into a record that overruns")
+	testing.expect(t, !set_edns_udp_size(wire, EDNS_UDP_SIZE), "a size was written into a record that overruns")
 }
 
 // ASCII letters are lowered and nothing else is, in place or into a buffer.
@@ -570,7 +583,7 @@ test_peek_udp_size_reads_the_opt_record :: proc(t: ^testing.T) {
 
 	// With one, whatever it actually says — unclamped, since the point is to
 	// size a buffer for what the peer may send.
-	for advertised in ([]u16{512, 1232, 4096, 8192, 65535}) {
+	for advertised in ([]u16{MAX_UDP_SIZE, EDNS_UDP_SIZE, MAX_EDNS_UDP_SIZE, 8192, MAX_MESSAGE}) {
 		m := Message {
 			id         = 1,
 			question   = []Question{{name = "example.com.", type = .A, class = .IN}},
@@ -609,11 +622,11 @@ test_peek_udp_size_reads_the_opt_record :: proc(t: ^testing.T) {
 		id         = 1,
 		question   = []Question{{name = "example.com.", type = .A, class = .IN}},
 		answer     = []Record{make_opt(65000, false)},
-		additional = []Record{make_opt(1232, false)},
+		additional = []Record{make_opt(EDNS_UDP_SIZE, false)},
 	}
 	decoyed_wire, _, decoy_err := encode_message(decoyed, context.temp_allocator)
 	testing.expect_value(t, decoy_err, Encode_Error.None)
-	testing.expect_value(t, peek_udp_size(decoyed_wire), u16(1232))
+	testing.expect_value(t, peek_udp_size(decoyed_wire), u16(EDNS_UDP_SIZE))
 
 	// And with nothing in the additional section to find, the decoy does not
 	// stand in for the record that is missing.
@@ -870,7 +883,7 @@ written.
 @(private)
 message_prefix :: proc(answers: int) -> (m: [dynamic]u8, ns_target: int) {
 	m = make([dynamic]u8, 0, 128, context.temp_allocator)
-	append(&m, 0x12, 0x34, 0x80, 0x00, 0x00, 0x01, u8(answers >> 8), u8(answers), 0x00, 0x00, 0x00, 0x00)
+	put_header(&m, u16(answers), flags = 0x8000)
 	// Question: example.com. A IN, at offset 12.
 	append(&m, 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'c', 'o', 'm', 0)
 	append(&m, 0x00, 0x01, 0x00, 0x01)
@@ -885,16 +898,6 @@ message_prefix :: proc(answers: int) -> (m: [dynamic]u8, ns_target: int) {
 	ns_target = len(m)
 	append(&m, 3, 'n', 's', '1', 0xc0, 0x0c)
 	return
-}
-
-// An answer owned by example.com. carrying `rdata` verbatim.
-@(private)
-append_answer :: proc(m: ^[dynamic]u8, type: Type, rdata: []u8) {
-	append(m, 0xc0, 0x0c)
-	append(m, u8(u16(type) >> 8), u8(u16(type)))
-	append(m, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c)
-	append(m, u8(len(rdata) >> 8), u8(len(rdata)))
-	append(m, ..rdata)
 }
 
 @(private = "file")
@@ -958,7 +961,7 @@ is later put down.
 @(test)
 test_raw_rdata_pointer_expanded_at_decode :: proc(t: ^testing.T) {
 	m, ns_target := message_prefix(3)
-	append_answer(&m, .AFSDB, []u8{0x00, 0x01, 0xc0 | u8(ns_target >> 8), u8(ns_target)})
+	put_pointer_record(&m, .AFSDB, []u8{0x00, 0x01, 0xc0 | u8(ns_target >> 8), u8(ns_target)}, ttl = 60)
 
 	raw, ok := raw_rdata_of(m[:], .AFSDB)
 	testing.expect(t, ok, "no raw AFSDB record came back")
@@ -981,7 +984,7 @@ client is handed a plausible-looking answer naming the wrong host.
 @(test)
 test_raw_rdata_pointer_survives_reencode :: proc(t: ^testing.T) {
 	m, ns_target := message_prefix(3)
-	append_answer(&m, .AFSDB, []u8{0x00, 0x01, 0xc0 | u8(ns_target >> 8), u8(ns_target)})
+	put_pointer_record(&m, .AFSDB, []u8{0x00, 0x01, 0xc0 | u8(ns_target >> 8), u8(ns_target)}, ttl = 60)
 
 	before, before_ok := afsdb_host(m[:])
 	testing.expect(t, before_ok, "the AFSDB hostname could not be read from the original")
@@ -1042,7 +1045,7 @@ test_raw_rdata_pointer_in_a_never_compressed_name_survives_reencode :: proc(t: ^
 		append(&rdata, ..c.head)
 		append(&rdata, 0xc0 | u8(ns_target >> 8), u8(ns_target))
 		append(&rdata, ..c.tail)
-		append_answer(&m, c.type, rdata[:])
+		put_pointer_record(&m, c.type, rdata[:], ttl = 60)
 
 		msg, derr := decode_message(m[:], context.temp_allocator)
 		testing.expect_value(t, derr, Decode_Error.None)
@@ -1083,7 +1086,7 @@ test_rrsig_signature_bytes_are_not_taken_for_a_pointer :: proc(t: ^testing.T) {
 		append(&rdata, ..signer)
 		append(&rdata, 0x12, sig_byte, sig_byte, 0x34)
 		m, _ := message_prefix(3)
-		append_answer(&m, .RRSIG, rdata[:])
+		put_pointer_record(&m, .RRSIG, rdata[:], ttl = 60)
 
 		msg, derr := decode_message(m[:], context.temp_allocator, &spent[i])
 		testing.expect_value(t, derr, Decode_Error.None)
@@ -1115,12 +1118,12 @@ to name whatever byte sits at its offset afterwards.
 test_raw_rdata_layout_read_from_the_rdata :: proc(t: ^testing.T) {
 	m, ns_target := message_prefix(5)
 	gateway := []u8{10, 1, 2, 0xc0, 0x46, 0x00, 0x01, 0xaa}
-	append_answer(&m, .IPSECKEY, gateway)
+	put_pointer_record(&m, .IPSECKEY, gateway, ttl = 60)
 	// D bit set, relay type 1: an IPv4 relay.
 	relay := []u8{10, 0x81, 0xc0, 0x46, 0x00, 0x01}
-	append_answer(&m, .AMTRELAY, relay)
+	put_pointer_record(&m, .AMTRELAY, relay, ttl = 60)
 	hip := []u8{1, 2, 0, 0, 0xab, 0, 0, 0xc0 | u8(ns_target >> 8), u8(ns_target)}
-	append_answer(&m, .HIP, hip)
+	put_pointer_record(&m, .HIP, hip, ttl = 60)
 
 	raw, ok := raw_rdata_of(m[:], .IPSECKEY)
 	testing.expect(t, ok && mem.compare(raw, gateway) == 0, "an IPv4 gateway was altered")
@@ -1150,7 +1153,7 @@ names whichever byte now sits at that offset.
 test_raw_rdata_expands_a_modelled_type_that_failed_to_parse :: proc(t: ^testing.T) {
 	m, ns_target := message_prefix(3)
 	// preference, a compressed exchanger, and one byte more than the fields need.
-	append_answer(&m, .MX, []u8{0x00, 0x0a, 0xc0 | u8(ns_target >> 8), u8(ns_target), 0x00})
+	put_pointer_record(&m, .MX, []u8{0x00, 0x0a, 0xc0 | u8(ns_target >> 8), u8(ns_target), 0x00}, ttl = 60)
 
 	raw, ok := raw_rdata_of(m[:], .MX)
 	testing.expect(t, ok, "the malformed MX did not come back as raw rdata")
@@ -1186,7 +1189,7 @@ caller with an honest degradation instead.
 @(test)
 test_encode_refuses_a_modelled_type_holding_a_pointer :: proc(t: ^testing.T) {
 	m, _ := message_prefix(3)
-	append_answer(&m, .CNAME, []u8{0xc0, 0xf0})
+	put_pointer_record(&m, .CNAME, []u8{0xc0, 0xf0}, ttl = 60)
 
 	raw, ok := raw_rdata_of(m[:], .CNAME)
 	testing.expect(t, ok, "the undecodable CNAME did not come back as raw rdata")
@@ -1212,7 +1215,7 @@ now sits at that offset.
 @(test)
 test_encode_refuses_an_nsap_ptr_holding_a_pointer :: proc(t: ^testing.T) {
 	m, _ := message_prefix(3)
-	append_answer(&m, .NSAP_PTR, []u8{0xc0, 0xf0})
+	put_pointer_record(&m, .NSAP_PTR, []u8{0xc0, 0xf0}, ttl = 60)
 
 	raw, ok := raw_rdata_of(m[:], .NSAP_PTR)
 	testing.expect(t, ok, "the undecodable NSAP-PTR did not come back as raw rdata")
@@ -1243,8 +1246,8 @@ test_raw_rdata_without_pointer_is_untouched :: proc(t: ^testing.T) {
 	keyish := []u8{0x01, 0x00, 0x03, 0x08, 0xc0, 0x0c, 0xc0, 0x1a, 0xff, 0xff}
 
 	m, _ := message_prefix(4)
-	append_answer(&m, .AFSDB, plain)
-	append_answer(&m, .DNSKEY, keyish)
+	put_pointer_record(&m, .AFSDB, plain, ttl = 60)
+	put_pointer_record(&m, .DNSKEY, keyish, ttl = 60)
 
 	raw, ok := raw_rdata_of(m[:], .AFSDB)
 	testing.expect(t, ok, "no raw AFSDB record came back")
@@ -1272,7 +1275,7 @@ test_raw_rdata_that_cannot_be_walked_is_kept :: proc(t: ^testing.T) {
 	cases := [][]u8{{0x00, 0x01, 0xc0}, {0x00, 0x01, 0xff, 0xff}}
 	for rdata in cases {
 		m, _ := message_prefix(3)
-		append_answer(&m, .AFSDB, rdata)
+		put_pointer_record(&m, .AFSDB, rdata, ttl = 60)
 
 		_, derr := decode_message(m[:], context.temp_allocator)
 		testing.expect_value(t, derr, Decode_Error.None)
@@ -1295,7 +1298,7 @@ that is easier to miss, so the walk has to run to the end of the layout.
 @(test)
 test_raw_rdata_expands_every_name :: proc(t: ^testing.T) {
 	m, ns_target := message_prefix(3)
-	append_answer(&m, .RP, []u8{0xc0, 0x0c, 0xc0 | u8(ns_target >> 8), u8(ns_target)})
+	put_pointer_record(&m, .RP, []u8{0xc0, 0x0c, 0xc0 | u8(ns_target >> 8), u8(ns_target)}, ttl = 60)
 
 	raw, ok := raw_rdata_of(m[:], .RP)
 	testing.expect(t, ok, "no raw RP record came back")
@@ -1444,9 +1447,9 @@ test_rdata_cut_off_inside_a_pointer_is_kept_and_not_written :: proc(t: ^testing.
 	}
 	for c in cases {
 		m := make([dynamic]u8, context.temp_allocator)
-		append(&m, 0x12, 0x34, 0x80, 0x00, 0x00, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00)
+		put_header(&m, 2, flags = 0x8000)
 		append(&m, 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'c', 'o', 'm', 0, 0x00, 0x01, 0x00, 0x01)
-		append_answer(&m, c.type, c.rdata)
+		put_pointer_record(&m, c.type, c.rdata, ttl = 60)
 		// The pointer's second byte is the next record's first: the length of
 		// its owner's twelve-byte label, so a pointer to offset 12, the question.
 		append(&m, 12, 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 0)

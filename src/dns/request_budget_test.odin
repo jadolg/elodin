@@ -53,7 +53,7 @@ name_bomb :: proc() -> []u8 {
 		put_pointer_record(&msg, .MX, {0, 10, 0xc0, 0x0c})
 		count += 1
 	}
-	msg[6], msg[7] = u8(count >> 8), u8(count)
+	put_be16(msg[:], 6, u16(count))
 	return msg[:]
 }
 
@@ -72,7 +72,7 @@ record_count_bomb :: proc() -> []u8 {
 	append_u16(&msg, u16(Type.A))
 	append_u16(&msg, u16(Class.IN))
 	count := 0
-	for len(msg) + 11 <= MAX_MESSAGE {
+	for len(msg) + EMPTY_OPT_SIZE <= MAX_MESSAGE {
 		append(&msg, 0)
 		append_u16(&msg, 999)
 		append_u16(&msg, u16(Class.IN))
@@ -80,7 +80,7 @@ record_count_bomb :: proc() -> []u8 {
 		append_u16(&msg, 0)
 		count += 1
 	}
-	msg[6], msg[7] = u8(count >> 8), u8(count)
+	put_be16(msg[:], 6, u16(count))
 	return msg[:]
 }
 
@@ -243,7 +243,9 @@ chain_reply :: proc() -> []u8 {
 	append(&msg, ..name)
 	append_u16(&msg, u16(Type.DNSKEY))
 	append_u16(&msg, u16(Class.IN))
-	key: [512]u8
+	// A 4096-bit key, the size a rollover's largest reaches.
+	KEY_BITS :: 4096
+	key: [KEY_BITS / 8]u8
 	mem.set(&key, 0x2a, len(key))
 	for _ in 0 ..< 4 {
 		put_pointer_record(&msg, .DNSKEY, key[:])

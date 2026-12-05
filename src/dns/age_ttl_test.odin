@@ -31,7 +31,7 @@ test_age_ttls_takes_the_age_off_every_ttl :: proc(t: ^testing.T) {
 			{name = "example.", type = .NS, class = .IN, ttl = 100, data = Rdata_Name{name = "ns.example."}},
 			age_soa(),
 		},
-		additional = []Record{make_opt(1232, true)},
+		additional = []Record{make_opt(EDNS_UDP_SIZE, true)},
 	}
 	m.flags.qr = true
 	// A denial, so its SOA is held to MINIMUM.

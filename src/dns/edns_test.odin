@@ -5,7 +5,7 @@ import "core:testing"
 
 @(private = "file")
 opt_query :: proc(options: []EDNS_Option) -> []u8 {
-	opt := make_opt(1232, false)
+	opt := make_opt(EDNS_UDP_SIZE, false)
 	if options != nil {
 		opt.data = Rdata_OPT{options = options}
 	}
@@ -113,9 +113,7 @@ intact.
 */
 @(test)
 test_edns_option_with_a_record_after_the_opt :: proc(t: ^testing.T) {
-	wire := test_wire(
-		{id = 1, question = []Question{{name = "example.com.", type = .A, class = .IN}}, additional = []Record{make_opt(1232, false), a_answer("ns.example.com.", 60)}},
-	)
+	wire := opt_not_last(nil)
 
 	out, ok := set_edns_option(wire, .Cookie, []u8{1, 2, 3, 4, 5, 6, 7, 8}, context.temp_allocator)
 	testing.expect(t, ok, "set_edns_option failed")
@@ -167,10 +165,10 @@ the difference between the cookie being stripped and being sent on.
 @(test)
 test_edns_option_ignores_an_opt_outside_the_additional_section :: proc(t: ^testing.T) {
 	decoy := make([]Record, 1, context.temp_allocator)
-	decoy[0] = make_opt(1232, false)
+	decoy[0] = make_opt(EDNS_UDP_SIZE, false)
 
 	real := make([]Record, 1, context.temp_allocator)
-	real[0] = make_opt(1232, false)
+	real[0] = make_opt(EDNS_UDP_SIZE, false)
 	options := make([]EDNS_Option, 1, context.temp_allocator)
 	options[0] = EDNS_Option {
 		code = u16(EDNS_Option_Code.Cookie),
@@ -218,7 +216,7 @@ test_ensure_edns_option_adds_a_missing_opt_record :: proc(t: ^testing.T) {
 	testing.expect(t, !none, "set_edns_option invented an OPT record")
 
 	cookie := []u8{1, 2, 3, 4, 5, 6, 7, 8}
-	out, ok := ensure_edns_option(wire, .Cookie, cookie, 1232, context.temp_allocator)
+	out, ok := ensure_edns_option(wire, .Cookie, cookie, EDNS_UDP_SIZE, context.temp_allocator)
 	testing.expect(t, ok, "ensure_edns_option failed")
 
 	got, found := option_in(out, .Cookie)
@@ -232,7 +230,7 @@ test_ensure_edns_option_adds_a_missing_opt_record :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(m.additional), 1)
 	// Advertised on our terms, and with DO clear: this answer reached us without
 	// signatures and the bit would say otherwise.
-	testing.expect_value(t, int(edns_udp_size(m)), 1232)
+	testing.expect_value(t, int(edns_udp_size(m)), EDNS_UDP_SIZE)
 	testing.expect(t, !edns_do(m), "DO was set on an OPT record we invented")
 
 	free_all(context.temp_allocator)
@@ -246,7 +244,7 @@ test_ensure_edns_option_uses_an_existing_opt_record :: proc(t: ^testing.T) {
 	wire := opt_query(existing)
 
 	cookie := []u8{1, 2, 3, 4, 5, 6, 7, 8}
-	out, ok := ensure_edns_option(wire, .Cookie, cookie, 4096, context.temp_allocator)
+	out, ok := ensure_edns_option(wire, .Cookie, cookie, MAX_EDNS_UDP_SIZE, context.temp_allocator)
 	testing.expect(t, ok, "ensure_edns_option failed")
 	testing.expect_value(t, len(out), len(wire) + 4 + len(cookie))
 
@@ -254,7 +252,7 @@ test_ensure_edns_option_uses_an_existing_opt_record :: proc(t: ^testing.T) {
 	testing.expect_value(t, derr, Decode_Error.None)
 	testing.expect_value(t, len(m.additional), 1)
 	// The record that was already there wins; `udp_size` is only for one we mint.
-	testing.expect_value(t, int(edns_udp_size(m)), 1232)
+	testing.expect_value(t, int(edns_udp_size(m)), EDNS_UDP_SIZE)
 
 	got, found := find_edns_option(m, .Cookie)
 	testing.expect(t, found, "the option is not readable after the splice")
@@ -271,13 +269,13 @@ test_ensure_edns_option_uses_an_existing_opt_record :: proc(t: ^testing.T) {
 @(test)
 test_ensure_edns_option_refuses_a_message_it_cannot_read :: proc(t: ^testing.T) {
 	bad := truncated_option_list()
-	_, ok := ensure_edns_option(bad, .Cookie, []u8{1, 2, 3, 4, 5, 6, 7, 8}, 1232, context.temp_allocator)
+	_, ok := ensure_edns_option(bad, .Cookie, []u8{1, 2, 3, 4, 5, 6, 7, 8}, EDNS_UDP_SIZE, context.temp_allocator)
 	testing.expect(t, !ok, "a message that does not decode was rewritten")
 
 	// Nor is one with a header promising records it does not carry.
 	short := make([]u8, HEADER_SIZE, context.temp_allocator)
 	short[11] = 1 // arcount = 1, and nothing behind the header
-	_, short_ok := ensure_edns_option(short, .Cookie, []u8{1, 2, 3, 4, 5, 6, 7, 8}, 1232, context.temp_allocator)
+	_, short_ok := ensure_edns_option(short, .Cookie, []u8{1, 2, 3, 4, 5, 6, 7, 8}, EDNS_UDP_SIZE, context.temp_allocator)
 	testing.expect(t, !short_ok, "a truncated message was rewritten")
 
 	free_all(context.temp_allocator)
@@ -303,7 +301,7 @@ test_peek_rcode_reads_the_extended_bits :: proc(t: ^testing.T) {
 	// make_response only echoes an OPT when the query had one, and this query
 	// has none, so the record is put there by hand.
 	additional := make([]Record, 1, context.temp_allocator)
-	additional[0] = make_opt(1232, false, u8(u16(Rcode.Bad_Cookie) >> 4))
+	additional[0] = make_opt(EDNS_UDP_SIZE, false, u8(u16(Rcode.Bad_Cookie) >> 4))
 	resp.additional = additional
 
 	wire, _, err := encode_message(resp, context.temp_allocator)
@@ -337,7 +335,7 @@ it came with. So the two bytes are set in place.
 @(test)
 test_set_edns_udp_size_rewrites_the_opt_class :: proc(t: ^testing.T) {
 	wire := opt_query(nil)
-	testing.expect_value(t, int(peek_udp_size(wire)), 1232)
+	testing.expect_value(t, int(peek_udp_size(wire)), EDNS_UDP_SIZE)
 
 	testing.expect(t, set_edns_udp_size(wire, 512), "set_edns_udp_size failed")
 	testing.expect_value(t, int(peek_udp_size(wire)), 512)
@@ -349,8 +347,8 @@ test_set_edns_udp_size_rewrites_the_opt_class :: proc(t: ^testing.T) {
 	testing.expect_value(t, int(edns_udp_size(m)), 512)
 
 	// And it is a plain assignment, not a ceiling: raising it works too.
-	testing.expect(t, set_edns_udp_size(wire, 4096), "set_edns_udp_size failed on the way up")
-	testing.expect_value(t, int(peek_udp_size(wire)), 4096)
+	testing.expect(t, set_edns_udp_size(wire, MAX_EDNS_UDP_SIZE), "set_edns_udp_size failed on the way up")
+	testing.expect_value(t, int(peek_udp_size(wire)), MAX_EDNS_UDP_SIZE)
 
 	free_all(context.temp_allocator)
 }
@@ -361,8 +359,8 @@ test_set_edns_udp_size_keeps_the_options :: proc(t: ^testing.T) {
 	existing := []EDNS_Option{{code = u16(EDNS_Option_Code.NSID), data = []u8{'x', 'y'}}}
 	wire := opt_query(existing)
 
-	testing.expect(t, set_edns_udp_size(wire, 1232), "set_edns_udp_size failed")
-	testing.expect_value(t, int(peek_udp_size(wire)), 1232)
+	testing.expect(t, set_edns_udp_size(wire, EDNS_UDP_SIZE), "set_edns_udp_size failed")
+	testing.expect_value(t, int(peek_udp_size(wire)), EDNS_UDP_SIZE)
 
 	nsid, found := option_in(wire, .NSID)
 	testing.expect(t, found, "the NSID option was lost")
@@ -384,10 +382,10 @@ test_set_edns_udp_size_reports_a_message_with_no_opt :: proc(t: ^testing.T) {
 	before := make([]u8, len(plain), context.temp_allocator)
 	copy(before, plain)
 
-	testing.expect(t, !set_edns_udp_size(plain, 1232), "set_edns_udp_size invented an OPT record")
+	testing.expect(t, !set_edns_udp_size(plain, EDNS_UDP_SIZE), "set_edns_udp_size invented an OPT record")
 	testing.expect(t, mem.compare(plain, before) == 0, "the message was changed anyway")
 
-	testing.expect(t, !set_edns_udp_size([]u8{1, 2, 3}, 1232), "a message too short to hold a header was accepted")
+	testing.expect(t, !set_edns_udp_size([]u8{1, 2, 3}, EDNS_UDP_SIZE), "a message too short to hold a header was accepted")
 
 	free_all(context.temp_allocator)
 }
@@ -408,11 +406,11 @@ test_raw_rdata_pointer_survives_cookie_attach :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 	// The AFSDB hostname is a pointer at the NS target `message_prefix` writes.
 	prefix, ns_target := message_prefix(answers = 3)
-	append_answer(&prefix, .AFSDB, []u8{0x00, 0x01, 0xc0 | u8(ns_target >> 8), u8(ns_target)})
+	put_pointer_record(&prefix, .AFSDB, []u8{0x00, 0x01, 0xc0 | u8(ns_target >> 8), u8(ns_target)}, ttl = 60)
 	original := prefix[:]
 	cookie: [24]u8
 
-	out, ok := ensure_edns_option(original, .Cookie, cookie[:], 1232, context.temp_allocator)
+	out, ok := ensure_edns_option(original, .Cookie, cookie[:], EDNS_UDP_SIZE, context.temp_allocator)
 	testing.expect(t, ok, "the cookie could not be attached")
 
 	m, derr := decode_message(out, context.temp_allocator)
@@ -453,7 +451,7 @@ server implements or refuses purely by accident.
 @(test)
 test_edns_version_reads_the_middle_of_the_ttl :: proc(t: ^testing.T) {
 	asked_in :: proc(version: u8, do_bit: bool, ext_rcode: u8) -> Message {
-		opt := make_opt(1232, do_bit, ext_rcode)
+		opt := make_opt(EDNS_UDP_SIZE, do_bit, ext_rcode)
 		opt.ttl |= u32(version) << 16
 		additional := make([]Record, 1, context.temp_allocator)
 		additional[0] = opt
@@ -491,7 +489,7 @@ they must not disagree.
 @(test)
 test_badvers_needs_its_opt_record_to_read_as_a_refusal :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
-	opt := make_opt(1232, false)
+	opt := make_opt(EDNS_UDP_SIZE, false)
 	// Asked in version 1, which is what makes the version on the way back a
 	// statement rather than an echo.
 	opt.ttl |= u32(1) << 16
@@ -554,12 +552,7 @@ rather than the same one arrived at earlier.
 @(private = "file")
 raw_reply :: proc(ancount, arcount: u16, tail: ..[]u8) -> []u8 {
 	b := make([dynamic]u8, 0, 128, context.temp_allocator)
-	append(&b, 0x12, 0x34) // id
-	append(&b, 0x81, 0x80) // QR RD RA
-	append(&b, 0x00, 0x01) // qdcount
-	append(&b, u8(ancount >> 8), u8(ancount))
-	append(&b, 0x00, 0x00) // nscount
-	append(&b, u8(arcount >> 8), u8(arcount))
+	put_header(&b, ancount, arcount)
 	append(&b, 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e')
 	append(&b, 3, 'c', 'o', 'm', 0)
 	append(&b, 0x00, 0x01, 0x00, 0x01) // A IN
@@ -576,7 +569,7 @@ raw_opt :: proc(options: ..[]u8) -> []u8 {
 	b := make([dynamic]u8, 0, 32, context.temp_allocator)
 	append(&b, 0)                      // root owner name
 	append(&b, 0x00, 0x29)             // OPT
-	append(&b, 0x04, 0xd0)             // 1232
+	append_u16(&b, EDNS_UDP_SIZE)
 	append(&b, 0x00, 0x00, 0x00, 0x00) // extended rcode, version, flags
 	n := 0
 	for part in options {
@@ -603,11 +596,9 @@ raw_option :: proc(code: u16, data: []u8) -> []u8 {
 @(private = "file")
 raw_a :: proc(rdlength: u16) -> []u8 {
 	b := make([dynamic]u8, 0, 32, context.temp_allocator)
-	append(&b, 0xc0, 0x0c)             // owner: a pointer at the question
-	append(&b, 0x00, 0x01, 0x00, 0x01) // A IN
-	append(&b, 0x00, 0x00, 0x00, 0x3c) // ttl 60
-	append(&b, u8(rdlength >> 8), u8(rdlength))
-	append(&b, 192, 0, 2, 1)
+	put_pointer_record(&b, .A, {192, 0, 2, 1}, ttl = 60)
+	// RDLENGTH sits in front of the four bytes of address.
+	put_be16(b[:], len(b) - 6, rdlength)
 	return b[:]
 }
 
