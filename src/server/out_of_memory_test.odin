@@ -2,6 +2,7 @@ package server
 
 import "core:mem"
 import "core:net"
+import "core:slice"
 import "core:testing"
 import "core:time"
 import "elodin:config"
@@ -715,4 +716,61 @@ test_a_doh2_connection_without_room_is_not_served :: proc(t: ^testing.T) {
 		serve_doh2(&s, nil, "dry", {})
 	}
 	testing.expect_value(t, f.seen, 1)
+}
+
+/*
+Upstreams with no room to build them, or to copy a route's domains, are not
+built, so a reload keeps the running ones. A route short a domain would send
+that domain's names to the public upstream.
+*/
+@(test)
+test_upstreams_without_room_are_not_built :: proc(t: ^testing.T) {
+	cfg: config.Config
+	cfg.upstream = config.Upstream_Config {
+		servers = {{name = "public", kind = .UDP, address = "192.0.2.1", port = 53}},
+		timeout = time.Second,
+		zones = {
+			{
+				domains = {"corp.example.", "home.arpa."},
+				upstream = {servers = {{name = "corp", kind = .UDP, address = "192.0.2.2", port = 53}}, timeout = time.Second},
+			},
+		},
+	}
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+	refused := 0
+	for at := 1; ; at += 1 {
+		f := testkit.Fail_Nth {
+			backing  = mem.tracking_allocator(&track),
+			fail_at  = at,
+			fail_for = 1,
+		}
+		s := Server {
+			cfg = &cfg,
+		}
+		built: bool
+		{
+			context.allocator = testkit.fail_nth(&f)
+			built = build_upstreams(&s, &s, resolve = false)
+		}
+		if f.seen < at {
+			// Nothing was refused: the default group and the whole route.
+			if testing.expect(t, built, "built nothing with nothing refused") &&
+			   testing.expect_value(t, len(s.routes), 1) {
+				testing.expectf(t, slice.equal(s.routes[0].domains, cfg.upstream.zones[0].domains), "the route claims %v", s.routes[0].domains)
+			}
+			context.allocator = mem.tracking_allocator(&track)
+			release_parts(&s, {.Upstreams})
+			break
+		}
+		refused += 1
+		if !testing.expectf(t, !built && s.group == nil && s.routes == nil, "allocation %d refused: built %v, with %d routes", at, built, len(s.routes)) {
+			context.allocator = mem.tracking_allocator(&track)
+			release_parts(&s, {.Upstreams})
+		}
+	}
+	// Each group and its servers, the routes, and each domain.
+	testing.expectf(t, refused >= 6, "only %d allocations were refused", refused)
+	testkit.expect_no_leaks(t, &track, "upstreams refused an allocation")
 }

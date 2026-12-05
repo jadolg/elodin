@@ -379,7 +379,12 @@ build_upstreams :: proc(s: ^Server, l: ^Live, resolve: bool) -> bool {
 		logx.errorf("no usable upstream servers (%v)", gerr)
 		return false
 	}
-	routes := make([]Zone_Route, len(cfg.upstream.zones))
+	routes, rerr := make([]Zone_Route, len(cfg.upstream.zones))
+	if rerr != nil {
+		logx.errorf("upstream.zones: no room for the routes (%v)", rerr)
+		upstream.destroy_group(group)
+		return false
+	}
 	for zone, i in cfg.upstream.zones {
 		zg, zerr := upstream.make_group(
 			zone.upstream,
@@ -396,22 +401,45 @@ build_upstreams :: proc(s: ^Server, l: ^Live, resolve: bool) -> bool {
 			release_parts(l, {.Upstreams})
 			return false
 		}
-		// Copied for the reason `upstream.make_upstream` copies its spec: the
-		// routes can be handed to the next configuration, and the apex memory
-		// keeps these strings for as long as they are in use.
-		domains := make([]string, len(zone.domains))
-		for d, j in zone.domains {
-			domains[j] = strings.clone(d)
-		}
+		domains, copied := clone_domains(zone.domains)
 		routes[i] = Zone_Route {
 			domains = domains,
 			group   = zg,
+		}
+		if !copied {
+			// A route missing a name would send it to the public upstream.
+			logx.errorf("upstream.zones[%d]: no room for its domains", i)
+			l.group, l.routes = group, routes[:i + 1]
+			release_parts(l, {.Upstreams})
+			return false
 		}
 		logx.infof("routing %s to its own upstream", strings.join(zone.domains, ", ", context.temp_allocator))
 	}
 	l.group = group
 	l.routes = routes
 	return true
+}
+
+/*
+A copy of `domains`, for the reason `upstream.make_upstream` copies its spec:
+the routes can be handed to the next configuration, and the apex memory keeps
+these strings for as long as they are in use. False when an allocation is
+refused; the copy, made as far as it got, is still the caller's to free.
+*/
+@(private)
+clone_domains :: proc(domains: []string) -> ([]string, bool) {
+	out, merr := make([]string, len(domains))
+	if merr != nil {
+		return nil, false
+	}
+	for d, j in domains {
+		c, cerr := strings.clone(d)
+		if cerr != nil {
+			return out, false
+		}
+		out[j] = c
+	}
+	return out, true
 }
 
 @(private)

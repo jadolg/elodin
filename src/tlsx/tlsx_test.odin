@@ -1799,12 +1799,12 @@ test_an_address_is_still_verified_against_the_certificate :: proc(t: ^testing.T)
 @(test)
 test_a_context_without_room_is_not_built :: proc(t: ^testing.T) {
 	client, cerr := client_context(false, allocator = mem.nil_allocator())
-	testing.expectf(t, client == nil && cerr == .Context_Failed, "client_context with no room: %v, %v", client, cerr)
+	testing.expectf(t, client == nil && cerr == .Out_Of_Memory, "client_context with no room: %v, %v", client, cerr)
 
 	cert, key, have := ensure_certs()
 	if !testing.expect(t, have, "no certificate available and openssl could not make one") {
 		return
 	}
 	server, serr := server_context(cert, key, allocator = mem.nil_allocator())
-	testing.expectf(t, server == nil && serr == .Context_Failed, "server_context with no room: %v, %v", server, serr)
+	testing.expectf(t, server == nil && serr == .Out_Of_Memory, "server_context with no room: %v, %v", server, serr)
 }

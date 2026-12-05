@@ -713,6 +713,8 @@ test_a_group_without_room_is_not_built :: proc(t: ^testing.T) {
 		servers = {
 			{name = "first", kind = .UDP, address = "192.0.2.1", port = 53},
 			{name = "second", kind = .TCP, address = "192.0.2.2", port = 53},
+			// A context of its own, which `tlsx` allocates.
+			{name = "third", kind = .TLS, address = "192.0.2.3", port = 853, verify = false},
 		},
 		timeout = time.Second,
 	}
