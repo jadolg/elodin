@@ -18,13 +18,16 @@ everything the connection writes back.
 `await` holds the peer open until the answer has been written. `h2.serve` marks
 the connection closed on its way out, and a closed connection refuses writes -
 so a peer that leaves the moment its request is sent would silence a handler
-still running on its request's fiber, which is not what a real one does.
+still running on its request's fiber, which is not what a real one does. It
+waits at most `SCRIPT_AWAIT`, a guard against a hang rather than a measure, and
+`gave_up` says when it ran out.
 */
 @(private = "file")
 Script :: struct {
 	input:      []u8,
 	read:       int,
 	await:      string,
+	gave_up:    bool,
 	mu:         sync.Mutex,
 	output:     [dynamic]u8,
 	// Signalled by every write, under `mu`.
@@ -35,6 +38,12 @@ Script :: struct {
 	spent:      proc(script: ^Script, data: rawptr) -> (more: []u8),
 	spent_data: rawptr,
 }
+
+// How long a scripted peer waits for its `await`, or a probe for the responses
+// it counts: far past any answer's writing, so that running out means it never
+// came.
+@(private = "file")
+SCRIPT_AWAIT :: 10 * time.Second
 
 @(private = "file")
 script_read :: proc(user: rawptr, buf: []u8) -> (n: int, ok: bool) {
@@ -48,11 +57,12 @@ script_read :: proc(user: rawptr, buf: []u8) -> (n: int, ok: bool) {
 			}
 			s.spent = nil
 		}
-		deadline := time.tick_add(time.tick_now(), 2 * time.Second)
+		deadline := time.tick_add(time.tick_now(), SCRIPT_AWAIT)
 		sync.mutex_lock(&s.mu)
 		for !strings.contains(string(s.output[:]), s.await) {
 			left := time.tick_diff(time.tick_now(), deadline)
 			if left <= 0 || !sync.cond_wait_with_timeout(&s.written, &s.mu, left) {
+				s.gave_up = !strings.contains(string(s.output[:]), s.await)
 				break
 			}
 		}
@@ -277,6 +287,7 @@ serve_one :: proc(
 	context.allocator = runtime.heap_allocator()
 	r.input = one_get_request(path, requests)
 	hc := serve_script(&r.script, &r.ctx, &r.s, r.input[:], await, peer)
+	testing.expectf(t, !r.script.gave_up, "the reply never wrote %q", await, loc = loc)
 
 	// Read before the gate opens: until then the gate's place is counted in it,
 	// and is taken back off below.
@@ -365,6 +376,7 @@ into it, and owns `script.output`.
 */
 @(private = "file")
 H2_Run :: struct {
+	t:      ^testing.T,
 	tl:     Test_Loop,
 	s:      Server,
 	script: Script,
@@ -384,6 +396,7 @@ h2_run_start :: proc(
 ) -> bool {
 	// The loop takes its fibers' context from here.
 	context.allocator = fibers.? or_else runtime.heap_allocator()
+	r.t = t
 	if !testing.expect(t, start_test_loop(&r.tl), "no loop", loc = loc) {
 		return false
 	}
@@ -396,8 +409,9 @@ h2_run_start :: proc(
 
 /*
 `requests` requests for `path` over one connection to `r.s` from `H2_PEER`,
-read until `await`, the connection waited idle and let go. `r.script`'s hook and
-`r.ctx`'s waiting answer bytes and busy writers are the caller's, set before.
+read until `await`, which the test fails without, the connection waited idle
+and let go. `r.script`'s hook and `r.ctx`'s waiting answer bytes and busy
+writers are the caller's, set before.
 */
 @(private = "file")
 h2_run_serve :: proc(
@@ -413,6 +427,7 @@ h2_run_serve :: proc(
 	hc := serve_script(&r.script, &r.ctx, &r.s, r.input[:], await, H2_PEER)
 	h2.conn_wait_idle(hc)
 	h2.conn_unref(hc)
+	testing.expectf(r.t, !r.script.gave_up, "the reply never wrote %q", await)
 }
 
 @(private = "file")
@@ -862,7 +877,7 @@ statuses_of :: proc(out: []u8, status: string) -> (count: int) {
 @(private = "file")
 stall_probe :: proc(script: ^Script, data: rawptr) -> []u8 {
 	p := cast(^Stall_Probe)data
-	deadline := time.tick_add(time.tick_now(), 2 * time.Second)
+	deadline := time.tick_add(time.tick_now(), SCRIPT_AWAIT)
 	sync.mutex_lock(&script.mu)
 	defer sync.mutex_unlock(&script.mu)
 	wait_for_headers(script, p, deadline)
@@ -973,7 +988,7 @@ all_answered_probe :: proc(script: ^Script, data: rawptr) -> []u8 {
 	assert(p.want_headers > 0, "a probe waiting for no headers is met before anything is written")
 	sync.mutex_lock(&script.mu)
 	defer sync.mutex_unlock(&script.mu)
-	wait_for_headers(script, p, time.tick_add(time.tick_now(), 2 * time.Second))
+	wait_for_headers(script, p, time.tick_add(time.tick_now(), SCRIPT_AWAIT))
 	return nil
 }
 
@@ -1095,15 +1110,18 @@ Refused :: struct {
 	charged: int,
 	// What the server's `answer_pool` held once the reply was out.
 	pooled:  int,
+	// Whether the reply's HEADERS frame ended its stream: no body to follow.
+	ended:   bool,
 }
 
 /*
 One request for another path on a connection with `charged` bytes of answers
 already waiting, on a server whose `answer_pool` is full with `pool_full`, on a
-loop whose fibers cannot allocate `refuse` bytes; zero refuses nothing.
+loop whose fibers cannot allocate `refuse` bytes; zero refuses nothing. The peer
+stays until `await` is written: an answer's body can go out after its headers.
 */
 @(private = "file")
-refused_answer :: proc(t: ^testing.T, charged: int, pool_full := false, refuse := 0) -> (r: Refused) {
+refused_answer :: proc(t: ^testing.T, charged: int, pool_full := false, refuse := 0, await := "GMT") -> (r: Refused) {
 	cfg := doh2_config(STREAM_MAX_IN_FLIGHT)
 	refusing := Refusing_Allocator {
 		size = refuse,
@@ -1121,9 +1139,8 @@ refused_answer :: proc(t: ^testing.T, charged: int, pool_full := false, refuse :
 		run.s.answer_pool = pool
 	}
 	run.ctx.answer_bytes = charged
-	// The peer stays until a reply is out: a 404 is a table index on the wire,
-	// but every reply's `date` ends in GMT.
-	h2_run_serve(&run, "/not-the-endpoint", await = "GMT")
+	// A 404 is a table index on the wire, but every reply's `date` ends in GMT.
+	h2_run_serve(&run, "/not-the-endpoint", await = await)
 	defer delete(run.script.output)
 	return Refused {
 		status = strings.clone(first_status(run.script.output[:]), context.temp_allocator),
@@ -1131,6 +1148,24 @@ refused_answer :: proc(t: ^testing.T, charged: int, pool_full := false, refuse :
 		pending = queries_pending(&run.s),
 		charged = run.ctx.answer_bytes,
 		pooled = run.s.answer_pool,
+		ended = headers_end_stream(run.script.output[:]),
+	}
+}
+
+// Whether the first HEADERS frame in `out` ends its stream (END_STREAM), which
+// is settled when it is written, however soon the peer leaves after it.
+@(private = "file")
+headers_end_stream :: proc(out: []u8) -> bool {
+	rest := out
+	for {
+		h, ok := h2.parse_frame_header(rest)
+		if !ok || h2.FRAME_HEADER_SIZE + h.length > len(rest) {
+			return false
+		}
+		if h.type == .Headers {
+			return h.flags & h2.FLAG_END_STREAM != 0
+		}
+		rest = rest[h2.FRAME_HEADER_SIZE + h.length:]
 	}
 }
 
@@ -1145,7 +1180,7 @@ test_doh2_an_answer_past_the_connection_budget_and_the_pool_is_503 :: proc(t: ^t
 	sync.atomic_store(&answer_budget_reported[.DoH], false)
 	got := refused_answer(t, charged = STREAM_MAX_ANSWER_BYTES, pool_full = true)
 	testing.expect_value(t, got.status, "503")
-	testing.expect(t, !got.body, "the refusal carried a body, which waits on the window")
+	testing.expect(t, got.ended && !got.body, "the refusal carried a body, which waits on the window")
 	testing.expect_value(t, got.pending, 0)
 	testing.expect_value(t, got.charged, STREAM_MAX_ANSWER_BYTES)
 	testing.expect(t, sync.atomic_load(&answer_budget_reported[.DoH]), "the refusal was not reported")
@@ -1160,7 +1195,8 @@ with the connection's.
 */
 @(test)
 test_doh2_an_answer_past_the_connection_budget_waits_in_the_pool :: proc(t: ^testing.T) {
-	got := refused_answer(t, charged = STREAM_MAX_ANSWER_BYTES)
+	// The body, written from the pool after the headers.
+	got := refused_answer(t, charged = STREAM_MAX_ANSWER_BYTES, await = NOT_FOUND_BODY)
 	testing.expect_value(t, got.status, "404")
 	testing.expect(t, got.body, "the answer went without its body")
 	testing.expect_value(t, got.pending, 0)
@@ -1179,7 +1215,7 @@ pressure.
 test_doh2_an_answer_with_no_room_to_move_is_503 :: proc(t: ^testing.T) {
 	got := refused_answer(t, charged = 0, refuse = len(NOT_FOUND_BODY))
 	testing.expect_value(t, got.status, "503")
-	testing.expect(t, !got.body, "the refusal carried a body, which waits on the window")
+	testing.expect(t, got.ended && !got.body, "the refusal carried a body, which waits on the window")
 	testing.expect_value(t, got.pending, 0)
 	testing.expect_value(t, got.charged, 0)
 	free_all(context.temp_allocator)
@@ -1205,6 +1241,6 @@ test_doh2_a_head_answer_charges_no_body :: proc(t: ^testing.T) {
 	defer delete(r.script.output)
 
 	testing.expect_value(t, first_status(r.script.output[:]), "404")
-	testing.expect(t, !wrote_a_body(r.script.output[:]), "a reply to HEAD carried a body")
+	testing.expect(t, headers_end_stream(r.script.output[:]) && !wrote_a_body(r.script.output[:]), "a reply to HEAD carried a body")
 	testing.expect_value(t, r.ctx.answer_bytes, STREAM_MAX_ANSWER_BYTES)
 }
