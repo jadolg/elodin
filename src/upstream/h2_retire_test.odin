@@ -266,14 +266,19 @@ test_finished_h2_readers_leave_no_count_behind :: proc(t: ^testing.T) {
 		}
 		sync.mutex_lock(&u.mu)
 		old := u.h2
-		u.h2 = start_h2_conn(u, Stream{socket = socket})
-		started := u.h2 != nil
+		hc := start_h2_conn(u, Stream{socket = socket})
+		u.h2 = hc
+		// A connection whose reader did not start comes back closed, with no
+		// reader to leave.
+		started := hc != nil && u.h2_readers > 0
 		sync.mutex_unlock(&u.mu)
 		if old != nil {
 			retire_h2_conn(old)
 		}
 		if !testing.expect(t, started, "cannot start the h2 connection") {
-			net.close(socket)
+			if hc == nil {
+				net.close(socket)
+			}
 			return
 		}
 		_ = net.shutdown(socket, .Receive)

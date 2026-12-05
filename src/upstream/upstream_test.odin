@@ -1629,7 +1629,7 @@ test_udp_answer_over_the_advertised_size_falls_back_to_tcp :: proc(t: ^testing.T
 		big = {socket = udp, size = REPLY},
 		listener = listener,
 	}
-	udp_thread := must_start(t, thread.create_and_start_with_poly_data(&m.big, big_reply_loop))
+	udp_thread := thread.create_and_start_with_poly_data(&m.big, big_reply_loop)
 	tcp_thread := thread.create_and_start_with_poly_data(&m, overrun_tcp_once)
 	if !testing.expect(t, udp_thread != nil && tcp_thread != nil, "cannot start the mocks") {
 		sync.atomic_store(&m.stop, true)
