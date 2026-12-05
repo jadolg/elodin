@@ -460,9 +460,8 @@ idle_worker :: proc(i: ^Idle_Ctx) {
 	i.n, i.err = read(i.conn, buf[:])
 }
 
-// How long `wait_until_asleep` waits.
-@(private = "file")
 // How long the reader is given to park in its wait.
+@(private = "file")
 ASLEEP_WAIT :: 5 * time.Second
 
 /*
