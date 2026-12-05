@@ -6,7 +6,6 @@ import "core:sync"
 import "core:testing"
 import "core:thread"
 import "core:time"
-import "elodin:config"
 import "elodin:dns"
 import "elodin:h2"
 import "elodin:logx"
@@ -17,9 +16,9 @@ Run one DoH exchange over HTTP/1.1 against `reply`, and charge the upstream
 for it as `exchange` would. Hands back the kind, how long a `Retry-After` has
 the upstream left alone for, and whether it is still asked first.
 */
-@(private)
-throttle_on_h1_reply :: proc(t: ^testing.T, reply: string, allocator := context.temp_allocator) -> (err: Error, window: time.Duration, up: bool, ok: bool) {
-	query := []u8{0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'c', 'o', 'm', 0, 0, 1, 0, 1}
+@(private = "file")
+throttle_on_h1_reply :: proc(t: ^testing.T, reply: string) -> (err: Error, window: time.Duration, up: bool, ok: bool) {
+	query := EXAMPLE_QUERY
 	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
 	if !testing.expectf(t, lerr == nil, "cannot listen: %v", lerr) {
 		return
@@ -46,25 +45,14 @@ throttle_on_h1_reply :: proc(t: ^testing.T, reply: string, allocator := context.
 		thread.destroy(server)
 	}
 
-	u, uerr := make_upstream(
-		config.Upstream_Spec {
-			name = "throttling",
-			kind = .TCP,
-			address = "127.0.0.1",
-			port = bound.port,
-			hostname = "doh.invalid",
-			path = "/dns-query",
-		},
-		8,
-		30 * time.Second,
-	)
-	if !testing.expectf(t, uerr == .None, "cannot make the upstream: %v", uerr) {
+	u, made := doh_test_upstream(t, bound.port, "throttling")
+	if !made {
 		return
 	}
 	defer destroy(u)
 
 	resp: []u8
-	resp, err = exchange_doh_h1(u, query, query, time.tick_add(loop.tick_now(), 2 * time.Second), allocator)
+	resp, err = exchange_doh_h1(u, query, query, time.tick_add(loop.tick_now(), 2 * time.Second), context.temp_allocator)
 	if !testing.expectf(t, resp == nil && err != .None, "a refusal came back as an answer: %v", err) {
 		return
 	}

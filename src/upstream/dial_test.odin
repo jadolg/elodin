@@ -24,7 +24,7 @@ test_a_dialled_connection_stays_non_blocking :: proc(t: ^testing.T) {
 		return
 	}
 	defer net.close(listener)
-	bound, _ := net.bound_endpoint(listener)
+	bound := endpoint_or_fail(t, listener)
 
 	socket, derr := dial_tcp_timeout(bound, time.Second)
 	if !testing.expectf(t, derr == .None, "cannot dial: %v", derr) {
@@ -82,7 +82,9 @@ test_a_tcp_dial_reset_before_it_connected_is_retried :: proc(t: ^testing.T) {
 	u.dial = reset_once_dial
 
 	c, err := dial_pipe(u, time.Second, time.Second)
-	testing.expectf(t, err == .None, "a reset dial was not retried: %v", err)
+	if !testing.expectf(t, err == .None, "a reset dial was not retried: %v", err) {
+		return
+	}
+	defer pipe_unref(c)
 	testing.expect_value(t, sync.atomic_load(&reset_once_dials), 2)
-	pipe_unref(c)
 }

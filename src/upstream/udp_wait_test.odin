@@ -42,3 +42,24 @@ expect_udp_waits_share :: proc(t: ^testing.T, started: time.Tick, timeout: time.
 udp_waits_reset :: proc() {
 	udp_wait_count = 0
 }
+
+/*
+How many exchanges the UDP waits on this thread since `udp_waits_reset` ran
+for, an exchange's waits sharing one deadline. Every wait handed a deadline more
+than `timeout` after it began fails `t`: no exchange runs past one timeout,
+however quickly the run went.
+*/
+@(private)
+udp_exchanges_within :: proc(t: ^testing.T, timeout: time.Duration, loc := #caller_location) -> (exchanges: int) {
+	n := udp_wait_count
+	if !testing.expectf(t, n <= len(udp_waits), "%d UDP waits, more than the %d recorded", n, len(udp_waits), loc = loc) {
+		return n
+	}
+	for w, i in udp_waits[:n] {
+		testing.expectf(t, time.tick_diff(w.at, w.deadline) <= timeout, "wait %d of %d was handed %v, past the timeout of %v", i + 1, n, time.tick_diff(w.at, w.deadline), timeout, loc = loc)
+		if i == 0 || w.deadline != udp_waits[i - 1].deadline {
+			exchanges += 1
+		}
+	}
+	return
+}

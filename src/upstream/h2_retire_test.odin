@@ -5,18 +5,16 @@ import "core:sync"
 import "core:testing"
 import "core:thread"
 import "core:time"
-import "elodin:config"
 import "elodin:h2"
 import "elodin:loop"
 import "elodin:testkit"
 import "elodin:tlsx"
 
 /*
-Replacing a dead shared HTTP/2 connection must not wait for its reader on the
-caller's time (#454). The reader only notices `stopping` once its poll
-ticks, so the query that found the connection dead waited up to
-H2_POLL_INTERVAL before it could dial, outside the deadline `exchange` is
-held to.
+Replacing a dead shared HTTP/2 connection does not wait for its reader on the
+caller's time (#454). The reader only notices `stopping` once its poll ticks,
+so a query that waited for it would wait up to `H2_POLL_INTERVAL` before it
+could dial, outside the deadline `exchange` is held to.
 
 The connection here is handed to the upstream the way `get_h2_conn` would,
 over plain TCP to a listener that never accepts: the kernel completes the
@@ -110,7 +108,7 @@ stop_reader :: proc(r: ^Reader_Loop) {
 }
 
 // Waits up to five seconds for every reader counted against `u` to have gone.
-@(private = "file")
+@(private)
 readers_gone :: proc(u: ^Upstream) -> bool {
 	return testkit.wait_until(u, proc(u: ^Upstream) -> bool {return h2_readers_running(u) == 0}, 5 * time.Second)
 }
@@ -140,12 +138,8 @@ replace_dead_h2 :: proc(t: ^testing.T, reader_gone: bool) {
 		return
 	}
 
-	u, uerr := make_upstream(
-		config.Upstream_Spec{name = "retire", kind = .TCP, address = "127.0.0.1", port = bound.port, hostname = "doh.invalid", path = "/dns-query"},
-		8,
-		30 * time.Second,
-	)
-	if !testing.expectf(t, uerr == .None, "cannot make the upstream: %v", uerr) {
+	u, made := doh_test_upstream(t, bound.port, "retire")
+	if !made {
 		return
 	}
 	defer destroy(u)
@@ -156,7 +150,7 @@ replace_dead_h2 :: proc(t: ^testing.T, reader_gone: bool) {
 		return
 	}
 	// What `get_h2_conn` builds once ALPN says h2, minus the TLS.
-	_ = net.set_option(socket, .Receive_Timeout, H2_POLL_INTERVAL)
+	set_or_fail(t, socket, .Receive_Timeout, H2_POLL_INTERVAL)
 	r, started := start_reader(t, u, Stream{socket = socket})
 	if !started {
 		return
@@ -259,12 +253,8 @@ test_finished_h2_readers_leave_no_count_behind :: proc(t: ^testing.T) {
 	if !testing.expectf(t, berr == nil, "cannot read the listener's port: %v", berr) {
 		return
 	}
-	u, uerr := make_upstream(
-		config.Upstream_Spec{name = "reap", kind = .TCP, address = "127.0.0.1", port = bound.port, hostname = "doh.invalid", path = "/dns-query"},
-		8,
-		30 * time.Second,
-	)
-	if !testing.expectf(t, uerr == .None, "cannot make the upstream: %v", uerr) {
+	u, made := doh_test_upstream(t, bound.port, "reap")
+	if !made {
 		return
 	}
 	defer destroy(u)
@@ -277,9 +267,14 @@ test_finished_h2_readers_leave_no_count_behind :: proc(t: ^testing.T) {
 		sync.mutex_lock(&u.mu)
 		old := u.h2
 		u.h2 = start_h2_conn(u, Stream{socket = socket})
+		started := u.h2 != nil
 		sync.mutex_unlock(&u.mu)
 		if old != nil {
 			retire_h2_conn(old)
+		}
+		if !testing.expect(t, started, "cannot start the h2 connection") {
+			net.close(socket)
+			return
 		}
 		_ = net.shutdown(socket, .Receive)
 		testing.expect(t, readers_gone(u), "a reader did not leave when the peer hung up")
@@ -331,12 +326,8 @@ test_retiring_a_tls_h2_conn_sends_close_notify :: proc(t: ^testing.T) {
 		thread.destroy(peer_thread)
 	}
 
-	u, uerr := make_upstream(
-		config.Upstream_Spec{name = "notify", kind = .TCP, address = "127.0.0.1", port = bound.port, hostname = "doh.invalid", path = "/dns-query"},
-		8,
-		30 * time.Second,
-	)
-	if !testing.expectf(t, uerr == .None, "cannot make the upstream: %v", uerr) {
+	u, made := doh_test_upstream(t, bound.port, "notify")
+	if !made {
 		return
 	}
 	defer destroy(u)
@@ -346,7 +337,7 @@ test_retiring_a_tls_h2_conn_sends_close_notify :: proc(t: ^testing.T) {
 		return
 	}
 	// What `get_h2_conn` sets once ALPN says h2.
-	_ = net.set_option(stream.socket, .Receive_Timeout, H2_POLL_INTERVAL)
+	set_or_fail(t, stream.socket, .Receive_Timeout, H2_POLL_INTERVAL)
 	tlsx.set_timeouts(stream.tls, H2_POLL_INTERVAL, time.Second)
 	r, started := start_reader(t, u, stream)
 	if !started {
@@ -382,18 +373,14 @@ test_a_cancelled_h2_reader_leaves_its_loop :: proc(t: ^testing.T) {
 	if !testing.expectf(t, berr == nil, "cannot read the listener's port: %v", berr) {
 		return
 	}
-	u, uerr := make_upstream(
-		config.Upstream_Spec{name = "cancelled", kind = .TCP, address = "127.0.0.1", port = bound.port, hostname = "doh.invalid", path = "/dns-query"},
-		8,
-		30 * time.Second,
-	)
-	if !testing.expectf(t, uerr == .None, "cannot make the upstream: %v", uerr) {
+	u, made := doh_test_upstream(t, bound.port, "cancelled")
+	if !made {
 		return
 	}
 	defer destroy(u)
 
-	l, made := loop.make_loop()
-	if !testing.expect(t, made, "no loop") {
+	l, looped := loop.make_loop()
+	if !testing.expect(t, looped, "no loop") {
 		return
 	}
 	th := loop.spawn_thread(l, loop.run, context)
@@ -408,22 +395,28 @@ test_a_cancelled_h2_reader_leaves_its_loop :: proc(t: ^testing.T) {
 		port = bound.port,
 	}
 	// Started from a fiber of the loop, so the reader is one of its fibers.
-	_, _ = loop.spawn(l, proc(data: rawptr) {
+	_, spawned := loop.spawn(l, proc(data: rawptr) {
 		st := (^Start)(data)
 		defer sync.sema_post(&st.started)
 		socket, derr := dial_tcp_timeout(net.Endpoint{address = net.IP4_Loopback, port = st.port}, time.Second)
 		if derr != .None {
 			return
 		}
-		_ = net.set_option(socket, .Receive_Timeout, H2_POLL_INTERVAL)
+		if net.set_option(socket, .Receive_Timeout, H2_POLL_INTERVAL) != nil {
+			net.close(socket)
+			return
+		}
 		sync.mutex_lock(&st.u.mu)
 		st.u.proto = .H2
 		st.u.h2 = start_h2_conn(st.u, Stream{socket = socket})
+		st.ok = st.u.h2 != nil && st.u.h2_readers > 0
 		sync.mutex_unlock(&st.u.mu)
-		st.ok = true
+		if st.u.h2 == nil {
+			net.close(socket)
+		}
 	}, &st)
-	testing.expect(t, sync.sema_wait_with_timeout(&st.started, 5 * time.Second), "the dial never ran")
-	if !testing.expect(t, st.ok, "could not start the connection") {
+	ran := spawned && sync.sema_wait_with_timeout(&st.started, 5 * time.Second)
+	if !testing.expect(t, ran && st.ok, "could not start the connection on the loop") {
 		loop.stop(l)
 		thread.join(th)
 		thread.destroy(th)
@@ -433,28 +426,9 @@ test_a_cancelled_h2_reader_leaves_its_loop :: proc(t: ^testing.T) {
 	// The premise: a reader on the loop, waiting in its read.
 	testing.expect(t, h2_readers_running(u) == 1, "no reader is running on the loop")
 
-	Stopper :: struct {
-		l:    ^loop.Loop,
-		th:   ^thread.Thread,
-		done: sync.Sema,
-	}
-	stopper := Stopper {
-		l  = l,
-		th = th,
-	}
-	waiter := thread.create_and_start_with_poly_data(&stopper, proc(s: ^Stopper) {
-		loop.cancel_all(s.l)
-		loop.stop(s.l)
-		thread.join(s.th)
-		sync.sema_post(&s.done)
-	})
-	if !testing.expect(t, sync.sema_wait_with_timeout(&stopper.done, 5 * time.Second), "the loop never stopped: its reader is still running") {
+	if !testing.expect(t, stop_loop_within(l, th, 5 * time.Second), "the loop never stopped: its reader is still running") {
 		return
 	}
-	thread.join(waiter)
-	thread.destroy(waiter)
-	thread.destroy(th)
-	loop.destroy(l)
 	testing.expect_value(t, h2_readers_running(u), 0)
 }
 

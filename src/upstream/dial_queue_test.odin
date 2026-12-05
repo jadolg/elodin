@@ -170,7 +170,7 @@ callers_queued_behind_a_dial_keep_their_own_budget :: proc(t: ^testing.T, kind: 
 			budget = WAIT,
 			done   = &done,
 		}
-		threads[i] = thread.create_and_start_with_poly_data(&waiters[i], dial_caller)
+		threads[i] = must_start(t, thread.create_and_start_with_poly_data(&waiters[i], dial_caller))
 	}
 	for &w in waiters {
 		for !sync.atomic_load(&w.started) {

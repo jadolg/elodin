@@ -46,7 +46,7 @@ Refusing_Peer :: struct {
 
 @(private = "file")
 peer_send :: proc(socket: net.TCP_Socket, out: [dynamic]u8) {
-	_, _ = net.send_tcp(socket, out[:])
+	_, _ = net.send_tcp(socket, out[:]) // lint:allow a reply lost here fails the exchange under test
 }
 
 @(private = "file")
@@ -56,7 +56,9 @@ refusing_peer_run :: proc(p: ^Refusing_Peer) {
 		return
 	}
 	defer net.close(client)
-	_ = net.set_option(client, .Receive_Timeout, 3 * time.Second)
+	if !mock_bound(client, 3 * time.Second) {
+		return
+	}
 
 	preface: [len(h2.PREFACE)]u8
 	if read_full_tcp(client, preface[:]) != .None {
@@ -203,39 +205,14 @@ exchange_with_peer :: proc(
 		return .IO_Error, 0, 0
 	}
 
-	u, uerr := make_upstream(
-		config.Upstream_Spec {
-			name = "refusing",
-			kind = .TCP,
-			address = "127.0.0.1",
-			port = bound.port,
-			hostname = "doh.invalid",
-			path = "/dns-query",
-		},
-		8,
-		30 * time.Second,
-	)
-	if !testing.expectf(t, uerr == .None, "cannot make the upstream: %v", uerr) {
+	u, made := doh_test_upstream(t, bound.port, "refusing")
+	if !made {
 		thread.join(peer)
 		thread.destroy(peer)
 		return .IO_Error, 0, 0
 	}
 
-	socket, derr := dial_tcp_timeout(bound, time.Second)
-	if !testing.expectf(t, derr == .None, "cannot dial the peer: %v", derr) {
-		destroy(u)
-		thread.join(peer)
-		thread.destroy(peer)
-		return .IO_Error, 0, 0
-	}
-	// What `get_h2_conn` builds once ALPN says h2, minus the TLS.
-	_ = net.set_option(socket, .Receive_Timeout, 100 * time.Millisecond) // lint:allow a read the bound missed only waits out the peer's own 3 s
-	sync.mutex_lock(&u.mu)
-	u.proto = .H2
-	u.h2 = start_h2_conn(u, Stream{socket = socket})
-	sync.mutex_unlock(&u.mu)
-	if !testing.expect(t, u.h2 != nil, "cannot start the h2 connection") {
-		net.close(socket)
+	if _, _, connected := h2_test_conn(t, u, bound.port, 100 * time.Millisecond); !connected {
 		destroy(u)
 		thread.join(peer)
 		thread.destroy(peer)
@@ -255,14 +232,13 @@ exchange_with_peer :: proc(
 		thread.destroy(peer)
 		return .IO_Error, 0, 0
 	}
-	body := make([]u8, len(wire), context.temp_allocator)
-	copy(body, wire)
-	dns.set_id_in_place(body, 0)
+	body := doh_body(wire)
 
 	resp: []u8
 	resp, err = exchange_doh_h2(u, wire, body, 3 * time.Second, time.tick_add(time.tick_now(), 3 * time.Second), allocator)
 	if err == .None {
-		testing.expect_value(t, u16(resp[0]) << 8 | u16(resp[1]), query.id)
+		id, has_id := dns.peek_id(resp)
+		testing.expectf(t, has_id && id == query.id, "the reply came back on ID %d, not %d", id, query.id)
 	}
 
 	wait = max(-loop.moment_since(u.throttled_until), 0)
@@ -358,20 +334,7 @@ ask_a_refusing_member_and_a_silent_one :: proc(t: ^testing.T, retry_after: strin
 		return
 	}
 	defer destroy(a)
-	socket, derr := dial_tcp_timeout(bound, time.Second)
-	if !testing.expectf(t, derr == .None, "cannot dial the peer: %v", derr) {
-		return
-	}
-	if serr := net.set_option(socket, .Receive_Timeout, 100 * time.Millisecond); !testing.expectf(t, serr == nil, "cannot bound the reader: %v", serr) {
-		net.close(socket)
-		return
-	}
-	sync.mutex_lock(&a.mu)
-	a.proto = .H2
-	a.h2 = start_h2_conn(a, Stream{socket = socket})
-	sync.mutex_unlock(&a.mu)
-	if !testing.expect(t, a.h2 != nil, "cannot start the h2 connection") {
-		net.close(socket)
+	if _, _, connected := h2_test_conn(t, a, bound.port, 100 * time.Millisecond); !connected {
 		return
 	}
 

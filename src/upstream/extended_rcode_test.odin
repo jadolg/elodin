@@ -70,7 +70,8 @@ canned_mock_loop :: proc(m: ^Canned_Mock) {
 			continue
 		}
 		sync.atomic_add(&m.hits, 1)
-		sync.atomic_store(&m.last_id, int(u16(buf[0]) << 8 | u16(buf[1])))
+		id, _ := dns.peek_id(buf[:n]) // lint:allow n is at least a header
+		sync.atomic_store(&m.last_id, int(id))
 		if m.delay > 0 {
 			time.sleep(m.delay)
 		}
@@ -823,17 +824,19 @@ deadline_mock_serve :: proc(m: ^Deadline_Mock) {
 		return
 	}
 	defer net.close(client)
-	_ = net.set_option(client, .Receive_Timeout, 5 * time.Second)
+	if !mock_bound(client, 5 * time.Second) {
+		return
+	}
 	for i in 0 ..< SWEEP_ASKS {
 		frame: [2 + 1024]u8
 		if read_full_tcp(client, frame[:2]) != .None {
 			return
 		}
-		n := int(frame[0]) << 8 | int(frame[1])
+		n := tcp_length(frame[:2])
 		if n < dns.HEADER_SIZE || n > len(frame) - 2 || read_full_tcp(client, frame[2:][:n]) != .None {
 			return
 		}
-		id := u16(frame[2]) << 8 | u16(frame[3])
+		id, _ := dns.peek_id(frame[2:][:n]) // lint:allow n is at least a header
 		// The waiter is registered before its query is written and leaves only
 		// once answered or at its deadline: read before the answer, it is there.
 		sync.mutex_lock(&m.u.mu)
@@ -872,8 +875,8 @@ test_a_member_the_sweep_reaches_is_judged_on_the_groups_timeout :: proc(t: ^test
 	if !testing.expectf(t, lerr == nil, "cannot listen on loopback: %v", lerr) {
 		return
 	}
-	_ = net.set_option(listener, .Receive_Timeout, TIMEOUT)
-	bound, _ := net.bound_endpoint(listener)
+	set_or_fail(t, listener, .Receive_Timeout, TIMEOUT)
+	bound := endpoint_or_fail(t, listener)
 	good, gerr := make_upstream(
 		config.Upstream_Spec{name = "judged", kind = .TCP, address = "127.0.0.1", port = bound.port},
 		0,
@@ -889,7 +892,7 @@ test_a_member_the_sweep_reaches_is_judged_on_the_groups_timeout :: proc(t: ^test
 		u        = good,
 		reply    = canned_reply(0),
 	}
-	member := thread.create_and_start_with_poly_data(&m, deadline_mock_serve)
+	member := must_start(t, thread.create_and_start_with_poly_data(&m, deadline_mock_serve))
 	defer {
 		// The member first: closing its connection ends the mock's read.
 		destroy(good)

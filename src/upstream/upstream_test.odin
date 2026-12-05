@@ -18,15 +18,6 @@ import "elodin:netx"
 import "elodin:testkit"
 import "elodin:tlsx"
 
-/*
-A race leg runs on a pool worker that lives as long as the process does, and
-nothing outside `race_worker` resets that thread's scratch arena. The arena
-chains a fresh block when the current one fills rather than reusing it, so a leg
-that leaves its scratch behind costs the server a few kilobytes per query
-forever. The test below drives real legs against a loopback responder and checks
-the arena is back to empty after each one.
-*/
-
 @(private = "file")
 Mock :: struct {
 	socket: net.UDP_Socket,
@@ -116,7 +107,11 @@ test_a_race_starts_only_the_legs_its_budget_has_room_for :: proc(t: ^testing.T) 
 		testing.expectf(t, err == .None, "%s: the race was not answered: %v", c.name, err)
 		// Every leg has let go of the group once it is not busy, and a leg that
 		// has let go has had its answer.
-		testing.expectf(t, testkit.wait_until(g, legs_done, 5 * time.Second), "%s: a leg never finished", c.name)
+		if !testing.expectf(t, testkit.wait_until(g, legs_done, 5 * time.Second), "%s: a leg never finished", c.name) {
+			// Destroyed under a leg still holding it would be a use after free.
+			free_all(context.temp_allocator)
+			return
+		}
 		testing.expectf(
 			t,
 			sync.atomic_load(&m.hits) - before == c.asked,
@@ -173,6 +168,14 @@ test_a_group_with_no_usable_server_releases_what_it_took :: proc(t: ^testing.T) 
 	testing.expect_value(t, err, Error.Not_Resolved)
 }
 
+/*
+A race leg runs on a pool worker that lives as long as the process does, and
+nothing outside `race_worker` resets that thread's scratch arena. The arena
+chains a fresh block when the current one fills rather than reusing it, so a leg
+that leaves its scratch behind costs the server a few kilobytes per query
+forever. The test below drives real legs against a loopback responder and checks
+the arena is back to empty after each one.
+*/
 @(test)
 test_race_worker_releases_its_scratch :: proc(t: ^testing.T) {
 	arena := temp_arena()
@@ -281,10 +284,12 @@ http_mock_once :: proc(m: ^Http_Mock) {
 	}
 	defer net.close(client)
 	drain_request(client)
-	_, _ = net.send_tcp(client, transmute([]u8)m.reply)
+	_, _ = net.send_tcp(client, transmute([]u8)m.reply) // lint:allow a reply lost here fails the exchange under test
 	if m.hold {
-		_ = net.set_option(client, .Receive_Timeout, 3 * time.Second)
-		buf: [512]u8
+		if !mock_bound(client, 3 * time.Second) {
+			return
+		}
+		buf: [dns.MAX_UDP_SIZE]u8
 		for {
 			n, rerr := net.recv_tcp(client, buf[:])
 			if rerr != nil || n <= 0 {
@@ -312,7 +317,10 @@ client is, a short silence means it has finished.
 */
 @(private)
 drain_request :: proc(client: net.TCP_Socket) {
-	_ = net.set_option(client, .Receive_Timeout, 50 * time.Millisecond)
+	if !mock_bound(client, 50 * time.Millisecond) {
+		// Unbounded, the drain could wait on the client for good.
+		return
+	}
 	buf: [4096]u8
 	for {
 		n, err := net.recv_tcp(client, buf[:])
@@ -380,7 +388,7 @@ exchange_against :: proc(
 		reply    = reply,
 		hold     = hold,
 	}
-	server := thread.create_and_start_with_poly_data(&m, http_mock_once)
+	server := must_start(t, thread.create_and_start_with_poly_data(&m, http_mock_once))
 	defer {
 		thread.join(server)
 		thread.destroy(server)
@@ -601,10 +609,10 @@ a_record_reply :: proc(query: []u8) -> []u8 {
 }
 
 /*
-A header field costs a line, and a line is all the header scan used to count.
-The 64 KB cap in `reader_line` bounds one line, not how many of them arrive, so
-a list host answering with field after short field kept the parser reading for
-as long as it cared to send. Nothing here is the caller's memory, but the work
+A header field costs a line, and the header scan counts fields as well as
+lines. The 64 KB cap in `reader_line` bounds one line, not how many of them
+arrive, so without a count a list host answering with field after short field
+would keep the parser reading for as long as it cared to send. Nothing here is the caller's memory, but the work
 is ours, and a response that needs more than a hundred fields to be understood
 is not one worth waiting for.
 
@@ -681,13 +689,13 @@ gets far enough to be cached.
 */
 @(private = "file")
 a_record_loop :: proc(m: ^Mock) {
-	buf: [512]u8
+	buf: [dns.MAX_UDP_SIZE]u8
 	for !sync.atomic_load(&m.stop) {
 		n, client, err := net.recv_udp(m.socket, buf[:])
 		if err != nil || n < dns.HEADER_SIZE {
 			continue
 		}
-		_, _ = net.send_udp(m.socket, a_record_reply(buf[:n]), client)
+		_, _ = net.send_udp(m.socket, a_record_reply(buf[:n]), client) // lint:allow a reply lost here fails the exchange under test
 		free_all(context.temp_allocator)
 	}
 }
@@ -702,13 +710,13 @@ Spoof_Mock :: struct {
 // Answer from a port the resolver never asked, as an off-path forgery would.
 @(private = "file")
 spoof_loop :: proc(m: ^Spoof_Mock) {
-	buf: [512]u8
+	buf: [dns.MAX_UDP_SIZE]u8
 	for !sync.atomic_load(&m.stop) {
 		n, client, err := net.recv_udp(m.socket, buf[:])
 		if err != nil || n < dns.HEADER_SIZE {
 			continue
 		}
-		_, _ = net.send_udp(m.spoofer, a_record_reply(buf[:n]), client)
+		_, _ = net.send_udp(m.spoofer, a_record_reply(buf[:n]), client) // lint:allow a reply lost here fails the exchange under test
 		free_all(context.temp_allocator)
 	}
 }
@@ -716,7 +724,7 @@ spoof_loop :: proc(m: ^Spoof_Mock) {
 // Answer with the right ID over a question that was never asked.
 @(private = "file")
 wrong_question_loop :: proc(m: ^Mock) {
-	buf: [512]u8
+	buf: [dns.MAX_UDP_SIZE]u8
 	for !sync.atomic_load(&m.stop) {
 		n, client, err := net.recv_udp(m.socket, buf[:])
 		if err != nil || n <= dns.HEADER_SIZE + 1 {
@@ -726,7 +734,7 @@ wrong_question_loop :: proc(m: ^Mock) {
 		// First byte of the first label of the question, so the name differs
 		// while the ID and the QR bit stay agreeable.
 		reply[dns.HEADER_SIZE + 1] = 'x'
-		_, _ = net.send_udp(m.socket, reply, client)
+		_, _ = net.send_udp(m.socket, reply, client) // lint:allow a reply lost here fails the exchange under test
 		free_all(context.temp_allocator)
 	}
 }
@@ -806,8 +814,9 @@ test_bootstrap_accepts_the_server_it_asked :: proc(t: ^testing.T) {
 	free_all(context.temp_allocator)
 }
 
+// Enough bootstrap queries that both bounds below sit well clear of chance.
 @(private = "file")
-ID_TRIALS :: 32
+ID_TRIALS :: 64
 
 @(private = "file")
 Id_Mock :: struct {
@@ -823,17 +832,17 @@ Id_Mock :: struct {
 // would so the caller moves on to the next one.
 @(private = "file")
 id_recording_loop :: proc(m: ^Id_Mock) {
-	buf: [512]u8
+	buf: [dns.MAX_UDP_SIZE]u8
 	for !sync.atomic_load(&m.stop) {
 		n, client, err := net.recv_udp(m.socket, buf[:])
 		if err != nil || n < dns.HEADER_SIZE {
 			continue
 		}
 		if seen := sync.atomic_load(&m.count); seen < len(m.ids) {
-			m.ids[seen] = u16(buf[0]) << 8 | u16(buf[1])
+			m.ids[seen], _ = dns.peek_id(buf[:n]) // lint:allow n is at least a header
 			sync.atomic_store(&m.count, seen + 1)
 		}
-		_, _ = net.send_udp(m.socket, a_record_reply(buf[:n]), client)
+		_, _ = net.send_udp(m.socket, a_record_reply(buf[:n]), client) // lint:allow a reply lost here fails the exchange under test
 		free_all(context.temp_allocator)
 	}
 }
@@ -873,12 +882,19 @@ test_bootstrap_query_id_does_not_follow_the_clock :: proc(t: ^testing.T) {
 	*/
 	WINDOW :: 20_000
 	/*
-	Chance puts a drawn ID inside that window WINDOW/65536 of the time, so about
-	ten of the thirty-two land there with a spread under three; twenty-four is
-	five deviations out. A clock-derived one lands there in every trial it is
-	not descheduled out of.
+	Chance puts a drawn ID inside that window WINDOW/65536 of the time, about a
+	third of the trials; more than MAX_IN_WINDOW of them land there by chance
+	with a probability of 3.5e-10 (the binomial tail). A clock-derived one lands
+	there in every trial it is not descheduled out of.
 	*/
-	MAX_IN_WINDOW :: 24
+	MAX_IN_WINDOW :: 43
+	/*
+	Fewer than MIN_DISTINCT distinct IDs among ID_TRIALS uniform 16-bit ones has
+	a probability of 1.5e-10, so the two checks together fail a drawn ID less
+	than once in 10^9 runs.
+	*/
+	MIN_DISTINCT :: ID_TRIALS - 4
+	#assert(ID_TRIALS == 64 && WINDOW == 20_000, "the probabilities above are for these figures")
 
 	m := Id_Mock{}
 	bound, responder, ok := serve_udp_mock(t, &m, id_recording_loop)
@@ -888,7 +904,7 @@ test_bootstrap_query_id_does_not_follow_the_clock :: proc(t: ^testing.T) {
 	defer stop_udp_mock(&m, responder)
 
 	// Not from the temp allocator, which the loop below resets between trials so
-	// that 32 receive buffers are not held at once.
+	// that a receive buffer per trial is not held at once.
 	address := net.endpoint_to_string(bound, context.allocator)
 	defer delete(address)
 
@@ -936,7 +952,7 @@ test_bootstrap_query_id_does_not_follow_the_clock :: proc(t: ^testing.T) {
 	// what tells the two apart.
 	testing.expectf(
 		t,
-		len(ids_seen) >= TRIALS - 1,
+		len(ids_seen) >= MIN_DISTINCT,
 		"only %d distinct ids in %d bootstrap queries",
 		len(ids_seen),
 		TRIALS,
@@ -1066,8 +1082,8 @@ A chunk size too large to be an int must be refused, not narrowed.
 success, so a header of sixteen `F`s parses cleanly and turns negative on the
 way into `int`. A negative count slips past the body-size guard, walks the
 reader's position backwards and asks for a slice whose end precedes its start.
-The release build's bounds checks would now stop that, by killing the process a
-peer can reach; refusing the size is how it stays an error instead.
+The release build's bounds checks would stop that by killing the process a peer
+can reach; refusing the size is how it stays an error instead.
 */
 @(test)
 test_chunk_size_too_large_is_refused :: proc(t: ^testing.T) {
@@ -1172,14 +1188,14 @@ with_reader :: proc(t: ^testing.T, reply: string, check: proc(t: ^testing.T, r: 
 	if !testing.expectf(t, lerr == nil, "cannot listen on loopback: %v", lerr) {
 		return
 	}
-	bound, _ := net.bound_endpoint(listener)
+	bound := endpoint_or_fail(t, listener)
 	// So a return before the dial ends the mock's accept rather than hanging.
-	_ = net.set_option(listener, .Receive_Timeout, 3 * time.Second)
+	set_or_fail(t, listener, .Receive_Timeout, 3 * time.Second)
 	m := Http_Mock {
 		listener = listener,
 		reply    = reply,
 	}
-	server := thread.create_and_start_with_poly_data(&m, http_mock_once)
+	server := must_start(t, thread.create_and_start_with_poly_data(&m, http_mock_once))
 	defer {
 		thread.join(server)
 		thread.destroy(server)
@@ -1243,8 +1259,8 @@ the next line that needs a fresh socket read with nothing outstanding to read.
 `r.buf` is primed here to simulate exactly that: a chunk body already consumed
 past 64 KB, with the cursor at the end of it, as `read_chunked` leaves things
 right after a chunk's trailing CRLF. The terminal "0\r\n\r\n" line is still on
-the wire, so answering it requires `reader_fill` to run - which the old guard
-never gave a chance to.
+the wire, so answering it requires `reader_fill` to run, which a guard on the
+whole buffer would never let happen.
 */
 @(test)
 test_reader_line_guard_measures_the_remainder :: proc(t: ^testing.T) {
@@ -1264,7 +1280,7 @@ test_reader_line_guard_measures_the_remainder :: proc(t: ^testing.T) {
 		listener = listener,
 		reply    = "0\r\n\r\n",
 	}
-	server := thread.create_and_start_with_poly_data(&m, http_mock_once)
+	server := must_start(t, thread.create_and_start_with_poly_data(&m, http_mock_once))
 	defer {
 		thread.join(server)
 		thread.destroy(server)
@@ -1302,10 +1318,10 @@ test_reader_line_guard_measures_the_remainder :: proc(t: ^testing.T) {
 
 /*
 A response with no framing information ends when the connection does, and that
-reader was the one path of four with no size limit on it: the header scan stops
-at 64 KB, and chunked and Content-Length both check MAX_HTTP_BODY. This one read
-until the peer stopped sending, so a list host that never sent a length decided
-for itself how much memory to take.
+reader is held to `MAX_HTTP_BODY` as the other framings are: the header scan
+stops at 64 KB, and chunked and Content-Length both check it. Unbounded, it
+would read until the peer stopped sending, so a list host that never sent a
+length would decide for itself how much memory to take.
 
 Driven with a small limit rather than through `http_exchange`, so the bound is
 exercised without moving 64 MB across the loopback on every run.
@@ -1342,7 +1358,7 @@ test_unframed_body_stops_at_the_limit :: proc(t: ^testing.T) {
 			listener = listener,
 			reply    = string(payload),
 		}
-		server := thread.create_and_start_with_poly_data(&m, http_mock_once)
+		server := must_start(t, thread.create_and_start_with_poly_data(&m, http_mock_once))
 		defer {
 			thread.join(server)
 			thread.destroy(server)
@@ -1382,10 +1398,9 @@ test_unframed_body_stops_at_the_limit :: proc(t: ^testing.T) {
 A Content-Length that is not a length must not fall through to the one reader
 with no length to work with.
 
-`-1` parses, so it slipped past both the `== 0` and the `> 0` case and landed on
-the read-to-end path - the single framing path where a body was never bounded.
-The `> MAX_HTTP_BODY` check that guards the ordinary case sits inside the branch
-it never reached.
+`-1` parses, so it would slip past both the `== 0` and the `> 0` case and land
+on the read-to-end path, and the `> MAX_HTTP_BODY` check that guards the
+ordinary case sits inside the branch it would never reach.
 */
 @(test)
 test_content_length_out_of_range_is_refused :: proc(t: ^testing.T) {
@@ -1473,15 +1488,6 @@ test_response_framing_fields_are_strict_decimal :: proc(t: ^testing.T) {
 	}
 }
 
-/*
-An answer as large as the query said it could be must arrive whole.
-
-`recv_udp` fills the buffer it is given and drops the rest of the datagram
-without saying so, so a buffer smaller than what the query advertised turns a
-perfectly good answer into a prefix of one — with the header and question still
-intact, so nothing downstream notices.
-*/
-
 @(private = "file")
 Big_Mock :: struct {
 	socket: net.UDP_Socket,
@@ -1512,10 +1518,18 @@ big_reply_loop :: proc(m: ^Big_Mock) {
 			out[i] = 0xAA
 		}
 		out[2] |= 0x80
-		_, _ = net.send_udp(m.socket, out, client)
+		_, _ = net.send_udp(m.socket, out, client) // lint:allow a reply lost here fails the exchange under test
 	}
 }
 
+/*
+An answer as large as the query said it could be must arrive whole.
+
+`recv_udp` fills the buffer it is given and drops the rest of the datagram
+without saying so, so a buffer smaller than what the query advertised turns a
+perfectly good answer into a prefix of one — with the header and question still
+intact, so nothing downstream notices.
+*/
 @(test)
 test_udp_answer_up_to_the_advertised_size_is_not_truncated :: proc(t: ^testing.T) {
 	ADVERTISED :: 8192
@@ -1556,16 +1570,6 @@ test_udp_answer_up_to_the_advertised_size_is_not_truncated :: proc(t: ^testing.T
 	free_all(context.temp_allocator)
 }
 
-/*
-An upstream that ignores the advertised size is retried over TCP.
-
-Sizing the buffer correctly only settles what a well-behaved responder sends.
-One that overruns the room it was given leaves a prefix of an answer in the
-buffer with its header and question intact, which is the shape most likely to
-be mistaken for a whole one — so it has to be recognised and asked again on a
-transport with no such limit, the same way the TC bit is handled.
-*/
-
 @(private = "file")
 Overrun_Mock :: struct {
 	// The UDP side, padding every answer as `big_reply_loop` does.
@@ -1582,16 +1586,8 @@ overrun_tcp_once :: proc(m: ^Overrun_Mock) {
 	}
 	defer net.close(client)
 
-	length: [2]u8
-	if read_full_tcp(client, length[:]) != .None {
-		return
-	}
-	n := int(length[0]) << 8 | int(length[1])
-	if n < dns.HEADER_SIZE || n > m.size {
-		return
-	}
-	query := make([]u8, n, context.temp_allocator)
-	if read_full_tcp(client, query) != .None {
+	query, rerr := read_framed_tcp(client, make([]u8, m.size, context.temp_allocator))
+	if rerr != .None || len(query) < dns.HEADER_SIZE {
 		return
 	}
 
@@ -1599,13 +1595,22 @@ overrun_tcp_once :: proc(m: ^Overrun_Mock) {
 	out[0] = u8(m.size >> 8)
 	out[1] = u8(m.size)
 	copy(out[2:], query)
-	for i in 2 + n ..< len(out) {
+	for i in 2 + len(query) ..< len(out) {
 		out[i] = 0xAA
 	}
 	out[4] |= 0x80
-	_ = write_all_tcp(client, out)
+	_ = write_all_tcp(client, out) // lint:allow a reply lost here fails the exchange under test
 }
 
+/*
+An upstream that ignores the advertised size is retried over TCP.
+
+Sizing the buffer correctly only settles what a well-behaved responder sends.
+One that overruns the room it was given leaves a prefix of an answer in the
+buffer with its header and question intact, which is the shape most likely to
+be mistaken for a whole one — so it has to be recognised and asked again on a
+transport with no such limit, the same way the TC bit is handled.
+*/
 @(test)
 test_udp_answer_over_the_advertised_size_falls_back_to_tcp :: proc(t: ^testing.T) {
 	ADVERTISED :: 1232
@@ -1617,14 +1622,14 @@ test_udp_answer_over_the_advertised_size_falls_back_to_tcp :: proc(t: ^testing.T
 	}
 	// So the accept below gives up on its own if the retry never comes, rather
 	// than turning a regression into a hung test.
-	_ = net.set_option(listener, .Receive_Timeout, 3 * time.Second)
+	set_or_fail(t, listener, .Receive_Timeout, 3 * time.Second)
 	set_socket_timeouts(udp, 50 * time.Millisecond)
 
 	m := Overrun_Mock {
 		big = {socket = udp, size = REPLY},
 		listener = listener,
 	}
-	udp_thread := thread.create_and_start_with_poly_data(&m.big, big_reply_loop)
+	udp_thread := must_start(t, thread.create_and_start_with_poly_data(&m.big, big_reply_loop))
 	tcp_thread := thread.create_and_start_with_poly_data(&m, overrun_tcp_once)
 	if !testing.expect(t, udp_thread != nil && tcp_thread != nil, "cannot start the mocks") {
 		sync.atomic_store(&m.stop, true)
@@ -1685,21 +1690,6 @@ test_udp_answer_over_the_advertised_size_falls_back_to_tcp :: proc(t: ^testing.T
 	)
 	free_all(context.temp_allocator)
 }
-
-/*
-A DoT upstream whose handshake is killed by the peer gets one more try.
-
-Some resolvers - Quad9, from some networks - reset a noticeable share of
-connections partway through the TLS handshake while the very next attempt
-succeeds. That is indistinguishable from a healthy server as far as the answers
-go, but three of those in a row park the upstream for the failure cooldown and
-push every query onto the fallback. So a handshake that died at the transport
-level is retried once on a fresh connection, the same way a pooled connection
-found dead is not counted against the server.
-
-The mock resets its first connection and serves the second, so the query only
-comes back if the retry happened.
-*/
 
 /*
 Package-private rather than file-private: `padding_test.odin` stands up a DoT
@@ -1900,6 +1890,11 @@ Dot_Reset_Mock :: struct {
 	served:   int,
 }
 
+// The longest query `dot_reset_once` echoes; the queries it is sent are far
+// shorter.
+@(private = "file")
+DOT_ECHO_MAX :: 1024
+
 @(private = "file")
 dot_reset_once :: proc(m: ^Dot_Reset_Mock) {
 	/*
@@ -1913,12 +1908,9 @@ dot_reset_once :: proc(m: ^Dot_Reset_Mock) {
 	if ferr != nil {
 		return
 	}
-	lg := posix.linger {
-		l_onoff  = 1,
-		l_linger = 0,
+	if !reset_close(first) {
+		return
 	}
-	posix.setsockopt(posix.FD(first), posix.SOL_SOCKET, .LINGER, &lg, posix.socklen_t(size_of(lg)))
-	net.close(first)
 	sync.atomic_add(&m.resets, 1)
 
 	// The retry, answered properly.
@@ -1926,8 +1918,10 @@ dot_reset_once :: proc(m: ^Dot_Reset_Mock) {
 	if serr != nil {
 		return
 	}
-	_ = net.set_option(second, .Receive_Timeout, 3 * time.Second)
-	_ = net.set_option(second, .Send_Timeout, 3 * time.Second)
+	if !mock_bound(second, 3 * time.Second, send = true) {
+		net.close(second)
+		return
+	}
 	conn, terr := tlsx.server_accept(m.ctx, second)
 	if terr != .None {
 		net.close(second)
@@ -1939,23 +1933,37 @@ dot_reset_once :: proc(m: ^Dot_Reset_Mock) {
 	if tlsx.read_full(conn, length[:]) != .None {
 		return
 	}
-	n := int(length[0]) << 8 | int(length[1])
-	if n < dns.HEADER_SIZE || n > 1024 {
+	n := tcp_length(length[:])
+	if n < dns.HEADER_SIZE || n > DOT_ECHO_MAX {
 		return
 	}
 	// Echoed back with the QR bit set, which is all `response_matches` asks for.
-	buf: [2 + 1024]u8
-	if tlsx.read_full(conn, buf[2:][:n]) != .None {
+	buf: [DOT_ECHO_MAX]u8
+	if tlsx.read_full(conn, buf[:n]) != .None {
 		return
 	}
-	buf[0], buf[1] = length[0], length[1]
-	buf[4] |= 0x80
-	if _, werr := tlsx.write(conn, buf[:2 + n]); werr != .None {
+	echo := frame_tcp(buf[:n])
+	echo[4] |= 0x80
+	if _, werr := tlsx.write(conn, echo); werr != .None {
 		return
 	}
 	sync.atomic_add(&m.served, 1)
 }
 
+/*
+A DoT upstream whose handshake is killed by the peer gets one more try.
+
+Some resolvers - Quad9, from some networks - reset a noticeable share of
+connections partway through the TLS handshake while the very next attempt
+succeeds. That is indistinguishable from a healthy server as far as the answers
+go, but three of those in a row park the upstream for the failure cooldown and
+push every query onto the fallback. So a handshake that died at the transport
+level is retried once on a fresh connection, the same way a pooled connection
+found dead is not counted against the server.
+
+The mock resets its first connection and serves the second, so the query only
+comes back if the retry happened.
+*/
 @(test)
 test_dot_handshake_reset_by_the_peer_is_retried :: proc(t: ^testing.T) {
 	// The reset arrives while OpenSSL still has handshake bytes to push, so the
@@ -1968,13 +1976,13 @@ test_dot_handshake_reset_by_the_peer_is_retried :: proc(t: ^testing.T) {
 	defer dot_fixture_destroy(&f)
 	listener, bound, sctx := f.listener, f.bound, f.sctx
 	// So a missing retry ends the accept below rather than hanging the suite.
-	_ = net.set_option(listener, .Receive_Timeout, 3 * time.Second)
+	set_or_fail(t, listener, .Receive_Timeout, 3 * time.Second)
 
 	m := Dot_Reset_Mock {
 		listener = listener,
 		ctx      = sctx,
 	}
-	mock_thread := thread.create_and_start_with_poly_data(&m, dot_reset_once)
+	mock_thread := must_start(t, thread.create_and_start_with_poly_data(&m, dot_reset_once))
 	defer {
 		thread.join(mock_thread)
 		thread.destroy(mock_thread)
@@ -2029,20 +2037,19 @@ tls_reset_once :: proc(m: ^Tls_Reset_Mock) {
 	if ferr != nil {
 		return
 	}
-	lg := posix.linger {
-		l_onoff  = 1,
-		l_linger = 0,
+	if !reset_close(first) {
+		return
 	}
-	posix.setsockopt(posix.FD(first), posix.SOL_SOCKET, .LINGER, &lg, posix.socklen_t(size_of(lg)))
-	net.close(first)
 	sync.atomic_add(&m.resets, 1)
 
 	second, _, serr := net.accept_tcp(m.listener)
 	if serr != nil {
 		return
 	}
-	_ = net.set_option(second, .Receive_Timeout, 3 * time.Second)
-	_ = net.set_option(second, .Send_Timeout, 3 * time.Second)
+	if !mock_bound(second, 3 * time.Second, send = true) {
+		net.close(second)
+		return
+	}
 	conn, terr := tlsx.server_accept(m.ctx, second)
 	if terr != .None {
 		net.close(second)
@@ -2067,13 +2074,13 @@ test_https_handshake_reset_by_the_peer_is_retried :: proc(t: ^testing.T) {
 	}
 	defer dot_fixture_destroy(&f)
 	listener, bound, sctx, cctx := f.listener, f.bound, f.sctx, f.cctx
-	_ = net.set_option(listener, .Receive_Timeout, 3 * time.Second)
+	set_or_fail(t, listener, .Receive_Timeout, 3 * time.Second)
 
 	m := Tls_Reset_Mock {
 		listener = listener,
 		ctx      = sctx,
 	}
-	mock_thread := thread.create_and_start_with_poly_data(&m, tls_reset_once)
+	mock_thread := must_start(t, thread.create_and_start_with_poly_data(&m, tls_reset_once))
 	defer thread.destroy(mock_thread)
 
 	stream, oerr := open_stream(bound, cctx, "", 2 * time.Second)
@@ -2096,134 +2103,11 @@ test_https_handshake_reset_by_the_peer_is_retried :: proc(t: ^testing.T) {
 A redirect may not drop the TLS the operator asked for, nor move a fetch that
 started on the public internet onto an address only this machine can reach.
 
-`split_http_url` restricting the scheme to http or https was the only filter on
-a redirect target, so `Location: http://…` silently undid the transport the
-operator configured - and blocklists decide what gets *blocked*, so the
-interesting tampering is removal, which produces no visible failure.
+`split_http_url` restricting the scheme to http or https is not filter enough
+on a redirect target: alone, it lets `Location: http://…` silently undo the
+transport the operator configured - and blocklists decide what gets *blocked*,
+so the interesting tampering is removal, which produces no visible failure.
 */
-@(test)
-test_address_is_public_classifies_reserved_ranges :: proc(t: ^testing.T) {
-	Case :: struct {
-		text:   string,
-		public: bool,
-	}
-	CASES := []Case {
-		{"8.8.8.8", true},
-		{"1.1.1.1", true},
-		{"0.0.0.0", false},
-		{"10.1.2.3", false},
-		{"127.0.0.1", false},
-		{"100.64.0.1", false},
-		// The address a cloud metadata service answers on.
-		{"169.254.169.254", false},
-		{"172.16.0.1", false},
-		{"172.31.255.255", false},
-		// Just outside the private range, and ordinary public space.
-		{"172.32.0.1", true},
-		{"192.168.1.1", false},
-		{"224.0.0.1", false},
-		{"2606:4700:4700::1111", true},
-		{"::1", false},
-		{"fe80::1", false},
-		{"fd00::1", false},
-		{"ff02::1", false},
-		// Reserved ranges spelled as IPv4-mapped IPv6 are still reserved.
-		{"::ffff:127.0.0.1", false},
-		{"::ffff:8.8.8.8", true},
-		// RFC 6052 section 3.1: the well-known NAT64 prefix carries a global
-		// IPv4 address or none, and a NAT64 network's stack connects to the one
-		// it carries - so it is judged as that address.
-		{"64:ff9b::808:808", true},
-		{"64:ff9b::7f00:1", false},
-		{"64:ff9b::a9fe:a9fe", false},
-		{"64:ff9b::c0a8:101", false},
-		{"64:ff9b::", false},
-		// RFC 8215's local-use prefix, its /96 judged the same way, so a list
-		// host a DNS64 synthesised under it is public when its IPv4 one is.
-		{"64:ff9b:1::808:808", true},
-		{"64:ff9b:1::7f00:1", false},
-		{"64:ff9b:1::a9fe:a9fe", false},
-		// The IPv4-translated form (RFC 2765) and 6to4 (RFC 3056).
-		{"::ffff:0:a9fe:a9fe", false},
-		{"::ffff:0:808:808", true},
-		{"2002:a9fe:a9fe::1", false},
-		{"2002:c0a8:101::1", false},
-		{"2002:808:808::1", true},
-		// The IPv4-compatible form, deprecated but parsed (RFC 4291 2.5.5.1).
-		{"::127.0.0.1", false},
-		{"::8.8.8.8", true},
-		{"::1:2", false},
-		// The rest of the special-purpose registries that is not globally
-		// reachable (RFC 6890), each just inside and just outside.
-		{"100.63.255.255", true},
-		{"100.128.0.0", true},
-		{"192.0.0.9", false},
-		{"192.0.1.0", true},
-		{"192.0.2.1", false},
-		{"198.18.0.1", false},
-		{"198.19.255.255", false},
-		{"198.20.0.0", true},
-		{"198.51.100.1", false},
-		{"203.0.113.1", false},
-		{"255.255.255.255", false},
-		{"223.255.255.255", true},
-		// Another layout under the local-use prefix cannot be read, so as a
-		// target it is not public.
-		{"64:ff9b:1:ffff::1", false},
-		{"64:ff9b:1:abcd::a9fe:a9fe", false},
-		{"64:ff9b:2::1", true},
-		{"100::1", false},
-		{"100:0:0:1::1", false},
-		{"100:0:0:2::1", true},
-		{"2001:2::1", false},
-		{"2001:2:1::1", true},
-		{"2001:db8::1", false},
-		{"2001:db9::1", true},
-		{"3fff:fff::1", false},
-		{"3fff:1000::1", true},
-		{"5f00::1", false},
-		{"5f01::1", true},
-		{"fec0::1", false},
-		{"feff:ffff::1", false},
-	}
-	for c in CASES {
-		addr := net.parse_address(c.text)
-		if addr == nil {
-			testing.expectf(t, false, "%q did not parse as an address", c.text)
-			continue
-		}
-		testing.expectf(t, config.address_is_public(addr) == c.public, "%q: expected public=%v", c.text, c.public)
-	}
-	// Nothing at all is not somewhere a redirect may name.
-	testing.expect(t, !config.address_is_public(nil), "a nil address was treated as public")
-}
-
-/*
-The origin side of the same table. An address under the local-use NAT64 prefix
-that cannot be read is a public origin, so its redirects stay held to the public
-rule; one that can is judged by the IPv4 address it carries, like any other.
-*/
-@(test)
-test_origin_is_public_keeps_the_guard_on_what_it_cannot_read :: proc(t: ^testing.T) {
-	Case :: struct {
-		text:   string,
-		public: bool,
-	}
-	cases := []Case {
-		{"8.8.8.8", true},
-		{"10.0.0.1", false},
-		{"64:ff9b::c0a8:101", false},
-		{"64:ff9b:1::808:808", true},
-		{"64:ff9b:1::c0a8:101", false},
-		{"64:ff9b:1:abcd::a9fe:a9fe", true},
-		{"64:ff9b:1:ffff::1", true},
-	}
-	for c in cases {
-		testing.expectf(t, config.origin_is_public(net.parse_address(c.text)) == c.public, "%q: expected public=%v", c.text, c.public)
-	}
-	testing.expect(t, !config.origin_is_public(nil), "no address at all was a public origin")
-}
-
 @(test)
 test_redirect_allowed_refuses_downgrade_and_retarget :: proc(t: ^testing.T) {
 	Case :: struct {
@@ -2299,8 +2183,8 @@ test_redirect_within_the_configured_scheme_is_followed :: proc(t: ^testing.T) {
 			dest_bound.port,
 		),
 	}
-	dest_server := thread.create_and_start_with_poly_data(&dest_mock, http_mock_once)
-	origin_server := thread.create_and_start_with_poly_data(&origin_mock, http_mock_once)
+	dest_server := must_start(t, thread.create_and_start_with_poly_data(&dest_mock, http_mock_once))
+	origin_server := must_start(t, thread.create_and_start_with_poly_data(&origin_mock, http_mock_once))
 
 	url := fmt.tprintf("http://127.0.0.1:%d/list.txt", origin_bound.port)
 	body, ferr := fetch_url(url, nil, 5 * time.Second, 10 * time.Second, context.temp_allocator)
@@ -2316,6 +2200,23 @@ test_redirect_within_the_configured_scheme_is_followed :: proc(t: ^testing.T) {
 	testing.expectf(t, ferr == .None, "an in-scheme redirect was refused: %v", ferr)
 	testing.expect_value(t, string(body), "rules")
 	free_all(context.temp_allocator)
+}
+
+// Binds a responder that answers every query with `rcode`, and hands back the
+// upstream pointing at it.
+@(private = "file")
+start_rcode_mock :: proc(
+	t: ^testing.T,
+	m: ^Echo_Mock,
+	name: string,
+	rcode: dns.Rcode,
+) -> (
+	u: ^Upstream,
+	responder: ^thread.Thread,
+	ok: bool,
+) {
+	m.rcode = u8(rcode) & 0xf
+	return start_udp_mock(t, m, echo_mock_loop, name)
 }
 
 /*
@@ -2334,23 +2235,6 @@ Two responders, in configured order: the first answers SERVFAIL to everything,
 the second answers NOERROR. `resolve` is expected to take the first at its word;
 `resolve_answerable` is expected to go on and find the second.
 */
-// Binds a responder that answers every query with `rcode`, and hands back the
-// upstream pointing at it.
-@(private = "file")
-start_rcode_mock :: proc(
-	t: ^testing.T,
-	m: ^Echo_Mock,
-	name: string,
-	rcode: dns.Rcode,
-) -> (
-	u: ^Upstream,
-	responder: ^thread.Thread,
-	ok: bool,
-) {
-	m.rcode = u8(rcode) & 0xf
-	return start_udp_mock(t, m, echo_mock_loop, name)
-}
-
 @(test)
 test_a_chain_lookup_is_asked_elsewhere_when_one_upstream_declines :: proc(t: ^testing.T) {
 	refuser := Echo_Mock{}
@@ -2407,7 +2291,7 @@ test_a_chain_lookup_is_asked_elsewhere_when_one_upstream_declines :: proc(t: ^te
 And the sweep does not spend the timeout on a server already in its cooldown.
 
 The reason is what the sweep costs when it does. A parked member is one whose own
-exchanges timed out three times over, and asking it again buys `g.timeout` of
+exchanges timed out `FAILURE_THRESHOLD` times over, and asking it again buys `g.timeout` of
 waiting before this procedure returns - per parked member, at every step of a
 chain walk, and on the path a client's own apex `DS` takes through here, where a
 validating stub gives up in two to five seconds. It is the failure the routed
@@ -2417,8 +2301,9 @@ Two responders, and the second is the one that could answer: parked, so it is
 not asked, and the first server's SERVFAIL stands. Asserted on the hit count
 rather than on the clock - had the sweep gone to it, its answer would have won
 and this would read NOERROR - so nothing here turns on how long a timeout takes.
-The cooldown is written onto the upstream rather than waited for, three failures
-being what `record_failure` needs and none of them what this case is about.
+The cooldown is written onto the upstream rather than waited for:
+`FAILURE_THRESHOLD` failures are what `record_failure` needs, and none of them
+is what this case is about.
 */
 @(test)
 test_the_sweep_leaves_a_parked_upstream_alone :: proc(t: ^testing.T) {
@@ -2515,9 +2400,9 @@ A peer that hangs up is named as one, not filed under the transport.
 
 `reader_fill` reaching EOF is the peer having closed, which on a pooled
 connection is routine - it is what `Connection: keep-alive` costs when the
-server's idle timer is shorter than ours. Reported as `IO_Error` it was
-indistinguishable from the transport breaking, and three of them parked a
-server that was answering everything else.
+server's idle timer is shorter than ours. Reported as `IO_Error` it would be
+indistinguishable from the transport breaking, and `FAILURE_THRESHOLD` of them
+would park a server that was answering everything else.
 */
 @(test)
 test_a_hang_up_is_not_filed_as_a_transport_error :: proc(t: ^testing.T) {
@@ -2553,17 +2438,16 @@ Hangup_Mock :: struct {
 
 @(private = "file")
 hangup_mock_loop :: proc(m: ^Hangup_Mock) {
-	for !sync.atomic_load(&m.stop) {
-		client, _, aerr := net.accept_tcp(m.listener)
-		if aerr != nil {
-			continue
+	for {
+		client, accepted := accept_until_stop(m.listener, &m.stop)
+		if !accepted {
+			break
 		}
 		sync.atomic_add(&m.conns, 1)
 		// Drained before closing, so the close is a FIN rather than the RST a
 		// socket with unread data sends. A hang-up is the orderly one; a reset
 		// is a different event and not the one under test - see
 		// `drain_request` for why one `recv` is not a drain.
-		_ = net.set_option(client, .Receive_Timeout, 200 * time.Millisecond)
 		drain_request(client)
 		net.close(client)
 	}
@@ -2572,12 +2456,12 @@ hangup_mock_loop :: proc(m: ^Hangup_Mock) {
 /*
 The DoH query that dialled its own connection is retried too.
 
-`exchange_doh_h1` retried a connection it took from the pool and not one it had
-dialled, which is the exclusion `exchange_pipelined` carried until #372 showed
-what it cost: a peer that limits how often a source may connect refuses the new
-connection as readily as it recycles an old one, and the query that paid for
-the dial was the only one with no second chance. What the retry must not do is
-paper over the diagnosis, so the error the caller gets is still the hang-up.
+`exchange_doh_h1` retries a connection it dialled as it does one from the pool,
+as `exchange_pipelined` does (#372): a peer that limits how often a source may
+connect refuses the new connection as readily as it recycles an old one, and
+the query that paid for the dial would otherwise be the only one with no second
+chance. What the retry must not do is paper over the diagnosis, so the error
+the caller gets is still the hang-up.
 
 Driven straight at the HTTP/1.1 half with no `tls_ctx`, the way the tests
 around `http_exchange` are: what is under test is the retry and the kind, and
@@ -2594,12 +2478,12 @@ test_the_doh_query_that_dialled_is_retried :: proc(t: ^testing.T) {
 		net.close(listener)
 		return
 	}
-	_ = net.set_option(listener, .Receive_Timeout, 200 * time.Millisecond)
+	set_or_fail(t, listener, .Receive_Timeout, 200 * time.Millisecond)
 
 	m := Hangup_Mock {
 		listener = listener,
 	}
-	responder := thread.create_and_start_with_poly_data(&m, hangup_mock_loop)
+	responder := must_start(t, thread.create_and_start_with_poly_data(&m, hangup_mock_loop))
 	defer {
 		sync.atomic_store(&m.stop, true)
 		thread.join(responder)
@@ -2607,19 +2491,8 @@ test_the_doh_query_that_dialled_is_retried :: proc(t: ^testing.T) {
 		net.close(listener)
 	}
 
-	u, uerr := make_upstream(
-		config.Upstream_Spec {
-			name = "hangup",
-			kind = .TCP,
-			address = "127.0.0.1",
-			port = bound.port,
-			hostname = "doh.invalid",
-			path = "/dns-query",
-		},
-		8,
-		30 * time.Second,
-	)
-	if !testing.expectf(t, uerr == .None, "cannot make the upstream: %v", uerr) {
+	u, made := doh_test_upstream(t, bound.port, "hangup")
+	if !made {
 		return
 	}
 	defer destroy(u)
@@ -2633,11 +2506,9 @@ test_the_doh_query_that_dialled_is_retried :: proc(t: ^testing.T) {
 	if !testing.expectf(t, enc == .None, "cannot encode: %v", enc) {
 		return
 	}
-	body := make([]u8, len(wire), context.temp_allocator)
-	copy(body, wire)
-	dns.set_id_in_place(body, 0)
+	body := doh_body(wire)
 
-	// The pool is empty, so this dials - and used to get one attempt for it.
+	// The pool is empty, so this dials.
 	_, err := exchange_doh_h1(u, wire, body, time.tick_add(loop.tick_now(), 2 * time.Second), context.temp_allocator)
 	testing.expectf(t, err == .Peer_Closed, "a hang-up was reported as %v", err)
 	testing.expect(t, sync.atomic_load(&m.conns) >= 2, "the query that dialled was not retried")
@@ -2668,7 +2539,7 @@ test_a_refused_doh_h1_reply_releases_its_body :: proc(t: ^testing.T) {
 		{reply = "HTTP/1.1 429 Too Many Requests\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nslow!\r\n0\r\n\r\n", err = .Throttled},
 		{reply = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello", err = .HTTP_Error},
 	}
-	query := []u8{0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'c', 'o', 'm', 0, 0, 1, 0, 1}
+	query := EXAMPLE_QUERY
 	for refusal in refusals {
 		reply := refusal.reply
 		for pooled in ([]bool{false, true}) {
@@ -2676,31 +2547,20 @@ test_a_refused_doh_h1_reply_releases_its_body :: proc(t: ^testing.T) {
 			if !testing.expectf(t, lerr == nil, "cannot listen: %v", lerr) {
 				return
 			}
-			bound, _ := net.bound_endpoint(listener)
+			bound := endpoint_or_fail(t, listener)
 			// A run that never dials still ends: the mock gives up on `accept`.
-			_ = net.set_option(listener, .Receive_Timeout, 3 * time.Second)
+			set_or_fail(t, listener, .Receive_Timeout, 3 * time.Second)
 			m := Http_Mock {
 				listener = listener,
 				reply    = reply,
 			}
-			server := thread.create_and_start_with_poly_data(&m, http_mock_once)
+			server := must_start(t, thread.create_and_start_with_poly_data(&m, http_mock_once))
 
 			// No `tls_ctx`, as in the retry test above: the body is the question.
-			u, uerr := make_upstream(
-				config.Upstream_Spec {
-					name = "refusing",
-					kind = .TCP,
-					address = "127.0.0.1",
-					port = bound.port,
-					hostname = "doh.invalid",
-					path = "/dns-query",
-				},
-				8,
-				30 * time.Second,
-			)
+			u, made := doh_test_upstream(t, bound.port, "refusing")
 			track: mem.Tracking_Allocator
 			mem.tracking_allocator_init(&track, context.allocator)
-			if testing.expectf(t, uerr == .None, "cannot make the upstream: %v", uerr) {
+			if made {
 				if pooled {
 					socket, derr := dial_tcp_timeout(bound, time.Second)
 					if testing.expectf(t, derr == .None, "cannot dial the mock: %v", derr) {
@@ -2738,7 +2598,7 @@ would wait out the deadline.
 */
 @(test)
 test_doh_h1_reply_is_bounded_by_a_dns_message :: proc(t: ^testing.T) {
-	query := []u8{0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'c', 'o', 'm', 0, 0, 1, 0, 1}
+	query := EXAMPLE_QUERY
 	Framing :: enum {
 		Content_Length,
 		Chunked,
@@ -2775,8 +2635,8 @@ test_doh_h1_reply_is_bounded_by_a_dns_message :: proc(t: ^testing.T) {
 				if !testing.expectf(t, lerr == nil, "cannot listen: %v", lerr) {
 					return
 				}
-				bound, _ := net.bound_endpoint(listener)
-				_ = net.set_option(listener, .Receive_Timeout, 3 * time.Second)
+				bound := endpoint_or_fail(t, listener)
+				set_or_fail(t, listener, .Receive_Timeout, 3 * time.Second)
 				// Held open until the client is done, so a refusal is the client's and
 				// not a reset from a mock that closed with the reply still in flight.
 				// Only the unframed body needs the close to end it.
@@ -2785,21 +2645,10 @@ test_doh_h1_reply_is_bounded_by_a_dns_message :: proc(t: ^testing.T) {
 					reply    = strings.to_string(b),
 					hold     = framing != .Unframed,
 				}
-				server := thread.create_and_start_with_poly_data(&m, http_mock_once)
+				server := must_start(t, thread.create_and_start_with_poly_data(&m, http_mock_once))
 
-				u, uerr := make_upstream(
-					config.Upstream_Spec {
-						name = "oversized",
-						kind = .TCP,
-						address = "127.0.0.1",
-						port = bound.port,
-						hostname = "doh.invalid",
-						path = "/dns-query",
-					},
-					8,
-					30 * time.Second,
-				)
-				if testing.expectf(t, uerr == .None, "cannot make the upstream: %v", uerr) {
+				u, made := doh_test_upstream(t, bound.port, "oversized")
+				if made {
 					caller, reader: mem.Tracking_Allocator
 					mem.tracking_allocator_init(&caller, context.allocator)
 					mem.tracking_allocator_init(&reader, context.allocator)
@@ -2858,7 +2707,7 @@ a non-200 is the server's answer whatever it carries, and nobody reads it.
 */
 @(test)
 test_a_doh_h1_408_on_a_pooled_connection_is_retried :: proc(t: ^testing.T) {
-	query := []u8{0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'c', 'o', 'm', 0, 0, 1, 0, 1}
+	query := EXAMPLE_QUERY
 	answer := make([]u8, len(query), context.temp_allocator)
 	copy(answer, query)
 	answer[2], answer[3] = 0x81, 0x80
@@ -2880,27 +2729,16 @@ test_a_doh_h1_408_on_a_pooled_connection_is_retried :: proc(t: ^testing.T) {
 			if !testing.expectf(t, lerr == nil, "cannot listen: %v", lerr) {
 				return
 			}
-			bound, _ := net.bound_endpoint(listener)
+			bound := endpoint_or_fail(t, listener)
 			// The fresh-dial run takes one connection; the mock gives up on the other.
-			_ = net.set_option(listener, .Receive_Timeout, time.Second)
+			set_or_fail(t, listener, .Receive_Timeout, time.Second)
 			ms := [2]Http_Mock{{listener = listener, reply = timeout_page}, {listener = listener, reply = ok_reply}}
-			server := thread.create_and_start_with_poly_data(&ms, http_mock_twice)
+			server := must_start(t, thread.create_and_start_with_poly_data(&ms, http_mock_twice))
 
-			u, uerr := make_upstream(
-				config.Upstream_Spec {
-					name = "idle-closing",
-					kind = .TCP,
-					address = "127.0.0.1",
-					port = bound.port,
-					hostname = "doh.invalid",
-					path = "/dns-query",
-				},
-				8,
-				30 * time.Second,
-			)
+			u, made := doh_test_upstream(t, bound.port, "idle-closing")
 			track: mem.Tracking_Allocator
 			mem.tracking_allocator_init(&track, context.allocator)
-			if testing.expectf(t, uerr == .None, "cannot make the upstream: %v", uerr) {
+			if made {
 				if pooled {
 					socket, derr := dial_tcp_timeout(bound, time.Second)
 					if testing.expectf(t, derr == .None, "cannot dial the mock: %v", derr) {
@@ -2941,13 +2779,13 @@ test_a_redirect_without_a_location_releases_its_body :: proc(t: ^testing.T) {
 		return
 	}
 	defer net.close(listener)
-	bound, _ := net.bound_endpoint(listener)
-	_ = net.set_option(listener, .Receive_Timeout, 3 * time.Second)
+	bound := endpoint_or_fail(t, listener)
+	set_or_fail(t, listener, .Receive_Timeout, 3 * time.Second)
 	m := Http_Mock {
 		listener = listener,
 		reply    = "HTTP/1.1 301 Moved Permanently\r\nContent-Length: 5\r\nConnection: close\r\n\r\nmoved",
 	}
-	server := thread.create_and_start_with_poly_data(&m, http_mock_once)
+	server := must_start(t, thread.create_and_start_with_poly_data(&m, http_mock_once))
 	defer {
 		thread.join(server)
 		thread.destroy(server)
@@ -3001,9 +2839,9 @@ test_a_truncated_reply_is_not_a_hang_up :: proc(t: ^testing.T) {
 /*
 Both DoH attempts share one deadline.
 
-The retry above is what makes this reachable: each attempt used to be handed
-the whole of `upstream.timeout`, so a query that retried could cost twice what
-its caller was promised, with an upstream worker held for all of it - the
+The retry above is what makes this reachable: were each attempt handed the
+whole of `upstream.timeout`, a query that retried could cost twice what its
+caller was promised, with an upstream worker held for all of it - the
 compounding `exchange_pipelined` carries one deadline to prevent. Checked at
 the cheap end, where a query arriving with nothing left must not dial at all.
 */
@@ -3018,12 +2856,12 @@ test_a_doh_query_with_no_budget_left_does_not_dial :: proc(t: ^testing.T) {
 		net.close(listener)
 		return
 	}
-	_ = net.set_option(listener, .Receive_Timeout, 200 * time.Millisecond)
+	set_or_fail(t, listener, .Receive_Timeout, 200 * time.Millisecond)
 
 	m := Hangup_Mock {
 		listener = listener,
 	}
-	responder := thread.create_and_start_with_poly_data(&m, hangup_mock_loop)
+	responder := must_start(t, thread.create_and_start_with_poly_data(&m, hangup_mock_loop))
 	defer {
 		sync.atomic_store(&m.stop, true)
 		thread.join(responder)
@@ -3031,19 +2869,8 @@ test_a_doh_query_with_no_budget_left_does_not_dial :: proc(t: ^testing.T) {
 		net.close(listener)
 	}
 
-	u, uerr := make_upstream(
-		config.Upstream_Spec {
-			name = "spent",
-			kind = .TCP,
-			address = "127.0.0.1",
-			port = bound.port,
-			hostname = "doh.invalid",
-			path = "/dns-query",
-		},
-		8,
-		30 * time.Second,
-	)
-	if !testing.expectf(t, uerr == .None, "cannot make the upstream: %v", uerr) {
+	u, made := doh_test_upstream(t, bound.port, "spent")
+	if !made {
 		return
 	}
 	defer destroy(u)
@@ -3057,9 +2884,7 @@ test_a_doh_query_with_no_budget_left_does_not_dial :: proc(t: ^testing.T) {
 	if !testing.expectf(t, enc == .None, "cannot encode: %v", enc) {
 		return
 	}
-	body := make([]u8, len(wire), context.temp_allocator)
-	copy(body, wire)
-	dns.set_id_in_place(body, 0)
+	body := doh_body(wire)
 
 	_, err := exchange_doh_h1(u, wire, body, time.tick_add(loop.tick_now(), 0), context.temp_allocator)
 	testing.expectf(t, err == .Timeout, "a query with no budget reported %v", err)
@@ -3081,16 +2906,16 @@ Stall_Mock :: struct {
 
 @(private = "file")
 stall_mock_loop :: proc(m: ^Stall_Mock) {
-	for !sync.atomic_load(&m.stop) {
-		client, _, aerr := net.accept_tcp(m.listener)
-		if aerr != nil {
-			if netx.timed_out(aerr) {
-				continue
-			}
-			return
+	for {
+		client, accepted := accept_until_stop(m.listener, &m.stop)
+		if !accepted {
+			break
 		}
 		sync.atomic_add(&m.conns, 1)
-		_ = net.set_option(client, .Receive_Timeout, 50 * time.Millisecond)
+		if !mock_bound(client, 50 * time.Millisecond) {
+			net.close(client)
+			continue
+		}
 		buf: [4096]u8
 		for !sync.atomic_load(&m.stop) {
 			n, rerr := net.recv_tcp(client, buf[:])
@@ -3131,12 +2956,12 @@ test_a_pooled_doh_connection_takes_this_querys_deadline :: proc(t: ^testing.T) {
 		net.close(listener)
 		return
 	}
-	_ = net.set_option(listener, .Receive_Timeout, 200 * time.Millisecond)
+	set_or_fail(t, listener, .Receive_Timeout, 200 * time.Millisecond)
 
 	m := Stall_Mock {
 		listener = listener,
 	}
-	responder := thread.create_and_start_with_poly_data(&m, stall_mock_loop)
+	responder := must_start(t, thread.create_and_start_with_poly_data(&m, stall_mock_loop))
 	defer {
 		sync.atomic_store(&m.stop, true)
 		thread.join(responder)
@@ -3144,19 +2969,8 @@ test_a_pooled_doh_connection_takes_this_querys_deadline :: proc(t: ^testing.T) {
 		net.close(listener)
 	}
 
-	u, uerr := make_upstream(
-		config.Upstream_Spec {
-			name = "pooled",
-			kind = .TCP,
-			address = "127.0.0.1",
-			port = bound.port,
-			hostname = "doh.invalid",
-			path = "/dns-query",
-		},
-		8,
-		30 * time.Second,
-	)
-	if !testing.expectf(t, uerr == .None, "cannot make the upstream: %v", uerr) {
+	u, made := doh_test_upstream(t, bound.port, "pooled")
+	if !made {
 		return
 	}
 	defer destroy(u)
@@ -3178,9 +2992,7 @@ test_a_pooled_doh_connection_takes_this_querys_deadline :: proc(t: ^testing.T) {
 	if !testing.expectf(t, enc == .None, "cannot encode: %v", enc) {
 		return
 	}
-	body := make([]u8, len(wire), context.temp_allocator)
-	copy(body, wire)
-	dns.set_id_in_place(body, 0)
+	body := doh_body(wire)
 
 	// Two hundred milliseconds, against a server that says nothing. Both
 	// attempts are inside one deadline, so the whole call is.
@@ -3199,22 +3011,6 @@ test_a_pooled_doh_connection_takes_this_querys_deadline :: proc(t: ^testing.T) {
 	free_all(context.temp_allocator)
 }
 
-/*
-Both DoH attempts share one deadline over HTTP/2 as well - including the
-fallback to HTTP/1.1.
-
-`exchange_doh_h1` was given one deadline for both of its attempts and
-`exchange_doh_h2` was not: each iteration handed `get_h2_conn` and
-`h2.client_request` the whole of `upstream.timeout`, so a peer sending GOAWAY
-late into the first attempt cost the caller twice what it was promised, with an
-upstream worker held for all of it.
-
-Measured at the fallback, which is the part of it a test can drive without an
-HTTP/2 server: the dial that discovers HTTP/1.1 is made on this query's budget,
-so what reaches `exchange_doh_h1` has to be what is left of it. The wait before
-that dial is a caller queued behind somebody else's handshake, which is
-`u.connecting` and the ordinary way to spend time in `get_h2_conn`.
-*/
 @(private = "file")
 Releaser :: struct {
 	u:     ^Upstream,
@@ -3230,6 +3026,21 @@ release_connecting :: proc(r: ^Releaser) {
 	sync.mutex_unlock(&r.u.mu)
 }
 
+/*
+Both DoH attempts share one deadline over HTTP/2 as well - including the
+fallback to HTTP/1.1.
+
+Were each of `exchange_doh_h2`'s iterations to hand `get_h2_conn` and
+`h2.client_request` the whole of `upstream.timeout`, a peer sending GOAWAY late
+into the first attempt would cost the caller twice what it was promised, with
+an upstream worker held for all of it.
+
+Measured at the fallback, which is the part of it a test can drive without an
+HTTP/2 server: the dial that discovers HTTP/1.1 is made on this query's budget,
+so what reaches `exchange_doh_h1` has to be what is left of it. The wait before
+that dial is a caller queued behind somebody else's handshake, which is
+`u.connecting` and the ordinary way to spend time in `get_h2_conn`.
+*/
 @(test)
 test_the_doh_h2_fallback_keeps_the_querys_deadline :: proc(t: ^testing.T) {
 	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
@@ -3241,12 +3052,12 @@ test_the_doh_h2_fallback_keeps_the_querys_deadline :: proc(t: ^testing.T) {
 		net.close(listener)
 		return
 	}
-	_ = net.set_option(listener, .Receive_Timeout, 200 * time.Millisecond)
+	set_or_fail(t, listener, .Receive_Timeout, 200 * time.Millisecond)
 
 	m := Stall_Mock {
 		listener = listener,
 	}
-	responder := thread.create_and_start_with_poly_data(&m, stall_mock_loop)
+	responder := must_start(t, thread.create_and_start_with_poly_data(&m, stall_mock_loop))
 	defer {
 		sync.atomic_store(&m.stop, true)
 		thread.join(responder)
@@ -3254,19 +3065,8 @@ test_the_doh_h2_fallback_keeps_the_querys_deadline :: proc(t: ^testing.T) {
 		net.close(listener)
 	}
 
-	u, uerr := make_upstream(
-		config.Upstream_Spec {
-			name = "queued",
-			kind = .TCP,
-			address = "127.0.0.1",
-			port = bound.port,
-			hostname = "doh.invalid",
-			path = "/dns-query",
-		},
-		8,
-		30 * time.Second,
-	)
-	if !testing.expectf(t, uerr == .None, "cannot make the upstream: %v", uerr) {
+	u, made := doh_test_upstream(t, bound.port, "queued")
+	if !made {
 		return
 	}
 	defer destroy(u)
@@ -3280,9 +3080,7 @@ test_the_doh_h2_fallback_keeps_the_querys_deadline :: proc(t: ^testing.T) {
 	if !testing.expectf(t, enc == .None, "cannot encode: %v", enc) {
 		return
 	}
-	body := make([]u8, len(wire), context.temp_allocator)
-	copy(body, wire)
-	dns.set_id_in_place(body, 0)
+	body := doh_body(wire)
 
 	// Half the budget spent waiting for a dial somebody else was making.
 	sync.mutex_lock(&u.mu)
@@ -3292,7 +3090,7 @@ test_the_doh_h2_fallback_keeps_the_querys_deadline :: proc(t: ^testing.T) {
 		u     = u,
 		after = 500 * time.Millisecond,
 	}
-	releaser := thread.create_and_start_with_poly_data(&r, release_connecting)
+	releaser := must_start(t, thread.create_and_start_with_poly_data(&r, release_connecting))
 	defer {
 		thread.join(releaser)
 		thread.destroy(releaser)
@@ -3314,9 +3112,9 @@ test_the_doh_h2_fallback_keeps_the_querys_deadline :: proc(t: ^testing.T) {
 /*
 A response's field names and its `close` option compare without regard to ASCII
 case only, and a value keeps whatever is not OWS (#432). `strings.equal_fold`
-folds Unicode, so `Tran\u017ffer-Encoding` - the long s, U+017F - framed the body
-as chunked, and `clo\u017fe` or a trailing non-breaking space closed a connection
-the server meant to keep.
+folds Unicode, so with it `Tran\u017ffer-Encoding` - the long s, U+017F - would
+frame the body as chunked, and `clo\u017fe` or a trailing non-breaking space
+would close a connection the server meant to keep.
 */
 @(test)
 test_http_response_fields_fold_ascii_only :: proc(t: ^testing.T) {
@@ -3350,7 +3148,7 @@ test_http_response_fields_fold_ascii_only :: proc(t: ^testing.T) {
 }
 
 // A chunk size with a non-breaking space after it is not a chunk size: BWS is
-// spaces and tabs, and `strings.trim_space` took the NBSP off as well (#432).
+// spaces and tabs, where `strings.trim_space` takes the NBSP off as well (#432).
 @(test)
 test_http_chunk_size_keeps_what_is_not_bws :: proc(t: ^testing.T) {
 	track: mem.Tracking_Allocator
@@ -3372,10 +3170,10 @@ test_http_chunk_size_keeps_what_is_not_bws :: proc(t: ^testing.T) {
 /*
 `Connection` is a list of options (RFC 9110 7.6.1), and `close` anywhere in it
 means the server will close after this response. Read as one token, `keep-alive,
-close` kept a connection the server was about to drop, so the next query on it
-failed as a transport error (#437). An option that merely contains the letters is
-not `close`. An HTTP/1.0 response keeps nothing unless it says so (RFC 9112
-9.3), and the pool assumed it did.
+close` would keep a connection the server was about to drop, so the next query
+on it would fail as a transport error (#437). An option that merely contains the
+letters is not `close`. An HTTP/1.0 response keeps nothing unless it says so
+(RFC 9112 9.3).
 */
 @(test)
 test_http_response_connection_is_a_list :: proc(t: ^testing.T) {
@@ -3414,9 +3212,9 @@ test_http_response_connection_is_a_list :: proc(t: ^testing.T) {
 
 /*
 The only transfer coding this client can read is `chunked` alone, and it asks for
-no others (#437). Found as a substring, `chunked, gzip` was framed as chunks and
-the gzip body inside handed on as the answer, and `xchunked` read chunk framing
-out of a body with none. RFC 9112 6.1 makes `chunked` the final coding and
+no others (#437). Found as a substring, `chunked, gzip` would be framed as
+chunks and the gzip body inside handed on as the answer, and `xchunked` would
+read chunk framing out of a body with none. RFC 9112 6.1 makes `chunked` the final coding and
 forbids applying it twice; anything else is refused. So is any Transfer-Encoding
 on an HTTP/1.0 response, whose framing RFC 9112 6.1 calls faulty. Alongside a
 Content-Length the chunks win (RFC 9112 6.3), and the connection is not pooled:
@@ -3527,20 +3325,20 @@ test_http_chunk_size_takes_bws_only_before_an_extension :: proc(t: ^testing.T) {
 A response this client cannot frame the way the grammar writes it is refused,
 not read some other way (#437 review).
 
-- A chunk's data is followed by CRLF and nothing else (RFC 9112 7.1). The line
-  was read and thrown away, so `helloEXTRA` gave `hello` and the connection went
-  back to the pool.
+- A chunk's data is followed by CRLF and nothing else (RFC 9112 7.1). Were the
+  line read and thrown away, `helloEXTRA` would give `hello` and the connection
+  would go back to the pool.
 - A field line starting with whitespace is obs-fold (RFC 9112 5.2), and space
   before the colon makes no field name (5.1). Skipped, `chunked` + ` , gzip`
-  read as chunked alone and `keep-alive` + ` close` was pooled; a line with no
-  colon at all is no field line either, in the header block or the trailer
-  section (7.1.2).
+  would read as chunked alone and `keep-alive` + ` close` would be pooled; a
+  line with no colon at all is no field line either, in the header block or the
+  trailer section (7.1.2).
 - A bare LF, a bare CR or a NUL inside a line (RFC 9112 2.2, RFC 9110 5.5):
-  `keep-alive\nConnection: close` was one value holding no `close` element,
-  where a peer taking the LF for a line end sent two fields.
-- The version is `HTTP/<DIGIT>.<DIGIT>` (RFC 9112 2.3): `HTTP/1.1x` passed the
-  `HTTP/` prefix check and was pooled as 1.1, and this client speaks no major
-  version but 1 - the server side answers others with a 505.
+  `keep-alive\nConnection: close` would be one value holding no `close`
+  element, where a peer taking the LF for a line end sent two fields.
+- The version is `HTTP/<DIGIT>.<DIGIT>` (RFC 9112 2.3): `HTTP/1.1x` passes an
+  `HTTP/` prefix check, and this client speaks no major version but 1 - the
+  server side answers others with a 505.
 */
 @(test)
 test_http_response_malformed_framing_is_refused :: proc(t: ^testing.T) {
@@ -3586,10 +3384,10 @@ test_http_response_malformed_framing_is_refused :: proc(t: ^testing.T) {
 /*
 A response's status can say where its body ends (RFC 9112 6.3): a 1xx, 204 or
 304 has none, whatever its fields say, and a 1xx is followed by the response
-the request is waiting for (RFC 9110 15.2). Read by fields alone, all three fell
-to the read-to-end path (#442): a 204 on a kept-alive connection waited for a
-close that never came, and a CDN's `103 Early Hints` swallowed the 200 behind it
-as its body and was then turned down for not being a 200.
+the request is waiting for (RFC 9110 15.2). Read by fields alone, all three would
+fall to the read-to-end path (#442): a 204 on a kept-alive connection would wait
+for a close that never came, and a CDN's `103 Early Hints` would swallow the 200
+behind it as its body and then be turned down for not being a 200.
 
 The mock holds the connection open after replying, as a server that means to
 keep it does, so reading past the end shows up as time spent. A 101 is refused:
@@ -3782,7 +3580,7 @@ start_trickle :: proc(
 		return
 	}
 	// So a test that returns before dialling ends the accept, not the suite.
-	_ = net.set_option(listener, .Receive_Timeout, 3 * time.Second)
+	set_or_fail(t, listener, .Receive_Timeout, 3 * time.Second)
 	m = new(Trickle_Mock)
 	m^ = Trickle_Mock {
 		listener = listener,
@@ -3791,7 +3589,7 @@ start_trickle :: proc(
 		count    = count,
 		interval = interval,
 	}
-	server = thread.create_and_start_with_poly_data(m, trickle_mock_once)
+	server = must_start(t, thread.create_and_start_with_poly_data(m, trickle_mock_once))
 	return m, server, bound.port, true
 }
 
@@ -3805,9 +3603,9 @@ stop_trickle :: proc(m: ^Trickle_Mock, server: ^thread.Thread) {
 
 /*
 A DoH query over HTTP/1.1 is bounded by its timeout as a whole, not per read
-(#445). The budget went onto the socket as a per-read timeout, so a server
+(#445). As a per-read timeout on the socket, the budget would let a server
 sending a header line every 100ms - each read well inside a 500ms timeout -
-held the query and its worker for as long as it cared to, up to the field limit
+hold the query and its worker for as long as it cared to, up to the field limit
 and then through a chunked body a byte at a time.
 */
 @(test)
@@ -3818,19 +3616,8 @@ test_a_trickled_doh_response_is_bounded_by_the_query_timeout :: proc(t: ^testing
 	}
 	defer stop_trickle(m, server)
 
-	u, uerr := make_upstream(
-		config.Upstream_Spec {
-			name = "trickle",
-			kind = .TCP,
-			address = "127.0.0.1",
-			port = port,
-			hostname = "doh.invalid",
-			path = "/dns-query",
-		},
-		8,
-		30 * time.Second,
-	)
-	if !testing.expectf(t, uerr == .None, "cannot make the upstream: %v", uerr) {
+	u, made := doh_test_upstream(t, port, "trickle")
+	if !made {
 		return
 	}
 	defer destroy(u)
@@ -3844,9 +3631,7 @@ test_a_trickled_doh_response_is_bounded_by_the_query_timeout :: proc(t: ^testing
 	if !testing.expectf(t, enc == .None, "cannot encode: %v", enc) {
 		return
 	}
-	body := make([]u8, len(wire), context.temp_allocator)
-	copy(body, wire)
-	dns.set_id_in_place(body, 0)
+	body := doh_body(wire)
 
 	start := time.tick_now()
 	_, err := exchange_doh_h1(u, wire, body, time.tick_add(loop.tick_now(), 500 * time.Millisecond), context.temp_allocator)
@@ -3892,10 +3677,10 @@ test_a_trickled_list_download_is_bounded_by_its_total :: proc(t: ^testing.T) {
 }
 
 /*
-A body with no framing ends when the peer closes, and nothing else ends it. Every
-failed read did: a deadline or a read timeout cut the body short and the part
-that had arrived came back as the whole of it, with no error - for a blocklist,
-a partial list written over the good cached one (#445 review).
+A body with no framing ends when the peer closes, and nothing else ends it. A
+deadline or a read timeout is a failure, not an end: otherwise the part that had
+arrived would come back as the whole of it, with no error - for a blocklist, a
+partial list written over the good cached one (#445 review).
 */
 @(test)
 test_an_unframed_body_cut_short_is_not_a_body :: proc(t: ^testing.T) {
@@ -3931,13 +3716,17 @@ Tls_Silent_Mock :: struct {
 @(private = "file")
 tls_silent_once :: proc(m: ^Tls_Silent_Mock) {
 	// So a test that returns before dialling ends the accept, not the suite.
-	_ = net.set_option(m.listener, .Receive_Timeout, 3 * time.Second)
+	if net.set_option(m.listener, .Receive_Timeout, 3 * time.Second) != nil {
+		return
+	}
 	client, _, err := net.accept_tcp(m.listener)
 	if err != nil {
 		return
 	}
-	_ = net.set_option(client, .Receive_Timeout, 3 * time.Second)
-	_ = net.set_option(client, .Send_Timeout, 3 * time.Second)
+	if !mock_bound(client, 3 * time.Second, send = true) {
+		net.close(client)
+		return
+	}
 	conn, terr := tlsx.server_accept(m.ctx, client)
 	if terr != .None {
 		net.close(client)
@@ -3950,9 +3739,9 @@ tls_silent_once :: proc(m: ^Tls_Silent_Mock) {
 }
 
 /*
-The deadline reads as a timeout over TLS as well. `tlsx` rounded what is left
-down to whole milliseconds for `poll`, so its read gave up a fraction early; a
-clock read after the fact found the deadline not yet passed and reported the
+The deadline reads as a timeout over TLS as well. A read that rounded what is
+left down to whole milliseconds for `poll` would give up a fraction early, and a
+clock read after the fact would find the deadline not yet passed and report the
 peer as broken rather than slow (#445 review).
 */
 @(test)
@@ -3969,7 +3758,7 @@ test_a_silent_tls_peer_is_a_timeout :: proc(t: ^testing.T) {
 		ctx      = sctx,
 		hold     = time.Second,
 	}
-	server := thread.create_and_start_with_poly_data(&m, tls_silent_once)
+	server := must_start(t, thread.create_and_start_with_poly_data(&m, tls_silent_once))
 	defer {
 		thread.join(server)
 		thread.destroy(server)
@@ -3990,16 +3779,17 @@ test_a_silent_tls_peer_is_a_timeout :: proc(t: ^testing.T) {
 	spent := time.tick_since(start)
 	testing.expectf(t, err == .Timeout, "a silent TLS peer reported %v after %v", err, spent)
 	testing.expectf(t, spent < 900 * time.Millisecond, "a 300ms deadline held for %v", spent)
-	// Not a moment before it either: `tlsx` rounded the wait down to whole
-	// milliseconds, so a TLS read gave up with a fraction of the budget left.
+	// Not a moment before it either: a TLS read that rounded the wait down to
+	// whole milliseconds would give up with a fraction of the budget left.
 	testing.expectf(t, spent >= 300 * time.Millisecond, "a 300ms deadline gave up after %v", spent)
 	free_all(context.temp_allocator)
 }
 
 /*
-The request's writes are held to the deadline too. The write timeout was what
-`open_stream` put on the connection, per call, so a peer that stopped reading
-held a large request body for that long whatever the deadline said.
+The request's writes are held to the deadline too, not only to the per-call
+write timeout `open_stream` puts on the connection: a peer that stopped reading
+would otherwise hold a large request body for that long whatever the deadline
+said.
 */
 @(test)
 test_a_peer_that_stops_reading_is_bounded_by_the_deadline :: proc(t: ^testing.T) {
@@ -4007,7 +3797,8 @@ test_a_peer_that_stops_reading_is_bounded_by_the_deadline :: proc(t: ^testing.T)
 }
 
 // And a write waits no longer than `idle` under a deadline far off, as a read
-// does: a list host that stopped reading held the fetch for the whole total.
+// does, so a list host that stops reading cannot hold the fetch for the whole
+// total.
 @(test)
 test_a_peer_that_stops_reading_is_bounded_by_the_idle_bound :: proc(t: ^testing.T) {
 	expect_write_bounded(t, 10 * time.Second, 300 * time.Millisecond, "a 300ms idle bound")
@@ -4029,7 +3820,7 @@ expect_write_bounded :: proc(t: ^testing.T, deadline, idle: time.Duration, bound
 		ctx      = f.sctx,
 		hold     = 2 * time.Second,
 	}
-	server := thread.create_and_start_with_poly_data(&m, tls_silent_once)
+	server := must_start(t, thread.create_and_start_with_poly_data(&m, tls_silent_once))
 	defer {
 		thread.join(server)
 		thread.destroy(server)
@@ -4216,10 +4007,7 @@ test_a_doh_authority_brackets_an_ipv6_literal :: proc(t: ^testing.T) {
 
 @(private = "file")
 late_resolver_worker :: proc(u: ^Upstream) {
-	q := dns.Message{id = 1, question = []dns.Question{{name = "example.com.", type = .A, class = .IN}}}
-	q.flags.rd = true
-	wire, _, _ := dns.encode_message(q, context.temp_allocator)
-	_, _ = exchange(u, wire, 200 * time.Millisecond, context.temp_allocator)
+	_, _ = exchange(u, example_query(1, edns = false), 200 * time.Millisecond, context.temp_allocator) // lint:allow the test judges the resolver this query starts, not its answer
 	free_all(context.temp_allocator)
 }
 
@@ -4249,7 +4037,7 @@ test_a_late_resolved_endpoint_is_published_whole :: proc(t: ^testing.T) {
 
 	workers: [8]^thread.Thread
 	for &w in workers {
-		w = thread.create_and_start_with_poly_data(u, late_resolver_worker)
+		w = must_start(t, thread.create_and_start_with_poly_data(u, late_resolver_worker))
 	}
 	for w in workers {
 		thread.join(w)

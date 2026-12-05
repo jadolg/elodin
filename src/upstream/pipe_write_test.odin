@@ -3,7 +3,6 @@ package upstream
 import "core:net"
 import "core:sync"
 import "core:sys/linux"
-import "core:sys/posix"
 import "core:testing"
 import "core:thread"
 import "core:time"
@@ -138,7 +137,7 @@ stall_rig :: proc(t: ^testing.T, r: ^Stall_Rig, mode: Stall_Mode, drain_at, time
 		drain_at = drain_at,
 	}
 	r.listening = true
-	r.th = thread.create_and_start_with_poly_data(&r.peer, stall_peer_loop)
+	r.th = must_start(t, thread.create_and_start_with_poly_data(&r.peer, stall_peer_loop))
 	u, uerr := make_upstream(
 		config.Upstream_Spec{name = "stalled", kind = .TCP, address = "127.0.0.1", port = port},
 		8,
@@ -226,6 +225,10 @@ stall_fill :: proc(c: ^Pipe_Conn) -> bool {
 @(private = "file")
 STALL_QUERY_SIZE :: 60000
 
+// The rig's connection timeout, far past every budget the tests give a write.
+@(private = "file")
+STALL_TIMEOUT :: 5 * time.Second
+
 /*
 A write that cannot start is bounded by the caller's deadline, not the
 connection's.
@@ -238,11 +241,10 @@ the connection is still in frame and stays up.
 */
 @(test)
 test_a_write_that_cannot_start_ends_on_the_callers_deadline :: proc(t: ^testing.T) {
-	TIMEOUT :: 5 * time.Second
 	BUDGET :: 200 * time.Millisecond
 	r: Stall_Rig
 	defer stall_rig_destroy(&r)
-	if !stall_rig(t, &r, .Mute, 0, TIMEOUT) {
+	if !stall_rig(t, &r, .Mute, 0, STALL_TIMEOUT) {
 		return
 	}
 	if !testing.expectf(t, stall_fill(r.c), "the peer's window never shut, so nothing here can block") {
@@ -273,12 +275,11 @@ through, and leave the connection standing.
 */
 @(test)
 test_a_started_write_is_finished_past_the_callers_deadline :: proc(t: ^testing.T) {
-	TIMEOUT :: 5 * time.Second
 	BUDGET :: 100 * time.Millisecond
 	DRAIN_AT :: 400 * time.Millisecond
 	r: Stall_Rig
 	defer stall_rig_destroy(&r)
-	if !stall_rig(t, &r, .Late, DRAIN_AT, TIMEOUT) {
+	if !stall_rig(t, &r, .Late, DRAIN_AT, STALL_TIMEOUT) {
 		return
 	}
 
@@ -292,9 +293,8 @@ test_a_started_write_is_finished_past_the_callers_deadline :: proc(t: ^testing.T
 	// the write did, so the peer has looked. Not a fixed sleep: a write that
 	// ends late on a busy box, which the framing budget allows, would have
 	// the peer stopped with the tail still in flight.
-	for sync.atomic_load(&r.peer.received) < 2 + STALL_QUERY_SIZE && time.tick_since(start) < DRAIN_AT + 3 * time.Second {
-		time.sleep(time.Millisecond)
-	}
+	peer_has_all :: proc(p: ^Stall_Peer) -> bool {return sync.atomic_load(&p.received) >= 2 + STALL_QUERY_SIZE}
+	_ = testkit.wait_until(&r.peer, peer_has_all, DRAIN_AT + 3 * time.Second - time.tick_since(start)) // lint:allow the assertions below judge what the peer got
 	sync.atomic_store(&r.peer.stop, true)
 	thread.join(r.th)
 	thread.destroy(r.th)
@@ -328,11 +328,10 @@ when it is gone the message is half written, and the connection with it.
 test_a_dribbling_peer_cannot_hold_a_write_past_the_framing_budget :: proc(t: ^testing.T) {
 	// The connection's timeout caps the framing budget; above the grace, so
 	// the grace is what applies.
-	TIMEOUT :: 5 * time.Second
 	BUDGET :: 100 * time.Millisecond
 	r: Stall_Rig
 	defer stall_rig_destroy(&r)
-	if !stall_rig(t, &r, .Dribble, 0, TIMEOUT) {
+	if !stall_rig(t, &r, .Dribble, 0, STALL_TIMEOUT) {
 		return
 	}
 
@@ -373,12 +372,11 @@ only an argument in a comment.
 */
 @(test)
 test_writers_queued_behind_a_blocked_one_keep_their_deadlines :: proc(t: ^testing.T) {
-	TIMEOUT :: 5 * time.Second
 	BUDGET :: 200 * time.Millisecond
 	WRITERS :: 4
 	r: Stall_Rig
 	defer stall_rig_destroy(&r)
-	if !stall_rig(t, &r, .Mute, 0, TIMEOUT) {
+	if !stall_rig(t, &r, .Mute, 0, STALL_TIMEOUT) {
 		return
 	}
 	if !testing.expectf(t, stall_fill(r.c), "the peer's window never shut, so nothing here can block") {
@@ -396,11 +394,11 @@ test_writers_queued_behind_a_blocked_one_keep_their_deadlines :: proc(t: ^testin
 	threads: [WRITERS]^thread.Thread
 	for &w, i in writers {
 		w = {c = r.c, deadline = time.tick_add(start, BUDGET)}
-		threads[i] = thread.create_and_start_with_poly_data(&w, proc(w: ^Writer) {
+		threads[i] = must_start(t, thread.create_and_start_with_poly_data(&w, proc(w: ^Writer) {
 			query: [64]u8
 			w.err = pipe_write(w.c, query[:], w.deadline)
 			w.done = time.tick_now()
-		})
+		}))
 	}
 	for th in threads {
 		thread.join(th)
@@ -464,40 +462,15 @@ test_a_cancelled_writer_does_not_spin_on_its_loop :: proc(t: ^testing.T) {
 
 	// The premise: part of the message is queued on the socket and the rest
 	// is not, so the writer is parked partway through it.
-	queued := 0
-	for start := time.tick_now(); queued == 0 && time.tick_since(start) < 5 * time.Second; {
-		time.sleep(time.Millisecond)
-		queued = testkit.unacked_bytes(linux.Fd(r.c.stream.socket))
-	}
+	some_queued :: proc(c: ^Pipe_Conn) -> bool {return testkit.unacked_bytes(linux.Fd(c.stream.socket)) != 0}
+	_ = testkit.wait_until(r.c, some_queued, 5 * time.Second) // lint:allow the count is judged below
+	queued := testkit.unacked_bytes(linux.Fd(r.c.stream.socket))
 	testing.expect(t, queued >= 0, "the kernel would not report the socket's send queue (SIOCOUTQ)")
 	testing.expectf(t, queued > 0 && queued < 2 + STALL_QUERY_SIZE, "%v bytes queued: the writer is not partway through", queued)
 
-	Stopper :: struct {
-		l:    ^loop.Loop,
-		th:   ^thread.Thread,
-		done: sync.Sema,
-	}
-	stopper := Stopper {
-		l  = l,
-		th = th,
-	}
-	waiter := thread.create_and_start_with_poly_data(&stopper, proc(s: ^Stopper) {
-		loop.stop(s.l)
-		loop.cancel_all(s.l)
-		thread.join(s.th)
-		sync.sema_post(&s.done)
-	})
 	// Well short of the ten seconds, and well past what a loop with nothing to
 	// spin on takes to stop.
-	stopped := sync.sema_wait_with_timeout(&stopper.done, 3 * time.Second)
-	testing.expect(t, stopped, "the loop did not stop: the cancelled writer is still sending")
-	if !stopped {
-		_ = sync.sema_wait_with_timeout(&stopper.done, 15 * time.Second)
-	}
-	thread.join(waiter)
-	thread.destroy(waiter)
-	thread.destroy(th)
-	loop.destroy(l)
+	testing.expect(t, stop_loop_within(l, th, 3 * time.Second), "the loop did not stop: the cancelled writer is still sending")
 	werr, dead := pipe_dead(r.c)
 	testing.expectf(t, w.err == .Timeout, "the cancelled writer ended as %v, expected a timeout", w.err)
 	testing.expectf(t, dead && werr == .Timeout, "a message left half written did not take the connection down (%v)", werr)
@@ -540,27 +513,27 @@ test_a_write_to_a_reset_connection_takes_it_down :: proc(t: ^testing.T) {
 	if !testing.expectf(t, aerr == nil, "cannot accept: %v", aerr) {
 		return
 	}
-	lg := posix.linger {
-		l_onoff  = 1,
-		l_linger = 0,
-	}
-	if posix.setsockopt(posix.FD(peer), posix.SOL_SOCKET, .LINGER, &lg, posix.socklen_t(size_of(lg))) != .OK {
-		net.close(peer)
-		testing.expect(t, false, "cannot set SO_LINGER, so the close would not be a reset")
+	if !testing.expect(t, reset_close(peer), "cannot set SO_LINGER, so the close would not be a reset") {
 		return
 	}
-	net.close(peer)
 	// The premise: the reset has landed, which a read of the pipe's socket reports.
-	buf: [1]u8
-	reset := false
-	for start := time.tick_now(); !reset && time.tick_since(start) < 5 * time.Second; {
-		_, rerr := net.recv_tcp(c.stream.socket, buf[:])
-		reset = rerr != nil && rerr != .Would_Block
-		if !reset {
-			time.sleep(time.Millisecond)
-		}
+	Reset_Probe :: struct {
+		socket: net.TCP_Socket,
+		// Kept once seen: the read after a reset reports end of stream.
+		reset:  bool,
 	}
-	if !testing.expect(t, reset, "the peer's reset never reached the pipe") {
+	probe := Reset_Probe {
+		socket = c.stream.socket,
+	}
+	reset_seen :: proc(p: ^Reset_Probe) -> bool {
+		if !p.reset {
+			buf: [1]u8
+			_, rerr := net.recv_tcp(p.socket, buf[:])
+			p.reset = rerr != nil && rerr != .Would_Block
+		}
+		return p.reset
+	}
+	if !testing.expect(t, testkit.wait_until(&probe, reset_seen, 5 * time.Second), "the peer's reset never reached the pipe") {
 		return
 	}
 

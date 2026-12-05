@@ -18,11 +18,11 @@ Scripted rather than canned, because what is under test is a conversation: the
 first query has no server cookie to show, the reply carries one, and the next
 query has to come back with it.
 */
-@(private = "file")
+@(private)
 Cookie_Mock :: struct {
 	socket:     net.UDP_Socket,
 	stop:       bool,
-	server:     [8]u8,
+	server:     [dns.COOKIE_SERVER_MIN]u8,
 	// Echo a client cookie that is not the one the query carried, the way an
 	// off-path forgery would have to.
 	forge:      bool,
@@ -46,14 +46,18 @@ Cookie_Mock :: struct {
 	short:      bool,
 	// Answer only this many queries; `nil` answers every one.
 	answer:     Maybe(int),
+	// From query `forge_at` on, send `forged` under the query's ID in place of
+	// a reply; `nil` never does.
+	forged:     []u8,
+	forge_at:   int,
 
 	mu:         sync.Mutex,
 	queries:    int,
-	last_query: [512]u8,
+	last_query: [dns.MAX_UDP_SIZE]u8,
 	last_len:   int,
 }
 
-@(private = "file")
+@(private)
 cookie_mock_loop :: proc(m: ^Cookie_Mock) {
 	buf: [1500]u8
 	for !sync.atomic_load(&m.stop) {
@@ -71,15 +75,26 @@ cookie_mock_loop :: proc(m: ^Cookie_Mock) {
 		if limit, capped := m.answer.?; capped && count > limit {
 			continue
 		}
-		reply, ok := cookie_mock_reply(m, buf[:n], count)
+		reply: []u8
+		ok: bool
+		if m.forged != nil && count >= m.forge_at {
+			// The query's ID, so the forgery is turned away by the cookie
+			// check and not by the matcher.
+			id, has_id := dns.peek_id(buf[:n])
+			reply = make([]u8, len(m.forged), context.temp_allocator)
+			ok = has_id && copy(reply, m.forged) == len(m.forged)
+			dns.set_id_in_place(reply, id)
+		} else {
+			reply, ok = cookie_mock_reply(m, buf[:n], count)
+		}
 		if ok {
-			_, _ = net.send_udp(m.socket, reply, client)
+			_, _ = net.send_udp(m.socket, reply, client) // lint:allow a lost reply shows as the exchange's timeout
 		}
 		free_all(context.temp_allocator)
 	}
 }
 
-@(private = "file")
+@(private)
 cookie_mock_reply :: proc(m: ^Cookie_Mock, query: []u8, count: int) -> (reply: []u8, ok: bool) {
 	msg, derr := dns.decode_message(query, context.temp_allocator)
 	if derr != .None {
@@ -91,16 +106,11 @@ cookie_mock_reply :: proc(m: ^Cookie_Mock, query: []u8, count: int) -> (reply: [
 	if (m.demand && len(sent) < dns.COOKIE_CLIENT_LEN + dns.COOKIE_SERVER_MIN) || m.always_bad {
 		rcode = .Bad_Cookie
 	}
-	resp := dns.make_response(msg, rcode, context.temp_allocator)
-	wire, _, eerr := dns.encode_message(resp, context.temp_allocator)
-	if eerr != .None {
-		return nil, false
-	}
 	if !has_cookie {
-		return wire, true
+		return cookie_reply(msg, rcode, nil)
 	}
 	if limit, capped := m.drop_after.?; capped && count > limit {
-		return wire, true
+		return cookie_reply(msg, rcode, nil)
 	}
 
 	option: [dns.COOKIE_CLIENT_LEN + len(m.server)]u8
@@ -114,14 +124,27 @@ cookie_mock_reply :: proc(m: ^Cookie_Mock, query: []u8, count: int) -> (reply: [
 	}
 	// A server cookie shorter than any RFC 7873 section 4 allows.
 	written := option[:dns.COOKIE_CLIENT_LEN + dns.COOKIE_SERVER_MIN / 2] if m.short else option[:]
-	out, set_ok := dns.set_edns_option(wire, .Cookie, written, context.temp_allocator)
-	if !set_ok {
-		return wire, true
-	}
-	return out, true
+	return cookie_reply(msg, rcode, written)
 }
 
-@(private = "file")
+/*
+The answer to `msg` with `rcode` and no records, carrying `cookie` (the client
+cookie, then the server's) as its COOKIE option unless that is nil. Fails when
+the reply does not encode or the option does not fit.
+*/
+@(private)
+cookie_reply :: proc(msg: dns.Message, rcode: dns.Rcode, cookie: []u8) -> (reply: []u8, ok: bool) {
+	wire, _, eerr := dns.encode_message(dns.make_response(msg, rcode, context.temp_allocator), context.temp_allocator)
+	if eerr != .None {
+		return nil, false
+	}
+	if cookie == nil {
+		return wire, true
+	}
+	return dns.set_edns_option(wire, .Cookie, cookie, context.temp_allocator)
+}
+
+@(private)
 start_cookie_mock :: proc(
 	t: ^testing.T,
 	m: ^Cookie_Mock,
@@ -132,22 +155,6 @@ start_cookie_mock :: proc(
 	ok: bool,
 ) {
 	return start_udp_mock(t, m, cookie_mock_loop, cookies = true, held = held)
-}
-
-@(private = "file")
-edns_query :: proc(name: string, with_opt := true) -> []u8 {
-	q := dns.Message {
-		id       = 0x2A2A,
-		question = []dns.Question{{name = name, type = .A, class = .IN}},
-	}
-	q.flags.rd = true
-	if with_opt {
-		additional := make([]dns.Record, 1, context.temp_allocator)
-		additional[0] = dns.make_opt(1232, false)
-		q.additional = additional
-	}
-	wire, _, _ := dns.encode_message(q, context.temp_allocator)
-	return wire
 }
 
 @(private = "file")
@@ -176,7 +183,7 @@ test_upstream_cookie_is_sent_and_learned :: proc(t: ^testing.T) {
 	}
 	defer stop_udp_mock(&m, worker, u)
 
-	first, err := exchange(u, edns_query("example.com."), time.Second, context.temp_allocator)
+	first, err := exchange(u, example_query(0x2A2A), time.Second, context.temp_allocator)
 	testing.expectf(t, err == .None, "first exchange failed: %v", err)
 
 	asked, had := seen_cookie(&m)
@@ -193,7 +200,7 @@ test_upstream_cookie_is_sent_and_learned :: proc(t: ^testing.T) {
 		testing.expect(t, !leaked, "the upstream's cookie was passed on")
 	}
 
-	_, err2 := exchange(u, edns_query("example.org."), time.Second, context.temp_allocator)
+	_, err2 := exchange(u, example_query(0x2A2A, "example.org."), time.Second, context.temp_allocator)
 	testing.expectf(t, err2 == .None, "second exchange failed: %v", err2)
 
 	again, had_again := seen_cookie(&m)
@@ -236,7 +243,7 @@ test_upstream_cookie_strip_leaves_no_orphan_on_heap :: proc(t: ^testing.T) {
 
 	// The reply carries a cookie, so the exchange takes the strip path: it
 	// allocates the reply as sent and again the copy with the cookie removed.
-	response, err := exchange(u, edns_query("example.com."), time.Second, heap)
+	response, err := exchange(u, example_query(0x2A2A), time.Second, heap)
 	testing.expectf(t, err == .None, "the exchange failed: %v", err)
 	testing.expect(t, response != nil, "the exchange returned nothing")
 
@@ -263,7 +270,7 @@ test_upstream_cookie_forged_reply_is_ignored :: proc(t: ^testing.T) {
 	}
 	defer stop_udp_mock(&m, worker, u)
 
-	_, err := exchange(u, edns_query("example.com."), 300 * time.Millisecond, context.temp_allocator)
+	_, err := exchange(u, example_query(0x2A2A), 300 * time.Millisecond, context.temp_allocator)
 	testing.expectf(t, err == .Bad_Response, "a forged reply was accepted (%v)", err)
 
 	// It really did answer; the reply was rejected rather than never sent.
@@ -297,10 +304,10 @@ test_upstream_cookie_missing_from_reply_is_ignored :: proc(t: ^testing.T) {
 
 	// The first reply carries one, so from here on this server is known to do
 	// cookies and a reply without one has to be turned away.
-	_, err := exchange(u, edns_query("example.com."), time.Second, context.temp_allocator)
+	_, err := exchange(u, example_query(0x2A2A), time.Second, context.temp_allocator)
 	testing.expectf(t, err == .None, "the first exchange failed: %v", err)
 
-	_, err2 := exchange(u, edns_query("example.org."), 300 * time.Millisecond, context.temp_allocator)
+	_, err2 := exchange(u, example_query(0x2A2A, "example.org."), 300 * time.Millisecond, context.temp_allocator)
 	testing.expectf(t, err2 == .Bad_Response, "a reply with the cookie left off was accepted (%v)", err2)
 
 	sync.mutex_lock(&m.mu)
@@ -324,7 +331,7 @@ test_upstream_cookie_illegal_length_is_ignored :: proc(t: ^testing.T) {
 	}
 	defer stop_udp_mock(&m, worker, u)
 
-	_, err := exchange(u, edns_query("example.com."), 300 * time.Millisecond, context.temp_allocator)
+	_, err := exchange(u, example_query(0x2A2A), 300 * time.Millisecond, context.temp_allocator)
 	testing.expectf(t, err == .Bad_Response, "a reply with an illegal cookie length was accepted (%v)", err)
 	free_all(context.temp_allocator)
 }
@@ -344,7 +351,7 @@ test_upstream_cookie_absent_server_is_tolerated :: proc(t: ^testing.T) {
 	defer stop_udp_mock(&m, worker, u)
 
 	for name in ([]string{"example.com.", "example.org."}) {
-		_, err := exchange(u, edns_query(name), time.Second, context.temp_allocator)
+		_, err := exchange(u, example_query(0x2A2A, name), time.Second, context.temp_allocator)
 		testing.expectf(t, err == .None, "%s: a cookie-less server was refused: %v", name, err)
 	}
 	free_all(context.temp_allocator)
@@ -363,7 +370,7 @@ test_upstream_cookie_badcookie_is_retried :: proc(t: ^testing.T) {
 	}
 	defer stop_udp_mock(&m, worker, u)
 
-	response, err := exchange(u, edns_query("example.com."), time.Second, context.temp_allocator)
+	response, err := exchange(u, example_query(0x2A2A), time.Second, context.temp_allocator)
 	testing.expectf(t, err == .None, "the retry did not produce an answer: %v", err)
 	if response != nil {
 		testing.expect_value(t, dns.peek_rcode(response), dns.Rcode.No_Error)
@@ -398,7 +405,7 @@ test_upstream_cookie_retry_shares_the_exchange_timeout :: proc(t: ^testing.T) {
 
 	udp_waits_reset()
 	started := time.tick_now()
-	_, err := exchange(u, edns_query("example.com."), TIMEOUT, context.temp_allocator)
+	_, err := exchange(u, example_query(0x2A2A), TIMEOUT, context.temp_allocator)
 	testing.expectf(t, err == .None, "the retry did not produce an answer: %v", err)
 
 	sync.mutex_lock(&m.mu)
@@ -429,7 +436,7 @@ test_upstream_cookie_retry_left_unanswered_times_out :: proc(t: ^testing.T) {
 
 	udp_waits_reset()
 	started := time.tick_now()
-	_, err := exchange(u, edns_query("example.com."), TIMEOUT, context.temp_allocator)
+	_, err := exchange(u, example_query(0x2A2A), TIMEOUT, context.temp_allocator)
 	testing.expect_value(t, err, Error.Timeout)
 	// The retry's send is the third wait, so four show it went out without
 	// reading a count the mock may not have reached yet.
@@ -452,32 +459,12 @@ test_upstream_cookie_needs_an_opt_record :: proc(t: ^testing.T) {
 	}
 	defer stop_udp_mock(&m, worker, u)
 
-	_, err := exchange(u, edns_query("example.com.", with_opt = false), time.Second, context.temp_allocator)
+	_, err := exchange(u, example_query(0x2A2A, "example.com.", edns = false), time.Second, context.temp_allocator)
 	testing.expectf(t, err == .None, "the exchange failed: %v", err)
 
 	_, had := seen_cookie(&m)
 	testing.expect(t, !had, "a cookie was added to a query with no OPT record")
 	free_all(context.temp_allocator)
-}
-
-@(test)
-test_upstream_cookie_only_for_plain_transports :: proc(t: ^testing.T) {
-	kinds := []config.Upstream_Kind{.UDP, .TCP, .TLS, .HTTPS}
-	// DoT and DoH authenticate the server with a certificate, which settles
-	// more than a cookie would.
-	want := []bool{true, true, false, false}
-	for kind, i in kinds {
-		u := Upstream {
-			spec    = config.Upstream_Spec{kind = kind},
-			cookies = true,
-		}
-		testing.expectf(t, cookies_wanted(&u) == want[i], "%v: cookies_wanted is not %v", kind, want[i])
-
-		off := Upstream {
-			spec = config.Upstream_Spec{kind = kind},
-		}
-		testing.expectf(t, !cookies_wanted(&off), "%v: cookies sent with the setting off", kind)
-	}
 }
 
 // One client cookie per upstream, so it cannot be used to recognise this
@@ -522,7 +509,7 @@ test_a_cookie_retry_without_memory_is_not_a_bad_response :: proc(t: ^testing.T) 
 			return
 		}
 		defer stop_udp_mock(&m, worker, u)
-		query := edns_query("retry.example.")
+		query := example_query(0x2A2A, "retry.example.")
 		f := testkit.Fail_Nth{backing = context.temp_allocator, fail_at = n, fail_for = 1}
 		temp := context.temp_allocator
 		context.temp_allocator = testkit.fail_nth(&f)
@@ -550,12 +537,12 @@ until the client hangs up or a read times out.
 @(private = "file")
 Tcp_Answerer :: struct {
 	listener: net.TCP_Socket,
-	server:   [8]u8,
+	server:   [dns.COOKIE_SERVER_MIN]u8,
 	bad:      bool,
 	answered: int,
 	mu:       sync.Mutex,
 	// The server half of the cookie on the last query answered.
-	seen:     [8]u8,
+	seen:     [dns.COOKIE_SERVER_MIN]u8,
 }
 
 @(private = "file")
@@ -574,12 +561,8 @@ tcp_answerer_serve :: proc(m: ^Tcp_Answerer) {
 	}
 	for {
 		defer free_all(context.temp_allocator)
-		size: [2]u8
-		if read_full_tcp(conn, size[:]) != .None {
-			return
-		}
-		query := make([]u8, int(size[0]) << 8 | int(size[1]), context.temp_allocator)
-		if read_full_tcp(conn, query) != .None {
+		query, rerr := read_framed_tcp(conn, make([]u8, dns.MAX_MESSAGE, context.temp_allocator))
+		if rerr != .None {
 			return
 		}
 		wire, ok := cookie_mock_reply(&answer, query, 1)
@@ -681,7 +664,7 @@ test_a_second_badcookie_is_asked_again_over_tcp :: proc(t: ^testing.T) {
 	defer stop_udp_mock(&m, worker)
 	defer stop_tcp_answerer(&tcp, server, u)
 
-	response, err := exchange(u, edns_query("example.com."), time.Second, context.temp_allocator)
+	response, err := exchange(u, example_query(0x2A2A), time.Second, context.temp_allocator)
 	testing.expectf(t, err == .None, "a second BADCOOKIE ended the exchange: %v", err)
 	if response != nil {
 		testing.expect_value(t, dns.peek_rcode(response), dns.Rcode.No_Error)
@@ -695,7 +678,7 @@ test_a_second_badcookie_is_asked_again_over_tcp :: proc(t: ^testing.T) {
 	sync.mutex_lock(&tcp.mu)
 	carried := tcp.seen
 	sync.mutex_unlock(&tcp.mu)
-	testing.expectf(t, carried == [8]u8{9, 9, 9, 9, 9, 9, 9, 2}, "the TCP ask carried server cookie %v", carried)
+	testing.expectf(t, carried == [dns.COOKIE_SERVER_MIN]u8{9, 9, 9, 9, 9, 9, 9, 2}, "the TCP ask carried server cookie %v", carried)
 	free_all(context.temp_allocator)
 }
 
@@ -725,7 +708,7 @@ test_a_tcp_member_refusing_twice_is_not_asked_a_third_time :: proc(t: ^testing.T
 		return
 	}
 
-	_, err := exchange(u, edns_query("example.com."), time.Second, context.temp_allocator)
+	_, err := exchange(u, example_query(0x2A2A), time.Second, context.temp_allocator)
 	testing.expect_value(t, err, Error.Bad_Response)
 	testing.expectf(t, sync.atomic_load(&tcp.answered) == 2, "%d TCP answers, want the query and its retry", sync.atomic_load(&tcp.answered))
 	free_all(context.temp_allocator)
@@ -756,7 +739,7 @@ test_the_client_cookie_rolls_over :: proc(t: ^testing.T) {
 	testing.expectf(t, first_roll >= shortest - time.Minute && first_roll <= lifetime, "the first rollover is %v away", first_roll)
 
 	for name in ([]string{"example.com.", "example.org."}) {
-		_, err := exchange(u, edns_query(name), time.Second, context.temp_allocator)
+		_, err := exchange(u, example_query(0x2A2A, name), time.Second, context.temp_allocator)
 		testing.expectf(t, err == .None, "exchange for %s failed: %v", name, err)
 	}
 	before, had := seen_cookie(&m)
@@ -769,7 +752,7 @@ test_the_client_cookie_rolls_over :: proc(t: ^testing.T) {
 	sync.mutex_lock(&u.mu)
 	u.cookie.roll_at = loop.moment_add(loop.moment_now(), -time.Second)
 	sync.mutex_unlock(&u.mu)
-	_, err := exchange(u, edns_query("example.net."), time.Second, context.temp_allocator)
+	_, err := exchange(u, example_query(0x2A2A, "example.net."), time.Second, context.temp_allocator)
 	testing.expectf(t, err == .None, "the exchange after the rollover failed: %v", err)
 
 	after, had_after := seen_cookie(&m)
@@ -802,7 +785,7 @@ test_a_rollover_covers_every_query_out :: proc(t: ^testing.T) {
 	u.cookie.server_len = copy(u.cookie.server[:], []u8{1, 2, 3, 4, 5, 6, 7, 8})
 	sync.mutex_unlock(&u.mu)
 
-	_, long_ok, long_dry := attach_cookie(u, edns_query("example.com."), time.Minute, context.temp_allocator)
+	_, long_ok, long_dry := attach_cookie(u, example_query(0x2A2A), time.Minute, context.temp_allocator)
 	if !testing.expectf(t, long_ok, "the premise: the long query took a cookie (out of memory: %v)", long_dry) {
 		return
 	}
@@ -811,14 +794,14 @@ test_a_rollover_covers_every_query_out :: proc(t: ^testing.T) {
 	old := u.cookie.client
 	sync.mutex_unlock(&u.mu)
 
-	_, kept_ok, kept_dry := attach_cookie(u, edns_query("example.org."), time.Second, context.temp_allocator, roll = false)
+	_, kept_ok, kept_dry := attach_cookie(u, example_query(0x2A2A, "example.org."), time.Second, context.temp_allocator, roll = false)
 	testing.expectf(t, kept_ok, "the retry took no cookie (out of memory: %v)", kept_dry)
 	sync.mutex_lock(&u.mu)
 	kept := u.cookie.client == old && u.cookie.server_len == dns.COOKIE_SERVER_MIN
 	sync.mutex_unlock(&u.mu)
 	testing.expect(t, kept, "a retry rolled the cookie over")
 
-	_, short_ok, short_dry := attach_cookie(u, edns_query("example.net."), time.Second, context.temp_allocator)
+	_, short_ok, short_dry := attach_cookie(u, example_query(0x2A2A, "example.net."), time.Second, context.temp_allocator)
 	testing.expectf(t, short_ok, "the short query took no cookie (out of memory: %v)", short_dry)
 	sync.mutex_lock(&u.mu)
 	rolled := u.cookie.client != old

@@ -507,9 +507,10 @@ test_a_bootstrap_answer_is_read_the_same_whatever_its_order :: proc(t: ^testing.
 }
 
 /*
-A refresh is held to `REFRESH_SHARE` of the exchange: with the bootstrap gone
-quiet, the query still goes to the address held and is answered within its
-timeout.
+A refresh is held to one `REFRESH_SHARE`th of the exchange's timeout: with the
+bootstrap gone quiet, the query still goes to the address held and is answered.
+The share is read off the deadline the bootstrap's waits were handed (see
+`note_udp_wait`), not judged by how long the query took.
 */
 @(test)
 test_a_quiet_bootstrap_does_not_cost_a_query_its_answer :: proc(t: ^testing.T) {
@@ -549,40 +550,37 @@ test_a_quiet_bootstrap_does_not_cost_a_query_its_answer :: proc(t: ^testing.T) {
 		return
 	}
 	defer destroy(u)
-	wire, _, eerr := dns.encode_message(
-		dns.Message{id = 0x6913, question = []dns.Question{{name = "example.com.", type = .A, class = .IN}}},
-		context.temp_allocator,
-	)
-	if !testing.expectf(t, eerr == .None, "cannot encode the query: %v", eerr) {
-		return
-	}
+	wire := example_query(0x6913, edns = false)
 
 	ttl_mock_set(&boot, {127, 0, 0, 1}, silent = true)
 	expire_address(u, HOST + ".")
+	udp_waits_reset()
 	started := time.tick_now()
 	response, err := exchange(u, wire, TIMEOUT, context.temp_allocator)
-	took := time.tick_since(started)
 	testing.expectf(t, err == .None && response != nil, "the query failed on a quiet bootstrap: %v", err)
 	testing.expect(t, ttl_mock_asked(&boot) > 1, "the premise: the bootstrap was asked again")
-	testing.expectf(t, took < TIMEOUT / 2, "the query took %v, where the refresh may spend %v", took, TIMEOUT / REFRESH_SHARE)
+	// The refresh's waits come first; the query's follow.
+	n := udp_wait_count
+	if testing.expectf(t, 2 <= n && n <= len(udp_waits), "%d UDP waits, where the refresh's and the query's were expected", n) {
+		SHARE :: TIMEOUT / REFRESH_SHARE
+		refresh := udp_waits[0].deadline
+		earliest := time.tick_add(started, SHARE)
+		latest := time.tick_add(udp_waits[0].at, SHARE)
+		testing.expectf(
+			t,
+			time.tick_diff(earliest, refresh) >= 0 && time.tick_diff(refresh, latest) >= 0,
+			"the refresh ran to %v after the query began, where its share is %v",
+			time.tick_diff(started, refresh),
+			SHARE,
+		)
+	}
 	free_all(context.temp_allocator)
 }
 
 // A query carrying an OPT record, with this upstream's cookie attached.
 @(private = "file")
 cookied_query :: proc(t: ^testing.T, u: ^Upstream) -> (query: []u8, ok: bool) {
-	q := dns.Message {
-		id       = 0x6914,
-		question = []dns.Question{{name = "example.com.", type = .A, class = .IN}},
-	}
-	additional := make([]dns.Record, 1, context.temp_allocator)
-	additional[0] = dns.make_opt(1232, false)
-	q.additional = additional
-	wire, _, eerr := dns.encode_message(q, context.temp_allocator)
-	if !testing.expectf(t, eerr == .None, "cannot encode the query: %v", eerr) {
-		return nil, false
-	}
-	attached, attach_ok, dry := attach_cookie(u, wire, time.Minute, context.temp_allocator)
+	attached, attach_ok, dry := attach_cookie(u, example_query(0x6914), time.Minute, context.temp_allocator)
 	return attached, testing.expectf(t, attach_ok, "cannot attach the cookie (out of memory: %v)", dry)
 }
 
@@ -593,16 +591,12 @@ cookied_reply :: proc(t: ^testing.T, query: []u8, client: [dns.COOKIE_CLIENT_LEN
 	if !testing.expectf(t, derr == .None, "cannot decode the query: %v", derr) {
 		return nil, false
 	}
-	wire, _, eerr := dns.encode_message(dns.make_response(msg, .No_Error, context.temp_allocator), context.temp_allocator)
-	if !testing.expectf(t, eerr == .None, "cannot encode the reply: %v", eerr) {
-		return nil, false
-	}
 	option: [dns.COOKIE_CLIENT_LEN + dns.COOKIE_SERVER_MIN]u8
 	echoed := client
 	copy(option[:dns.COOKIE_CLIENT_LEN], echoed[:])
 	option[dns.COOKIE_CLIENT_LEN], option[len(option) - 1] = 0x5e, 0x5e
-	out, set_ok := dns.set_edns_option(wire, .Cookie, option[:], context.temp_allocator)
-	return out, testing.expect(t, set_ok, "cannot set the reply's cookie")
+	reply, ok = cookie_reply(msg, .No_Error, option[:])
+	return reply, testing.expect(t, ok, "cannot build the cookied reply")
 }
 
 /*
