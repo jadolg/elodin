@@ -320,7 +320,7 @@ client_serve :: proc(c: ^Client) {
 
 @(private)
 client_write_all :: proc(c: ^Client, buf: []u8) -> bool {
-	return io_write_locked(c.io, &c.mu, &c.closed, buf)
+	return io_write_locked(c, buf)
 }
 
 @(private)
@@ -1172,7 +1172,7 @@ open_stream :: proc(c: ^Client, req: Client_Request, block: []u8, deadline: time
 	*/
 	frame := headers_frame(stream_id, block, end_stream = len(req.body) == 0)
 	s.dry = frame == nil
-	sent = !s.dry && c.io.write(c.io.user, frame)
+	sent = !s.dry && io_write_held(c, frame)
 	loop.unlock(&c.mu)
 	return s, sent, .None
 }
@@ -1386,7 +1386,7 @@ client_send_body :: proc(c: ^Client, s: ^Client_Stream, body: []u8, deadline: ti
 		}
 		loop.unlock(&c.mu)
 
-		switch io_write_data_locked(c.io, &c.mu, &c.closed, s.id, body[sent:sent + chunk], end_stream = sent + chunk >= len(body)) {
+		switch io_write_data_locked(c, s.id, body[sent:sent + chunk], end_stream = sent + chunk >= len(body)) {
 		case .Written:
 		case .No_Room:
 			// No room for the rest of the body: reset rather than leave the

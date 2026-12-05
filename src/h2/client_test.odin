@@ -2794,3 +2794,93 @@ test_a_head_reply_is_not_held_to_its_content_length :: proc(t: ^testing.T) {
 	testing.expect_value(t, resp.status, 200)
 	free_all(context.temp_allocator)
 }
+
+/*
+A request whose HEADERS or body the transport refuses comes back `Closed`, the
+connection is known dead, and nothing more is written to it: how much of the
+refused frame went out is unknown. `Closed` is what the DoH upstream retries on
+a fresh connection, and `client_closed` keeps the pool from handing this one
+out again.
+*/
+@(test)
+test_a_refused_write_closes_the_client :: proc(t: ^testing.T) {
+	Case :: struct {
+		what:    string,
+		req:     Client_Request,
+		// Writes let through once the preface is out.
+		allowed: int,
+	}
+	cases := [?]Case {
+		{what = "headers", req = GET_REQUEST, allowed = 0},
+		{what = "body", req = DOH_REQUEST, allowed = 1},
+	}
+	for tc in cases {
+		track: mem.Tracking_Allocator
+		allocator := track_allocations(&track)
+		w := Refusing_Writer {
+			allowed = max(int),
+		}
+		c := client_make(IO{user = &w, read = no_read, write = refusing_write}, allocator)
+		if !testing.expectf(t, c != nil, "%s: no client", tc.what) {
+			continue
+		}
+		testing.expectf(t, !client_closed(c), "%s: the preface was refused", tc.what)
+		sync.atomic_store(&w.allowed, tc.allowed)
+		_, err := client_request(c, tc.req, REFUSED_WRITE_WAIT)
+		testing.expectf(t, err == .Closed, "%s: a refused write came back %v", tc.what, err)
+		testing.expectf(t, client_closed(c), "%s: the connection is open after a refused write", tc.what)
+		testing.expectf(t, sync.atomic_load(&w.refused) == 1, "%s: %d writes refused, not one", tc.what, w.refused)
+		client_done(t, c, &track, tc.what)
+	}
+}
+
+/*
+A refused write wakes a request parked on the same connection, which comes back
+`Closed` then rather than at its own deadline.
+*/
+@(test)
+test_a_refused_write_wakes_the_requests_on_the_client :: proc(t: ^testing.T) {
+	w := Refusing_Writer {
+		allowed = max(int),
+	}
+	c := client_make(IO{user = &w, read = no_read, write = refusing_write})
+	if !testing.expect(t, c != nil, "no client") {
+		return
+	}
+	defer client_unref(c)
+
+	Waiter :: struct {
+		c:       ^Client,
+		err:     Client_Error,
+		elapsed: time.Duration,
+	}
+	parked :: proc(w: ^Waiter) {
+		started := time.tick_now()
+		_, w.err = client_request(w.c, GET_REQUEST, REFUSED_WRITE_WAIT)
+		w.elapsed = time.tick_since(started)
+	}
+	a := Waiter {
+		c = c,
+	}
+	th := thread.create_and_start_with_poly_data(&a, parked)
+	defer {
+		thread.join(th)
+		thread.destroy(th)
+	}
+	if !testing.expect(t, wait_for_waiter(&c.cond), "the first request never waited for its response") {
+		return
+	}
+
+	sync.atomic_store(&w.allowed, 0)
+	_, err := client_request(c, GET_REQUEST, REFUSED_WRITE_WAIT)
+	testing.expect_value(t, err, Client_Error.Closed)
+	thread.join(th)
+	testing.expect_value(t, a.err, Client_Error.Closed)
+	testing.expectf(t, a.elapsed < REFUSED_WRITE_WAIT, "the parked request waited out its deadline (%v)", a.elapsed)
+	free_all(context.temp_allocator)
+}
+
+// A deadline no request here should reach: one that comes back sooner was
+// answered by what the case does, not by its clock.
+@(private = "file")
+REFUSED_WRITE_WAIT :: 30 * time.Second

@@ -1,6 +1,7 @@
 package h2
 
 import "base:runtime"
+import "core:sync"
 import "elodin:dns"
 import "elodin:loop"
 
@@ -196,16 +197,35 @@ io_read_exact :: proc(io: IO, buf: []u8, starts_frame := true, torn: ^bool = nil
 	return true
 }
 
-// One write to the transport under `mu`, so frames from concurrent writers do
-// not interleave; refused once `closed` is set.
+// One write to `c`'s transport under `c.mu`, so frames from concurrent writers
+// do not interleave; see `io_write_held`.
 @(private)
-io_write_locked :: proc(io: IO, mu: ^loop.Mutex, closed: ^bool, buf: []u8) -> bool {
-	loop.lock(mu)
-	defer loop.unlock(mu)
-	if closed^ {
+io_write_locked :: proc(c: ^$C, buf: []u8) -> bool {
+	loop.lock(&c.mu)
+	defer loop.unlock(&c.mu)
+	return io_write_held(c, buf)
+}
+
+/*
+One write to `c`'s transport, `c.mu` held; refused once `c.closed` is set. A
+write the transport refuses sets `c.closed` and wakes every waiter on `c`: how
+much of the frame went out is unknown, so nothing can be framed after it, and
+the connection is dead to every stream on it.
+*/
+@(private)
+io_write_held :: proc(c: ^$C, buf: []u8) -> bool {
+	if c.closed {
 		return false
 	}
-	return io.write(io.user, buf)
+	if c.io.write(c.io.user, buf) {
+		return true
+	}
+	sync.atomic_store(&c.closed, true)
+	loop.cond_broadcast(&c.cond)
+	when C == Client {
+		loop.cond_broadcast(&c.slot_cond)
+	}
+	return false
 }
 
 /*
@@ -528,20 +548,19 @@ Data_Write :: enum u8 {
 }
 
 /*
-Write `chunk` as a DATA frame on `stream_id`, as `io_write_locked` writes under
-`mu`. The frame is built on the heap and freed once written: a body goes out a
+Write `chunk` as a DATA frame on `stream_id` through `io_write_locked`. The frame is built on the heap and freed once written: a body goes out a
 frame at a time, and frames left on the caller's scratch would keep it, and the
 pages the answer was built in, while a peer that stops reading holds the write
 (#801).
 */
 @(private)
-io_write_data_locked :: proc(io: IO, mu: ^loop.Mutex, closed: ^bool, stream_id: u32, chunk: []u8, end_stream: bool) -> Data_Write {
+io_write_data_locked :: proc(c: ^$C, stream_id: u32, chunk: []u8, end_stream: bool) -> Data_Write {
 	frame := data_frame(stream_id, chunk, end_stream = end_stream, allocator = context.allocator)
 	if frame == nil {
 		return .No_Room
 	}
 	defer delete(frame)
-	return .Written if io_write_locked(io, mu, closed, frame) else .Failed
+	return .Written if io_write_locked(c, frame) else .Failed
 }
 
 @(private)

@@ -47,6 +47,24 @@ discard_write :: proc(user: rawptr, buf: []u8) -> bool {
 	return true
 }
 
+// Lets `allowed` writes through, then refuses every one and counts it: a
+// transport whose peer went away.
+@(private)
+Refusing_Writer :: struct {
+	allowed: int,
+	refused: int,
+}
+
+@(private)
+refusing_write :: proc(user: rawptr, buf: []u8) -> bool {
+	w := cast(^Refusing_Writer)user
+	if sync.atomic_sub(&w.allowed, 1) > 0 {
+		return true
+	}
+	sync.atomic_add(&w.refused, 1)
+	return false
+}
+
 @(private)
 Frame_Log :: struct {
 	frames:      [dynamic]Frame_Header,

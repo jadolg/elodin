@@ -3325,3 +3325,30 @@ test_an_expected_continue_is_sent_before_the_body :: proc(t: ^testing.T) {
 		conn_done(t, c, &track, row.what)
 	}
 }
+
+/*
+A response the transport refuses closes the connection, and the next stream's
+response is not written: how much of the refused frame went out is unknown, so
+nothing can be framed after it.
+*/
+@(test)
+test_a_refused_write_closes_the_server_connection :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	allocator := track_allocations(&track)
+	w := Refusing_Writer {
+		allowed = max(int),
+	}
+	c := make_conn(IO{user = &w, read = no_read, write = refusing_write}, counting_handler, nil, allocator)
+	block := request_block()
+	for id in ([?]u32{1, 3}) {
+		opened := handle_headers(c, Frame_Header{length = len(block), type = .Headers, flags = FLAG_END_HEADERS | FLAG_END_STREAM, stream_id = id}, block)
+		testing.expectf(t, opened, "stream %d was refused", id)
+	}
+
+	sync.atomic_store(&w.allowed, 0)
+	testing.expect(t, !respond(c, 1, Response{status = 404}), "a refused response counted as written")
+	testing.expect(t, c.closed, "the connection is open after a refused write")
+	testing.expect(t, !respond(c, 3, Response{status = 404}), "a response went out after a refused write")
+	testing.expect_value(t, w.refused, 1)
+	conn_done(t, c, &track, "refused write")
+}

@@ -545,7 +545,7 @@ read_preface :: proc(c: ^Conn) -> bool {
 
 @(private)
 write_all :: proc(c: ^Conn, buf: []u8) -> bool {
-	return io_write_locked(c.io, &c.mu, &c.closed, buf)
+	return io_write_locked(c, buf)
 }
 
 @(private)
@@ -2035,7 +2035,7 @@ write_body :: proc(c: ^Conn, stream_id: u32, body: []u8, owned: []u8 = nil) -> B
 		}
 		loop.unlock(&c.mu)
 
-		switch io_write_data_locked(c.io, &c.mu, &c.closed, stream_id, body[sent:sent + chunk], end_stream = sent + chunk >= len(body)) {
+		switch io_write_data_locked(c, stream_id, body[sent:sent + chunk], end_stream = sent + chunk >= len(body)) {
 		case .Written:
 		case .No_Room:
 			unspend_credit(c, stream_id, chunk)
@@ -2116,7 +2116,7 @@ send_deferred :: proc(c: ^Conn, credit: bool) -> bool {
 		}
 		loop.unlock(&c.mu)
 
-		switch io_write_data_locked(c.io, &c.mu, &c.closed, id, body, end_stream = last) {
+		switch io_write_data_locked(c, id, body, end_stream = last) {
 		case .Written:
 		case .No_Room:
 			unspend_credit(c, id, chunk)
