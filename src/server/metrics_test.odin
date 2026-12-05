@@ -184,15 +184,11 @@ nothing here waits for a timeout.
 @(test)
 test_a_failed_exchange_is_published_with_its_kind :: proc(t: ^testing.T) {
 	// A port nobody is listening on: bound to learn a free one, then dropped.
-	probe, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
-	if !testing.expectf(t, lerr == nil, "cannot listen on loopback: %v", lerr) {
+	probe, bound, listening := loopback_listener(t)
+	if !listening {
 		return
 	}
-	bound, berr := net.bound_endpoint(probe)
 	net.close(probe)
-	if !testing.expectf(t, berr == nil, "cannot read the listener's port: %v", berr) {
-		return
-	}
 
 	g, gok := one_upstream_group(t, config.Upstream_Spec{name = "broken", kind = .TCP, address = "127.0.0.1", port = bound.port})
 	if !gok {

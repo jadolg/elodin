@@ -614,18 +614,7 @@ test_junk_outside_the_answer_section_does_not_withhold_the_answer :: proc(t: ^te
 		a_record("good.brand.example.", {203, 0, 113, 20}),
 	)
 
-	// One additional record: root name, type TXT, class IN, ttl 0, RDLENGTH 32
-	// with no bytes behind it. The answer section ahead of it is untouched.
-	junk := make([dynamic]u8, 0, len(base) + 11, context.temp_allocator)
-	append(&junk, ..base)
-	junk[11] = 1 // ARCOUNT = 1
-	append(&junk, 0) // root name
-	append(&junk, 0, 16) // TYPE = TXT
-	append(&junk, 0, 1) // CLASS = IN
-	append(&junk, 0, 0, 0, 0) // TTL
-	append(&junk, 0, 32) // RDLENGTH, with nothing following it
-
-	wire := junk[:]
+	wire := superseded_junk(base)
 	_, whole_err := dns.decode_message(wire, context.temp_allocator)
 	if !testing.expect(t, whole_err != .None, "the fixture was meant to be undecodable as a whole") {
 		return

@@ -358,27 +358,13 @@ check cannot apply to, there being no port to ask about until a reader has one.
 @(test)
 test_a_port_already_held_is_refused :: proc(t: ^testing.T) {
 	cfg := udp_listener_config(READERS)
-	tl: Test_Loop
-	if !testing.expect(t, start_test_loop(&tl), "no loop") {
-		return
-	}
-	s := Server {
-		cfg   = &cfg,
-		loops = tl.loops[:],
-	}
-
+	s: Server
 	l: Listeners
-	if !start_listeners(&s, &l) {
-		// The connection manager was built before the bind failed, and is given
-		// back with the rest.
-		stop_test_listeners(&l, &tl)
-		testing.expect(t, false, "the running listener could not bind port 0")
+	tl: Test_Loop
+	if !start_test_listeners(t, &s, &l, &tl, &cfg) {
 		return
 	}
 	defer stop_test_listeners(&l, &tl)
-	if !testing.expect(t, arm_listeners(&s, &l), "could not arm the listener") {
-		return
-	}
 	testing.expect_value(t, len(l.udp), READERS)
 
 	// The second server is the one this is about: a whole listener of its own,

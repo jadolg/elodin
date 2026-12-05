@@ -922,17 +922,13 @@ test_a_rebuild_holds_no_generation_a_reload_replaces :: proc(t: ^testing.T) {
 	generation the reload replaced is released at once, not held - with every
 	one retired after it - until the download ends (#416).
 	*/
-	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
-	if !testing.expectf(t, lerr == nil, "cannot listen on loopback: %v", lerr) {
+	listener, bound, listening := loopback_listener(t)
+	if !listening {
 		return
 	}
 	listener_open := true
 	defer if listener_open {
 		net.close(listener)
-	}
-	bound, berr := net.bound_endpoint(listener)
-	if !testing.expectf(t, berr == nil, "cannot read the listener's port: %v", berr) {
-		return
 	}
 	if !set_wait(t, listener, .Receive_Timeout, 5 * time.Second) {
 		return
