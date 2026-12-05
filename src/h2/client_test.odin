@@ -2,6 +2,7 @@ package h2
 
 import "core:mem"
 import "core:net"
+import "core:slice"
 import "core:sync"
 import "core:testing"
 import "core:thread"
@@ -2826,6 +2827,53 @@ test_a_refused_write_wakes_the_requests_on_the_client :: proc(t: ^testing.T) {
 	thread.join(th)
 	testing.expect_value(t, a.err, Client_Error.Closed)
 	testing.expectf(t, a.elapsed < REFUSED_WRITE_WAIT, "the parked request waited out its deadline (%v)", a.elapsed)
+	free_all(context.temp_allocator)
+}
+
+@(private = "file")
+Refused_Client :: struct {
+	harness: Serve_Harness,
+	writer:  Refusing_Writer,
+}
+
+@(private = "file")
+refused_client_read :: proc(user: rawptr, buf: []u8) -> (n: int, ok: bool) {
+	return serve_harness_read(&(cast(^Refused_Client)user).harness, buf)
+}
+
+@(private = "file")
+refused_client_write :: proc(user: rawptr, buf: []u8) -> bool {
+	return refusing_write(&(cast(^Refused_Client)user).writer, buf)
+}
+
+/*
+A client a refused write has closed reads no further: nothing it read could be
+answered, and every request on it has already come back `Closed`.
+*/
+@(test)
+test_a_refused_write_ends_the_client_read :: proc(t: ^testing.T) {
+	// Off the temp allocator, which `client_serve` resets between frames.
+	input, err := slice.clone(frame_bytes(.Settings, 0, 0, nil), context.allocator)
+	if !testing.expectf(t, err == nil, "no room for the input: %v", err) {
+		return
+	}
+	defer delete(input)
+	io := Refused_Client {
+		harness = {in_data = input},
+		writer = {allowed = max(int)},
+	}
+	c := client_make(IO{user = &io, read = refused_client_read, write = refused_client_write})
+	if !testing.expect(t, c != nil, "no client") {
+		return
+	}
+	defer client_unref(c)
+	sync.atomic_store(&io.writer.allowed, 0)
+	_, rerr := client_request(c, GET_REQUEST, REFUSED_WRITE_WAIT)
+	// The premise: the request's write was the one refused.
+	testing.expect_value(t, rerr, Client_Error.Closed)
+
+	client_serve(c)
+	testing.expectf(t, io.harness.in_pos == 0, "the reader read %d bytes off a connection a refused write closed", io.harness.in_pos)
 	free_all(context.temp_allocator)
 }
 

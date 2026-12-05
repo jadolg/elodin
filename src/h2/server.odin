@@ -386,7 +386,8 @@ conn_wait_idle :: proc(c: ^Conn) {
 
 /*
 Run the connection until the peer goes away, the protocol is violated or a
-write is refused.
+write is refused. A write refused on a handler's fiber is seen once the read
+under way returns: with a frame, or at the transport's read timeout.
 
 Returns once no more frames will be read. In-flight handlers may still be
 running; they hold their own references.

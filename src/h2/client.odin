@@ -276,7 +276,8 @@ client_idle_for :: proc(c: ^Client) -> (idle: time.Duration, busy: bool) {
 }
 
 /*
-Run the connection until the peer goes away or the protocol is violated.
+Run the connection until the peer goes away, the protocol is violated or the
+connection is closed under it: a write refused, or the connection given up.
 
 Meant to run on a fiber or thread of its own, started by the caller right after
 `client_make` (which has already sent the preface). Returns once no more
@@ -292,7 +293,7 @@ client_serve :: proc(c: ^Client) {
 		loop.unlock(&c.mu)
 	}
 
-	for first := true; ; first = false {
+	for first := true; !sync.atomic_load(&c.closed); first = false {
 		h, payload, refuse, ok := read_frame(c.io, c.continuation_on)
 		if !ok {
 			if code, bad := refuse.?; bad {
@@ -304,7 +305,7 @@ client_serve :: proc(c: ^Client) {
 			client_goaway(c, .Protocol_Error)
 			return
 		}
-		if !client_handle_frame(c, h, payload) {
+		if !client_handle_frame(c, h, payload) || sync.atomic_load(&c.closed) {
 			return
 		}
 		free_all(context.temp_allocator)
