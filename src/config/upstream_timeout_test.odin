@@ -36,12 +36,8 @@ test_an_upstream_timeout_outside_1ms_to_24h_is_refused :: proc(t: ^testing.T) {
 	// when the figure it would otherwise inherit was refused.
 	{
 		src := "upstream:\n  timeout: 0s\n  servers: [1.1.1.1]\n  zones:\n    - domains: [home.arpa]\n      timeout: soon\n      servers: [192.168.1.1]\n"
-		expect_refused(t, src, "upstream.timeout must be from 1ms to 24h", prefix = true)
-		expect_refused(t, src, "upstream.zones[0].timeout: expected a duration", prefix = true)
-		_, err := load_string(src, context.temp_allocator)
-		if e, has := err.?; has {
-			testing.expectf(t, len(e.messages) == 2, "want the top level's refusal and the route's parse error: %v", e.messages)
-		}
+		expect_refused(t, src, "upstream.timeout must be from 1ms to 24h", prefix = true, count = 2)
+		expect_refused(t, src, "upstream.zones[0].timeout: expected a duration", prefix = true, count = 2)
 	}
 
 	// The smallest and largest figures that are a wait, at both levels.

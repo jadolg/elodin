@@ -1,11 +1,11 @@
 package config
 
 import "core:fmt"
-import "core:mem/virtual"
 import "core:net"
 import "core:strings"
 import "core:testing"
 import "core:time"
+import "elodin:yaml"
 
 @(private = "file")
 GOOD :: `
@@ -393,7 +393,7 @@ test_special_use_defaults_and_overrides :: proc(t: ^testing.T) {
 	testing.expect(t, cfg.special_use.enabled, "localhost., onion. and invalid. should be answered locally by default")
 	testing.expect(t, cfg.special_use.onion, "onion. should be answered locally by default")
 	// The two that deployed networks serve for real. Off unless asked for; see
-	// the table in the server package for the argument.
+	// `Special_Use_Config` for the argument.
 	testing.expect(t, !cfg.special_use.local, "local. should be forwarded by default")
 	testing.expect(t, !cfg.special_use.test, "test. should be forwarded by default")
 	// Off for the same reason, and with the leak that costs written down in the
@@ -430,6 +430,8 @@ test_special_use_extras_need_the_table :: proc(t: ^testing.T) {
 	// as a leak that was stopped and was not. Said at `--check`.
 	src := MINIMAL + "special_use:\n  enabled: false\n  local: true\n"
 	expect_refused(t, src, "special_use.local needs special_use.enabled", prefix = true, count = 1)
+	tsrc := MINIMAL + "special_use:\n  enabled: false\n  test: true\n"
+	expect_refused(t, tsrc, "special_use.test needs special_use.enabled", prefix = true, count = 1)
 
 	// `home_arpa` is in the same check, and is the one where the misreading
 	// costs the most: it exists to stop a leak, so an operator who wrote it down
@@ -657,10 +659,10 @@ instead.
 test_rate_limit_overrides_are_checked :: proc(t: ^testing.T) {
 	Bad :: struct {
 		body: string,
-		what: string,
+		want: string,
 	}
 	cases := []Bad {
-		{"      - { responses_per_second: 5000 }\n", "an override with no prefix"},
+		{"      - { responses_per_second: 5000 }\n", "server.rate_limit.overrides[0]: missing prefix, which is the network this entry is about"},
 		/*
 		The network on its own, which is what an `allow_from` entry looks like
 		and so the shorthand this setting invites. A scalar answers nil to every
@@ -668,20 +670,20 @@ test_rate_limit_overrides_are_checked :: proc(t: ^testing.T) {
 		not name a network" - said to an operator looking straight at the
 		network they wrote. The message has to be about the shape.
 		*/
-		{"      - 198.51.100.0/24\n", "a network written on its own rather than as an entry"},
-		{"      - { prefix: not-a-network, responses_per_second: 5000 }\n", "an unparseable prefix"},
-		{"      - { prefix: 198.51.100.5/25, responses_per_second: 5000 }\n", "an IPv4 network finer than /24"},
-		{"      - { prefix: \"2001:db8::1/128\", responses_per_second: 50 }\n", "an IPv6 network finer than /64"},
-		{"      - { prefix: 198.51.100.0/24 }\n", "an override with no figure of its own"},
-		{"      - { prefix: 198.51.100.0/24, responses_per_second: 0 }\n", "a budget of zero"},
-		{"      - { prefix: 198.51.100.0/24, responses_per_second: 5000, slip: -2 }\n", "a negative slip"},
+		{"      - 198.51.100.0/24\n", "server.rate_limit.overrides[0]: expected a network and the figures it gets, such as {prefix: 198.51.100.0/24, responses_per_second: 5000}; a network on its own does not say what it is being given"},
+		{"      - { prefix: not-a-network, responses_per_second: 5000 }\n", "server.rate_limit.overrides[0]: \"not-a-network\" is not a network in CIDR form such as 198.51.100.0/24 or 2001:db8::/32"},
+		{"      - { prefix: 198.51.100.5/25, responses_per_second: 5000 }\n", "server.rate_limit.overrides[0]: \"198.51.100.5/25\" is finer than the /24 these budgets are accounted per, so it could only ever be applied to the whole /24 around it; name that network instead"},
+		{"      - { prefix: \"2001:db8::1/128\", responses_per_second: 50 }\n", "server.rate_limit.overrides[0]: \"2001:db8::1/128\" is finer than the /64 these budgets are accounted per, so it could only ever be applied to the whole /64 around it; name that network instead"},
+		{"      - { prefix: 198.51.100.0/24 }\n", "server.rate_limit.overrides[0]: missing responses_per_second; an entry with no figure of its own is the default, which is what leaving the network out already means"},
+		{"      - { prefix: 198.51.100.0/24, responses_per_second: 0 }\n", "server.rate_limit.overrides: 198.51.100.0/24: responses_per_second must be at least 1"},
+		{"      - { prefix: 198.51.100.0/24, responses_per_second: 5000, slip: -2 }\n", "server.rate_limit.overrides[0]: slip must not be negative"},
 		// -1 in particular, which is the loader's own marker for an entry that
 		// said nothing about `slip`. Read as silence it would inherit the figure
 		// above without a word, while `slip: -1` at the top level is refused.
-		{"      - { prefix: 198.51.100.0/24, responses_per_second: 5000, slip: -1 }\n", "a slip of minus one"},
+		{"      - { prefix: 198.51.100.0/24, responses_per_second: 5000, slip: -1 }\n", "server.rate_limit.overrides[0]: slip must not be negative"},
 		{
 			"      - { prefix: 198.51.100.0/24, responses_per_second: 5000 }\n      - { prefix: 198.51.100.0/24, responses_per_second: 50 }\n",
-			"the same network twice",
+			"server.rate_limit.overrides[1]: \"198.51.100.0/24\" already has figures of its own from an earlier entry",
 		},
 		/*
 		And the entries written without a `-` in front of them, which is a
@@ -693,51 +695,12 @@ test_rate_limit_overrides_are_checked :: proc(t: ^testing.T) {
 		*/
 		{
 			"      prefix: 198.51.100.0/24\n      responses_per_second: 5000\n",
-			"the entries written as a mapping rather than a list",
+			"server.rate_limit.overrides: expected a list of networks with figures of their own, such as [{prefix: 198.51.100.0/24, responses_per_second: 5000}]; each entry needs a \"-\" in front of it",
 		},
 	}
 	for c in cases {
-		_, err := load_string(with_overrides(c.body), context.temp_allocator)
-		e, has := err.?
-		if !testing.expectf(t, has, "%s was accepted", c.what) {
-			continue
-		}
-		/*
-		And the message reached the operator whole. Every one of these is a
-		`printf` format, so a literal `{` or `%` written into one renders as
-		`%!(MISSING ARGUMENT)` or `%!(NO VERB)` and eats the text around it - a
-		mistake nothing else here would catch, since a garbled message is still
-		an error and this loop only asked whether there was one. The one that
-		matters most is the entry written without its `-`, whose message carries
-		an example of the shape a list should have.
-		*/
-		for m in e.messages {
-			testing.expectf(
-				t,
-				!strings.contains(m, "%!"),
-				"the message for %s did not render: %s",
-				c.what,
-				m,
-			)
-		}
+		expect_refused(t, with_overrides(c.body), c.want, exact = true, count = 1)
 	}
-
-	/*
-	And the network written on its own is told about its shape rather than about
-	a line that is in the file.
-
-	Asserted on the message and not only on there being one, because the loop
-	above passes either way: "missing prefix" is an error too, and it is the
-	wrong one - it sends an operator looking for the network they can already
-	see. This is the one case here where the text is the fix.
-	*/
-	expect_refused(
-		t,
-		with_overrides("      - 198.51.100.0/24\n"),
-		"server.rate_limit.overrides[0]: expected a network and the figures it gets",
-		prefix = true,
-		count = 1,
-	)
 
 	// And overrides beside a limiter that is switched off, which is an operator
 	// configuring budgets for a server that will not keep any.
@@ -1302,7 +1265,7 @@ test_rebind_defaults_to_off_with_nothing_exempt :: proc(t: ^testing.T) {
 The root exempts every name there is, which is the feature turned off written in
 a way nothing about the file admits to. Refused for the same reason `allow_from:`
 with no value is refused: the two readings are a setting and its opposite, and
-there is a two-character way to say the other one.
+`rebind.enabled: false` says the other one.
 */
 @(test)
 test_rebind_allow_domains_will_not_take_the_root :: proc(t: ^testing.T) {
@@ -1603,14 +1566,10 @@ test_the_certificate_check_can_be_left_to_the_listener :: proc(t: ^testing.T) {
 	// `tls_files` off is what a SIGHUP reload loads with; the default still
 	// refuses a certificate that is not there, which is what `--check` and
 	// startup want.
-	arena: virtual.Arena
-	testing.expect(t, virtual.arena_init_growing(&arena) == nil)
-	defer virtual.arena_destroy(&arena)
 	TEXT :: "upstream: { servers: [\"127.0.0.1\"] }\nlisteners: { dot: { enabled: true, cert_file: /nonexistent/c.pem, key_file: /nonexistent/k.pem } }\n"
 	expect_refused(t, TEXT, "listeners.dot.cert_file: \"/nonexistent/c.pem\" does not exist", exact = true)
-	_, lenient := load_string(TEXT, virtual.arena_allocator(&arena), tls_files = false)
-	e, refused := lenient.?
-	testing.expectf(t, !refused, "refused with the certificate check off: %v", e.messages)
+	expect_loads(t, TEXT, tls_files = false)
+	free_all(context.temp_allocator)
 }
 
 @(test)
@@ -1663,38 +1622,31 @@ test_yaml_1_1_forms_are_refused_and_a_bom_is_not :: proc(t: ^testing.T) {
 	// A value that is no form of a boolean or integer, quoted or not, is named
 	// with no YAML 1.1 or quoting hint it would be wrong about; nor is a quoted
 	// TTL, which may be a duration.
-	for doc in ([]string {
-			"listeners:\n  udp: {port: abc}\n",
-			"listeners:\n  udp: {port: \"abc\"}\n",
-			"listeners:\n  udp: {port: ab_cd}\n",
-			"listeners:\n  udp: {port: 0bad}\n",
-			"listeners:\n  tcp: {enabled: maybe}\n",
-			"listeners:\n  tcp: {enabled: \"maybe\"}\n",
+	Plain :: struct {
+		doc, want: string,
+	}
+	for c in ([]Plain {
+			{"listeners:\n  udp: {port: abc}\n", "listeners.udp.port: expected an integer, not \"abc\""},
+			{"listeners:\n  udp: {port: \"abc\"}\n", "listeners.udp.port: expected an integer, not \"abc\""},
+			{"listeners:\n  udp: {port: ab_cd}\n", "listeners.udp.port: expected an integer, not \"ab_cd\""},
+			{"listeners:\n  udp: {port: 0bad}\n", "listeners.udp.port: expected an integer, not \"0bad\""},
+			{"listeners:\n  tcp: {enabled: maybe}\n", "listeners.tcp.enabled: expected true or false, not \"maybe\""},
+			{"listeners:\n  tcp: {enabled: \"maybe\"}\n", "listeners.tcp.enabled: expected true or false, not \"maybe\""},
 			// Quoted 1.1 forms were strings in 1.1 as well: unquoting them is
 			// no fix, so neither hint is given.
-			"listeners:\n  tcp: {enabled: \"yes\"}\n",
-			"listeners:\n  udp: {port: \"3_000\"}\n",
-			"cache:\n  min_ttl: \"500ms\"\n",
-			"cache:\n  min_ttl: \"99999999999\"\n",
+			{"listeners:\n  tcp: {enabled: \"yes\"}\n", "listeners.tcp.enabled: expected true or false, not \"yes\""},
+			{"listeners:\n  udp: {port: \"3_000\"}\n", "listeners.udp.port: expected an integer, not \"3_000\""},
+			{"cache:\n  min_ttl: \"500ms\"\n", "cache.min_ttl: expected a TTL of whole seconds from 0 to 2147483647, or a duration such as 5m (RFC 2181 section 8), not \"500ms\""},
+			{"cache:\n  min_ttl: \"99999999999\"\n", "cache.min_ttl: expected a TTL of whole seconds from 0 to 2147483647, or a duration such as 5m (RFC 2181 section 8), not \"99999999999\""},
+			// A TTL that is not a scalar names no value it does not have.
+			{"cache:\n  min_ttl: {a: 1}\n", "cache.min_ttl: expected a TTL of whole seconds from 0 to 2147483647, or a duration such as 5m (RFC 2181 section 8)"},
 		}) {
-		_, err := load_string(strings.concatenate({MINIMAL, doc}, context.temp_allocator), context.temp_allocator)
-		if e, has := err.?; testing.expectf(t, has, "%s loaded", doc) {
-			for m in e.messages {
-				testing.expectf(t, !strings.contains(m, "YAML 1.1") && !strings.contains(m, "quoted"), "a hint that does not hold: %s", m)
-			}
-		}
-	}
-	// A TTL that is not a scalar names no value it does not have.
-	_, merr := load_string(strings.concatenate({MINIMAL, "cache:\n  min_ttl: {a: 1}\n"}, context.temp_allocator), context.temp_allocator)
-	if e, has := merr.?; testing.expect(t, has, "a mapping TTL loaded") {
-		for m in e.messages {
-			testing.expectf(t, !strings.contains(m, "not \"\""), "an empty value named: %s", m)
-		}
+		expect_refused(t, strings.concatenate({MINIMAL, c.doc}, context.temp_allocator), c.want, exact = true, count = 1)
 	}
 	// The 1.2 forms of each load.
 	expect_loads(t, MINIMAL + "listeners:\n  tcp: {enabled: False}\n  udp: {port: 0x35}\n")
 
-	if cfg, ok := expect_loads(t, "\xef\xbb\xbf" + MINIMAL + "listeners:\n  udp: {port: 5353}\n"); ok {
+	if cfg, ok := expect_loads(t, yaml.BYTE_ORDER_MARK + MINIMAL + "listeners:\n  udp: {port: 5353}\n"); ok {
 		testing.expect_value(t, cfg.listeners.udp.port, 5353)
 	}
 	free_all(context.temp_allocator)
