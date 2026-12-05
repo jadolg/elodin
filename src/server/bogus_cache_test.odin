@@ -69,7 +69,7 @@ Counting_Mock :: struct {
 
 @(private = "file")
 counting_mock_serve :: proc(m: ^Counting_Mock) {
-	buf: [4096]u8
+	buf: [MOCK_BUF]u8
 	for !sync.atomic_load(&m.stop) {
 		n, remote, err := net.recv_udp(m.socket, buf[:])
 		// A timeout, which is how the loop gets to look at `stop` again.

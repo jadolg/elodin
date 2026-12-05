@@ -12,8 +12,8 @@ is the request's, not each reading's.
 `decode_answer` reads the upstream's reply for the cache and again for the
 answer section alone, `fit_response` reads it a third time when it passes the
 client's limit, and the validator reads a reply of its own for every step of the
-chain - about thirty-five readings, all into the one arena the request is served
-from. A fresh `dns.NAME_BUDGET` for each, with nothing bounding what it
+chain - `READINGS` of them, all into the one arena the request is served from.
+A fresh `dns.NAME_BUDGET` for each, with nothing bounding what it
 allocated besides names, would let five kilobytes of wire reach 23 MB of names
 and a full-length TXT record reach 37 MB of `string` headers, in a single
 in-flight request; a few dozen such queries in flight at once are the box.
@@ -40,44 +40,8 @@ builds, and it is the names this is about.
 */
 @(private = "file")
 budget_bomb :: proc(answer_records := 0) -> []u8 {
-	msg := make([dynamic]u8, 0, 8192)
-	append(&msg, 0x12, 0x34, 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0)
-	for l in ([]int{63, 63, 63, 61}) {
-		append(&msg, u8(l))
-		for _ in 0 ..< l {
-			append(&msg, 0x01)
-		}
-	}
-	append(&msg, 0)
-	append(&msg, 0, u8(dns.Type.MX), 0, u8(dns.Class.IN))
-
-	// What one of these names costs once escaped, read rather than written
-	// down, so the fixture follows `dns.NAME_BUDGET` wherever the escaping
-	// goes. Two a record, and one record past the budget.
-	owner, _, nerr := dns.decode_name(msg[dns.HEADER_SIZE:], 0)
-	if nerr != .None {
-		panic("the bomb's owner name does not decode")
-	}
-	defer delete(owner)
-
-	count := 0
-	for count * 2 * len(owner) <= dns.NAME_BUDGET {
-		append(&msg, 0xc0, 0x0c)
-		append(&msg, 0, u8(dns.Type.MX), 0, u8(dns.Class.IN))
-		append(&msg, 0, 0, 0x0e, 0x10)
-		append(&msg, 0, 4, 0, 10)
-		append(&msg, 0xc0, 0x0c)
-		count += 1
-	}
-	// Which section they land in. The default puts the lot in the answer, so
-	// both of `decode_answer`'s readings pay for them; a caller asking for
-	// fewer leaves the rest in the additional section, where the answer-only
-	// reading does not go.
-	an := count if answer_records == 0 else answer_records
-	msg[6], msg[7] = u8(an >> 8), u8(an)
-	ar := count - an
-	msg[10], msg[11] = u8(ar >> 8), u8(ar)
-	return msg[:]
+	// Two names a record, and one record past the budget.
+	return name_budget_bomb(records = dns.NAME_BUDGET / (2 * name_budget_bomb_name()) + 1, answer_records = answer_records)
 }
 
 @(private = "file")

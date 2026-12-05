@@ -116,7 +116,7 @@ flight_open :: proc(s: ^Server) -> bool {
 // Count every query until told to stop, answering each one unless told not to.
 @(private = "file")
 serve_mock :: proc(m: ^Mock) {
-	buf: [4096]u8
+	buf: [MOCK_BUF]u8
 	for {
 		n, remote, err := net.recv_udp(m.socket, buf[:])
 		if err != nil {

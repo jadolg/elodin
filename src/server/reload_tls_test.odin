@@ -19,9 +19,8 @@ in place rather than tearing it down.
 
 @(test)
 test_reload_tls_swaps_in_a_fresh_context :: proc(t: ^testing.T) {
-	cert, key, ok := ensure_profile_certs()
+	cert, key, ok := ensure_profile_certs(t)
 	if !ok {
-		testing.expect(t, false, "no certificate available and openssl could not make one")
 		return
 	}
 
@@ -63,9 +62,8 @@ test_reload_tls_swaps_in_a_fresh_context :: proc(t: ^testing.T) {
 
 @(test)
 test_reload_tls_keeps_the_working_context_when_the_new_certificate_does_not_load :: proc(t: ^testing.T) {
-	cert, key, ok := ensure_profile_certs()
+	cert, key, ok := ensure_profile_certs(t)
 	if !ok {
-		testing.expect(t, false, "no certificate available and openssl could not make one")
 		return
 	}
 
@@ -138,9 +136,8 @@ so this cannot report a failure that is not there.
 */
 @(test)
 test_reload_tls_waits_for_a_connection_holding_the_context :: proc(t: ^testing.T) {
-	cert, key, ok := ensure_profile_certs()
+	cert, key, ok := ensure_profile_certs(t)
 	if !ok {
-		testing.expect(t, false, "no certificate available and openssl could not make one")
 		return
 	}
 
@@ -195,9 +192,8 @@ test_reload_tls_waits_for_a_connection_holding_the_context :: proc(t: ^testing.T
 // The maintenance tick's rotation reaches both encrypted listeners' keys.
 @(test)
 test_rotate_ticket_keys_reaches_dot_and_doh :: proc(t: ^testing.T) {
-	cert, key, ok := ensure_profile_certs()
+	cert, key, ok := ensure_profile_certs(t)
 	if !ok {
-		testing.expect(t, false, "no certificate available and openssl could not make one")
 		return
 	}
 	l := Listeners{}
@@ -230,9 +226,8 @@ leave an expiring certificate serving every client - but stops the designation.
 */
 @(test)
 test_reload_tls_designates_only_while_the_certificate_covers_ddr_name :: proc(t: ^testing.T) {
-	cert, key, ok := ensure_profile_certs()
+	cert, key, ok := ensure_profile_certs(t)
 	if !ok {
-		testing.expect(t, false, "no certificate available and openssl could not make one")
 		return
 	}
 	first, ferr := tlsx.server_context(cert, key, DOT_ALPN)
@@ -274,9 +269,8 @@ configuration.
 */
 @(test)
 test_ddr_check_reads_the_certificate_only_and_stays_offline :: proc(t: ^testing.T) {
-	cert, _, ok := ensure_profile_certs()
+	cert, _, ok := ensure_profile_certs(t)
 	if !ok {
-		testing.expect(t, false, "no certificate available and openssl could not make one")
 		return
 	}
 	cfg := config.default_config()

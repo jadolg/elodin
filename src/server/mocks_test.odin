@@ -49,10 +49,19 @@ the test thread, and the mock is only what stops the join behind it from waiting
 forever.
 
 A mock that is there to report that *nothing* arrived wants the opposite of this
-and does not use it: `mock_untouched` below reads the socket after the call has
+and does not use it: `mock_heard` below reads the socket after the call has
 returned rather than racing it, which is both exact and quick.
 */
 MOCK_RECV_TIMEOUT :: 10 * time.Second
+
+// How long `mock_heard` waits on a socket already drained before taking it as
+// empty.
+@(private)
+MOCK_DRAIN_WAIT :: 20 * time.Millisecond
+
+// A mock's receive buffer: room for any datagram a test sends or forwards.
+@(private)
+MOCK_BUF :: 4096
 
 // The client address the cases here ask from, where who asked is no part of
 // what they test.
@@ -60,49 +69,12 @@ MOCK_RECV_TIMEOUT :: 10 * time.Second
 TEST_CLIENT :: "127.0.0.1:5555"
 
 /*
-Whether the upstream was left alone, read once `handle_query` has returned.
-
-For the cases that expect nothing to be forwarded at all. No mock thread, and so
-nothing to race: a query this server forwards is written to the socket before the
-call can return, so anything that leaked is already sitting in the receive buffer
-by the time this looks. A mock started beforehand can only be worse at the same
-job - it stops waiting on a timer, and a leak that arrives after it gave up is a
-leak the test reports as absence.
-
-Not zero milliseconds: `SO_RCVTIMEO` reads zero as "no timeout", which on a socket
-nothing is going to send to is the one value that hangs. `nothing_reached` in
-special_use_test.odin reads the socket the same way but matches differently: any
-datagram naming the query's name counts, whatever type it asks, and it reports
-the question that arrived.
-
-With `query`, only a datagram asking its question counts, and any other is
-skipped as `Canned_Mock` skips it: for a socket whose port may have been another
-case's a moment ago, whose server can still be retrying to it.
+Whether the upstream was left alone, read once `handle_query` has returned: no
+datagram, or with `query` none asking its question. See `mock_heard`.
 */
 @(private)
 mock_untouched :: proc(socket: net.UDP_Socket, query: []u8 = nil) -> bool {
-	// A read the short bound did not reach would wait out `MOCK_RECV_TIMEOUT`
-	// for nothing; reported as touched, the case fails instead.
-	if net.set_option(socket, .Receive_Timeout, 20 * time.Millisecond) != nil {
-		return false
-	}
-	// Left as the harnesses set it, so a fixture socket can be read this way in
-	// the middle of a test that goes on to expect an exchange. Left short, the
-	// next exchange fails early rather than hangs.
-	defer _ = net.set_option(socket, .Receive_Timeout, MOCK_RECV_TIMEOUT) // lint:allow a restore left undone only shortens a later wait
-	buf: [4096]u8
-	for {
-		n, _, err := net.recv_udp(socket, buf[:])
-		if err != nil {
-			return true
-		}
-		if query == nil {
-			return n == 0
-		}
-		if dns.same_question(buf[:n], query) {
-			return false
-		}
-	}
+	return mock_heard(socket, query = query) == 0
 }
 
 /*
@@ -243,10 +215,10 @@ harness_bind :: proc(t: ^testing.T, h: ^Harness, name := "mock", wait := MOCK_RE
 The group, the cache and the server for `h.cfg`, on a mock `harness_bind` bound.
 On false the mock is closed too, and nothing is left to clean up.
 
-The cache, when there is one, takes its TTL bounds and `serve_stale` from `cfg`
-rather than from literals, and `negative_ttl` is the reason: a cache made
-without one stores no denial at all, so a case about what is or is not
-remembered could not fail.
+The cache, when there is one, takes its TTL bounds, `negative_ttl` and
+`serve_stale` from `cfg` rather than from literals, so a case runs under the
+shipped caps unless it sets its own: a cache made with a zero `negative_ttl`
+holds a denial for its whole SOA figure, which is not what a server does.
 
 `cookies` hands clients server cookies (`start_cookies`); the group never sends
 one upstream, which would add an option to every forwarded query. `validating`
@@ -305,8 +277,6 @@ harness_build :: proc(
 /*
 A server whose group is one mock upstream per name, asked in that order. The
 caller keeps the fixture where it declared it: `srv` points at `cfg`.
-`timeout` and `attempts`, when set, replace `test_config`'s before the group is
-built from them.
 */
 @(private)
 Mocks :: struct {
@@ -317,6 +287,9 @@ Mocks :: struct {
 	srv:     Server,
 }
 
+// Binds a mock for each of `names` and builds `f`'s group and server over them.
+// `timeout` and `attempts`, when set, replace `test_config`'s before the group
+// is built from them.
 @(private)
 mocks_start :: proc(
 	t: ^testing.T,
@@ -524,9 +497,8 @@ Canned_Mock :: struct {
 	// Whether the reply went out, so a lost send is not read as a timeout.
 	served:   bool,
 	// The query as it arrived, so a case can assert on what this server
-	// actually forwarded. Read after the thread is joined. As long as the
-	// buffer `serve_canned` reads into, so nothing read is cut short here.
-	seen:     [4096]u8,
+	// actually forwarded. Read after the thread is joined.
+	seen:     [MOCK_BUF]u8,
 	seen_len: int,
 	// Wait for any question naming `want`, whatever its type, rather than for
 	// `reply`'s own: for a route or a rewrite whose upstream is asked another
@@ -541,7 +513,7 @@ Canned_Mock :: struct {
 
 @(private)
 serve_canned :: proc(x: ^Canned_Mock) {
-	buf: [4096]u8
+	buf: [MOCK_BUF]u8
 	if len(x.reply) > len(buf) {
 		return
 	}
@@ -596,33 +568,70 @@ recv_named :: proc(socket: net.UDP_Socket, name: string, buf: []u8) -> (n: int, 
 }
 
 /*
-How many datagrams are sitting unread in `socket` asking any question about
-`name`, or how many datagrams at all for an empty `name`; -1 when the read
-cannot be bounded. Read once the call that may have sent them has returned, as
-`mock_untouched` reads, and left with the harnesses' `MOCK_RECV_TIMEOUT`.
+How many datagrams are sitting unread in `socket`: all of them, or with `name`
+those asking any question about it, or with `query` those asking its question.
+At most one of the two. -1 when the read cannot be bounded or the socket cannot
+be read, so a failed read cannot pass for absence. `first`, when given, gets the
+question of the first datagram counted that has one, in the temporary
+allocator.
+
+For the cases that expect nothing, or a known number of queries, to have been
+forwarded. Read once the call that may have sent them has returned: a query this
+server forwards is written to the socket before the call can return, so it is
+already in the receive buffer by the time this looks. A mock started beforehand
+can only be worse at the same job - it stops waiting on a timer, and a leak that
+arrives after it gave up is a leak the test reports as absence.
+
+The wait is `MOCK_DRAIN_WAIT`, not zero: `SO_RCVTIMEO` reads zero as "no
+timeout", which on a socket nothing is going to send to is the one value that
+hangs. The socket is left with the harnesses' `MOCK_RECV_TIMEOUT`, so a fixture
+socket can be read this way in the middle of a test that goes on to expect an
+exchange. A datagram the matcher does not take is skipped as `Canned_Mock` skips
+it: a straggler on a port that may have been another case's a moment ago.
 */
 @(private)
-mock_heard :: proc(socket: net.UDP_Socket, name := "") -> (heard: int) {
-	if net.set_option(socket, .Receive_Timeout, 20 * time.Millisecond) != nil {
+mock_heard :: proc(socket: net.UDP_Socket, name := "", query: []u8 = nil, first: ^dns.Question = nil) -> (heard: int) {
+	assert(name == "" || query == nil, "two matchers for one count")
+	if net.set_option(socket, .Receive_Timeout, MOCK_DRAIN_WAIT) != nil {
 		return -1
 	}
 	defer _ = net.set_option(socket, .Receive_Timeout, MOCK_RECV_TIMEOUT) // lint:allow a restore left undone only shortens a later wait
-	buf: [4096]u8
+	buf: [MOCK_BUF]u8
 	for {
 		n, _, err := net.recv_udp(socket, buf[:])
-		if err != nil {
+		if netx.timed_out(err) {
 			return
 		}
-		if name == "" {
-			heard += 1
+		// A datagram past the buffer is read as far as it goes: its question
+		// is at the front, which is all a matcher reads.
+		if err == .Interrupted {
 			continue
 		}
-		if n < dns.HEADER_SIZE {
-			continue
+		if err != nil && err != .Excess_Truncated {
+			return -1
 		}
-		if q, ok := dns.peek_question(buf[:n], context.temp_allocator); ok && dns.name_equal_fold(q.name, name) {
-			heard += 1
+		q: dns.Question
+		peeked := false
+		switch {
+		case query != nil:
+			if !dns.same_question(buf[:n], query) {
+				continue
+			}
+		case name != "":
+			q, peeked = dns.peek_question(buf[:n], context.temp_allocator)
+			if !peeked || !dns.name_equal_fold(q.name, name) {
+				continue
+			}
 		}
+		if first != nil && first.name == "" {
+			if !peeked {
+				q, peeked = dns.peek_question(buf[:n], context.temp_allocator)
+			}
+			if peeked {
+				first^ = q
+			}
+		}
+		heard += 1
 	}
 }
 
@@ -634,7 +643,7 @@ reply is past a datagram buffer here, or the send fails.
 */
 @(private)
 send_reply_as :: proc(socket: net.UDP_Socket, reply, query: []u8, remote: net.Endpoint) -> bool {
-	out: [4096]u8
+	out: [MOCK_BUF]u8
 	if len(reply) < 2 || len(query) < 2 || len(reply) > len(out) {
 		return false
 	}
@@ -1284,7 +1293,7 @@ Option_Mock :: struct {
 
 @(private)
 serve_option_sniffer :: proc(x: ^Option_Mock) {
-	buf: [4096]u8
+	buf: [MOCK_BUF]u8
 	n, remote, asked := recv_question(x.socket, x.reply, buf[:])
 	if !asked {
 		return
@@ -1398,8 +1407,8 @@ test_client_cookie :: proc() -> []u8 {
 /*
 Answer `query` from a cache holding `stored` for `name`, with cookies under
 the RFC 9018 secret, so the whole client-facing path runs with no upstream
-behind it. `ok` is false when the fixture could not be set up or nothing was
-served.
+behind it, with `handle_query`'s outcome. `ok` is false when the fixture could
+not be set up or nothing was served.
 */
 @(private)
 cookie_roundtrip :: proc(
@@ -1413,6 +1422,7 @@ cookie_roundtrip :: proc(
 	loc := #caller_location,
 ) -> (
 	out: []u8,
+	outcome: Outcome,
 	ok: bool,
 ) {
 	cfg := test_config()
@@ -1429,15 +1439,14 @@ cookie_roundtrip :: proc(
 		answers = answers,
 	}
 	if !testing.expect(t, start_cookies(&s), "the cookie keeper would not start", loc = loc) {
-		return nil, false
+		return nil, {}, false
 	}
 	defer release_parts(&s, {.Cookie_Secrets, .Cookies})
 
 	if !seed_cache(t, answers, name, stored, loc = loc) {
-		return nil, false
+		return nil, {}, false
 	}
-	response, _, served := handle_query(&s, query, proto, client, context.temp_allocator)
-	return response, served
+	return handle_query(&s, query, proto, client, context.temp_allocator)
 }
 
 // The entry `answers` holds under `key`, or nil. Every shard is looked in:
@@ -1494,9 +1503,14 @@ zero), each sixteen wire bytes, whose owner - and an MX's exchange - is a
 two-byte pointer at one 255-octet name of unprintable octets. Every such name
 costs four characters an octet, so each pointer buys a fresh 1004-byte copy.
 An A record's address is 1.2.3.4, which no rebinding check refuses. Allocated with `context.allocator`.
+
+`answer_records`, when set, keeps that many in the answer section and moves the
+rest to the additional section, where a reading of the answer alone does not go.
+Not with `trailing_authority`, whose record would then follow the additional
+section it belongs before.
 */
 @(private)
-name_budget_bomb :: proc(records := 0, trailing_authority := false, type := dns.Type.MX) -> []u8 {
+name_budget_bomb :: proc(records := 0, trailing_authority := false, type := dns.Type.MX, answer_records := 0) -> []u8 {
 	msg := make([dynamic]u8, 0, dns.MAX_MESSAGE)
 	append(&msg, 0x12, 0x34, 0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0)
 	for l in ([]int{63, 63, 63, 61}) {
@@ -1522,8 +1536,10 @@ name_budget_bomb :: proc(records := 0, trailing_authority := false, type := dns.
 		}
 		count += 1
 	}
-	msg[6] = u8(count >> 8)
-	msg[7] = u8(count)
+	assert(answer_records == 0 || !trailing_authority, "an authority record after the additional section")
+	answers := min(answer_records, count) if answer_records > 0 else count
+	msg[6], msg[7] = u8(answers >> 8), u8(answers)
+	msg[10], msg[11] = u8((count - answers) >> 8), u8(count - answers)
 
 	if trailing_authority {
 		// One authority record whose RDLENGTH runs off the end, which is the
@@ -1535,6 +1551,20 @@ name_budget_bomb :: proc(records := 0, trailing_authority := false, type := dns.
 		append(&msg, 0xff, 0xff)
 	}
 	return msg[:]
+}
+
+// How long one of `name_budget_bomb`'s names is once escaped, which is what it
+// costs against `dns.NAME_BUDGET`: read rather than written down, so a fixture
+// sized from it follows the escaping wherever it goes.
+@(private)
+name_budget_bomb_name :: proc() -> int {
+	one := name_budget_bomb(records = 1)
+	defer delete(one)
+	name, _, err := dns.decode_name(one, dns.HEADER_SIZE, context.temp_allocator)
+	if err != .None {
+		panic("the bomb's name does not decode")
+	}
+	return len(name)
 }
 
 // Delegates everything, and scribbles over a block before letting go of it.

@@ -1,6 +1,5 @@
 package server
 
-import "core:encoding/hex"
 import "core:net"
 import "core:sync"
 import "core:testing"
@@ -11,6 +10,7 @@ import "elodin:config"
 import "elodin:dns"
 import "elodin:loop"
 import "elodin:dnssec"
+import "elodin:testkit"
 import "elodin:upstream"
 
 /*
@@ -43,7 +43,7 @@ C_Fixture :: struct {
 }
 
 @(private = "file")
-C_FIXTURES := []C_Fixture {
+C_FIXTURES :: [?]C_Fixture {
 	{".", .DNSKEY, "1234858000010002000000000000300001000030000100000e1000240101030fbe2e40b9584be9eb80d709d8f4470eaa" +
 		"ba4036cf474f6398a01faaa60ce8bf0b00002e000100000e10005300300f0000000e107d3b18206a4788208582002481" +
 		"889066f7663c8f98048529ce749d210c4d9293900d51e1196b634f5d2deaa37ab7cfb63ec2fab3c8ac518e5a55fa6f92" +
@@ -97,7 +97,7 @@ Ceiling_Mock :: struct {
 
 @(private = "file")
 ceiling_mock_serve :: proc(m: ^Ceiling_Mock) {
-	buf: [4096]u8
+	buf: [MOCK_BUF]u8
 	for !sync.atomic_load(&m.stop) {
 		n, remote, err := net.recv_udp(m.socket, buf[:])
 		if err != nil || n < dns.HEADER_SIZE {
@@ -115,11 +115,9 @@ ceiling_mock_serve :: proc(m: ^Ceiling_Mock) {
 			if f.type != query.question[0].type || !dns.name_equal_fold(f.name, query.question[0].name) {
 				continue
 			}
-			wire, err := hex.decode(transmute([]u8)f.wire, context.temp_allocator)
-			if err == nil {
-				wire[0], wire[1] = buf[0], buf[1]
-				_, _ = net.send_udp(m.socket, wire, remote)
-			}
+			wire := testkit.unhex(f.wire)
+			wire[0], wire[1] = buf[0], buf[1]
+			_, _ = net.send_udp(m.socket, wire, remote) // lint:allow an unsent reply is a query the case sees unanswered
 			break
 		}
 		free_all(context.temp_allocator)
@@ -128,12 +126,8 @@ ceiling_mock_serve :: proc(m: ^Ceiling_Mock) {
 
 /*
 A validating server over the `n3test.` fixtures: anchored at the root key, and
-accepting five NSEC3 iterations, so the zone's twelve are over the ceiling.
-
-`silent` puts a member that reads nothing in front of the mock, for the upstream
-being down. The mock looks at its stop flag every `poll`, which is how long
-`ceiling_stop` waits for it at most. The caller keeps the fixture where it
-declared it: `srv` points at `cfg`.
+accepting five NSEC3 iterations, so the zone's twelve are over the ceiling. The
+caller keeps the fixture where it declared it: `srv` points at `cfg`.
 */
 @(private = "file")
 Ceiling_Fixture :: struct {
@@ -146,6 +140,11 @@ Ceiling_Fixture :: struct {
 	worker: ^thread.Thread,
 }
 
+/*
+Starts `f` and its mock. `silent` puts a member that reads nothing in front of
+the mock, for the upstream being down. The mock looks at its stop flag every
+`poll`, which is how long `ceiling_stop` waits for it at most.
+*/
 @(private = "file")
 ceiling_start :: proc(
 	t: ^testing.T,

@@ -2,7 +2,6 @@ package server
 
 import "core:net"
 import "core:testing"
-import "core:time"
 import "elodin:cache"
 import "elodin:config"
 import "elodin:dns"
@@ -105,23 +104,14 @@ leak_server :: proc(
 }
 
 /*
-Whether the upstream was left alone, asked once `handle_query` has returned.
-
-No second thread and no waiting for one. A query this server forwards is written
-to the socket before the call can return - the send is what it then waits on an
-answer for - so if anything leaked it is already sitting in the receive buffer by
-the time this looks, and the case that leaks nothing pays a few milliseconds
-rather than a whole timeout. That is most of the cases here, and the concurrent
-mock is kept only where an answer has to come back.
-
-Not zero milliseconds: `SO_RCVTIMEO` reads zero as "no timeout", which on a
-socket nothing is going to send to is the one value that hangs.
+Whether the upstream was left alone, read once `handle_query` has returned as
+`mock_heard` reads.
 
 Any datagram naming `query`'s name counts, whatever type it asks: the name is
 what must not leave, and a fix that sent it out under another type leaks it as
 surely. A datagram about another name is a straggler from another case on a
-reused port, and is skipped. `asked` is the question that did arrive, read into
-the test's own temporary memory.
+reused port, and is skipped. `asked` is the question that did arrive, in the
+temporary allocator.
 */
 @(private = "file")
 nothing_reached :: proc(x: ^Canned_Mock, query: []u8) -> (clean: bool, asked: dns.Question) {
@@ -130,22 +120,7 @@ nothing_reached :: proc(x: ^Canned_Mock, query: []u8) -> (clean: bool, asked: dn
 		// With no name to look for, every leak would pass as clean.
 		panic("the case's own query has no question to peek")
 	}
-	// A read the short bound did not reach would wait out `MOCK_RECV_TIMEOUT`;
-	// reported as reached, the case fails instead.
-	if net.set_option(x.socket, .Receive_Timeout, 20 * time.Millisecond) != nil {
-		return false, {}
-	}
-	buf: [4096]u8
-	for {
-		n, _, err := net.recv_udp(x.socket, buf[:])
-		if err != nil {
-			return true, {}
-		}
-		q, ok := dns.peek_question(buf[:n], context.temp_allocator)
-		if ok && dns.name_equal_fold(q.name, want.name) {
-			return false, q
-		}
-	}
+	return mock_heard(x.socket, name = want.name, first = &asked) == 0, asked
 }
 
 @(private = "file")

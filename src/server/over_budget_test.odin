@@ -27,7 +27,7 @@ Road :: struct {
 }
 
 @(private = "file")
-ROADS := [?]Road {
+ROADS :: [?]Road {
 	{name = "the cache alone", type = .MX},
 	{name = "the rebinding check", rebind = true, type = .A},
 	{name = "the chain walk", blocking = true, type = .MX},
@@ -39,13 +39,7 @@ ROADS := [?]Road {
 // but one where `road.cheap`. Allocated with `context.allocator`.
 @(private = "file")
 road_bomb :: proc(road: Road, records := 0) -> []u8 {
-	bomb := name_budget_bomb(records = records, type = road.type)
-	if road.cheap {
-		rest := (int(bomb[6]) << 8 | int(bomb[7])) - 1
-		bomb[6], bomb[7] = 0, 1
-		bomb[10], bomb[11] = u8(rest >> 8), u8(rest)
-	}
-	return bomb
+	return name_budget_bomb(records = records, type = road.type, answer_records = 1 if road.cheap else 0)
 }
 
 // The client's question for `bomb`, with an OPT record so a refusal can carry
@@ -189,16 +183,10 @@ test_an_answer_within_the_name_budget_is_stored :: proc(t: ^testing.T) {
 	}
 	defer harness_stop(&h)
 
-	// What the bomb's name costs once escaped, read rather than written down:
-	// the question's copy, then two a record, so one record past `within` is
-	// past the budget.
-	one := road_bomb(road, records = 1)
-	defer delete(one)
-	name, _, nerr := dns.decode_name(one, dns.HEADER_SIZE, context.temp_allocator)
-	if !testing.expectf(t, nerr == .None, "the bomb's question does not decode: %v", nerr) {
-		return
-	}
-	within := (dns.NAME_BUDGET - len(name)) / (2 * len(name))
+	// The question's copy of the bomb's name, then two a record, so one record
+	// past `within` is past the budget.
+	name := name_budget_bomb_name()
+	within := (dns.NAME_BUDGET - name) / (2 * name)
 	bomb := road_bomb(road, records = within)
 	defer delete(bomb)
 	over := road_bomb(road, records = within + 1)

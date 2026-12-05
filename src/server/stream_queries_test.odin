@@ -84,8 +84,8 @@ Stall_Pair :: struct {
 
 @(private = "file")
 stall_pair :: proc(t: ^testing.T, p: ^Stall_Pair) -> bool {
-	cert, key, have := ensure_profile_certs()
-	if !testing.expect(t, have, "no certificate available and openssl could not make one") {
+	cert, key, have := ensure_profile_certs(t)
+	if !have {
 		return false
 	}
 	listener, bound, listening := testkit.stall_listener(STALL_TIMEOUT, backlog = 1)

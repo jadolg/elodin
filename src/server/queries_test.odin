@@ -151,11 +151,12 @@ test_an_answer_past_the_connection_budget_is_not_moved :: proc(t: ^testing.T) {
 		}
 	}
 	stop_test_loop(&tl)
-	defer delete(runs[1].owned)
+	defer for run in runs {
+		delete(run.owned)
+	}
 	if !testing.expect_value(t, started, len(runs)) {
 		return
 	}
-	defer delete(runs[2].owned)
 	over, fits, largest := runs[0], runs[1], runs[2]
 	testing.expect_value(t, over.moved, Off_Scratch.Over_Budget)
 	testing.expect_value(t, over.waiting, STREAM_MAX_ANSWER_BYTES - 1)

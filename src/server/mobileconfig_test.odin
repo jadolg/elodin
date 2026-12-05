@@ -217,7 +217,7 @@ the builder alone, so a break in the wiring between them shows up here.
 */
 @(test)
 test_serve_doh_returns_the_signed_profile :: proc(t: ^testing.T) {
-	signer, ctx, sok := make_test_profile_signer(t)
+	signer, ctx, sok := make_test_signer(t)
 	if !sok {
 		return
 	}
@@ -256,7 +256,7 @@ supply of distinct profiles to sign.
 */
 @(test)
 test_serve_doh_profile_refuses_a_host_outside_the_certificate :: proc(t: ^testing.T) {
-	signer, ctx, sok := make_test_profile_signer(t)
+	signer, ctx, sok := make_test_signer(t)
 	if !sok {
 		return
 	}
@@ -389,7 +389,7 @@ test_serve_doh_head_reader_refusal_has_no_body :: proc(t: ^testing.T) {
 // does: a client that asked over h2 gets the filename too.
 @(test)
 test_the_h2_profile_is_a_download :: proc(t: ^testing.T) {
-	signer, ctx, sok := make_test_profile_signer(t)
+	signer, ctx, sok := make_test_signer(t)
 	if !sok {
 		return
 	}
