@@ -1,6 +1,5 @@
 package loop
 
-import "base:intrinsics"
 import "core:sys/linux"
 import "core:time"
 
@@ -46,7 +45,7 @@ Wait until `fd` may be read or written, as `events` asks, or until `deadline`.
 The zero deadline is none.
 
 On a fiber this parks it on the loop's epoll; anywhere else - a plain thread, a
-test - it is `ppoll(2)` on the one descriptor, so code that waits through here
+test - it is `poll(2)` on the one descriptor, so code that waits through here
 behaves the same on both and the tests that drive it from a thread of their own
 still mean what they did.
 
@@ -223,26 +222,16 @@ poll_fd :: proc(fd: linux.Fd, events: Events, deadline: Tick) -> Wait_Result {
 		want += {.OUT}
 	}
 	for {
-		/*
-		`ppoll`, not `core:sys/linux`'s `poll`, which on arm64 builds the
-		`timespec` for `ppoll` from a negative timeout by casting it to unsigned:
-		"no timeout" becomes some 18 quadrillion seconds, which the kernel refuses
-		with EINVAL. A nil `timespec` is what `ppoll` takes for none, and it
-		serves both architectures.
-		*/
-		ts: linux.Time_Spec
-		tsp: ^linux.Time_Spec
+		ms := i32(-1) // no deadline: wait until ready
 		if deadline != (Tick{}) {
 			left := time.tick_diff(tick_now(), deadline)
 			if left <= 0 {
 				return .Timeout
 			}
-			ms := ms_ceil(left, max(i32))
-			ts = linux.Time_Spec{uint(ms / 1000), uint(ms % 1000) * 1_000_000}
-			tsp = &ts
+			ms = ms_ceil(left, max(i32))
 		}
 		fds := [1]linux.Poll_Fd{{fd = fd, events = want}}
-		n, err := linux.ppoll(fds[:], tsp, nil)
+		n, err := linux.poll(fds[:], ms)
 		if err == .EINTR {
 			continue
 		}

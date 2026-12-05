@@ -46,39 +46,39 @@ start :: proc(t: ^testing.T, clock: proc "contextless" () -> Tick = nil, loc := 
 	return r, true
 }
 
-// Polls `ready` until it holds or `WAIT` passes, and says whether it held.
+/*
+Whether `ready(data)` holds within `within`, polled every millisecond. The same
+as `testkit.wait_until`, which these tests cannot import: `testkit` imports this
+package.
+*/
 @(private)
-wait_until :: proc(ready: proc(l: ^Loop) -> bool, l: ^Loop) -> bool {
+wait_until :: proc(data: ^$T, ready: proc(data: ^T) -> bool, within := WAIT) -> bool {
 	start := time.tick_now()
-	for !ready(l) && time.tick_since(start) < WAIT {
-		time.sleep(time.Millisecond) // lint:allow a loop's counts move on its own thread; nothing signals them
+	for !ready(data) && time.tick_since(start) < within {
+		time.sleep(time.Millisecond) // lint:allow another thread's state that signals nothing; the poll is bounded by `within`
 	}
-	return ready(l)
+	return ready(data)
 }
 
 // Waits up to `WAIT` for every fiber on `l` to have finished and been put back
 // on a free list.
 @(private)
 fibers_gone :: proc(l: ^Loop) -> bool {
-	return wait_until(proc(l: ^Loop) -> bool {return fibers_alive(l) == 0}, l)
+	return wait_until(l, proc(l: ^Loop) -> bool {return fibers_alive(l) == 0})
 }
 
-// How long `wait_until_asleep` waits.
-@(private = "file")
-ASLEEP_WAIT :: WAIT
-
 /*
-Waits up to `ASLEEP_WAIT` for thread `tid` of this process to be asleep, as
-`/proc` reports it; the caller knows where the thread can block, so asleep is
-there. tlsx_test.odin holds the same procedure: a package's tests cannot reach
-another's.
+Waits up to `WAIT` for thread `tid` of this process to be asleep, as `/proc`
+reports it; the caller knows where the thread can block, so asleep is there. The
+same as `testkit.wait_until_asleep`, which these tests cannot import: `testkit`
+imports this package.
 */
 @(private = "file")
 wait_until_asleep :: proc(tid: linux.Pid) -> bool {
 	path_buf: [64]u8
 	path := fmt.bprintf(path_buf[:], "/proc/self/task/%d/stat", tid)
 	start := time.tick_now()
-	for time.tick_since(start) < ASLEEP_WAIT {
+	for time.tick_since(start) < WAIT {
 		if data, err := os.read_entire_file(path, context.temp_allocator); err == nil {
 			// The state follows the command name, which may hold anything but
 			// ends at the last ')'.
@@ -944,16 +944,13 @@ test_an_unlocked_mutex_is_free_while_its_waiter_waits_to_run :: proc(t: ^testing
 		unlock(&s.m)
 		sync.sema_post(&s.took.done)
 	}, &s)
-	// The waiter is queued once the list has it.
-	for deadline := time.tick_now(); time.tick_since(deadline) < WAIT; {
+	// The premise: the waiter is queued once the list has it.
+	queued := wait_until(&s, proc(s: ^Shared) -> bool {
 		sync.mutex_lock(&s.m.mu)
-		queued := s.m.waiters.head != nil
-		sync.mutex_unlock(&s.m.mu)
-		if queued {
-			break
-		}
-		time.sleep(time.Millisecond)
-	}
+		defer sync.mutex_unlock(&s.m.mu)
+		return s.m.waiters.head != nil
+	})
+	testing.expect(t, queued, "the waiter never queued on the lock")
 	// Keeps the waiter's loop from running it until told to stop.
 	_, _ = spawn(r.l, proc(data: rawptr) {
 		s := (^Shared)(data)
@@ -1004,18 +1001,16 @@ test_mutex_waiters_take_the_lock_in_turn :: proc(t: ^testing.T) {
 			sema_post(&a.s.done)
 		}, &a)
 		// Queued before the next is started, so the order is theirs.
-		for deadline := time.tick_now(); time.tick_since(deadline) < WAIT; {
-			sync.mutex_lock(&s.m.mu)
+		queued := wait_until(&a, proc(a: ^Arg) -> bool {
+			sync.mutex_lock(&a.s.m.mu)
+			defer sync.mutex_unlock(&a.s.m.mu)
 			n := 0
-			for w := s.m.waiters.head; w != nil; w = w.next {
+			for w := a.s.m.waiters.head; w != nil; w = w.next {
 				n += 1
 			}
-			sync.mutex_unlock(&s.m.mu)
-			if n == a.id {
-				break
-			}
-			time.sleep(time.Millisecond)
-		}
+			return n == a.id
+		})
+		testing.expectf(t, queued, "waiter %d never queued behind the ones before it", a.id)
 	}
 	unlock(&s.m)
 	for _ in 0 ..< 3 {
@@ -1256,12 +1251,8 @@ test_cancel_all_reaches_a_fiber_waiting_on_a_descriptor :: proc(t: ^testing.T) {
 	before it got there, `wait_fd` returns `.Cancelled` without ever parking, and
 	this would pass without a parked waiter having been woken at all.
 	*/
-	waiter := sync.atomic_load(&s.waiter)
-	start := time.tick_now()
-	for sync.atomic_load(&waiter.state) != .Parked && time.tick_since(start) < WAIT {
-		time.sleep(time.Millisecond)
-	}
-	testing.expect(t, sync.atomic_load(&waiter.state) == .Parked, "the waiter never parked on the descriptor")
+	parked := wait_until(sync.atomic_load(&s.waiter), proc(f: ^Fiber) -> bool {return sync.atomic_load(&f.state) == .Parked})
+	testing.expect(t, parked, "the waiter never parked on the descriptor")
 	cancel_all(l)
 	woke := sync.sema_wait_with_timeout(&s.done, WAIT)
 	testing.expect(t, woke, "cancel_all did not end the wait")
@@ -1320,8 +1311,8 @@ test_a_fiber_started_after_cancel_all_starts_cancelled :: proc(t: ^testing.T) {
 }
 
 /*
-A wait with no deadline off a loop waits, rather than failing at once: `ppoll`
-with no timeout, which `core:sys/linux`'s `poll` cannot express on arm64.
+A wait with no deadline off a loop waits, rather than failing at once: `poll`
+with no timeout.
 */
 @(test)
 test_a_wait_off_a_loop_with_no_deadline_waits :: proc(t: ^testing.T) {

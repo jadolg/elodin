@@ -44,6 +44,41 @@ type_bitmap :: proc(types: ..dns.Type) -> []u8 {
 	return out
 }
 
+/*
+Whether `ready(data)` holds within `within`, polled every millisecond and asked
+once more at the end: for a state another thread reaches, a reader, a worker or
+a loop's counts, that signals nothing a test can wait on.
+*/
+wait_until :: proc(data: ^$T, ready: proc(data: ^T) -> bool, within: time.Duration) -> bool {
+	start := loop.tick_now()
+	for !ready(data) && loop.tick_since(start) < within {
+		time.sleep(time.Millisecond) // lint:allow the poll interval of a deadline-bounded wait
+	}
+	return ready(data)
+}
+
+/*
+Whether thread `tid` of this process is asleep within `within`, as `/proc`
+reports it. The caller knows where the thread can block, so asleep is there.
+*/
+wait_until_asleep :: proc(tid: linux.Pid, within: time.Duration) -> bool {
+	path_buf: [64]u8
+	path := fmt.bprintf(path_buf[:], "/proc/self/task/%d/stat", tid)
+	start := loop.tick_now()
+	for loop.tick_since(start) < within {
+		if data, err := os.read_entire_file(path, context.temp_allocator); err == nil {
+			// The state follows the command name, which may hold anything but
+			// ends at the last ')'.
+			stat := string(data)
+			if end := strings.last_index_byte(stat, ')'); end >= 0 && end + 2 < len(stat) && stat[end + 2] == 'S' {
+				return true
+			}
+		}
+		time.sleep(time.Millisecond) // lint:allow /proc reports a thread's state; there is no event to wait on
+	}
+	return false
+}
+
 // Bytes `fd` sent that its peer has not acknowledged: `SIOCOUTQ`. -1 when the
 // kernel will not say.
 unacked_bytes :: proc(fd: linux.Fd) -> int {

@@ -10,6 +10,7 @@ import "core:time"
 import "elodin:config"
 import "elodin:dns"
 import "elodin:netx"
+import "elodin:testkit"
 
 /*
 Bind a loopback UDP socket and report the endpoint it landed on.
@@ -224,20 +225,6 @@ accept_until_stop :: proc(listener: net.TCP_Socket, stop: ^bool) -> (net.TCP_Soc
 }
 
 /*
-Whether `ready(data)` holds within `within`, polled every millisecond: for a
-state another thread reaches, a pool worker or a reader, that signals nothing a
-test can wait on.
-*/
-@(private)
-wait_until :: proc(data: ^$T, ready: proc(data: ^T) -> bool, within: time.Duration) -> bool {
-	start := time.tick_now()
-	for !ready(data) && time.tick_since(start) < within {
-		time.sleep(time.Millisecond) // lint:allow the poll interval of a deadline-bounded wait
-	}
-	return ready(data)
-}
-
-/*
 Whether `m` has counted `n` queries within `within`. A mute mock sends nothing
 back, so nothing orders its count before the caller's timeout: the caller can
 be done while the mock's thread has yet to read what it was sent.
@@ -249,7 +236,7 @@ await_hits :: proc(m: ^Echo_Mock, n: int, within := 5 * time.Second) -> bool {
 		n: int,
 	}
 	want := Want{m, n}
-	return wait_until(&want, proc(w: ^Want) -> bool {return sync.atomic_load(&w.m.hits) >= w.n}, within)
+	return testkit.wait_until(&want, proc(w: ^Want) -> bool {return sync.atomic_load(&w.m.hits) >= w.n}, within)
 }
 
 // `msg` behind its two-byte length prefix (RFC 1035 section 4.2.2), in `allocator`.

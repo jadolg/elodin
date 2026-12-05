@@ -9,6 +9,7 @@ import "core:time"
 import "elodin:dns"
 import "elodin:loop"
 import "elodin:netx"
+import "elodin:testkit"
 
 /*
 Several readers, one port.
@@ -36,8 +37,7 @@ Received_Probe :: struct {
 }
 
 @(private = "file")
-received_reached :: proc(data: rawptr) -> bool {
-	p := cast(^Received_Probe)data
+received_reached :: proc(p: ^Received_Probe) -> bool {
 	total: u64
 	for &reader in p.listeners.udp {
 		total += sync.atomic_load(&reader.received)
@@ -155,7 +155,7 @@ test_the_kernel_spreads_datagrams_over_the_readers :: proc(t: ^testing.T) {
 		listeners = &l,
 		want      = u64(opened),
 	}
-	if !testing.expect(t, wait_until(received_reached, &probe, 5 * time.Second), "not every datagram was read") {
+	if !testing.expect(t, testkit.wait_until(&probe, received_reached, 5 * time.Second), "not every datagram was read") {
 		return
 	}
 
@@ -240,8 +240,7 @@ Reader_Probe :: struct {
 }
 
 @(private = "file")
-reader_counts_reached :: proc(data: rawptr) -> bool {
-	p := cast(^Reader_Probe)data
+reader_counts_reached :: proc(p: ^Reader_Probe) -> bool {
 	return(
 		sync.atomic_load(&p.listeners.udp[0].received) >= p.received &&
 		sync.atomic_load(&p.server.stats.dropped) >= p.dropped \
@@ -284,7 +283,7 @@ test_a_refused_start_drops_the_datagram_and_keeps_the_reader :: proc(t: ^testing
 		probe.received, probe.dropped = u64(i), u64(i)
 		if !testing.expectf(
 			t,
-			wait_until(reader_counts_reached, &probe, 5 * time.Second),
+			testkit.wait_until(&probe, reader_counts_reached, 5 * time.Second),
 			"datagram %d: received %d, dropped %d",
 			i,
 			sync.atomic_load(&l.udp[0].received),
@@ -470,12 +469,11 @@ test_a_reader_lets_its_queries_run_between_batches :: proc(t: ^testing.T) {
 		l: ^Listeners,
 	}
 	drained := Drained{&s, &l}
-	testing.expect(t, wait_until(proc(data: rawptr) -> bool {
-			d := (^Drained)(data)
+	testing.expect(t, testkit.wait_until(&drained, proc(d: ^Drained) -> bool {
 			return sync.atomic_load(&d.l.udp[0].received) > 0 &&
 				unread_bytes(linux.Fd(d.l.udp[0].socket)) == 0 &&
 				queries_pending(d.s) == 0
-		}, &drained, 5 * time.Second), "the reader never worked through its queue")
+		}, 5 * time.Second), "the reader never worked through its queue")
 	last := sync.atomic_load(&l.udp[0].received)
 	// The premise: more arrived than may be in flight, so reading them all before
 	// answering any would have had to drop some.

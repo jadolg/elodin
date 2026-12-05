@@ -43,14 +43,13 @@ barrier_job :: proc(data: rawptr) {
 
 // Whether the first reader has taken a datagram off its socket.
 @(private = "file")
-datagram_read :: proc(data: rawptr) -> bool {
-	l := cast(^Listeners)data
+datagram_read :: proc(l: ^Listeners) -> bool {
 	return len(l.udp) > 0 && sync.atomic_load(&l.udp[0].received) >= 1
 }
 
 @(private = "file")
-barrier_started :: proc(data: rawptr) -> bool {
-	return sync.atomic_load(&(cast(^Barrier)data).started)
+barrier_started :: proc(b: ^Barrier) -> bool {
+	return sync.atomic_load(&b.started)
 }
 
 /*
@@ -73,7 +72,7 @@ send_bare_header :: proc(t: ^testing.T, l: ^Listeners) -> (queued, sent: bool) {
 		return false, false
 	}
 	net.close(client)
-	return wait_until(datagram_read, l, 2 * time.Second), true
+	return testkit.wait_until(l, datagram_read, 2 * time.Second), true
 }
 
 /*
@@ -105,7 +104,7 @@ test_read_loop_does_not_release_a_context_its_jobs_hold :: proc(t: ^testing.T) {
 		stop_test_listeners(l, tl)
 	}
 	testing.expect(t, submit_query(&s, barrier_job, &barrier, 0) == .Accepted, "could not start the held query")
-	if !wait_until(barrier_started, &barrier, time.Second) {
+	if !testkit.wait_until(&barrier, barrier_started, time.Second) {
 		abandon(&barrier, &l, &tl)
 		testing.expect(t, false, "the held query never started")
 		return
@@ -163,14 +162,13 @@ Refused_Probe :: struct {
 }
 
 @(private = "file")
-conn_refused_reached :: proc(data: rawptr) -> bool {
-	p := cast(^Refused_Probe)data
+conn_refused_reached :: proc(p: ^Refused_Probe) -> bool {
 	return sync.atomic_load(&p.server.stats.conn_refused) >= p.want
 }
 
 @(private = "file")
-slot_taken :: proc(data: rawptr) -> bool {
-	return active_connections(&(cast(^Listeners)data).conns) >= 1
+slot_taken :: proc(l: ^Listeners) -> bool {
+	return active_connections(&l.conns) >= 1
 }
 
 @(test)
@@ -199,7 +197,7 @@ test_a_connection_past_the_limit_is_counted :: proc(t: ^testing.T) {
 
 	// The accept loop has to have taken the first one before the second arrives,
 	// or the limit is not what refuses it.
-	taken := wait_until(slot_taken, &l, 2 * time.Second)
+	taken := testkit.wait_until(&l, slot_taken, 2 * time.Second)
 	if !testing.expect(t, taken, "the first connection never occupied the only slot") {
 		return
 	}
@@ -214,7 +212,7 @@ test_a_connection_past_the_limit_is_counted :: proc(t: ^testing.T) {
 		server = &s,
 		want   = 1,
 	}
-	counted := wait_until(conn_refused_reached, &probe, 2 * time.Second)
+	counted := testkit.wait_until(&probe, conn_refused_reached, 2 * time.Second)
 	testing.expectf(
 		t,
 		counted,
@@ -268,7 +266,7 @@ test_a_connection_over_its_prefix_share_is_refused :: proc(t: ^testing.T) {
 	}
 	defer net.close(first)
 
-	if !testing.expect(t, wait_until(slot_taken, &l, 2 * time.Second), "the first connection never landed") {
+	if !testing.expect(t, testkit.wait_until(&l, slot_taken, 2 * time.Second), "the first connection never landed") {
 		return
 	}
 
@@ -282,7 +280,7 @@ test_a_connection_over_its_prefix_share_is_refused :: proc(t: ^testing.T) {
 		server = &s,
 		want   = 1,
 	}
-	counted := wait_until(conn_refused_reached, &probe, 2 * time.Second)
+	counted := testkit.wait_until(&probe, conn_refused_reached, 2 * time.Second)
 	testing.expectf(
 		t,
 		counted,

@@ -8,6 +8,7 @@ import "core:time"
 import "elodin:config"
 import "elodin:h2"
 import "elodin:loop"
+import "elodin:testkit"
 import "elodin:tlsx"
 
 /*
@@ -111,7 +112,7 @@ stop_reader :: proc(r: ^Reader_Loop) {
 // Waits up to five seconds for every reader counted against `u` to have gone.
 @(private = "file")
 readers_gone :: proc(u: ^Upstream) -> bool {
-	return wait_until(u, proc(u: ^Upstream) -> bool {return h2_readers_running(u) == 0}, 5 * time.Second)
+	return testkit.wait_until(u, proc(u: ^Upstream) -> bool {return h2_readers_running(u) == 0}, 5 * time.Second)
 }
 
 @(private = "file")

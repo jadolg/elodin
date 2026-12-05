@@ -5,6 +5,7 @@ import "core:time"
 import "elodin:cache"
 import "elodin:config"
 import "elodin:dns"
+import "elodin:testkit"
 
 /*
 Issue #623: misses held by a dead upstream must not take the whole of
@@ -141,7 +142,7 @@ test_a_wait_on_a_refresh_holds_a_place :: proc(t: ^testing.T) {
 		// None with none left: the client is served as when `start_refresh`
 		// declines, and starts no refresh. Its refresh's, with one.
 		testing.expectf(t, int(s.stats.upstream_shed - before) == left, "%d left: %d turned away, want %d", left, s.stats.upstream_shed - before, left)
-		drained := wait_until(proc(data: rawptr) -> bool {return queries_pending((^Server)(data)) == 0}, &s, 2 * time.Second)
+		drained := testkit.wait_until(&s, proc(s: ^Server) -> bool {return queries_pending(s) == 0}, 2 * time.Second)
 		testing.expectf(t, drained, "%d left: queries still pending", left)
 		testing.expectf(t, s.upstream_waits == ceiling - left, "%d left: %d places held after, want %d", left, s.upstream_waits, ceiling - left)
 	}

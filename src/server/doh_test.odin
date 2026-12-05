@@ -359,8 +359,7 @@ Split_Pair :: struct {
 // Everything the client wrote has reached the handler's socket and been read
 // off it.
 @(private = "file")
-all_read :: proc(data: rawptr) -> bool {
-	p := (^Split_Pair)(data)
+all_read :: proc(p: ^Split_Pair) -> bool {
 	return testkit.unacked_bytes(linux.Fd(p.client)) == 0 && unread_bytes(linux.Fd(p.accepted)) == 0
 }
 
@@ -371,7 +370,7 @@ send_and_wait_read :: proc(t: ^testing.T, p: ^Split_Pair, part: string, which: s
 	if _, serr := net.send_tcp(p.client, transmute([]u8)part); !testing.expectf(t, serr == nil, "cannot send: %v", serr, loc = loc) {
 		return false
 	}
-	return testing.expectf(t, wait_until(all_read, p, 2 * time.Second), "the handler never read the %s write", which, loc = loc)
+	return testing.expectf(t, testkit.wait_until(p, all_read, 2 * time.Second), "the handler never read the %s write", which, loc = loc)
 }
 
 // What `client` reads until `needle` has come `count` times, an error, or the

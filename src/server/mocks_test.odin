@@ -905,20 +905,6 @@ seed_cache :: proc(
 	return testing.expect(t, cache.put(answers, key, wire, decoded, checked), "the answer was not cached", loc = loc)
 }
 
-// Whether `predicate` holds within `within`, asked every millisecond and once
-// more at the end.
-@(private)
-wait_until :: proc(predicate: proc(data: rawptr) -> bool, data: rawptr, within: time.Duration) -> bool {
-	start := time.tick_now()
-	for time.tick_since(start) < within {
-		if predicate(data) {
-			return true
-		}
-		time.sleep(time.Millisecond) // lint:allow the poll interval of a deadline-bounded wait
-	}
-	return predicate(data)
-}
-
 // An NSEC at `owner` whose next name is `next`.
 @(private)
 nsec_at :: proc(owner, next: string, types: ..dns.Type) -> dns.Record {

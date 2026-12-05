@@ -432,8 +432,8 @@ switch_to_scheduler :: proc "contextless" (f: ^Fiber) {
 /*
 At most this many bytes of registered thread-locals, in all.
 
-Three are registered today - the generation a query has pinned, whether it is a
-prefetch, and the errno of the last failed handshake - for a few dozen bytes.
+What is registered - the generation a query has pinned, whether it is a
+prefetch, the errno of the last failed handshake - comes to a few dozen bytes.
 Copied on every switch, so the figure stays small on purpose.
 */
 LOCALS_MAX :: 64

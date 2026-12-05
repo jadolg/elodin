@@ -1225,7 +1225,7 @@ Wait for the socket, with the connection's lock released. A zero timeout waits
 indefinitely, as a blocking socket with no SO_RCVTIMEO would.
 
 On a loop this parks the fiber on the loop's epoll, and the loop runs other
-connections meanwhile; off one - the blocklist downloads, a test - it is `ppoll`.
+connections meanwhile; off one - the blocklist downloads, a test - it is `poll`.
 Either way the deadline is the one the caller took at the start of the transfer,
 so a wait woken early and found not ready resumes against what is left of it
 rather than starting over. A cancelled fiber's wait ends as a timeout does.
