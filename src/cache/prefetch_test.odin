@@ -1,5 +1,6 @@
 package cache
 
+import "core:sync"
 import "core:testing"
 import "core:time"
 import "elodin:loop"
@@ -112,10 +113,17 @@ test_prefetch_is_claimed_only_where_asked_and_eligible :: proc(t: ^testing.T) {
 
 	every := prefetch_cache(min_ttl = 0)
 	defer destroy(every)
-	// Eight seconds, under the default's nine; 750 ms left is inside its last tenth.
-	testing.expect(t, age_into(every, "tiny", 8, 750 * time.Millisecond), "the entry was not stored")
-	_, tiny, tiny_ok := get(every, "tiny", context.temp_allocator, prefetch = true)
-	testing.expect(t, tiny_ok && tiny.prefetch, "prefetch_min_ttl: 0 left an eight-second entry out")
+	// Eight seconds, under the default's nine, judged at a moment the test picks
+	// inside its last tenth: the window is too short to reach through `get`'s clock.
+	if !testing.expect(t, age_into(every, "tiny", 8, 750 * time.Millisecond), "the entry was not stored") {
+		return
+	}
+	tiny := entry_of(every, "tiny")
+	s := shard_for(every, "tiny", sync.atomic_load(&every.shard_bits))
+	sync.mutex_lock(&s.mu)
+	claimed := claim_prefetch(every, tiny, loop.moment_add(tiny.expires, -500 * time.Millisecond))
+	sync.mutex_unlock(&s.mu)
+	testing.expect(t, claimed, "prefetch_min_ttl: 0 left an eight-second entry out")
 
 	off := make_cache(Options{max_entries = 8, max_ttl = 86400, prefetch = false})
 	defer destroy(off)

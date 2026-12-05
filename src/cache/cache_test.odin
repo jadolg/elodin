@@ -24,10 +24,15 @@ wire_and_msg :: proc(m: dns.Message, allocator := context.temp_allocator) -> ([]
 	return wire, decoded
 }
 
-// Whether a TTL read back is the `want` stored: whole seconds since the store
-// are taken off it, so it is one less when a second boundary passed meanwhile.
-ttl_fresh :: proc(got, want: u32) -> bool {
-	return got == want || got == want - 1
+// Whole seconds since `m`, which bounds what a read after `m` takes off a TTL
+// stored after it: `get` takes off the whole seconds since the store.
+seconds_since :: proc(m: loop.Moment) -> u32 {
+	return u32(time.duration_seconds(loop.moment_since(m)))
+}
+
+// Whether a TTL read back is the `want` stored, less no more than `gone` seconds.
+ttl_fresh :: proc(got, want, gone: u32) -> bool {
+	return got <= want && want - got <= gone
 }
 
 // An RRSIG over `covered` at `name`, expiring at `expiration`, carried with
@@ -112,6 +117,7 @@ test_put_and_get :: proc(t: ^testing.T) {
 	kb: [KEY_MAX]u8
 	key := key_for(kb[:], "example.com.")
 
+	before := loop.moment_now()
 	testing.expect(t, put(c, key, wire, msg), "put should succeed")
 	testing.expect_value(t, len_entries(c), 1)
 
@@ -124,7 +130,7 @@ test_put_and_get :: proc(t: ^testing.T) {
 		return
 	}
 	ttl := decoded.answer[0].ttl
-	testing.expectf(t, ttl_fresh(ttl, 300), "the TTL came back as %d, not the 300 stored", ttl)
+	testing.expectf(t, ttl_fresh(ttl, 300, seconds_since(before)), "the TTL came back as %d, not the 300 stored", ttl)
 
 	_, _, miss := get(c, key_for(kb[:], "other.com."), context.temp_allocator)
 	testing.expect(t, !miss, "expected a miss for an unrelated name")
@@ -144,6 +150,7 @@ test_ttl_clamping :: proc(t: ^testing.T) {
 	wire, msg := build_answer("long.example.", 3600)
 	kb: [KEY_MAX]u8
 	key := key_for(kb[:], "long.example.")
+	before := loop.moment_now()
 	testing.expect(t, put(c, key, wire, msg), "put should succeed")
 
 	got, _, ok := get(c, key, context.temp_allocator)
@@ -155,7 +162,7 @@ test_ttl_clamping :: proc(t: ^testing.T) {
 	// And handed out no longer either: the stored figure is clamped with the
 	// lifetime, so what the client is told cannot outlast the entry it came
 	// from. See `ttl_ceiling_test.odin` for what that is worth.
-	testing.expectf(t, ttl_fresh(decoded.answer[0].ttl, 120), "the TTL went out as %d, not the 120 it was clamped to", decoded.answer[0].ttl)
+	testing.expectf(t, ttl_fresh(decoded.answer[0].ttl, 120, seconds_since(before)), "the TTL went out as %d, not the 120 it was clamped to", decoded.answer[0].ttl)
 	free_all(context.temp_allocator)
 }
 
@@ -890,6 +897,7 @@ test_a_denial_whose_soa_ttl_has_the_top_bit_set_is_kept :: proc(t: ^testing.T) {
 	nx.authority[0].ttl = 0x8000_0e10
 	w, m := wire_and_msg(nx)
 	key := key_for(kb[:], "nx.example.test.")
+	before := loop.moment_now()
 	if !testing.expect(t, put(c, key, w, m), "a denial with a top-bit SOA TTL was not cached") {
 		return
 	}
@@ -902,7 +910,7 @@ test_a_denial_whose_soa_ttl_has_the_top_bit_set_is_kept :: proc(t: ^testing.T) {
 		return
 	}
 	// Each record goes out at its own TTL up to `max_ttl`: positive and capped.
-	testing.expectf(t, ttl_fresh(served.authority[0].ttl, 86400), "the SOA went out at %d, not the 86400 max_ttl allows", served.authority[0].ttl)
+	testing.expectf(t, ttl_fresh(served.authority[0].ttl, 86400, seconds_since(before)), "the SOA went out at %d, not the 86400 max_ttl allows", served.authority[0].ttl)
 	free_all(context.temp_allocator)
 }
 
