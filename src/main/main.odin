@@ -831,7 +831,8 @@ mixed_validation_warning :: proc(cfg: ^config.Config) -> (text: string, say: boo
 }
 
 // Only with a stream listener, as the connection table is theirs; measured
-// against the machine the load measured.
+// against `cfg.server.sizing.machine`: the load's own for `--check` and at
+// startup, and after a reload the startup one, which the reload keeps.
 @(private)
 connection_memory_warning :: proc(cfg: ^config.Config) -> (text: string, say: bool) {
 	if !config.stream_listeners_enabled(cfg.listeners) {
