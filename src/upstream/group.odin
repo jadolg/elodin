@@ -78,6 +78,13 @@ release_racer :: proc(b: ^Racer_Budget) {
 	}
 }
 
+/*
+The group of `cfg`'s servers, in `allocator`. `Out_Of_Memory` when `allocator`
+refuses an allocation, with nothing kept: a group short a member would apply a
+configuration nobody wrote. A server that cannot be built otherwise, OpenSSL
+failing a TLS context included, is logged and left out, and `Not_Resolved`
+comes back when that leaves none.
+*/
 make_group :: proc(
 	cfg: config.Upstream_Config,
 	allocator := context.allocator,
@@ -94,15 +101,30 @@ make_group :: proc(
 	err: Error,
 ) {
 	g = new(Group, allocator)
+	if g == nil {
+		return nil, .Out_Of_Memory
+	}
 	g.racers = racers
 	g.strategy = cfg.strategy
 	g.timeout = cfg.timeout
 	g.attempts = max(cfg.attempts, 1)
 	g.allocator = allocator
 
-	servers := make([dynamic]^Upstream, 0, len(cfg.servers), allocator)
+	// Sized for every server, so no `append` below can be refused.
+	servers, merr := make([dynamic]^Upstream, 0, len(cfg.servers), allocator)
+	if merr != nil {
+		free(g, allocator)
+		return nil, .Out_Of_Memory
+	}
 	for spec in cfg.servers {
 		u, uerr := make_upstream(spec, cfg.max_idle, cfg.idle_timeout, allocator, cookies = cookies, outstanding = outstanding, resolve = resolve)
+		if uerr == .Out_Of_Memory {
+			// A group short a member would apply a configuration nobody
+			// wrote; refused whole, a reload keeps the running one.
+			g.servers = servers[:]
+			destroy_group(g)
+			return nil, .Out_Of_Memory
+		}
 		if uerr != .None {
 			logx.errorf("upstream %s: not usable (%v)", spec.name, uerr)
 			continue

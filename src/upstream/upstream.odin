@@ -336,7 +336,7 @@ make_upstream :: proc(
 		if terr != .None {
 			logx.errorf("upstream %s: cannot create TLS context: %s", spec.name, tlsx.describe_error(terr, context.temp_allocator))
 			destroy(u)
-			return nil, .TLS_Failed
+			return nil, .Out_Of_Memory if terr == .Out_Of_Memory else .TLS_Failed
 		}
 		u.tls_ctx = ctx
 	}

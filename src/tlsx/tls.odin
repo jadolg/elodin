@@ -27,6 +27,8 @@ Error :: enum u8 {
 	// The host's OpenSSL policy leaves no version and suite this server will
 	// use; see `hold_to_floor`.
 	No_Suite,
+	// The allocator had no room for the context.
+	Out_Of_Memory,
 }
 
 Context :: struct {
@@ -411,7 +413,7 @@ Create a client context.
 `verify` turns on full chain and hostname verification against the system trust
 store (or `ca_file` when given). Turning it off is only sensible when pinning to
 an upstream by IP with a self-signed certificate. `Context_Failed` when OpenSSL
-refuses a setting or `allocator` has no room for the context.
+refuses a setting, `Out_Of_Memory` when `allocator` has no room for the context.
 */
 client_context :: proc(
 	verify: bool,
@@ -459,7 +461,7 @@ client_context :: proc(
 
 	ctx = new(Context, allocator)
 	if ctx == nil {
-		return nil, .Context_Failed
+		return nil, .Out_Of_Memory
 	}
 	ok = true
 	ctx.ptr = ptr
@@ -787,7 +789,7 @@ Create a server context from a PEM certificate chain and private key.
 
 `alpn_protocols` lists what the server will speak, most preferred first. A
 client offering none of them gets a fatal alert rather than a mismatched
-connection. `Context_Failed` when `allocator` has no room for the context.
+connection. `Out_Of_Memory` when `allocator` has no room for the context.
 */
 server_context :: proc(
 	cert_file, key_file: string,
@@ -849,7 +851,7 @@ server_context :: proc(
 
 	ctx = new(Context, allocator)
 	if ctx == nil {
-		return nil, .Context_Failed
+		return nil, .Out_Of_Memory
 	}
 	ok = true
 	ctx.ptr = ptr
