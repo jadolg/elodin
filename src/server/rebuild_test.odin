@@ -94,21 +94,15 @@ test_a_rebuild_does_not_take_the_signals_main_acts_on :: proc(t: ^testing.T) {
 	// The host gone, the download fails and the rebuild is over.
 	net.close(listener)
 	listener_open = false
-	deadline := time.tick_add(time.tick_now(), 10 * time.Second)
-	for !rebuild_done(&r) && time.tick_diff(time.tick_now(), deadline) > 0 {
-		time.sleep(10 * time.Millisecond)
+	done :: proc(data: rawptr) -> bool {
+		return rebuild_done((^Rebuild)(data))
 	}
-	testing.expect(t, rebuild_done(&r), "the rebuild did not end once its host was gone")
+	testing.expect(t, wait_until(done, &r, 10 * time.Second), "the rebuild did not end once its host was gone")
 	// Its thread reads `s` and the engine, which are this frame's: it is
 	// waited for even past the deadline, up to the `FETCH_DEADLINE` that bounds
 	// it, and past that the frame cannot be given back, so the run stops.
-	if !rebuild_done(&r) {
-		ended := wait_until(proc(data: rawptr) -> bool {
-				return rebuild_done((^Rebuild)(data))
-			}, &r, FETCH_DEADLINE + 10 * time.Second)
-		if !ended {
-			panic("the rebuild outlived FETCH_DEADLINE, and its thread holds this frame")
-		}
+	if !rebuild_done(&r) && !wait_until(done, &r, FETCH_DEADLINE + 10 * time.Second) {
+		panic("the rebuild outlived FETCH_DEADLINE, and its thread holds this frame")
 	}
 	current, over := rebuild_collect(&r)
 	testing.expect(t, over, "a rebuild that is over was not collected")

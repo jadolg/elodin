@@ -52,11 +52,7 @@ outgoing buffer comes about.
 id_client_query :: proc(cookie := false) -> []u8 {
 	opt: Maybe(dns.Record)
 	if cookie {
-		client_half := make([]u8, 8, context.temp_allocator)
-		for i in 0 ..< len(client_half) {
-			client_half[i] = u8(0xa0 + i)
-		}
-		opt = opt_with(.Cookie, client_half)
+		opt = opt_with(.Cookie, test_client_cookie())
 	}
 	return test_query(QNAME, id = CLIENT_ID, opt = opt)
 }
@@ -91,7 +87,11 @@ ask_for_id :: proc(
 	if !testing.expect(t, served, "the query went unanswered") {
 		return 0, nil, result, false
 	}
-	return u16(x.seen[0]) << 8 | u16(x.seen[1]), out, result, true
+	id, id_ok := dns.peek_id(x.seen[:x.seen_len])
+	if !testing.expect(t, id_ok, "the forwarded query is too short to carry an id") {
+		return 0, nil, result, false
+	}
+	return id, out, result, true
 }
 
 @(test)

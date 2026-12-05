@@ -796,9 +796,6 @@ test_an_undecodable_answer_is_refused_not_forwarded :: proc(t: ^testing.T) {
 	records := make([]dns.Record, 1, context.temp_allocator)
 	records[0] = a_record("undecodable.attacker.example.", {192, 168, 1, 1})
 	reply := test_reply("undecodable.attacker.example.", .A, ..records)
-	if !testing.expect(t, len(reply) > dns.HEADER_SIZE, "the reply did not encode") {
-		return
-	}
 	// A hundred additional records that are not there is more than the
 	// remaining bytes can hold, which is what the decoder refuses.
 	patched := with_arcount(reply, 100)
@@ -875,9 +872,6 @@ test_an_https_answer_cannot_smuggle_an_address_in_the_additional_section :: proc
 	}
 	additional := []dns.Record{a_record("target.attacker.example.", {192, 168, 1, 1})}
 	reply := test_reply("svc.attacker.example.", .HTTPS, ..answers, additional = additional)
-	if !testing.expect(t, reply != nil, "the reply did not encode") {
-		return
-	}
 
 	cfg := rebind_config()
 	msg, ok := ask_with_reply(t, &cfg, "svc.attacker.example.", .HTTPS, reply)
@@ -896,9 +890,6 @@ test_an_https_answer_cannot_smuggle_an_address_in_the_additional_section :: proc
 	plain := []dns.Record{a_record("ok.example.", {93, 184, 216, 34})}
 	glue := []dns.Record{a_record("ns.somewhere.example.", {192, 168, 1, 1})}
 	wire := test_reply("ok.example.", .A, ..plain, additional = glue)
-	if !testing.expect(t, wire != nil, "the second reply did not encode") {
-		return
-	}
 	cfg2 := rebind_config()
 	msg2, ok2 := ask_with_reply(t, &cfg2, "ok.example.", .A, wire)
 	if ok2 {

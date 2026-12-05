@@ -1,7 +1,6 @@
 package server
 
 import "core:testing"
-import "elodin:cache"
 import "elodin:config"
 import "elodin:dns"
 
@@ -99,13 +98,7 @@ upstream_answer :: proc(records: int, extra: bool) -> []u8 {
 	for i in 0 ..< len(nsid) {
 		nsid[i] = u8('a' + i % 26)
 	}
-	options := make([]dns.EDNS_Option, 1, context.temp_allocator)
-	options[0] = dns.EDNS_Option {
-		code = u16(dns.EDNS_Option_Code.NSID),
-		data = nsid,
-	}
-	opt := opt_record()
-	opt.data = dns.Rdata_OPT{options = options}
+	opt := opt_with(.NSID, nsid)
 
 	additional := make([dynamic]dns.Record, 0, 2, context.temp_allocator)
 	if extra {
@@ -155,25 +148,8 @@ after the answer is encoded, which is a size question of its own and is pinned
 in `cookie_fit_test.odin`.
 */
 @(private = "file")
-answer_once :: proc(t: ^testing.T, stored: []u8, query: []u8) -> (out: []u8, ok: bool) {
-	cfg := test_config()
-	cfg.cache.enabled = true
-	cfg.cookies.enabled = false
-
-	answers := cache.make_cache(cache.Options{max_entries = 8, max_ttl = 3600})
-	defer cache.destroy(answers)
-
-	s := Server {
-		cfg     = &cfg,
-		answers = answers,
-	}
-	if !seed_cache(t, answers, QNAME, stored) {
-		return nil, false
-	}
-
-	response, outcome, served := handle_query(&s, query, .UDP, CLIENT, context.temp_allocator)
-	testing.expect_value(t, outcome, Outcome.Cached)
-	return response, served
+answer_once :: proc(t: ^testing.T, stored: []u8, query: []u8, loc := #caller_location) -> (out: []u8, ok: bool) {
+	return cookie_roundtrip(t, QNAME, stored, query, .UDP, CLIENT, enabled = false, loc = loc)
 }
 
 // What the cases below read off a reply.

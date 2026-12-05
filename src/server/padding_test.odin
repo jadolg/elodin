@@ -105,6 +105,7 @@ test_the_clear_transports_are_not_padded :: proc(t: ^testing.T) {
 		if !testing.expectf(t, ok, "%v: the query went unanswered", proto) {
 			return
 		}
+		answers_the_rewrite(t, out)
 
 		_, found := dns.peek_edns_option(out, .Padding)
 		testing.expectf(t, !found, "%v: the answer came back padded", proto)
@@ -130,14 +131,11 @@ test_a_client_that_did_not_ask_for_padding_is_not_padded :: proc(t: ^testing.T) 
 		s := rewrite_server(&cfg, PADDED)
 
 		query := padding_query(false)
-		if !testing.expect(t, query != nil, "could not build the query") {
-			return
-		}
-
 		out, _, ok := handle_query(&s, query, proto, TEST_CLIENT, context.temp_allocator)
 		if !testing.expectf(t, ok, "%v: the query went unanswered", proto) {
 			return
 		}
+		answers_the_rewrite(t, out)
 
 		_, found := dns.peek_edns_option(out, .Padding)
 		testing.expectf(t, !found, "%v: an unpadded client was handed padding", proto)

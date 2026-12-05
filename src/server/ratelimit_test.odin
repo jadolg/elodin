@@ -854,7 +854,7 @@ test_the_bytes_a_prefix_is_sent_do_not_depend_on_the_answer :: proc(t: ^testing.
 
 	large_bytes := 0
 	{
-		r := make_rate_limiter(RATE, 0, nil, ESTIMATE)
+		r := make_rate_limiter(RATE, 0, response_size_estimate = ESTIMATE)
 		defer destroy_rate_limiter(r)
 		client := v4(203, 0, 113, 60)
 		for _ in 0 ..< 1000 {
@@ -870,7 +870,7 @@ test_the_bytes_a_prefix_is_sent_do_not_depend_on_the_answer :: proc(t: ^testing.
 
 	small_bytes := 0
 	{
-		r := make_rate_limiter(RATE, 0, nil, ESTIMATE)
+		r := make_rate_limiter(RATE, 0, response_size_estimate = ESTIMATE)
 		defer destroy_rate_limiter(r)
 		client := v4(203, 0, 113, 61)
 		for _ in 0 ..< 1000 {
@@ -898,9 +898,9 @@ test_the_bytes_a_prefix_is_sent_do_not_depend_on_the_answer :: proc(t: ^testing.
 	)
 	/*
 	And there is no spread: what the attacker chooses is how many answers their
-	bytes are cut into, not how many bytes their answers come to. Within a
-	token of each other, since the large answer is charged in whole tokens - ten
-	for 1232 bytes at 128 - so the last one may overshoot by a fraction of one.
+	bytes are cut into, not how many bytes their answers come to. The large
+	flood still draws more than half the ceiling, so the bound above is a bound
+	on a flood that reached it, not on one the limiter stopped early.
 	*/
 	testing.expectf(
 		t,
@@ -923,7 +923,7 @@ ceiling unless an operator writes one.
 test_an_answer_inside_the_estimate_costs_one_token :: proc(t: ^testing.T) {
 	RATE :: 100
 	ESTIMATE :: 128
-	r := make_rate_limiter(RATE, 0, nil, ESTIMATE)
+	r := make_rate_limiter(RATE, 0, response_size_estimate = ESTIMATE)
 	defer destroy_rate_limiter(r)
 
 	client := v4(203, 0, 113, 62)
@@ -979,7 +979,7 @@ test_without_an_estimate_the_budget_is_the_count_it_was :: proc(t: ^testing.T) {
 
 	// The same again for an estimate the answer cannot reach, which is what the
 	// configured default amounts to.
-	big := make_rate_limiter(RATE, 0, nil, 4096)
+	big := make_rate_limiter(RATE, 0, response_size_estimate = 4096)
 	defer destroy_rate_limiter(big)
 	answered = 0
 	for _ in 0 ..< 1000 {
@@ -1015,7 +1015,7 @@ hundred and ninety-one.
 test_an_oversized_answer_is_paid_for_by_the_next_query :: proc(t: ^testing.T) {
 	RATE :: 100
 	ESTIMATE :: 128
-	r := make_rate_limiter(RATE, 0, nil, ESTIMATE)
+	r := make_rate_limiter(RATE, 0, response_size_estimate = ESTIMATE)
 	defer destroy_rate_limiter(r)
 
 	client := v4(203, 0, 113, 64)
@@ -1059,7 +1059,7 @@ a transport, so it is asked for on its own below.
 test_the_size_charge_is_the_datagram_pool_alone :: proc(t: ^testing.T) {
 	RATE :: 10
 	ESTIMATE :: 128
-	r := make_rate_limiter(RATE, 0, nil, ESTIMATE)
+	r := make_rate_limiter(RATE, 0, response_size_estimate = ESTIMATE)
 	defer destroy_rate_limiter(r)
 
 	client := v4(203, 0, 113, 65)
@@ -1123,14 +1123,15 @@ test_a_prefix_in_debt_is_still_offered_its_slip :: proc(t: ^testing.T) {
 	RATE :: 100
 	SLIP :: 2
 	ESTIMATE :: 128
-	r := make_rate_limiter(RATE, SLIP, nil, ESTIMATE)
+	r := make_rate_limiter(RATE, SLIP, response_size_estimate = ESTIMATE)
 	defer destroy_rate_limiter(r)
 
 	client := v4(203, 0, 113, 68)
 	overdraw(t, r, client, RATE)
 
-	// A second later the prefix owes some sixteen more, so every one of these is
-	// over the budget - and one in `SLIP` of them comes back truncated anyway.
+	// A second of refill leaves the prefix deep in the debt `overdraw` ran up,
+	// so every one of these is over the budget - and one in `SLIP` of them comes
+	// back truncated anyway.
 	slipped := count_passed(r, client, 1000, 10, want = .Truncate)
 	testing.expectf(
 		t,
@@ -1147,9 +1148,10 @@ The debt outlives the burst that ran it up, and time is what repays it.
 The charge lands after the admission rather than with it, so the read loop can
 admit a full bucket of queries before the first answer is billed - which is what
 a flood looks like from here. What follows is a prefix that owes for every one of
-them, and is quiet until it has paid: ten 1232-byte answers at an estimate of 128
-is a hundred tokens, a second of a hundred-a-second budget, and the tenth of a
-second after them is not enough.
+them, and is quiet until it has paid: two hundred 1232-byte answers at an
+estimate of 128 are ten tokens each, eighteen seconds of debt at a hundred a
+second once the admissions are counted, so it is still refused one and ten
+seconds on and answered again at twenty.
 
 Uncapped on purpose. The overspend is exactly what a floor would forgive - the
 burst is where the large answers are - and forgiving it would leave
@@ -1161,7 +1163,7 @@ whenever a flood pauses. What it costs is written down beside
 test_the_debt_from_a_burst_is_carried_until_it_is_repaid :: proc(t: ^testing.T) {
 	RATE :: 100
 	ESTIMATE :: 128
-	r := make_rate_limiter(RATE, 0, nil, ESTIMATE)
+	r := make_rate_limiter(RATE, 0, response_size_estimate = ESTIMATE)
 	defer destroy_rate_limiter(r)
 
 	client := v4(203, 0, 113, 66)
@@ -1196,7 +1198,7 @@ does to a bucket that is merely empty, asked again of one that is overdrawn.
 test_a_prefix_in_debt_keeps_its_bucket :: proc(t: ^testing.T) {
 	RATE :: 100
 	ESTIMATE :: 128
-	r := make_rate_limiter(RATE, 0, nil, ESTIMATE)
+	r := make_rate_limiter(RATE, 0, response_size_estimate = ESTIMATE)
 	defer destroy_rate_limiter(r)
 
 	victim := v4(198, 51, 100, 5)
@@ -1979,6 +1981,10 @@ test_rate_limit_accounts_exactly_under_concurrent_callers :: proc(t: ^testing.T)
 		threads[i] = thread.create_and_start_with_poly_data(&hammers[i], hammer)
 		if threads[i] == nil {
 			testing.expect(t, false, "could not start a charging thread")
+			for started in threads[:i] {
+				thread.join(started)
+				thread.destroy(started)
+			}
 			return
 		}
 	}
@@ -2476,7 +2482,7 @@ test_the_override_lines_say_what_the_estimate_makes_of_them :: proc(t: ^testing.
 	}
 	// 128 bytes under a 1232-byte ceiling, which is the shipped ceiling and the
 	// estimate the documentation works its example at.
-	lines := rate_limit_override_lines(overrides, 128, config.DEFAULT_MAX_UDP_RESPONSE, context.temp_allocator)
+	lines := rate_limit_override_lines(overrides, estimate = 128, ceiling = config.DEFAULT_MAX_UDP_RESPONSE, allocator = context.temp_allocator)
 	if !testing.expect_value(t, len(lines), 3) {
 		return
 	}
@@ -2497,7 +2503,12 @@ test_the_override_lines_say_what_the_estimate_makes_of_them :: proc(t: ^testing.
 
 	// And nothing at all when the estimate is the ceiling, which is what a file
 	// that does not write one resolves to.
-	quiet := rate_limit_override_lines(overrides, config.DEFAULT_MAX_UDP_RESPONSE, config.DEFAULT_MAX_UDP_RESPONSE, context.temp_allocator)
+	quiet := rate_limit_override_lines(
+		overrides,
+		estimate = config.DEFAULT_MAX_UDP_RESPONSE,
+		ceiling = config.DEFAULT_MAX_UDP_RESPONSE,
+		allocator = context.temp_allocator,
+	)
 	if testing.expect_value(t, len(quiet), 3) {
 		testing.expectf(
 			t,

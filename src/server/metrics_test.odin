@@ -442,7 +442,7 @@ test_profile_counters_reach_the_endpoint :: proc(t: ^testing.T) {
 		"a server with no profile endpoint should publish no profile series",
 	)
 
-	signer, ctx, ok := make_test_profile_signer(t)
+	signer, ctx, ok := make_test_signer(t)
 	if !ok {
 		return
 	}

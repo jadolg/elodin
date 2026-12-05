@@ -136,12 +136,12 @@ make_cert :: proc(cert, key: string, name := "") -> bool {
 	return werr == nil && state.exit_code == 0
 }
 
-// Generated once per run: `mobileconfig_test` and `metrics_test` drive the same
-// certificate through `make_test_profile_signer`, and `reload_tls_test` and
-// `stream_queries_test` load it directly, and a second copy of the generation would be a second `openssl`
-// racing this one over its own output files.
-ensure_profile_certs :: proc() -> (cert, key: string, ok: bool) {
+// The test certificate and its key, generated once per run: a second
+// generation would be a second `openssl` racing the first over its output
+// files. Fails `t` when openssl could not make it.
+ensure_profile_certs :: proc(t: ^testing.T, loc := #caller_location) -> (cert, key: string, ok: bool) {
 	sync.once_do(&cert_once, generate_certs)
+	testing.expect(t, cert_ok, "no certificate available and openssl could not make one", loc = loc)
 	return cert_path, key_path, cert_ok
 }
 
@@ -161,13 +161,21 @@ profile_cache_held :: proc(p: ^Profile_Signer) -> (held: int) {
 	return
 }
 
-// A signer over the first certificate, with everything the tests need to drive
-// it by hand: the context is returned so the caller can rotate onto another.
-make_test_profile_signer :: proc(t: ^testing.T) -> (p: ^Profile_Signer, ctx: ^tlsx.Context, ok: bool) {
-	cert, key, cok := ensure_profile_certs()
+/*
+A signer over the test certificate, with everything the tests need to drive it
+by hand: the context is returned so the caller can rotate onto another.
+
+With `wildcard`, over the certificate whose wildcard SAN makes an unbounded
+number of hosts signable - which is what the cache and the budget have to hold
+up under.
+*/
+make_test_signer :: proc(t: ^testing.T, wildcard := false) -> (p: ^Profile_Signer, ctx: ^tlsx.Context, ok: bool) {
+	cert, key, cok := ensure_profile_certs(t)
 	if !cok {
-		testing.expect(t, false, "openssl could not make a certificate")
 		return nil, nil, false
+	}
+	if wildcard {
+		cert, key = wild_cert_path, wild_key_path
 	}
 	tctx, err := tlsx.server_context(cert, key)
 	if err != .None {
@@ -181,22 +189,6 @@ make_test_profile_signer :: proc(t: ^testing.T) -> (p: ^Profile_Signer, ctx: ^tl
 // `elodin.local:8443` are the authorities it will sign for and nothing else is.
 @(private = "file")
 TEST_DOH_PORT :: 8443
-
-// The same, over a certificate whose wildcard SAN makes an unbounded number of
-// hosts signable - which is what the cache and the budget have to hold up under.
-@(private = "file")
-make_test_wildcard_signer :: proc(t: ^testing.T) -> (p: ^Profile_Signer, ctx: ^tlsx.Context, ok: bool) {
-	if _, _, cok := ensure_profile_certs(); !cok {
-		testing.expect(t, false, "openssl could not make a certificate")
-		return nil, nil, false
-	}
-	tctx, err := tlsx.server_context(wild_cert_path, wild_key_path)
-	if err != .None {
-		testing.expectf(t, false, "no server context: %v", err)
-		return nil, nil, false
-	}
-	return make_profile_signer(tctx, "/dns-query", TEST_DOH_PORT), tctx, true
-}
 
 // Offsets from now, against certificates minted at test time for 30 days.
 @(private = "file")
@@ -212,7 +204,7 @@ every one after it costs a copy rather than a signature.
 */
 @(test)
 test_profile_is_signed_once_per_authority :: proc(t: ^testing.T) {
-	p, ctx, ok := make_test_profile_signer(t)
+	p, ctx, ok := make_test_signer(t)
 	if !ok {
 		return
 	}
@@ -238,7 +230,7 @@ verify just as well and point the device somewhere else.
 */
 @(test)
 test_profile_carries_the_authority_it_was_asked_about :: proc(t: ^testing.T) {
-	p, ctx, ok := make_test_profile_signer(t)
+	p, ctx, ok := make_test_signer(t)
 	if !ok {
 		return
 	}
@@ -267,7 +259,7 @@ good. The entry has to be refused on the way out, not merely not refreshed.
 */
 @(test)
 test_profile_is_refused_once_the_certificate_has_expired :: proc(t: ^testing.T) {
-	p, ctx, ok := make_test_profile_signer(t)
+	p, ctx, ok := make_test_signer(t)
 	if !ok {
 		return
 	}
@@ -299,7 +291,7 @@ distinct profiles.
 */
 @(test)
 test_profile_refuses_a_host_outside_the_certificate :: proc(t: ^testing.T) {
-	p, ctx, ok := make_test_profile_signer(t)
+	p, ctx, ok := make_test_signer(t)
 	if !ok {
 		return
 	}
@@ -322,7 +314,7 @@ not be served again: it is signed by a key the listener has stopped presenting.
 */
 @(test)
 test_profile_cache_is_dropped_when_the_certificate_rotates :: proc(t: ^testing.T) {
-	p, ctx, ok := make_test_profile_signer(t)
+	p, ctx, ok := make_test_signer(t)
 	if !ok {
 		return
 	}
@@ -363,7 +355,7 @@ one distinct authority at a time.
 */
 @(test)
 test_profile_cache_is_bounded :: proc(t: ^testing.T) {
-	p, ctx, ok := make_test_wildcard_signer(t)
+	p, ctx, ok := make_test_signer(t, wildcard = true)
 	if !ok {
 		return
 	}
@@ -389,7 +381,7 @@ picking new ones, which the cache cannot hold and which each cost a signature.
 */
 @(test)
 test_profile_signing_budget_is_bounded :: proc(t: ^testing.T) {
-	p, ctx, ok := make_test_wildcard_signer(t)
+	p, ctx, ok := make_test_signer(t, wildcard = true)
 	if !ok {
 		return
 	}
@@ -419,7 +411,7 @@ asks for are in the cache, and the cache is consulted before the budget is.
 */
 @(test)
 test_profile_still_serves_from_cache_with_no_budget_left :: proc(t: ^testing.T) {
-	p, ctx, ok := make_test_wildcard_signer(t)
+	p, ctx, ok := make_test_signer(t, wildcard = true)
 	if !ok {
 		return
 	}
@@ -455,7 +447,7 @@ have been reached at, before any of it reaches the cache or the budget.
 */
 @(test)
 test_profile_refuses_a_flood_of_invented_ports :: proc(t: ^testing.T) {
-	p, ctx, ok := make_test_profile_signer(t)
+	p, ctx, ok := make_test_signer(t)
 	if !ok {
 		return
 	}
@@ -506,7 +498,7 @@ never been served, gets a 503.
 */
 @(test)
 test_profile_folds_the_case_of_the_authority :: proc(t: ^testing.T) {
-	p, ctx, ok := make_test_profile_signer(t)
+	p, ctx, ok := make_test_signer(t)
 	if !ok {
 		return
 	}
@@ -541,7 +533,7 @@ yielded would carry a URL no device can dial.
 */
 @(test)
 test_profile_refuses_a_port_that_is_not_canonical_decimal :: proc(t: ^testing.T) {
-	p, ctx, ok := make_test_profile_signer(t)
+	p, ctx, ok := make_test_signer(t)
 	if !ok {
 		return
 	}
@@ -576,7 +568,7 @@ signature for an endpoint already held under the first.
 */
 @(test)
 test_profile_refuses_an_unbracketed_address_literal :: proc(t: ^testing.T) {
-	p, ctx, ok := make_test_profile_signer(t)
+	p, ctx, ok := make_test_signer(t)
 	if !ok {
 		return
 	}
@@ -627,7 +619,7 @@ being asserted on, and `signed_total` is what says so.
 */
 @(test)
 test_profile_refuses_a_malformed_bracketed_authority :: proc(t: ^testing.T) {
-	p, ctx, ok := make_test_profile_signer(t)
+	p, ctx, ok := make_test_signer(t)
 	if !ok {
 		return
 	}

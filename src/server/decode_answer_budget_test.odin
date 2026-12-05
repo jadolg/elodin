@@ -1,7 +1,6 @@
 package server
 
 import "core:mem"
-import "core:slice"
 import "core:testing"
 import "elodin:dns"
 
@@ -121,16 +120,9 @@ about, which is the thing `decode_through_answer` was added to stop.
 */
 @(test)
 test_a_cheap_answer_survives_an_expensive_additional_section :: proc(t: ^testing.T) {
-	bomb := name_budget_bomb()
-	defer delete(bomb)
-
-	// The same bytes, with the answer count moved to the additional count: one
-	// MX record answers, the rest of the reply is somebody else's problem.
-	msg := slice.clone(bomb)
+	// One MX record answers; the rest of the reply is somebody else's problem.
+	msg := name_budget_bomb(answer_records = 1)
 	defer delete(msg)
-	an := (int(msg[6]) << 8 | int(msg[7])) - 1
-	msg[6], msg[7] = 0, 1
-	msg[10], msg[11] = u8(an >> 8), u8(an)
 
 	arena: mem.Arena
 	out := read_answer(msg, &arena)
