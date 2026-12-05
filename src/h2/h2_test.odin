@@ -2,6 +2,7 @@ package h2
 
 import "core:fmt"
 import "core:mem"
+import "core:slice"
 import "core:strings"
 import "core:sync"
 import "core:testing"
@@ -187,20 +188,20 @@ test_decode_rejects_bad_index :: proc(t: ^testing.T) {
 @(test)
 test_frame_header_round_trip :: proc(t: ^testing.T) {
 	out := make([dynamic]u8, 0, 16, context.temp_allocator)
-	write_frame_header(&out, 1234, .Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 0x7fffffff)
+	write_frame_header(&out, 1234, .Headers, FLAG_END_HEADERS | FLAG_END_STREAM, MAX_STREAM_ID)
 
 	h, ok := parse_frame_header(out[:])
 	testing.expect(t, ok, "parse failed")
 	testing.expect_value(t, h.length, 1234)
 	testing.expect_value(t, h.type, Frame_Type.Headers)
 	testing.expect_value(t, h.flags, u8(FLAG_END_HEADERS | FLAG_END_STREAM))
-	testing.expect_value(t, h.stream_id, u32(0x7fffffff))
+	testing.expect_value(t, h.stream_id, u32(MAX_STREAM_ID))
 
 	// The reserved top bit must be masked off on receipt.
 	out[5] |= 0x80
 	h2, ok2 := parse_frame_header(out[:])
 	testing.expect(t, ok2, "parse failed with the reserved bit set")
-	testing.expect_value(t, h2.stream_id, u32(0x7fffffff))
+	testing.expect_value(t, h2.stream_id, u32(MAX_STREAM_ID))
 	free_all(context.temp_allocator)
 }
 
@@ -435,29 +436,6 @@ test_a_response_carries_the_date_it_is_given :: proc(t: ^testing.T) {
 		conn_done(t, conn, &track, "dated response")
 	}
 	free_all(context.temp_allocator)
-}
-
-/*
-RFC 9113 6.1: DATA is only ever sent on a stream, never on the connection
-control stream, so one arriving with stream_id 0 is a connection error of
-type PROTOCOL_ERROR. `handle_data` refuses it, as `handle_headers` does, before
-it looks up a stream that can never be in the map.
-*/
-@(test)
-test_data_on_stream_zero_is_rejected :: proc(t: ^testing.T) {
-	track: mem.Tracking_Allocator
-	allocator := track_allocations(&track)
-
-	log: Frame_Log
-	c := logged_conn(&log, ignore_request, allocator)
-
-	body := []u8{'x'}
-	ok := handle_data(c, Frame_Header{length = len(body), type = .Data, stream_id = 0}, body)
-	testing.expect(t, !ok, "DATA on stream 0 was accepted")
-
-	testing.expect(t, saw_frame(&log, .Goaway), "no GOAWAY was sent for DATA on stream 0")
-
-	conn_done(t, c, &track, "data on stream zero", &log)
 }
 
 /*
@@ -3324,4 +3302,108 @@ test_an_expected_continue_is_sent_before_the_body :: proc(t: ^testing.T) {
 		delete(h.written)
 		conn_done(t, c, &track, row.what)
 	}
+}
+
+/*
+A response the transport refuses closes the connection, and the next stream's
+response is not written: how much of the refused frame went out is unknown, so
+nothing can be framed after it.
+*/
+@(test)
+test_a_refused_write_closes_the_server_connection :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	allocator := track_allocations(&track)
+	w := Refusing_Writer {
+		allowed = max(int),
+	}
+	c := make_conn(IO{user = &w, read = no_read, write = refusing_write}, counting_handler, nil, allocator)
+	block := request_block()
+	for id in ([?]u32{1, 3}) {
+		opened := handle_headers(c, Frame_Header{length = len(block), type = .Headers, flags = FLAG_END_HEADERS | FLAG_END_STREAM, stream_id = id}, block)
+		testing.expectf(t, opened, "stream %d was refused", id)
+	}
+
+	sync.atomic_store(&w.allowed, 0)
+	testing.expect(t, !respond(c, 1, Response{status = 404}), "a refused response counted as written")
+	testing.expect(t, c.closed, "the connection is open after a refused write")
+	testing.expect(t, !respond(c, 3, Response{status = 404}), "a response went out after a refused write")
+	testing.expect_value(t, w.refused, 1)
+	conn_done(t, c, &track, "refused write")
+}
+
+// Refuses every write that carries a HEADERS frame, so the connection's own
+// SETTINGS and acknowledgements go out and its first response does not.
+@(private = "file")
+refuse_responses :: proc(user: rawptr, buf: []u8) -> bool {
+	pos := 0
+	for fh in next_frame(buf, &pos) {
+		if fh.type == .Headers {
+			sync.atomic_add(cast(^int)user, 1)
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file")
+Refused_Serve :: struct {
+	harness: Serve_Harness,
+	refused: int,
+}
+
+@(private = "file")
+refused_serve_read :: proc(user: rawptr, buf: []u8) -> (n: int, ok: bool) {
+	return serve_harness_read(&(cast(^Refused_Serve)user).harness, buf)
+}
+
+@(private = "file")
+refused_serve_write :: proc(user: rawptr, buf: []u8) -> bool {
+	return refuse_responses(&(cast(^Refused_Serve)user).refused, buf)
+}
+
+// Answers each request at once, and counts it.
+@(private = "file")
+answer_at_once :: proc(c: ^Conn, req: ^Request) {
+	(cast(^int)c.user)^ += 1
+	id := req.stream_id
+	request_destroy(c, req)
+	respond(c, id, Response{status = 404})
+}
+
+/*
+Once a response is refused, `serve` reads no further: the connection is closed,
+so a request behind it would be handed to a handler whose answer could never go
+out.
+*/
+@(test)
+test_a_refused_write_ends_the_server_read :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	allocator := track_allocations(&track)
+	// Off the temp allocator, which `serve` resets between frames.
+	input, err := slice.concatenate(
+		[][]u8 {
+			transmute([]u8)string(PREFACE),
+			frame_bytes(.Settings, 0, 0, nil),
+			frame_bytes(.Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 1, request_block()),
+			frame_bytes(.Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 3, request_block()),
+		},
+		context.allocator,
+	)
+	if !testing.expectf(t, err == nil, "no room for the input: %v", err) {
+		return
+	}
+	defer delete(input)
+	io := Refused_Serve {
+		harness = {in_data = input},
+	}
+	answered := 0
+	c := make_conn(IO{user = &io, read = refused_serve_read, write = refused_serve_write}, answer_at_once, &answered, allocator)
+
+	serve(c)
+
+	// The premise: the first response was the write refused.
+	testing.expect_value(t, io.refused, 1)
+	testing.expectf(t, answered == 1, "%d requests handed to a handler on a connection a refused write closed", answered)
+	delete(io.harness.written)
+	conn_done(t, c, &track, "refused response")
 }

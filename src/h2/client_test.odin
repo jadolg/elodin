@@ -2,6 +2,7 @@ package h2
 
 import "core:mem"
 import "core:net"
+import "core:slice"
 import "core:sync"
 import "core:testing"
 import "core:thread"
@@ -611,7 +612,7 @@ test_client_lets_a_pending_request_finish_when_stream_ids_are_exhausted :: proc(
 	// One id short of exhaustion: stream A's request takes the last valid id,
 	// so a second request right behind it is the one that trips the close.
 	loop.lock(&c.mu)
-	c.next_stream_id = 0x7fff_ffff
+	c.next_stream_id = MAX_STREAM_ID
 	loop.unlock(&c.mu)
 
 	Waiter :: struct {
@@ -703,9 +704,9 @@ test_client_refuses_frame_larger_than_advertised_max :: proc(t: ^testing.T) {
 					return
 				}
 			}
-			if fh.type == .Goaway && len(body) >= 8 {
+			if fh.type == .Goaway && len(body) >= GOAWAY_FIXED_SIZE {
 				s.saw = true
-				s.code = Error_Code(read_u32(body[4:]))
+				s.code = Error_Code(read_u32(body[GOAWAY_CODE_AT:]))
 				return
 			}
 		}
@@ -1011,8 +1012,8 @@ test_oversized_response_returns_connection_credit :: proc(t: ^testing.T) {
 /*
 The client half of the same rule.
 
-`client_handle_window_update` refuses a window pushed past 2^31-1, and
-`client_handle_settings` refuses a retroactive delta that would take any open
+`handle_window_update` refuses a window pushed past 2^31-1, and
+`handle_settings` refuses a retroactive delta that would take any open
 stream on the shared multiplexed connection past that maximum.
 */
 @(test)
@@ -1026,7 +1027,7 @@ test_client_settings_window_change_is_bounded :: proc(t: ^testing.T) {
 	s := open_test_stream(c, 1, allocator)
 
 	grant := []u8{0x7f, 0xff, 0x00, 0x00} // MAX_WINDOW - DEFAULT_WINDOW
-	granted := client_handle_window_update(
+	granted := handle_window_update(
 		c,
 		Frame_Header{length = len(grant), type = .Window_Update, stream_id = 1},
 		grant,
@@ -1036,7 +1037,7 @@ test_client_settings_window_change_is_bounded :: proc(t: ^testing.T) {
 
 	clear(&log.frames)
 	settings := []u8{0, u8(Setting.Initial_Window_Size), 0, 1, 0, 0} // 65536
-	accepted := client_handle_settings(
+	accepted := handle_settings(
 		c,
 		Frame_Header{length = len(settings), type = .Settings, stream_id = 0},
 		settings,
@@ -1048,29 +1049,6 @@ test_client_settings_window_change_is_bounded :: proc(t: ^testing.T) {
 	client_stream_destroy(c, s)
 	delete_key(&c.streams, u32(1))
 	client_done(t, c, &track, "settings window overflow", &log)
-}
-
-/*
-The client half of the same rule: RFC 9113 6.1 makes DATA on stream 0 a
-connection error of type PROTOCOL_ERROR. `client_handle_data` refuses it before
-the stream table: the connection control stream never holds one, so it is not
-a miss like any other.
-*/
-@(test)
-test_client_data_on_stream_zero_is_rejected :: proc(t: ^testing.T) {
-	track: mem.Tracking_Allocator
-	allocator := track_allocations(&track)
-
-	log: Frame_Log
-	c := logged_client(&log, allocator)
-
-	body := []u8{'x'}
-	ok := client_handle_data(c, Frame_Header{length = len(body), type = .Data, stream_id = 0}, body)
-	testing.expect(t, !ok, "DATA on stream 0 was accepted")
-
-	testing.expect(t, saw_frame(&log, .Goaway), "no GOAWAY was sent for DATA on stream 0")
-
-	client_done(t, c, &track, "client data on stream zero", &log)
 }
 
 /*
@@ -1198,34 +1176,6 @@ test_client_data_on_a_peer_reset_stream_is_refused :: proc(t: ^testing.T) {
 	client_stream_destroy(c, s)
 	delete_key(&c.streams, u32(1))
 	client_done(t, c, &track, "client data on a peer-reset stream", &log)
-}
-
-/*
-RFC 9113 6.2: HEADERS is only ever sent on a stream, never on the connection
-control stream - a connection error of type PROTOCOL_ERROR, the same as DATA
-on stream 0. `client_handle_headers` refuses it, as the server's
-`handle_headers` does, before padding/priority stripping and HPACK decode.
-*/
-@(test)
-test_client_headers_on_stream_zero_is_rejected :: proc(t: ^testing.T) {
-	track: mem.Tracking_Allocator
-	allocator := track_allocations(&track)
-
-	log: Frame_Log
-	c := logged_client(&log, allocator)
-
-	block := make([dynamic]u8, 0, 64, context.temp_allocator)
-	encode_header(&block, ":status", "200")
-	ok := client_handle_headers(
-		c,
-		Frame_Header{length = len(block), type = .Headers, flags = FLAG_END_HEADERS, stream_id = 0},
-		block[:],
-	)
-	testing.expect(t, !ok, "HEADERS on stream 0 was accepted")
-
-	testing.expect(t, saw_frame(&log, .Goaway), "no GOAWAY was sent for HEADERS on stream 0")
-
-	client_done(t, c, &track, "client headers on stream zero", &log)
 }
 
 /*
@@ -1996,7 +1946,7 @@ test_client_waits_for_a_stream_slot_under_the_peers_limit :: proc(t: ^testing.T)
 	defer client_unref(c)
 
 	one := []u8{0, u8(Setting.Max_Concurrent_Streams), 0, 0, 0, 1}
-	testing.expect(t, client_handle_settings(c, Frame_Header{length = len(one), type = .Settings}, one))
+	testing.expect(t, handle_settings(c, Frame_Header{length = len(one), type = .Settings}, one))
 
 	reqs := [2]Limit_Request{{c = c}, {c = c}}
 	threads: [2]^thread.Thread
@@ -2039,7 +1989,7 @@ test_client_wait_for_a_stream_slot_ends_on_deadline_or_close :: proc(t: ^testing
 
 	// One slot, held by a stream that is never answered.
 	one := []u8{0, u8(Setting.Max_Concurrent_Streams), 0, 0, 0, 1}
-	testing.expect(t, client_handle_settings(c, Frame_Header{length = len(one), type = .Settings}, one))
+	testing.expect(t, handle_settings(c, Frame_Header{length = len(one), type = .Settings}, one))
 	held := open_test_stream(c, 1, context.allocator)
 	defer {
 		delete_key(&c.streams, u32(1))
@@ -2085,7 +2035,7 @@ test_client_a_zero_stream_limit_with_nothing_open_closes_the_connection :: proc(
 	defer client_unref(c)
 
 	zero := []u8{0, u8(Setting.Max_Concurrent_Streams), 0, 0, 0, 0}
-	testing.expect(t, client_handle_settings(c, Frame_Header{length = len(zero), type = .Settings}, zero))
+	testing.expect(t, handle_settings(c, Frame_Header{length = len(zero), type = .Settings}, zero))
 
 	start := time.tick_now()
 	_, err := client_request(
@@ -2147,7 +2097,7 @@ test_client_a_raised_stream_limit_lets_a_waiting_request_in :: proc(t: ^testing.
 
 	// One slot, held by a stream that is never answered.
 	one := []u8{0, u8(Setting.Max_Concurrent_Streams), 0, 0, 0, 1}
-	testing.expect(t, client_handle_settings(c, Frame_Header{length = len(one), type = .Settings}, one))
+	testing.expect(t, handle_settings(c, Frame_Header{length = len(one), type = .Settings}, one))
 	held := open_test_stream(c, 1, context.allocator)
 	defer {
 		delete_key(&c.streams, u32(1))
@@ -2163,7 +2113,7 @@ test_client_a_raised_stream_limit_lets_a_waiting_request_in :: proc(t: ^testing.
 	testing.expect_value(t, opened, 0)
 
 	two := []u8{0, u8(Setting.Max_Concurrent_Streams), 0, 0, 0, 2}
-	testing.expect(t, client_handle_settings(c, Frame_Header{length = len(two), type = .Settings}, two))
+	testing.expect(t, handle_settings(c, Frame_Header{length = len(two), type = .Settings}, two))
 	id, ok := limit_wait_opened(c, &log, 1)
 	testing.expect(t, ok, "the raised limit did not let the waiting request in")
 	limit_answer(c, id)
@@ -2519,8 +2469,8 @@ test_client_request_cut_short_by_this_ends_memory_is_out_of_memory :: proc(t: ^t
 			if !test_recv_full(client, payload) {
 				return
 			}
-			if fh.type == .Goaway && len(payload) >= 8 {
-				answer.goaway = Error_Code(read_u32(payload[4:]))
+			if fh.type == .Goaway && len(payload) >= GOAWAY_FIXED_SIZE {
+				answer.goaway = Error_Code(read_u32(payload[GOAWAY_CODE_AT:]))
 				answer.sent = true
 				return
 			}
@@ -2794,3 +2744,140 @@ test_a_head_reply_is_not_held_to_its_content_length :: proc(t: ^testing.T) {
 	testing.expect_value(t, resp.status, 200)
 	free_all(context.temp_allocator)
 }
+
+/*
+A request whose HEADERS or body the transport refuses comes back `Closed`, the
+connection is known dead, and nothing more is written to it: how much of the
+refused frame went out is unknown. `Closed` is what the DoH upstream retries on
+a fresh connection, and `client_closed` keeps the pool from handing this one
+out again.
+*/
+@(test)
+test_a_refused_write_closes_the_client :: proc(t: ^testing.T) {
+	Case :: struct {
+		what:    string,
+		req:     Client_Request,
+		// Writes let through once the preface is out.
+		allowed: int,
+	}
+	cases := [?]Case {
+		{what = "headers", req = GET_REQUEST, allowed = 0},
+		{what = "body", req = DOH_REQUEST, allowed = 1},
+	}
+	for tc in cases {
+		track: mem.Tracking_Allocator
+		allocator := track_allocations(&track)
+		w := Refusing_Writer {
+			allowed = max(int),
+		}
+		c := client_make(IO{user = &w, read = no_read, write = refusing_write}, allocator)
+		if !testing.expectf(t, c != nil, "%s: no client", tc.what) {
+			continue
+		}
+		testing.expectf(t, !client_closed(c), "%s: the preface was refused", tc.what)
+		sync.atomic_store(&w.allowed, tc.allowed)
+		_, err := client_request(c, tc.req, REFUSED_WRITE_WAIT)
+		testing.expectf(t, err == .Closed, "%s: a refused write came back %v", tc.what, err)
+		testing.expectf(t, client_closed(c), "%s: the connection is open after a refused write", tc.what)
+		testing.expectf(t, sync.atomic_load(&w.refused) == 1, "%s: %d writes refused, not one", tc.what, w.refused)
+		client_done(t, c, &track, tc.what)
+	}
+}
+
+/*
+A refused write wakes a request parked on the same connection, which comes back
+`Closed` then rather than at its own deadline.
+*/
+@(test)
+test_a_refused_write_wakes_the_requests_on_the_client :: proc(t: ^testing.T) {
+	w := Refusing_Writer {
+		allowed = max(int),
+	}
+	c := client_make(IO{user = &w, read = no_read, write = refusing_write})
+	if !testing.expect(t, c != nil, "no client") {
+		return
+	}
+	defer client_unref(c)
+
+	Waiter :: struct {
+		c:       ^Client,
+		err:     Client_Error,
+		elapsed: time.Duration,
+	}
+	parked :: proc(w: ^Waiter) {
+		started := time.tick_now()
+		_, w.err = client_request(w.c, GET_REQUEST, REFUSED_WRITE_WAIT)
+		w.elapsed = time.tick_since(started)
+	}
+	a := Waiter {
+		c = c,
+	}
+	th := thread.create_and_start_with_poly_data(&a, parked)
+	defer {
+		thread.join(th)
+		thread.destroy(th)
+	}
+	if !testing.expect(t, wait_for_waiter(&c.cond), "the first request never waited for its response") {
+		return
+	}
+
+	sync.atomic_store(&w.allowed, 0)
+	_, err := client_request(c, GET_REQUEST, REFUSED_WRITE_WAIT)
+	testing.expect_value(t, err, Client_Error.Closed)
+	thread.join(th)
+	testing.expect_value(t, a.err, Client_Error.Closed)
+	testing.expectf(t, a.elapsed < REFUSED_WRITE_WAIT, "the parked request waited out its deadline (%v)", a.elapsed)
+	free_all(context.temp_allocator)
+}
+
+@(private = "file")
+Refused_Client :: struct {
+	harness: Serve_Harness,
+	writer:  Refusing_Writer,
+}
+
+@(private = "file")
+refused_client_read :: proc(user: rawptr, buf: []u8) -> (n: int, ok: bool) {
+	return serve_harness_read(&(cast(^Refused_Client)user).harness, buf)
+}
+
+@(private = "file")
+refused_client_write :: proc(user: rawptr, buf: []u8) -> bool {
+	return refusing_write(&(cast(^Refused_Client)user).writer, buf)
+}
+
+/*
+A client a refused write has closed reads no further: nothing it read could be
+answered, and every request on it has already come back `Closed`.
+*/
+@(test)
+test_a_refused_write_ends_the_client_read :: proc(t: ^testing.T) {
+	// Off the temp allocator, which `client_serve` resets between frames.
+	input, err := slice.clone(frame_bytes(.Settings, 0, 0, nil), context.allocator)
+	if !testing.expectf(t, err == nil, "no room for the input: %v", err) {
+		return
+	}
+	defer delete(input)
+	io := Refused_Client {
+		harness = {in_data = input},
+		writer = {allowed = max(int)},
+	}
+	c := client_make(IO{user = &io, read = refused_client_read, write = refused_client_write})
+	if !testing.expect(t, c != nil, "no client") {
+		return
+	}
+	defer client_unref(c)
+	sync.atomic_store(&io.writer.allowed, 0)
+	_, rerr := client_request(c, GET_REQUEST, REFUSED_WRITE_WAIT)
+	// The premise: the request's write was the one refused.
+	testing.expect_value(t, rerr, Client_Error.Closed)
+
+	client_serve(c)
+	testing.expectf(t, io.harness.in_pos == 0, "the reader read %d bytes off a connection a refused write closed", io.harness.in_pos)
+	free_all(context.temp_allocator)
+}
+
+// A deadline no request here should reach: one that comes back sooner was
+// answered by what the case does, not by its clock.
+@(private = "file")
+REFUSED_WRITE_WAIT :: 30 * time.Second

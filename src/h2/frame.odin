@@ -1,6 +1,7 @@
 package h2
 
 import "base:runtime"
+import "core:sync"
 import "elodin:dns"
 import "elodin:loop"
 
@@ -15,6 +16,8 @@ FRAME_HEADER_SIZE :: 9
 DEFAULT_MAX_FRAME :: 16384
 DEFAULT_WINDOW :: 65535
 MAX_WINDOW :: 2147483647
+// The largest stream id, and the 31 bits a frame carries one in (RFC 9113 5.1.1).
+MAX_STREAM_ID :: 0x7fff_ffff
 
 /*
 The receive window this end advertises, on the connection and on each stream,
@@ -116,7 +119,7 @@ append_u32 :: proc(out: ^[dynamic]u8, v: u32) {
 put_frame_header :: proc(out: []u8, length: int, type: Frame_Type, flags: u8, stream_id: u32) {
 	out[0], out[1], out[2] = u8(length >> 16), u8(length >> 8), u8(length)
 	out[3], out[4] = u8(type), flags
-	put_u32(out[5:], stream_id & 0x7fff_ffff)
+	put_u32(out[5:], stream_id & MAX_STREAM_ID)
 }
 
 // `v` into the first four bytes of `out`, in network byte order.
@@ -196,16 +199,35 @@ io_read_exact :: proc(io: IO, buf: []u8, starts_frame := true, torn: ^bool = nil
 	return true
 }
 
-// One write to the transport under `mu`, so frames from concurrent writers do
-// not interleave; refused once `closed` is set.
+// One write to `c`'s transport under `c.mu`, so frames from concurrent writers
+// do not interleave; see `io_write_held`.
 @(private)
-io_write_locked :: proc(io: IO, mu: ^loop.Mutex, closed: ^bool, buf: []u8) -> bool {
-	loop.lock(mu)
-	defer loop.unlock(mu)
-	if closed^ {
+io_write_locked :: proc(c: ^$C, buf: []u8) -> bool {
+	loop.lock(&c.mu)
+	defer loop.unlock(&c.mu)
+	return io_write_held(c, buf)
+}
+
+/*
+One write to `c`'s transport, `c.mu` held; refused once `c.closed` is set. A
+write the transport refuses sets `c.closed` and wakes every waiter on `c`: how
+much of the frame went out is unknown, so nothing can be framed after it, and
+the connection is dead to every stream on it.
+*/
+@(private)
+io_write_held :: proc(c: ^$C, buf: []u8) -> bool {
+	if c.closed {
 		return false
 	}
-	return io.write(io.user, buf)
+	if c.io.write(c.io.user, buf) {
+		return true
+	}
+	sync.atomic_store(&c.closed, true)
+	loop.cond_broadcast(&c.cond)
+	when C == Client {
+		loop.cond_broadcast(&c.slot_cond)
+	}
+	return false
 }
 
 /*
@@ -281,9 +303,9 @@ opens_connection :: proc(h: Frame_Header) -> bool {
 }
 
 /*
-The connection error a PING, SETTINGS, PRIORITY, RST_STREAM or GOAWAY frame's
-shape draws, checked the same by both ends ahead of what the frame says (RFC
-9113 sections 6.3, 6.4, 6.5, 6.7, 6.8).
+The connection error a DATA, HEADERS, PING, SETTINGS, PRIORITY, RST_STREAM or
+GOAWAY frame's shape draws, checked the same by both ends ahead of what the
+frame says (RFC 9113 sections 6.1 to 6.5, 6.7, 6.8).
 
 A PRIORITY of the wrong length is a stream error in 6.3, and is made a
 connection error here, which 5.4 allows ("An endpoint MAY choose to treat a
@@ -294,11 +316,15 @@ Go's frame parser does the same.
 @(private)
 frame_shape_error :: proc(h: Frame_Header) -> (code: Error_Code, bad: bool) {
 	#partial switch h.type {
+	case .Data, .Headers:
+		if h.stream_id == 0 {
+			return .Protocol_Error, true
+		}
 	case .Ping:
 		switch {
 		case h.stream_id != 0:
 			return .Protocol_Error, true
-		case h.length != 8:
+		case h.length != PING_SIZE:
 			return .Frame_Size_Error, true
 		}
 	case .Settings:
@@ -335,9 +361,122 @@ frame_shape_error :: proc(h: Frame_Header) -> (code: Error_Code, bad: bool) {
 	return .No_Error, false
 }
 
+// The GOAWAY each end ends a connection with.
+@(private)
+end_connection :: proc {
+	goaway,
+	client_goaway,
+}
+
+// Which ids each end counts idle (RFC 9113 5.1), `c.mu` held.
+@(private)
+idle_stream :: proc {
+	stream_is_idle,
+	client_stream_is_idle,
+}
+
+/*
+A SETTINGS frame, client and server alike; its shape is `frame_shape_error`'s.
+An entry out of range ends the connection with the GOAWAY it draws (RFC 9113
+6.5.2), as does one that takes a stream's window past MAX_WINDOW (6.9.2).
+Otherwise the entries are applied and acknowledged.
+*/
+@(private)
+handle_settings :: proc(c: ^$C, h: Frame_Header, payload: []u8) -> bool {
+	if h.flags & FLAG_ACK != 0 {
+		return true
+	}
+	loop.lock(&c.mu)
+	code := apply_settings(c, payload)
+	loop.unlock(&c.mu)
+	if code != .No_Error {
+		end_connection(c, code)
+		return false
+	}
+	ack := settings_ack_frame()
+	return io_write_locked(c, ack[:])
+}
+
+// `handle_settings`' entries applied to `c`, `c.mu` held: the GOAWAY code the
+// first that is refused draws, `.No_Error` for none.
+@(private = "file")
+apply_settings :: proc(c: ^$C, payload: []u8) -> Error_Code {
+	// RFC 9113 6.5.2: anything but 0 or 1 is a PROTOCOL_ERROR, and a server
+	// MUST NOT send 1, which a client treats as one too. A server never
+	// pushes, so a legal value changes nothing.
+	MAX_PUSH :: 0 when C == Client else 1
+	for i := 0; i + SETTING_SIZE <= len(payload); i += SETTING_SIZE {
+		id := Setting(read_u16(payload[i:]))
+		value := read_u32(payload[i + 2:])
+		if code, bad := setting_error(id, value); bad {
+			return code
+		}
+		#partial switch id {
+		case .Enable_Push:
+			if value > MAX_PUSH {
+				return .Protocol_Error
+			}
+		case .Max_Frame_Size:
+			c.peer_max_frame = int(value)
+		case .Max_Concurrent_Streams:
+			when C == Client {
+				c.peer_max_streams = int(value)
+				// A raised limit lets a waiting request in.
+				loop.cond_broadcast(&c.slot_cond)
+			}
+		case .Initial_Window_Size:
+			overflow := apply_initial_window(&c.peer_initial_window, value, c.streams)
+			loop.cond_broadcast(&c.cond)
+			if overflow {
+				return .Flow_Control_Error
+			}
+		}
+	}
+	return .No_Error
+}
+
+/*
+A WINDOW_UPDATE, client and server alike: the increment goes to the
+connection's window or the stream's, and wakes the writers waiting on it. One
+on an idle stream is a PROTOCOL_ERROR (RFC 9113 5.1), and one that takes a
+window past MAX_WINDOW a FLOW_CONTROL_ERROR (6.9.1); one on a stream already
+gone changes nothing.
+*/
+@(private)
+handle_window_update :: proc(c: ^$C, h: Frame_Header, payload: []u8) -> bool {
+	increment, code, ok := window_increment(payload)
+	if !ok {
+		end_connection(c, code)
+		return false
+	}
+	loop.lock(&c.mu)
+	window: ^int
+	if h.stream_id == 0 {
+		window = &c.send_window
+	} else if s, found := c.streams[h.stream_id]; found {
+		window = &s.send_window
+	} else if idle_stream(c, h.stream_id) {
+		loop.unlock(&c.mu)
+		end_connection(c, .Protocol_Error)
+		return false
+	}
+	overflow := false
+	if window != nil {
+		window^ += increment
+		overflow = window^ > MAX_WINDOW
+	}
+	loop.cond_broadcast(&c.cond)
+	loop.unlock(&c.mu)
+	if overflow {
+		end_connection(c, .Flow_Control_Error)
+		return false
+	}
+	return true
+}
+
 /*
 A SETTINGS entry whose value is out of range for both ends: the GOAWAY code it
-draws (RFC 9113 6.5.2). Enable_Push is checked by each end, since the rule
+draws (RFC 9113 6.5.2). Enable_Push is `apply_settings`', since the rule
 differs for a client and a server.
 */
 @(private)
@@ -379,10 +518,10 @@ apply_initial_window :: proc(peer_initial: ^int, value: u32, streams: map[u32]^$
 // a zero increment. The reserved top bit is ignored.
 @(private)
 window_increment :: proc(payload: []u8) -> (increment: int, code: Error_Code, ok: bool) {
-	if len(payload) != 4 {
+	if len(payload) != WINDOW_UPDATE_SIZE {
 		return 0, .Frame_Size_Error, false
 	}
-	increment = int(read_u32(payload) & 0x7fff_ffff)
+	increment = int(read_u32(payload) & MAX_WINDOW)
 	if increment == 0 {
 		return 0, .Protocol_Error, false
 	}
@@ -528,20 +667,19 @@ Data_Write :: enum u8 {
 }
 
 /*
-Write `chunk` as a DATA frame on `stream_id`, as `io_write_locked` writes under
-`mu`. The frame is built on the heap and freed once written: a body goes out a
-frame at a time, and frames left on the caller's scratch would keep it, and the
-pages the answer was built in, while a peer that stops reading holds the write
-(#801).
+Write `chunk` as a DATA frame on `stream_id` through `io_write_locked`. The
+frame is built on the heap and freed once written: a body goes out a frame at a
+time, and frames left on the caller's scratch would keep it, and the pages the
+answer was built in, while a peer that stops reading holds the write (#801).
 */
 @(private)
-io_write_data_locked :: proc(io: IO, mu: ^loop.Mutex, closed: ^bool, stream_id: u32, chunk: []u8, end_stream: bool) -> Data_Write {
+io_write_data_locked :: proc(c: ^$C, stream_id: u32, chunk: []u8, end_stream: bool) -> Data_Write {
 	frame := data_frame(stream_id, chunk, end_stream = end_stream, allocator = context.allocator)
 	if frame == nil {
 		return .No_Room
 	}
 	defer delete(frame)
-	return .Written if io_write_locked(io, mu, closed, frame) else .Failed
+	return .Written if io_write_locked(c, frame) else .Failed
 }
 
 @(private)
@@ -565,6 +703,8 @@ rst_stream_frame :: proc(stream_id: u32, code: Error_Code) -> (f: [FRAME_HEADER_
 
 // A GOAWAY's last stream id and error code, before any debug data (RFC 9113 6.8).
 GOAWAY_FIXED_SIZE :: 8
+// Where a GOAWAY's error code starts, past its last stream id.
+GOAWAY_CODE_AT :: 4
 
 // An RST_STREAM's payload: its error code alone (RFC 9113 6.4).
 RST_STREAM_SIZE :: 4
@@ -572,15 +712,15 @@ RST_STREAM_SIZE :: 4
 @(private)
 goaway_frame :: proc(last_stream_id: u32, code: Error_Code) -> (f: [FRAME_HEADER_SIZE + GOAWAY_FIXED_SIZE]u8) {
 	put_frame_header(f[:], GOAWAY_FIXED_SIZE, .Goaway, 0, 0)
-	put_u32(f[FRAME_HEADER_SIZE:], last_stream_id & 0x7fff_ffff)
-	put_u32(f[FRAME_HEADER_SIZE + 4:], u32(code))
+	put_u32(f[FRAME_HEADER_SIZE:], last_stream_id & MAX_STREAM_ID)
+	put_u32(f[FRAME_HEADER_SIZE + GOAWAY_CODE_AT:], u32(code))
 	return
 }
 
 // `payload` is the PING's eight bytes, which the caller has checked.
 @(private)
-ping_ack_frame :: proc(payload: []u8) -> (f: [FRAME_HEADER_SIZE + 8]u8) {
-	put_frame_header(f[:], 8, .Ping, FLAG_ACK, 0)
+ping_ack_frame :: proc(payload: []u8) -> (f: [FRAME_HEADER_SIZE + PING_SIZE]u8) {
+	put_frame_header(f[:], PING_SIZE, .Ping, FLAG_ACK, 0)
 	copy(f[FRAME_HEADER_SIZE:], payload)
 	return
 }
@@ -592,8 +732,8 @@ settings_ack_frame :: proc() -> (f: [FRAME_HEADER_SIZE]u8) {
 }
 
 @(private)
-window_update_frame :: proc(increment: int) -> (f: [FRAME_HEADER_SIZE + 4]u8) {
-	put_frame_header(f[:], 4, .Window_Update, 0, 0)
+window_update_frame :: proc(increment: int) -> (f: [FRAME_HEADER_SIZE + WINDOW_UPDATE_SIZE]u8) {
+	put_frame_header(f[:], WINDOW_UPDATE_SIZE, .Window_Update, 0, 0)
 	put_u32(f[FRAME_HEADER_SIZE:], u32(increment))
 	return
 }
@@ -608,13 +748,17 @@ Setting_Value :: struct {
 SETTING_SIZE :: 6
 // A PRIORITY frame, and the priority section a HEADERS frame may carry.
 PRIORITY_SIZE :: 5
+// A PING's opaque data (RFC 9113 6.7).
+PING_SIZE :: 8
+// A WINDOW_UPDATE's increment (RFC 9113 6.9).
+WINDOW_UPDATE_SIZE :: 4
 
 /*
 What each end opens a connection with, into `buf`: `prefix` (the client's
 preface, or nothing), a SETTINGS frame of `settings`, and the WINDOW_UPDATE that
 raises the connection's receive window from DEFAULT_WINDOW to RECV_WINDOW.
 Returns the bytes written; `buf` has room for `len(prefix) + 2 *
-FRAME_HEADER_SIZE + SETTING_SIZE * len(settings) + 4`.
+FRAME_HEADER_SIZE + SETTING_SIZE * len(settings) + WINDOW_UPDATE_SIZE`.
 */
 @(private)
 opening_frames :: proc(buf: []u8, prefix: string, settings: []Setting_Value) -> []u8 {
@@ -626,7 +770,7 @@ opening_frames :: proc(buf: []u8, prefix: string, settings: []Setting_Value) -> 
 		put_u32(buf[n + 2:], st.value)
 		n += SETTING_SIZE
 	}
-	put_frame_header(buf[n:], 4, .Window_Update, 0, 0)
+	put_frame_header(buf[n:], WINDOW_UPDATE_SIZE, .Window_Update, 0, 0)
 	put_u32(buf[n + FRAME_HEADER_SIZE:], RECV_WINDOW - DEFAULT_WINDOW)
-	return buf[:n + FRAME_HEADER_SIZE + 4]
+	return buf[:n + FRAME_HEADER_SIZE + WINDOW_UPDATE_SIZE]
 }

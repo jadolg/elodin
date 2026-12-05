@@ -255,25 +255,8 @@ as_duration :: proc(n: ^Node) -> (time.Duration, bool) {
 		for i < len(s) && !(s[i] >= '0' && s[i] <= '9') {
 			i += 1
 		}
-		unit := s[unit_start:i]
-
-		scale: f64
-		switch unit {
-		case "", "s", "sec", "secs":
-			scale = f64(time.Second)
-		case "ms":
-			scale = f64(time.Millisecond)
-		case "us":
-			scale = f64(time.Microsecond)
-		case "m", "min", "mins":
-			scale = f64(time.Minute)
-		case "h", "hr", "hrs":
-			scale = f64(time.Hour)
-		case "d", "day", "days":
-			scale = f64(time.Hour) * 24
-		case "w":
-			scale = f64(time.Hour) * 24 * 7
-		case:
+		scale, known := duration_unit(s[unit_start:i])
+		if !known {
 			return 0, false
 		}
 		// Rounded to the nanosecond, not cut: "2.3h" multiplies out a hair under
@@ -291,6 +274,29 @@ as_duration :: proc(n: ^Node) -> (time.Duration, bool) {
 		saw_any = true
 	}
 	return total, saw_any
+}
+
+// The nanoseconds in one `unit` of an `as_duration` figure, "" being seconds;
+// false for a unit it does not take.
+@(private = "file")
+duration_unit :: proc(unit: string) -> (scale: f64, ok: bool) {
+	switch unit {
+	case "", "s", "sec", "secs":
+		return f64(time.Second), true
+	case "ms":
+		return f64(time.Millisecond), true
+	case "us":
+		return f64(time.Microsecond), true
+	case "m", "min", "mins":
+		return f64(time.Minute), true
+	case "h", "hr", "hrs":
+		return f64(time.Hour), true
+	case "d", "day", "days":
+		return f64(time.Hour) * 24, true
+	case "w":
+		return f64(time.Hour) * 24 * 7, true
+	}
+	return 0, false
 }
 
 // Convenience for `key: value` or `key: [a, b]`, both yielding a string slice.

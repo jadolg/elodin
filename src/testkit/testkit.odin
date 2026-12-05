@@ -80,6 +80,10 @@ wait_until_asleep :: proc(tid: linux.Pid, within: time.Duration) -> bool {
 	return false
 }
 
+// How long a test gives a thread to park in its wait: `wait_until_asleep`'s
+// `within` for a wait the thread reaches at once.
+ASLEEP_WAIT :: 5 * time.Second
+
 // Bytes `fd` sent that its peer has not acknowledged: `SIOCOUTQ`. -1 when the
 // kernel will not say.
 unacked_bytes :: proc(fd: linux.Fd) -> int {

@@ -2,19 +2,10 @@ package tlsx
 
 import "core:c"
 import "core:fmt"
-import "core:net"
 import "core:strings"
 import "core:sys/posix"
 import "core:testing"
-import "core:thread"
-import "core:time"
-
-foreign import groups_ssl "system:ssl"
-
-@(default_calling_convention = "c")
-foreign groups_ssl {
-	SSL_group_to_name :: proc(ssl: ^SSL, id: c.int) -> cstring ---
-}
+import "elodin:dns"
 
 @(private = "file")
 SSL_CTRL_GET_NEGOTIATED_GROUP :: 134
@@ -26,48 +17,15 @@ fixture itself could not be set up, which has already failed the test.
 */
 @(private = "file")
 group_handshake :: proc(t: ^testing.T, sctx, cctx: ^Context) -> (group: string, err: Error, ran: bool) {
-	listener, bound, listening := listen_loopback(t)
-	if !listening {
-		return "", .None, false
+	client, server: ^Conn
+	client, server, err, ran = handshake_with(t, sctx, cctx, "localhost")
+	if !ran || err != .None {
+		return "", err, ran
 	}
-	defer net.close(listener)
-	// Bounds the accept, so a dial that fails below does not leave the join
-	// waiting on it for ever.
-	if lerr := net.set_option(listener, .Receive_Timeout, 10 * time.Second); !testing.expectf(t, lerr == nil, "listener timeout: %v", lerr) {
-		return "", .None, false
-	}
-
-	actx := new(Accept_Ctx)
-	defer free(actx)
-	actx.listener = listener
-	actx.ctx = sctx
-	accept := thread.create_and_start_with_poly_data(actx, accept_worker)
-	defer {
-		thread.join(accept)
-		thread.destroy(accept)
-		if actx.conn != nil {
-			close(actx.conn)
-		}
-	}
-
-	sock, derr := net.dial_tcp_from_endpoint(bound)
-	if !testing.expectf(t, derr == nil, "cannot dial: %v", derr) {
-		return "", .None, false
-	}
-	for opt in ([]net.Socket_Option{.Receive_Timeout, .Send_Timeout}) {
-		if serr := net.set_option(sock, opt, 10 * time.Second); !testing.expectf(t, serr == nil, "%v: %v", opt, serr) {
-			net.close(sock)
-			return "", .None, false
-		}
-	}
-	conn, cerr := client_connect(cctx, sock, "localhost")
-	if cerr != .None {
-		net.close(sock)
-		return "", cerr, true
-	}
-	defer close(conn)
-	id := SSL_ctrl(conn.ssl, SSL_CTRL_GET_NEGOTIATED_GROUP, 0, nil)
-	return fmt.tprint(SSL_group_to_name(conn.ssl, c.int(id))), .None, true
+	defer close(server)
+	defer close(client)
+	id := SSL_ctrl(client.ssl, SSL_CTRL_GET_NEGOTIATED_GROUP, 0, nil)
+	return fmt.tprint(SSL_group_to_name(client.ssl, c.int(id))), .None, true
 }
 
 // A server context, or a client one when `cert` is "", whose groups are
@@ -213,7 +171,7 @@ test_every_group_list_refuses_finite_field_groups :: proc(t: ^testing.T) {
 			if i == 0 {
 				testing.expectf(t, err == .Handshake_Failed, "%s offering %s: agreed %q, %v", list, offered, group, err)
 			} else {
-				testing.expectf(t, err == .None && strings.equal_fold(group, offered), "%s offering %s: agreed %q, %v", list, offered, group, err)
+				testing.expectf(t, err == .None && dns.name_equal_fold(group, offered), "%s offering %s: agreed %q, %v", list, offered, group, err)
 			}
 		}
 	}

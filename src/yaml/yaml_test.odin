@@ -65,7 +65,9 @@ blocking:
 @(test)
 test_parse_nested_mapping :: proc(t: ^testing.T) {
 	root, err := parse(DOC, context.temp_allocator)
-	testing.expectf(t, err == nil, "parse failed: %v", err)
+	if !testing.expectf(t, err == nil, "parse failed: %v", err) {
+		return
+	}
 
 	lvl, ok := as_string(at(root, "log.level"))
 	testing.expect(t, ok, "log.level missing")
@@ -92,29 +94,40 @@ test_parse_nested_mapping :: proc(t: ^testing.T) {
 @(test)
 test_parse_sequence_of_maps :: proc(t: ^testing.T) {
 	root, err := parse(DOC, context.temp_allocator)
-	testing.expectf(t, err == nil, "parse failed: %v", err)
+	if !testing.expectf(t, err == nil, "parse failed: %v", err) {
+		return
+	}
 
 	servers := items(at(root, "upstream.servers"))
-	testing.expect_value(t, len(servers), 3)
+	if !testing.expect_value(t, len(servers), 3) {
+		return
+	}
 
-	n0, _ := as_string(get(servers[0], "name"))
+	n0, n0_ok := as_string(get(servers[0], "name"))
+	testing.expect(t, n0_ok, "name missing")
 	testing.expect_value(t, n0, "cloudflare")
-	p0, _ := as_int(get(servers[0], "port"))
+	p0, p0_ok := as_int(get(servers[0], "port"))
+	testing.expect(t, p0_ok, "port missing")
 	testing.expect_value(t, p0, i64(853))
-	h0, _ := as_string(get(servers[0], "hostname"))
+	h0, h0_ok := as_string(get(servers[0], "hostname"))
+	testing.expect(t, h0_ok, "hostname missing")
 	testing.expect_value(t, h0, "cloudflare-dns.com")
 
 	// A URL's "://" must not be mistaken for a key separator, and the trailing
 	// inline comment must be stripped.
-	u1, _ := as_string(get(servers[1], "url"))
+	u1, u1_ok := as_string(get(servers[1], "url"))
+	testing.expect(t, u1_ok, "url missing")
 	testing.expect_value(t, u1, "https://dns.google/dns-query")
 
 	boot, bok := as_string_list(get(servers[1], "bootstrap"), context.temp_allocator)
 	testing.expect(t, bok, "bootstrap list missing")
-	testing.expect_value(t, len(boot), 2)
+	if !testing.expect_value(t, len(boot), 2) {
+		return
+	}
 	testing.expect_value(t, boot[1], "8.8.4.4")
 
-	n2, _ := as_string(get(servers[2], "name"))
+	n2, n2_ok := as_string(get(servers[2], "name"))
+	testing.expect(t, n2_ok, "name missing")
 	testing.expect_value(t, n2, "router")
 	free_all(context.temp_allocator)
 }
@@ -122,7 +135,9 @@ test_parse_sequence_of_maps :: proc(t: ^testing.T) {
 @(test)
 test_scalars_and_flow :: proc(t: ^testing.T) {
 	root, err := parse(DOC, context.temp_allocator)
-	testing.expectf(t, err == nil, "parse failed: %v", err)
+	if !testing.expectf(t, err == nil, "parse failed: %v", err) {
+		return
+	}
 
 	// A quoted "::" must survive; unquoted it would look like a key separator.
 	v6, ok := as_string(at(root, "blocking.custom_ipv6"))
@@ -139,14 +154,17 @@ test_scalars_and_flow :: proc(t: ^testing.T) {
 
 	rules, rok := as_string_list(at(root, "blocking.rules"), context.temp_allocator)
 	testing.expect(t, rok, "rules missing")
-	testing.expect_value(t, len(rules), 2)
+	if !testing.expect_value(t, len(rules), 2) {
+		return
+	}
 	testing.expect_value(t, rules[0], "||doubleclick.net^")
 	testing.expect_value(t, rules[1], "ads.example.com")
 
 	fa, faok := as_int(at(root, "blocking.flow.a"))
 	testing.expect(t, faok, "flow.a missing")
 	testing.expect_value(t, fa, i64(1))
-	fb, _ := as_string(at(root, "blocking.flow.b"))
+	fb, fb_ok := as_string(at(root, "blocking.flow.b"))
+	testing.expect(t, fb_ok, "blocking.flow.b missing")
 	testing.expect_value(t, fb, "two")
 
 	banner, bok := as_string(at(root, "blocking.banner"))
@@ -158,15 +176,21 @@ test_scalars_and_flow :: proc(t: ^testing.T) {
 @(test)
 test_duration_forms :: proc(t: ^testing.T) {
 	root, err := parse("a: 30\nb: 1h30m\nc: 250ms\nd: 7d\n", context.temp_allocator)
-	testing.expectf(t, err == nil, "parse failed: %v", err)
+	if !testing.expectf(t, err == nil, "parse failed: %v", err) {
+		return
+	}
 
-	a, _ := as_duration(get(root, "a"))
+	a, a_ok := as_duration(get(root, "a"))
+	testing.expect(t, a_ok, "a missing")
 	testing.expect_value(t, a, 30 * time.Second)
-	b, _ := as_duration(get(root, "b"))
+	b, b_ok := as_duration(get(root, "b"))
+	testing.expect(t, b_ok, "b missing")
 	testing.expect_value(t, b, 90 * time.Minute)
-	c, _ := as_duration(get(root, "c"))
+	c, c_ok := as_duration(get(root, "c"))
+	testing.expect(t, c_ok, "c missing")
 	testing.expect_value(t, c, 250 * time.Millisecond)
-	d, _ := as_duration(get(root, "d"))
+	d, d_ok := as_duration(get(root, "d"))
+	testing.expect(t, d_ok, "d missing")
 	testing.expect_value(t, d, 7 * 24 * time.Hour)
 	free_all(context.temp_allocator)
 }
@@ -179,7 +203,9 @@ test_an_overflowing_duration_saturates :: proc(t: ^testing.T) {
 		"a: 99999999999999999999h99999999999999999999h5s\nb: 6148914692903184us6148914692903184us6148914692903184us\n",
 		context.temp_allocator,
 	)
-	testing.expectf(t, err == nil, "parse failed: %v", err)
+	if !testing.expectf(t, err == nil, "parse failed: %v", err) {
+		return
+	}
 	for key in ([]string{"a", "b"}) {
 		v, ok := as_duration(get(root, key))
 		testing.expectf(t, ok && v == max(time.Duration), "%s read %v, %v", key, v, ok)
@@ -195,7 +221,9 @@ test_an_overflowing_integer_is_refused :: proc(t: ^testing.T) {
 		"a: 18446744073709551617\nb: -18446744073709551615\nc: 9223372036854775808\nd: 0x10000000000000000\ne: ++5\nf: 9223372036854775807\ng: -9223372036854775808\n",
 		context.temp_allocator,
 	)
-	testing.expectf(t, err == nil, "parse failed: %v", err)
+	if !testing.expectf(t, err == nil, "parse failed: %v", err) {
+		return
+	}
 	for key in ([]string{"a", "b", "c", "d", "e"}) {
 		v, ok := as_int(get(root, key))
 		testing.expectf(t, !ok, "%s read as %d", key, v)
@@ -212,10 +240,14 @@ test_an_overflowing_integer_is_refused :: proc(t: ^testing.T) {
 @(test)
 test_a_fractional_duration_is_rounded :: proc(t: ^testing.T) {
 	root, err := parse("a: 2.3h\nb: 0.7m\n", context.temp_allocator)
-	testing.expectf(t, err == nil, "parse failed: %v", err)
-	a, _ := as_duration(get(root, "a"))
+	if !testing.expectf(t, err == nil, "parse failed: %v", err) {
+		return
+	}
+	a, a_ok := as_duration(get(root, "a"))
+	testing.expect(t, a_ok, "a missing")
 	testing.expect_value(t, a, 8280 * time.Second)
-	b, _ := as_duration(get(root, "b"))
+	b, b_ok := as_duration(get(root, "b"))
+	testing.expect(t, b_ok, "b missing")
 	testing.expect_value(t, b, 42 * time.Second)
 	free_all(context.temp_allocator)
 }
@@ -254,7 +286,9 @@ test_byte_size_forms :: proc(t: ^testing.T) {
 
 	for c in CASES {
 		root, err := parse(fmt.tprintf("size: %q\n", c.text), context.temp_allocator)
-		testing.expectf(t, err == nil, "parse failed for %q: %v", c.text, err)
+		if !testing.expectf(t, err == nil, "parse failed for %q: %v", c.text, err) {
+			continue
+		}
 		v, ok := as_bytes(get(root, "size"))
 		testing.expectf(t, ok == c.ok, "%q: parsed=%v, expected %v", c.text, ok, c.ok)
 		if c.ok {
@@ -275,13 +309,19 @@ rewrites:
   answer: 192.168.1.51
 `
 	root, err := parse(src, context.temp_allocator)
-	testing.expectf(t, err == nil, "parse failed: %v", err)
+	if !testing.expectf(t, err == nil, "parse failed: %v", err) {
+		return
+	}
 
 	rw := items(get(root, "rewrites"))
-	testing.expect_value(t, len(rw), 2)
-	d0, _ := as_string(get(rw[0], "domain"))
+	if !testing.expect_value(t, len(rw), 2) {
+		return
+	}
+	d0, d0_ok := as_string(get(rw[0], "domain"))
+	testing.expect(t, d0_ok, "domain missing")
 	testing.expect_value(t, d0, "nas.home")
-	a1, _ := as_string(get(rw[1], "answer"))
+	a1, a1_ok := as_string(get(rw[1], "answer"))
+	testing.expect(t, a1_ok, "answer missing")
 	testing.expect_value(t, a1, "192.168.1.51")
 	free_all(context.temp_allocator)
 }
@@ -290,15 +330,21 @@ rewrites:
 test_escapes_and_quotes :: proc(t: ^testing.T) {
 	src := "a: \"tab\\there\"\nb: 'it''s fine'\nc: \"hash # not comment\"\nd: plain # comment\n"
 	root, err := parse(src, context.temp_allocator)
-	testing.expectf(t, err == nil, "parse failed: %v", err)
+	if !testing.expectf(t, err == nil, "parse failed: %v", err) {
+		return
+	}
 
-	a, _ := as_string(get(root, "a"))
+	a, a_ok := as_string(get(root, "a"))
+	testing.expect(t, a_ok, "a missing")
 	testing.expect_value(t, a, "tab\there")
-	b, _ := as_string(get(root, "b"))
+	b, b_ok := as_string(get(root, "b"))
+	testing.expect(t, b_ok, "b missing")
 	testing.expect_value(t, b, "it's fine")
-	c, _ := as_string(get(root, "c"))
+	c, c_ok := as_string(get(root, "c"))
+	testing.expect(t, c_ok, "c missing")
 	testing.expect_value(t, c, "hash # not comment")
-	d, _ := as_string(get(root, "d"))
+	d, d_ok := as_string(get(root, "d"))
+	testing.expect(t, d_ok, "d missing")
 	testing.expect_value(t, d, "plain")
 	free_all(context.temp_allocator)
 }
@@ -306,7 +352,9 @@ test_escapes_and_quotes :: proc(t: ^testing.T) {
 @(test)
 test_null_and_missing :: proc(t: ^testing.T) {
 	root, err := parse("a:\nb: null\nc: ~\nd: \"null\"\n", context.temp_allocator)
-	testing.expectf(t, err == nil, "parse failed: %v", err)
+	if !testing.expectf(t, err == nil, "parse failed: %v", err) {
+		return
+	}
 
 	testing.expect(t, is_null(get(root, "a")), "empty value should be null")
 	testing.expect(t, is_null(get(root, "b")), "null should be null")
@@ -342,7 +390,9 @@ test_escaped_quote_does_not_close_scalar :: proc(t: ^testing.T) {
 	// `\"` closed double-quote mode one byte early, so everything after it was
 	// read as if unquoted: a `#` became a comment and a `: ` a key separator.
 	root, err := parse("key: \"val\\\" # not comment\"\n", context.temp_allocator)
-	testing.expectf(t, err == nil, "parse failed: %v", err)
+	if !testing.expectf(t, err == nil, "parse failed: %v", err) {
+		return
+	}
 	v, ok := as_string(get(root, "key"))
 	testing.expect(t, ok, "key missing")
 	testing.expect_value(t, v, "val\" # not comment")
@@ -352,7 +402,9 @@ test_escaped_quote_does_not_close_scalar :: proc(t: ^testing.T) {
 @(test)
 test_escaped_quote_in_quoted_key :: proc(t: ^testing.T) {
 	root, err := parse("\"a\\\": b\": 1\n", context.temp_allocator)
-	testing.expectf(t, err == nil, "parse failed: %v", err)
+	if !testing.expectf(t, err == nil, "parse failed: %v", err) {
+		return
+	}
 	v, ok := as_int(get(root, "a\": b"))
 	testing.expect(t, ok, "key missing")
 	testing.expect_value(t, v, i64(1))
@@ -364,7 +416,9 @@ test_escaped_quote_in_sequence_entry :: proc(t: ^testing.T) {
 	// The `: ` inside the quoted entry made it look like `- key: value`, and the
 	// entry was parsed as a mapping instead of a scalar.
 	root, err := parse("list:\n  - \"a\\\": b\"\n", context.temp_allocator)
-	testing.expectf(t, err == nil, "parse failed: %v", err)
+	if !testing.expectf(t, err == nil, "parse failed: %v", err) {
+		return
+	}
 	l := items(get(root, "list"))
 	if !testing.expect_value(t, len(l), 1) {
 		free_all(context.temp_allocator)
@@ -379,7 +433,9 @@ test_escaped_quote_in_sequence_entry :: proc(t: ^testing.T) {
 @(test)
 test_escaped_quote_in_flow_collection :: proc(t: ^testing.T) {
 	root, err := parse("a: [\"x\\\" # y\", plain]\n", context.temp_allocator)
-	testing.expectf(t, err == nil, "parse failed: %v", err)
+	if !testing.expectf(t, err == nil, "parse failed: %v", err) {
+		return
+	}
 	l, ok := as_string_list(get(root, "a"), context.temp_allocator)
 	testing.expect(t, ok, "flow list missing")
 	if !testing.expect_value(t, len(l), 2) {
@@ -399,7 +455,9 @@ test_escaped_backslash_still_closes_scalar :: proc(t: ^testing.T) {
 	// one is pinned here, because a skip one byte too wide reads as correct
 	// until a value ends in a backslash.
 	root, err := parse("a: \"ends \\\\\" # comment\nb: 2\n", context.temp_allocator)
-	testing.expectf(t, err == nil, "parse failed: %v", err)
+	if !testing.expectf(t, err == nil, "parse failed: %v", err) {
+		return
+	}
 	v, ok := as_string(get(root, "a"))
 	testing.expect(t, ok, "a missing")
 	testing.expect_value(t, v, "ends \\")
@@ -408,13 +466,17 @@ test_escaped_backslash_still_closes_scalar :: proc(t: ^testing.T) {
 	testing.expect_value(t, n, i64(2))
 
 	kroot, kerr := parse("\"a\\\\\": 1\n", context.temp_allocator)
-	testing.expectf(t, kerr == nil, "parse failed: %v", kerr)
+	if !testing.expectf(t, kerr == nil, "parse failed: %v", kerr) {
+		return
+	}
 	kv, kok := as_int(get(kroot, "a\\"))
 	testing.expect(t, kok, "key missing")
 	testing.expect_value(t, kv, i64(1))
 
 	froot, ferr := parse("a: [\"x\\\\\", plain]\n", context.temp_allocator)
-	testing.expectf(t, ferr == nil, "parse failed: %v", ferr)
+	if !testing.expectf(t, ferr == nil, "parse failed: %v", ferr) {
+		return
+	}
 	l, lok := as_string_list(get(froot, "a"), context.temp_allocator)
 	testing.expect(t, lok, "flow list missing")
 	if !testing.expect_value(t, len(l), 2) {
@@ -432,7 +494,9 @@ test_block_scalar_keeps_comment_characters :: proc(t: ^testing.T) {
 	// ran comment handling over every line before block scalars were assembled,
 	// so a whole-line comment vanished and an inline one truncated the line.
 	root, err := parse("a: |\n  # not a comment\nb: |\n  text # not a comment\n", context.temp_allocator)
-	testing.expectf(t, err == nil, "parse failed: %v", err)
+	if !testing.expectf(t, err == nil, "parse failed: %v", err) {
+		return
+	}
 	a, aok := as_string(get(root, "a"))
 	testing.expect(t, aok, "a missing")
 	testing.expect_value(t, a, "# not a comment\n")
@@ -447,7 +511,9 @@ test_block_scalar_keeps_blank_lines :: proc(t: ^testing.T) {
 	// Blank lines inside a block scalar are content too: they were dropped with
 	// the document's own blank lines, silently closing up the paragraphs.
 	root, err := parse("a: |\n  one\n\n  two\n", context.temp_allocator)
-	testing.expectf(t, err == nil, "parse failed: %v", err)
+	if !testing.expectf(t, err == nil, "parse failed: %v", err) {
+		return
+	}
 	a, ok := as_string(get(root, "a"))
 	testing.expect(t, ok, "a missing")
 	testing.expect_value(t, a, "one\n\ntwo\n")
@@ -457,7 +523,9 @@ test_block_scalar_keeps_blank_lines :: proc(t: ^testing.T) {
 @(test)
 test_block_scalar_keeps_document_markers :: proc(t: ^testing.T) {
 	root, err := parse("a: |\n  ---\n  x\n  ...\n", context.temp_allocator)
-	testing.expectf(t, err == nil, "parse failed: %v", err)
+	if !testing.expectf(t, err == nil, "parse failed: %v", err) {
+		return
+	}
 	a, ok := as_string(get(root, "a"))
 	testing.expect(t, ok, "a missing")
 	testing.expect_value(t, a, "---\nx\n...\n")
@@ -477,7 +545,9 @@ a: |
 b: 2
 `
 	root, err := parse(src, context.temp_allocator)
-	testing.expectf(t, err == nil, "parse failed: %v", err)
+	if !testing.expectf(t, err == nil, "parse failed: %v", err) {
+		return
+	}
 	a, aok := as_string(get(root, "a"))
 	testing.expect(t, aok, "a missing")
 	testing.expect_value(t, a, "x # kept\n")
@@ -493,7 +563,9 @@ test_block_scalar_ends_below_its_own_indent :: proc(t: ^testing.T) {
 	// block's own indentation is the boundary, so a line that clears the key
 	// but falls short of the block is outside it and a comment again.
 	root, err := parse("a: |\n    x\n  # c\nb: 2\n", context.temp_allocator)
-	testing.expectf(t, err == nil, "parse failed: %v", err)
+	if !testing.expectf(t, err == nil, "parse failed: %v", err) {
+		return
+	}
 	a, aok := as_string(get(root, "a"))
 	testing.expect(t, aok, "a missing")
 	testing.expect_value(t, a, "x\n")
@@ -502,7 +574,9 @@ test_block_scalar_ends_below_its_own_indent :: proc(t: ^testing.T) {
 	testing.expect_value(t, n, i64(2))
 
 	froot, ferr := parse("a: >\n    deep\n  # c\nb: 2\n", context.temp_allocator)
-	testing.expectf(t, ferr == nil, "parse failed: %v", ferr)
+	if !testing.expectf(t, ferr == nil, "parse failed: %v", ferr) {
+		return
+	}
 	f, fok := as_string(get(froot, "a"))
 	testing.expect(t, fok, "folded a missing")
 	testing.expect_value(t, f, "deep")
@@ -528,7 +602,9 @@ test_block_scalar_stops_at_its_own_indent :: proc(t: ^testing.T) {
 
 	// A line at exactly the block's indentation is still part of the block.
 	root, ok := parse("a: |\n    x\n    y\n", context.temp_allocator)
-	testing.expectf(t, ok == nil, "parse failed: %v", ok)
+	if !testing.expectf(t, ok == nil, "parse failed: %v", ok) {
+		return
+	}
 	a, aok := as_string(get(root, "a"))
 	testing.expect(t, aok, "a missing")
 	testing.expect_value(t, a, "x\ny\n")
@@ -541,7 +617,9 @@ test_block_scalar_as_sequence_entry :: proc(t: ^testing.T) {
 	// scalar, not through the plain-scalar path, which would read its body as
 	// YAML and fail the parse.
 	root, err := parse("- |\n  text # kept\n- x\n", context.temp_allocator)
-	testing.expectf(t, err == nil, "parse failed: %v", err)
+	if !testing.expectf(t, err == nil, "parse failed: %v", err) {
+		return
+	}
 	seq := items(root)
 	if !testing.expect_value(t, len(seq), 2) {
 		free_all(context.temp_allocator)
@@ -556,7 +634,9 @@ test_block_scalar_as_sequence_entry :: proc(t: ^testing.T) {
 
 	// A folded scalar works the same way, and deeper indentation is fine.
 	froot, ferr := parse("- >\n  one\n  two\n- 2\n", context.temp_allocator)
-	testing.expectf(t, ferr == nil, "folded parse failed: %v", ferr)
+	if !testing.expectf(t, ferr == nil, "folded parse failed: %v", ferr) {
+		return
+	}
 	fseq := items(froot)
 	if !testing.expect_value(t, len(fseq), 2) {
 		free_all(context.temp_allocator)
@@ -571,7 +651,9 @@ test_block_scalar_as_sequence_entry :: proc(t: ^testing.T) {
 
 	// A nested sequence resolves the parent column through two dashes.
 	nroot, nerr := parse("- - |\n    t\n", context.temp_allocator)
-	testing.expectf(t, nerr == nil, "nested parse failed: %v", nerr)
+	if !testing.expectf(t, nerr == nil, "nested parse failed: %v", nerr) {
+		return
+	}
 	nseq := items(nroot)
 	if !testing.expect_value(t, len(nseq), 1) {
 		free_all(context.temp_allocator)
@@ -588,7 +670,9 @@ test_block_scalar_as_sequence_entry :: proc(t: ^testing.T) {
 
 	// An entry with no body at all is an empty scalar, not the string "|".
 	eroot, eerr := parse("- |\n- x\n", context.temp_allocator)
-	testing.expectf(t, eerr == nil, "empty parse failed: %v", eerr)
+	if !testing.expectf(t, eerr == nil, "empty parse failed: %v", eerr) {
+		return
+	}
 	eseq := items(eroot)
 	if !testing.expect_value(t, len(eseq), 2) {
 		free_all(context.temp_allocator)
@@ -628,7 +712,9 @@ test_folded_scalar_blank_line_is_a_break :: proc(t: ^testing.T) {
 	// paragraph break. The scanner keeps blank lines so they reach the folder,
 	// and folding them as spaces would double the separator.
 	root, err := parse("a: >\n  one\n  two\n\n  three\n", context.temp_allocator)
-	testing.expectf(t, err == nil, "parse failed: %v", err)
+	if !testing.expectf(t, err == nil, "parse failed: %v", err) {
+		return
+	}
 	a, ok := as_string(get(root, "a"))
 	testing.expect(t, ok, "a missing")
 	testing.expect_value(t, a, "one two\nthree")
@@ -641,7 +727,9 @@ test_block_scalar_under_escaped_quote_key :: proc(t: ^testing.T) {
 	// find_key_colon, so a key holding an escaped quote exercises both that
 	// and the verbatim body at once.
 	root, err := parse("\"a\\\": b\": |\n  # content\n  x # tail\nc: 2\n", context.temp_allocator)
-	testing.expectf(t, err == nil, "parse failed: %v", err)
+	if !testing.expectf(t, err == nil, "parse failed: %v", err) {
+		return
+	}
 	v, ok := as_string(get(root, "a\": b"))
 	testing.expect(t, ok, "key missing")
 	testing.expect_value(t, v, "# content\nx # tail\n")
@@ -657,13 +745,17 @@ test_block_scalar_body_allows_tabs :: proc(t: ^testing.T) {
 	// A tab straight after the indentation is the case to pin: the
 	// document-wide tab check must not reject it, since the body is content.
 	root, err := parse("a: |\n  \ty\nb: 2\n", context.temp_allocator)
-	testing.expectf(t, err == nil, "parse failed: %v", err)
+	if !testing.expectf(t, err == nil, "parse failed: %v", err) {
+		return
+	}
 	a, ok := as_string(get(root, "a"))
 	testing.expect(t, ok, "a missing")
 	testing.expect_value(t, a, "\ty\n")
 
 	mid, merr := parse("a: |\n  x\ty\n", context.temp_allocator)
-	testing.expectf(t, merr == nil, "parse failed: %v", merr)
+	if !testing.expectf(t, merr == nil, "parse failed: %v", merr) {
+		return
+	}
 	m, mok := as_string(get(mid, "a"))
 	testing.expect(t, mok, "a missing")
 	testing.expect_value(t, m, "x\ty\n")
@@ -676,7 +768,9 @@ test_block_scalar_blank_line_of_any_whitespace :: proc(t: ^testing.T) {
 	// ended the block early and handed the lines after it back to the comment
 	// stripper, so a `#` further down the body went missing again.
 	root, err := parse("a: |\n  x\n\t\n  y # tail\nb: 2\n", context.temp_allocator)
-	testing.expectf(t, err == nil, "parse failed: %v", err)
+	if !testing.expectf(t, err == nil, "parse failed: %v", err) {
+		return
+	}
 	a, ok := as_string(get(root, "a"))
 	testing.expect(t, ok, "a missing")
 	testing.expect_value(t, a, "x\n\ny # tail\n")
@@ -691,7 +785,9 @@ test_block_scalar_keeps_interior_trailing_spaces :: proc(t: ^testing.T) {
 	// Trailing spaces on a body line are content. Only the last line loses
 	// them, to chomping, which trims spaces along with the newlines.
 	root, err := parse("a: |\n  one  \n  two\n", context.temp_allocator)
-	testing.expectf(t, err == nil, "parse failed: %v", err)
+	if !testing.expectf(t, err == nil, "parse failed: %v", err) {
+		return
+	}
 	a, ok := as_string(get(root, "a"))
 	testing.expect(t, ok, "a missing")
 	testing.expect_value(t, a, "one  \ntwo\n")
@@ -703,13 +799,17 @@ test_folded_scalar_keeps_a_leading_blank :: proc(t: ^testing.T) {
 	// A folded block that opens on a blank line keeps it, as the literal form
 	// does. Only the space joining two lines needs a line before it.
 	root, err := parse("a: >-\n\n  one\n  two\n", context.temp_allocator)
-	testing.expectf(t, err == nil, "parse failed: %v", err)
+	if !testing.expectf(t, err == nil, "parse failed: %v", err) {
+		return
+	}
 	a, ok := as_string(get(root, "a"))
 	testing.expect(t, ok, "a missing")
 	testing.expect_value(t, a, "\none two")
 
 	lit, lerr := parse("a: |\n\n  one\n", context.temp_allocator)
-	testing.expectf(t, lerr == nil, "parse failed: %v", lerr)
+	if !testing.expectf(t, lerr == nil, "parse failed: %v", lerr) {
+		return
+	}
 	l, lok := as_string(get(lit, "a"))
 	testing.expect(t, lok, "literal a missing")
 	testing.expect_value(t, l, "\none\n")
@@ -721,7 +821,9 @@ test_block_scalar_line_endings_and_eof :: proc(t: ^testing.T) {
 	// The body is trimmed of `\r` only, where the rest of the document also
 	// loses trailing spaces and tabs, so CRLF input needs pinning separately.
 	crlf, cerr := parse("a: |\r\n  x # k\r\nb: 2\r\n", context.temp_allocator)
-	testing.expectf(t, cerr == nil, "parse failed: %v", cerr)
+	if !testing.expectf(t, cerr == nil, "parse failed: %v", cerr) {
+		return
+	}
 	c, cok := as_string(get(crlf, "a"))
 	testing.expect(t, cok, "a missing")
 	testing.expect_value(t, c, "x # k\n")
@@ -731,7 +833,9 @@ test_block_scalar_line_endings_and_eof :: proc(t: ^testing.T) {
 
 	// A body that runs to the end of input without a closing newline.
 	eof, eerr := parse("a: |\n  x # k", context.temp_allocator)
-	testing.expectf(t, eerr == nil, "parse failed: %v", eerr)
+	if !testing.expectf(t, eerr == nil, "parse failed: %v", eerr) {
+		return
+	}
 	e, eok := as_string(get(eof, "a"))
 	testing.expect(t, eok, "a missing at EOF")
 	testing.expect_value(t, e, "x # k\n")
@@ -750,7 +854,9 @@ list:
     other: two
 `
 	root, err := parse(src, context.temp_allocator)
-	testing.expectf(t, err == nil, "parse failed: %v", err)
+	if !testing.expectf(t, err == nil, "parse failed: %v", err) {
+		return
+	}
 	l := items(get(root, "list"))
 	if !testing.expect_value(t, len(l), 1) {
 		free_all(context.temp_allocator)
@@ -902,8 +1008,8 @@ test_a_plain_scalar_may_not_start_with_an_indicator :: proc(t: ^testing.T) {
 	// Each 7.3.3 rule names itself, so `fd00::` says what to fix.
 	for c in ([][2]string{{"a: fd00::\n", "end in"}, {"a: b: c\n", "hold `: `"}, {"a: [a[b]]\n", "bracket"}}) {
 		_, err := parse(c[0], context.temp_allocator)
-		e, _ := err.?
-		testing.expectf(t, strings.contains(e.msg, c[1]), "%q: %v", c[0], err)
+		e, has := err.?
+		testing.expectf(t, has && strings.contains(e.msg, c[1]), "%q: %v", c[0], err)
 	}
 	// A quote left unescaped inside a quoted scalar ends it, and a `,` that
 	// separates nothing is no more YAML than one that starts a plain scalar;
@@ -918,18 +1024,22 @@ test_a_plain_scalar_may_not_start_with_an_indicator :: proc(t: ^testing.T) {
 	// Each indicator is fine quoted, inside a scalar, and where 7.3.3 lets
 	// `-`, `?` and `:` lead.
 	root, err := parse("a: \"*.lan\"\nb: '&f'\nc: x*y&z!\nd: -1\ne: ?x\nf: :x\ng: [-1, ?x, \"!t\"]\nh: -[x]\n", context.temp_allocator)
-	testing.expectf(t, err == nil, "parse failed: %v", err)
+	if !testing.expectf(t, err == nil, "parse failed: %v", err) {
+		return
+	}
 	for want in ([][2]string{{"a", "*.lan"}, {"b", "&f"}, {"c", "x*y&z!"}, {"d", "-1"}, {"e", "?x"}, {"f", ":x"}, {"h", "-[x]"}}) {
-		v, _ := as_string(at(root, want[0]))
-		testing.expectf(t, v == want[1], "%s: %q", want[0], v)
+		v, ok := as_string(at(root, want[0]))
+		testing.expectf(t, ok && v == want[1], "%s: %q (%v)", want[0], v, ok)
 	}
 	// A `:` with no space after it is text, a key may end in one, and a
 	// doubled or escaped quote stays inside its scalar.
 	more, merr := parse("a:: v\nb: 12:30\nc: [fe80::1, \"::\"]\nd: 'it''s'\ne: \"say \\\"hi\\\"\"\n", context.temp_allocator)
-	testing.expectf(t, merr == nil, "parse failed: %v", merr)
+	if !testing.expectf(t, merr == nil, "parse failed: %v", merr) {
+		return
+	}
 	for want in ([][2]string{{"a:", "v"}, {"b", "12:30"}, {"d", "it's"}, {"e", "say \"hi\""}}) {
-		v, _ := as_string(at(more, want[0]))
-		testing.expectf(t, v == want[1], "%s: %q", want[0], v)
+		v, ok := as_string(at(more, want[0]))
+		testing.expectf(t, ok && v == want[1], "%s: %q (%v)", want[0], v, ok)
 	}
 	c, cok := as_string_list(at(more, "c"), context.temp_allocator)
 	testing.expectf(t, cok && len(c) == 2 && c[0] == "fe80::1" && c[1] == "::", "c: %v", c)
@@ -938,20 +1048,22 @@ test_a_plain_scalar_may_not_start_with_an_indicator :: proc(t: ^testing.T) {
 	// A quote after `:` and a tab, or after a flow `,`, opens one, `''` does
 	// not close it, and a stray closer leaves the depth at zero.
 	mid, mderr := parse("a: don't # c\nb: 5\" # c\nc: [x'y, z]\ndon't: x\ne: x 'y # c\nf: x - 'y # c'\ng:\t'x # y'\nh: [x, 'y # z']\ni: 'it''s # x'\nj]: v\n", context.temp_allocator)
-	testing.expectf(t, mderr == nil, "parse failed: %v", mderr)
+	if !testing.expectf(t, mderr == nil, "parse failed: %v", mderr) {
+		return
+	}
 	hl, hok := as_string_list(at(mid, "h"), context.temp_allocator)
 	testing.expectf(t, hok && len(hl) == 2 && hl[1] == "y # z", "h: %v", hl)
 	for want in ([][2]string{{"a", "don't"}, {"b", "5\""}, {"don't", "x"}, {"e", "x 'y"}, {"f", "x - 'y"}, {"g", "x # y"}, {"i", "it's # x"}, {"j]", "v"}}) {
-		v, _ := as_string(at(mid, want[0]))
-		testing.expectf(t, v == want[1], "%s: %q", want[0], v)
+		v, ok := as_string(at(mid, want[0]))
+		testing.expectf(t, ok && v == want[1], "%s: %q (%v)", want[0], v, ok)
 	}
 	mc, mcok := as_string_list(at(mid, "c"), context.temp_allocator)
 	testing.expectf(t, mcok && len(mc) == 2 && mc[0] == "x'y" && mc[1] == "z", "c: %v", mc)
 	seq, serr := parse("- 'a # b'\n- [\"x, y\", z]\n", context.temp_allocator)
 	testing.expectf(t, serr == nil && len(items(seq)) == 2, "quoted entries: %v", serr)
 	if serr == nil && len(items(seq)) == 2 {
-		v, _ := as_string(items(seq)[0])
-		testing.expectf(t, v == "a # b", "entry: %q", v)
+		v, ok := as_string(items(seq)[0])
+		testing.expectf(t, ok && v == "a # b", "entry: %q (%v)", v, ok)
 		testing.expect_value(t, len(items(items(seq)[1])), 2)
 	}
 	g, gok := as_string_list(at(root, "g"), context.temp_allocator)

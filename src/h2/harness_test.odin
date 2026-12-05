@@ -47,6 +47,24 @@ discard_write :: proc(user: rawptr, buf: []u8) -> bool {
 	return true
 }
 
+// Lets `allowed` writes through, then refuses every one and counts it: a
+// transport whose peer went away.
+@(private)
+Refusing_Writer :: struct {
+	allowed: int,
+	refused: int,
+}
+
+@(private)
+refusing_write :: proc(user: rawptr, buf: []u8) -> bool {
+	w := cast(^Refusing_Writer)user
+	if sync.atomic_sub(&w.allowed, 1) > 0 {
+		return true
+	}
+	sync.atomic_add(&w.refused, 1)
+	return false
+}
+
 @(private)
 Frame_Log :: struct {
 	frames:      [dynamic]Frame_Header,
@@ -95,14 +113,14 @@ log_write :: proc(user: rawptr, buf: []u8) -> bool {
 		if h.type == .Headers {
 			sync.sema_post(&log.headers)
 		}
-		if h.type == .Window_Update && h.stream_id == 0 && len(body) == 4 {
+		if h.type == .Window_Update && h.stream_id == 0 && len(body) == WINDOW_UPDATE_SIZE {
 			log.credit += int(read_u32(body))
 		}
-		if h.type == .Goaway && len(body) >= 8 {
-			log.goaway_code = Error_Code(read_u32(body[4:]))
+		if h.type == .Goaway && len(body) >= GOAWAY_FIXED_SIZE {
+			log.goaway_code = Error_Code(read_u32(body[GOAWAY_CODE_AT:]))
 			log.goaway_last = read_u32(body)
 		}
-		if h.type == .Rst_Stream && len(body) >= 4 {
+		if h.type == .Rst_Stream && len(body) >= RST_STREAM_SIZE {
 			log.rst_code = Error_Code(read_u32(body))
 		}
 	}
@@ -289,9 +307,9 @@ serve_harness_write :: proc(user: rawptr, buf: []u8) -> bool {
 	// carries the rest scans it again.
 	pos := 0
 	for fh, body in next_frame(h.written[:], &pos) {
-		if fh.type == .Goaway && len(body) >= 8 {
+		if fh.type == .Goaway && len(body) >= GOAWAY_FIXED_SIZE {
 			h.saw_goaway = true
-			h.code = Error_Code(read_u32(body[4:]))
+			h.code = Error_Code(read_u32(body[GOAWAY_CODE_AT:]))
 			h.last = read_u32(body)
 		}
 	}
@@ -323,7 +341,7 @@ request_log_write :: proc(user: rawptr, buf: []u8) -> bool {
 	for h, body in next_frame(buf, &pos) {
 		#partial switch h.type {
 		case .Rst_Stream:
-			if len(body) >= 4 {
+			if len(body) >= RST_STREAM_SIZE {
 				log.rsts += 1
 				log.rst_code = Error_Code(read_u32(body))
 			}

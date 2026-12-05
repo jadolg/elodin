@@ -495,7 +495,7 @@ test_a_stopping_serve_answers_what_it_handed_on :: proc(t: ^testing.T) {
 				headers_at = pos
 			}
 		case .Rst_Stream:
-			if fh.stream_id == 3 && len(body) >= 4 {
+			if fh.stream_id == 3 && len(body) >= RST_STREAM_SIZE {
 				refused_code = Error_Code(read_u32(body))
 			}
 		}

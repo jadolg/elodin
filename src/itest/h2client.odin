@@ -394,9 +394,9 @@ h2_handle :: proc(c: ^H2_Client, header: h2.Frame_Header, payload: []u8) -> bool
 
 	case .Goaway:
 		c.goaway = true
-		if len(payload) >= 8 {
-			c.goaway_last = h2.read_u32(payload[:4]) & 0x7fff_ffff
-			c.goaway_code = h2.Error_Code(h2.read_u32(payload[4:]))
+		if len(payload) >= h2.GOAWAY_FIXED_SIZE {
+			c.goaway_last = h2.read_u32(payload) & h2.MAX_STREAM_ID
+			c.goaway_code = h2.Error_Code(h2.read_u32(payload[h2.GOAWAY_CODE_AT:]))
 		}
 
 	case .Rst_Stream:
@@ -410,7 +410,7 @@ h2_handle :: proc(c: ^H2_Client, header: h2.Frame_Header, payload: []u8) -> bool
 		// correctly, and which of them a check would have read depended on
 		// whether the two arrived in the same `h2_pump` read. `r.reset` is
 		// what tells one from the other, so it is read here and set after.
-		if !r.reset && len(payload) >= 4 {
+		if !r.reset && len(payload) >= h2.RST_STREAM_SIZE {
 			r.reset_code = h2.Error_Code(h2.read_u32(payload))
 		}
 		r.reset = true

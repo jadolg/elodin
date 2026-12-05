@@ -30,14 +30,19 @@ SSL_CTRL_SESS_NUMBER :: 20
 SSL_OP_NO_TICKET :: u64(1) << 14
 SSL_SESS_CACHE_SERVER :: 0x0002
 
-// Bindings only the tests read; the server never asks OpenSSL for these.
+// Bindings only the tests call; the server never asks OpenSSL for these.
 foreign import test_ssl "system:ssl"
 
 @(default_calling_convention = "c")
 foreign test_ssl {
 	SSL_CTX_get_timeout :: proc(ctx: ^SSL_CTX) -> c.long ---
 	SSL_CTX_get_options :: proc(ctx: ^SSL_CTX) -> u64 ---
+	SSL_CTX_clear_options :: proc(ctx: ^SSL_CTX, op: u64) -> u64 ---
 	SSL_SESSION_get0_ticket :: proc(s: ^SSL_SESSION, tick: ^[^]u8, len: ^c.size_t) ---
+	SSL_group_to_name :: proc(ssl: ^SSL, id: c.int) -> cstring ---
+	SSL_CIPHER_get_kx_nid :: proc(cipher: ^SSL_CIPHER) -> c.int ---
+	SSL_CIPHER_is_aead :: proc(cipher: ^SSL_CIPHER) -> c.int ---
+	SSL_renegotiate :: proc(ssl: ^SSL) -> c.int ---
 }
 
 // The mode bits of one connection; `SSL_get_mode` is a macro for this.
@@ -145,23 +150,30 @@ listen_loopback :: proc(t: ^testing.T, loc := #caller_location) -> (listener: ne
 	return sock, ep, true
 }
 
-@(private)
+// The receive and send timeout on each end of a fixture's connection, and the
+// bound on its accept.
+@(private = "file")
+FIXTURE_TIMEOUT :: 10 * time.Second
+
+@(private = "file")
 Accept_Ctx :: struct {
 	listener: net.TCP_Socket,
 	ctx:      ^Context,
 	conn:     ^Conn,
-	done:     bool,
 }
 
-@(private)
+// Accepts one client on `a.listener` and shakes hands with it, leaving the
+// connection in `a.conn`, or nil when any step fails.
+@(private = "file")
 accept_worker :: proc(a: ^Accept_Ctx) {
-	defer sync.atomic_store(&a.done, true)
 	sock, _, err := net.accept_tcp(a.listener)
 	if err != nil {
 		return
 	}
-	_ = net.set_option(sock, .Receive_Timeout, 10 * time.Second)
-	_ = net.set_option(sock, .Send_Timeout, 10 * time.Second)
+	if !set_fixture_timeouts(sock) {
+		net.close(sock)
+		return
+	}
 	conn, terr := server_accept(a.ctx, sock)
 	if terr != .None {
 		net.close(sock)
@@ -170,93 +182,111 @@ accept_worker :: proc(a: ^Accept_Ctx) {
 	a.conn = conn
 }
 
+// Give `sock` the fixture's receive and send timeouts; false when either is
+// refused.
+@(private = "file")
+set_fixture_timeouts :: proc(sock: net.TCP_Socket) -> bool {
+	return net.set_option(sock, .Receive_Timeout, FIXTURE_TIMEOUT) == nil && net.set_option(sock, .Send_Timeout, FIXTURE_TIMEOUT) == nil
+}
+
+/*
+Handshake a client from `cctx`, naming `hostname`, with a server from `sctx`
+over loopback. Both ends' connections when it completes, the caller's to
+`close`; nil for both and the client's error when it fails. `ran` is false when
+the fixture itself could not be set up, which has already failed the test.
+*/
+@(private)
+handshake_with :: proc(t: ^testing.T, sctx, cctx: ^Context, hostname: string) -> (client, server: ^Conn, err: Error, ran: bool) {
+	listener, bound, listening := listen_loopback(t)
+	if !listening {
+		return nil, nil, .None, false
+	}
+	defer net.close(listener)
+	// Bounds the accept, so a dial that fails below does not leave the join
+	// waiting on it for ever.
+	if lerr := net.set_option(listener, .Receive_Timeout, FIXTURE_TIMEOUT); !testing.expectf(t, lerr == nil, "listener timeout: %v", lerr) {
+		return nil, nil, .None, false
+	}
+
+	// The two handshakes have to run at the same time, so the accept side
+	// gets its own thread.
+	actx := Accept_Ctx {
+		listener = listener,
+		ctx      = sctx,
+	}
+	accept := thread.create_and_start_with_poly_data(&actx, accept_worker)
+	defer {
+		thread.join(accept)
+		thread.destroy(accept)
+		if actx.conn != nil {
+			close(actx.conn)
+		}
+	}
+
+	sock, derr := net.dial_tcp_from_endpoint(bound)
+	if !testing.expectf(t, derr == nil, "cannot dial: %v", derr) {
+		return nil, nil, .None, false
+	}
+	if !testing.expect(t, set_fixture_timeouts(sock), "the client socket refused its timeouts") {
+		net.close(sock)
+		return nil, nil, .None, false
+	}
+	client, err = client_connect(cctx, sock, hostname)
+	if err != .None {
+		net.close(sock)
+		return nil, nil, err, true
+	}
+	thread.join(accept)
+	server, actx.conn = actx.conn, nil
+	if !testing.expect(t, server != nil, "the server never completed its handshake") {
+		close(client)
+		return nil, nil, .None, false
+	}
+	return client, server, .None, true
+}
+
 @(private = "file")
 Pair :: struct {
 	server_ctx: ^Context,
 	client_ctx: ^Context,
 	server:     ^Conn,
 	client:     ^Conn,
-	listener:   net.TCP_Socket,
-	accept:     ^thread.Thread,
-	actx:       ^Accept_Ctx,
 }
 
-// A connected, handshaken TLS pair. The two handshakes have to run at the same
-// time, so the accept side gets its own thread.
+// A connected, handshaken TLS pair, for `destroy_pair` to release.
 @(private = "file")
 make_pair :: proc(t: ^testing.T) -> (p: Pair, ok: bool) {
 	cert, key, have := ensure_certs()
-	if !have {
-		testing.expect(t, false, "no certificate available and openssl could not make one")
+	if !testing.expect(t, have, "no certificate available and openssl could not make one") {
 		return {}, false
 	}
-	listener, bound, listening := listen_loopback(t)
-	if !listening {
+	serr, cerr, herr: Error
+	p.server_ctx, serr = server_context(cert, key)
+	if !testing.expectf(t, serr == .None, "server_context: %v", serr) {
 		return {}, false
 	}
-
-	sctx, serr := server_context(cert, key)
-	if serr != .None {
-		net.close(listener)
-		testing.expectf(t, false, "server_context: %v", serr)
-		return {}, false
+	defer if !ok {
+		context_destroy(p.server_ctx)
 	}
-	cctx, cerr := client_context(false)
-	if cerr != .None {
-		context_destroy(sctx)
-		net.close(listener)
-		testing.expectf(t, false, "client_context: %v", cerr)
-		return {}, false
+	p.client_ctx, cerr = client_context(false)
+	if !testing.expectf(t, cerr == .None, "client_context: %v", cerr) {
+		return p, false
 	}
-
-	actx := new(Accept_Ctx)
-	actx.listener = listener
-	actx.ctx = sctx
-	accept := thread.create_and_start_with_poly_data(actx, accept_worker)
-
-	sock, derr := net.dial_tcp_from_endpoint(bound)
-	if derr != nil {
-		testing.expectf(t, false, "cannot dial: %v", derr)
-		return {}, false
+	defer if !ok {
+		context_destroy(p.client_ctx)
 	}
-	_ = net.set_option(sock, .Receive_Timeout, 10 * time.Second)
-	_ = net.set_option(sock, .Send_Timeout, 10 * time.Second)
-
-	client, clerr := client_connect(cctx, sock, "localhost")
-	if clerr != .None {
-		testing.expectf(t, false, "client_connect: %v", clerr)
-		return {}, false
+	ran: bool
+	p.client, p.server, herr, ran = handshake_with(t, p.server_ctx, p.client_ctx, "localhost")
+	if !ran || !testing.expectf(t, herr == .None, "handshake: %v", herr) {
+		return p, false
 	}
-
-	thread.join(accept)
-	if actx.conn == nil {
-		testing.expect(t, false, "the server never completed its handshake")
-		return {}, false
-	}
-
-	return Pair {
-			server_ctx = sctx,
-			client_ctx = cctx,
-			server = actx.conn,
-			client = client,
-			listener = listener,
-			accept = accept,
-			actx = actx,
-		},
-		true
+	return p, true
 }
 
 @(private = "file")
 destroy_pair :: proc(p: ^Pair) {
-	if p.client != nil {
-		close(p.client)
-	}
-	if p.server != nil {
-		close(p.server)
-	}
-	net.close(p.listener)
-	thread.destroy(p.accept)
-	free(p.actx)
+	close(p.client)
+	close(p.server)
 	context_destroy(p.server_ctx)
 	context_destroy(p.client_ctx)
 }
@@ -426,7 +456,7 @@ test_idle_reader_does_not_block_a_writer :: proc(t: ^testing.T) {
 	}
 
 	testing.expect(t, sync.sema_wait_with_timeout(&idle.reading, 5 * time.Second), "the reader never started")
-	testing.expect(t, testkit.wait_until_asleep(idle.tid, ASLEEP_WAIT), "the reader never parked in its wait")
+	testing.expect(t, testkit.wait_until_asleep(idle.tid, testkit.ASLEEP_WAIT), "the reader never parked in its wait")
 
 	payload := [8]u8{1, 2, 3, 4, 5, 6, 7, 8}
 	_, werr := write(p.client, payload[:])
@@ -460,10 +490,6 @@ idle_worker :: proc(i: ^Idle_Ctx) {
 	i.n, i.err = read(i.conn, buf[:])
 }
 
-// How long the reader is given to park in its wait.
-@(private = "file")
-ASLEEP_WAIT :: 5 * time.Second
-
 /*
 Dial the loopback server once and hand back what the handshake made of it.
 
@@ -474,64 +500,29 @@ name was checked.
 @(private = "file")
 verified_handshake :: proc(t: ^testing.T, hostname: string) -> (err: Error, ran: bool) {
 	cert, key, have := ensure_certs()
-	if !have {
-		testing.expect(t, false, "no certificate available and openssl could not make one")
+	if !testing.expect(t, have, "no certificate available and openssl could not make one") {
 		return .None, false
 	}
-	listener, bound, listening := listen_loopback(t)
-	if !listening {
-		return .None, false
-	}
-	defer net.close(listener)
-	// Bounds the accept, so a dial that fails below does not leave the join
-	// waiting on it for ever.
-	if lerr := net.set_option(listener, .Receive_Timeout, 10 * time.Second); !testing.expectf(t, lerr == nil, "listener timeout: %v", lerr) {
-		return .None, false
-	}
-
 	sctx, serr := server_context(cert, key)
-	if serr != .None {
-		testing.expectf(t, false, "server_context: %v", serr)
+	if !testing.expectf(t, serr == .None, "server_context: %v", serr) {
 		return .None, false
 	}
 	defer context_destroy(sctx)
 	// The server's own certificate as the trust store: the chain is beyond
 	// question, which leaves the name as the only thing under test.
 	cctx, cerr := client_context(true, cert)
-	if cerr != .None {
-		testing.expectf(t, false, "client_context: %v", cerr)
+	if !testing.expectf(t, cerr == .None, "client_context: %v", cerr) {
 		return .None, false
 	}
 	defer context_destroy(cctx)
 
-	actx := new(Accept_Ctx)
-	defer free(actx)
-	actx.listener = listener
-	actx.ctx = sctx
-	accept := thread.create_and_start_with_poly_data(actx, accept_worker)
-	defer {
-		thread.join(accept)
-		thread.destroy(accept)
-		if actx.conn != nil {
-			close(actx.conn)
-		}
+	client, server: ^Conn
+	client, server, err, ran = handshake_with(t, sctx, cctx, hostname)
+	if ran && err == .None {
+		close(client)
+		close(server)
 	}
-
-	sock, derr := net.dial_tcp_from_endpoint(bound)
-	if derr != nil {
-		testing.expectf(t, false, "cannot dial: %v", derr)
-		return .None, false
-	}
-	_ = net.set_option(sock, .Receive_Timeout, 10 * time.Second)
-	_ = net.set_option(sock, .Send_Timeout, 10 * time.Second)
-
-	conn, clerr := client_connect(cctx, sock, hostname)
-	if clerr != .None {
-		net.close(sock)
-		return clerr, true
-	}
-	close(conn)
-	return .None, true
+	return err, ran
 }
 
 @(private = "file")

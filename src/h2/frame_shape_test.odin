@@ -4,9 +4,9 @@ import "core:mem"
 import "core:testing"
 
 /*
-RFC 9113 sections 6.3, 6.4, 6.5, 6.7 and 6.8: the error a PING, SETTINGS,
-PRIORITY, RST_STREAM or GOAWAY frame of the wrong shape draws, from the server
-and the client alike.
+RFC 9113 sections 6.1 to 6.5, 6.7 and 6.8: the error a DATA, HEADERS, PING,
+SETTINGS, PRIORITY, RST_STREAM or GOAWAY frame of the wrong shape draws, from
+the server and the client alike.
 */
 @(private = "file")
 Shape_Case :: struct {
@@ -20,6 +20,8 @@ Shape_Case :: struct {
 
 @(private = "file")
 SHAPE_CASES := []Shape_Case {
+	{name = "DATA on stream 0", h = {length = 1, type = .Data}, goaway = .Protocol_Error},
+	{name = "HEADERS on stream 0", h = {type = .Headers, flags = FLAG_END_HEADERS}, goaway = .Protocol_Error},
 	{name = "PING of 7 bytes", h = {length = 7, type = .Ping}, goaway = .Frame_Size_Error},
 	{name = "PING on a stream", h = {length = 8, type = .Ping, stream_id = 1}, goaway = .Protocol_Error},
 	{name = "SETTINGS of 5 bytes", h = {length = 5, type = .Settings}, goaway = .Frame_Size_Error},
@@ -81,6 +83,21 @@ test_a_frame_of_the_wrong_shape_draws_the_error_its_section_names :: proc(t: ^te
 		ccarried := client_handle_frame(cc, row.h, shape_payload(row.h))
 		check_shape(t, "client", row, ccarried, &clog)
 		client_done(t, cc, &ctrack, row.name, &clog)
+	}
+}
+
+/*
+RFC 9113 6.1, 6.2: DATA and HEADERS are never sent on stream 0. Asked of
+`frame_shape_error` alone, since each end's idle-stream rule refuses stream 0
+too and would answer the table's rows without it.
+*/
+@(test)
+test_data_and_headers_on_stream_zero_are_a_shape_error :: proc(t: ^testing.T) {
+	for type in ([?]Frame_Type{.Data, .Headers}) {
+		code, bad := frame_shape_error(Frame_Header{length = 1, type = type})
+		testing.expectf(t, bad && code == .Protocol_Error, "%v on stream 0: bad %v, code %v", type, bad, code)
+		code, bad = frame_shape_error(Frame_Header{length = 1, type = type, stream_id = 1})
+		testing.expectf(t, !bad, "%v on stream 1 drew %v", type, code)
 	}
 }
 

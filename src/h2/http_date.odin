@@ -163,6 +163,16 @@ parse_http_date :: proc(value: string, now: dt.DateTime) -> (moment: dt.DateTime
 		}
 		clock = rest[12:20]
 	}
+	return http_date_moment(year, month, day, clock)
+}
+
+/*
+The moment the HTTP-date time of day `clock` names on the date `year`, `month`
+and `day`, in UTC. A second of 60 is the first second of the next minute, and a
+moment past year 9999 is refused.
+*/
+@(private = "file")
+http_date_moment :: proc(year, month, day: i64, clock: string) -> (moment: dt.DateTime, ok: bool) {
 	if clock[2] != ':' || clock[5] != ':' {
 		return
 	}

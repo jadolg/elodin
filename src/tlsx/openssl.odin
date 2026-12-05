@@ -203,13 +203,15 @@ foreign libssl {
 	SSL_get_verify_result :: proc(ssl: ^SSL) -> c.long ---
 	SSL_get0_alpn_selected :: proc(ssl: ^SSL, data: ^[^]u8, len: ^c.uint) ---
 
-	// Client-side resumption and refusing tickets. Nothing here resumes an
-	// upstream; the tests use these to drive clients against `server_context`.
+	// Client-side resumption; only the tests and itest use these, to drive
+	// clients against `server_context`.
 	SSL_get1_session :: proc(ssl: ^SSL) -> ^SSL_SESSION ---
 	SSL_set_session :: proc(ssl: ^SSL, session: ^SSL_SESSION) -> c.int ---
 	SSL_SESSION_free :: proc(session: ^SSL_SESSION) ---
 	SSL_session_reused :: proc(ssl: ^SSL) -> c.int ---
 	SSL_version :: proc(ssl: ^SSL) -> c.int ---
+
+	// A context's options and cipher suites.
 	SSL_CTX_set_options :: proc(ctx: ^SSL_CTX, op: u64) -> u64 ---
 	SSL_CTX_set_cipher_list :: proc(ctx: ^SSL_CTX, list: cstring) -> c.int ---
 	SSL_CTX_set_ciphersuites :: proc(ctx: ^SSL_CTX, list: cstring) -> c.int ---
