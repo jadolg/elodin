@@ -1,0 +1,30 @@
+package upstream
+
+import "core:time"
+
+/*
+The deadline each TCP and TLS read or write in this package was handed, for the
+tests, as `note_udp_wait` keeps for UDP: `stream_wait_left` notes every bound
+`stream_set_read_deadline` and `stream_set_write_deadline` put on a stream, so a
+test compares deadlines where judging how long an exchange took against a margin
+is one a scheduler stall can cross (issue #556). Kept per thread, written only
+in tests, and declared in every build for the same reasons as `udp_waits`. The
+`stream-wait` rule in `scripts/lint.py` keeps the package's other files off the
+socket and `tlsx` timeout setters, so a new wait cannot go round the record.
+*/
+@(private, thread_local)
+stream_waits: [16]Noted_Wait
+
+// How many waits there were since the test reset it, past those kept too.
+@(private, thread_local)
+stream_wait_count: int
+
+@(private)
+note_stream_wait :: #force_inline proc(at, deadline: time.Tick) {
+	when ODIN_TEST {
+		if stream_wait_count < len(stream_waits) {
+			stream_waits[stream_wait_count] = {at, deadline}
+		}
+		stream_wait_count += 1
+	}
+}

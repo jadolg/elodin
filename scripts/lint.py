@@ -58,6 +58,9 @@ TREE = [
      "core:sys/posix's O_DIRECTORY, O_NOFOLLOW, O_DIRECT and O_LARGEFILE are the x86 values on every architecture; open with core:sys/linux"),
     ("bound-udp", r"\bnet\.make_bound_udp_socket\(", lambda p: not p.startswith("src/netx/"),
      "net.make_bound_udp_socket hands back a socket it could not bind still open; call netx.bound_udp_socket"),
+    ("stream-wait", r"\.(Receive|Send)_Timeout\b|\btlsx\.set_(read|write)_timeout\(",
+     lambda p: p.startswith("src/upstream/") and not is_test(p) and p != "src/upstream/http.odin",
+     "bound a stream read or write in upstream with stream_set_read_deadline / stream_set_write_deadline, which note it for the tests"),
     ("fail-nth-by-hand", r"\btestkit\.fail_nth_proc\b", lambda p: True,
      "a Fail_Nth allocator built by hand has no backing; call testkit.fail_nth(&f)"),
 ]

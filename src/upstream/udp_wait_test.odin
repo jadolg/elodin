@@ -1,5 +1,6 @@
 package upstream
 
+import "base:runtime"
 import "core:testing"
 import "core:time"
 
@@ -18,16 +19,30 @@ it had, by however long those took.
 */
 @(private)
 expect_udp_waits_share :: proc(t: ^testing.T, started: time.Tick, timeout: time.Duration, at_least: int, loc := #caller_location) {
-	n := udp_wait_count
-	if !testing.expectf(t, at_least <= n && n <= len(udp_waits), "%d UDP waits, where %d to %d were expected", n, at_least, len(udp_waits), loc = loc) {
+	expect_waits_share(t, udp_waits[:], udp_wait_count, "UDP", started, timeout, at_least, loc)
+}
+
+// `expect_udp_waits_share` over `kept`, which holds the first of `n` waits.
+@(private)
+expect_waits_share :: proc(
+	t: ^testing.T,
+	kept: []Noted_Wait,
+	n: int,
+	kind: string,
+	started: time.Tick,
+	timeout: time.Duration,
+	at_least: int,
+	loc: runtime.Source_Code_Location,
+) {
+	if !testing.expectf(t, at_least <= n && n <= len(kept), "%d %s waits, where %d to %d were expected", n, kind, at_least, len(kept), loc = loc) {
 		return
 	}
-	first := udp_waits[0].deadline
-	for w, i in udp_waits[:n] {
+	first := kept[0].deadline
+	for w, i in kept[:n] {
 		testing.expectf(t, w.deadline == first, "wait %d of %d ran %v past the first's deadline", i + 1, n, time.tick_diff(first, w.deadline), loc = loc)
 	}
 	earliest := time.tick_add(started, timeout)
-	latest := time.tick_add(udp_waits[0].at, timeout)
+	latest := time.tick_add(kept[0].at, timeout)
 	testing.expectf(
 		t,
 		time.tick_diff(earliest, first) >= 0 && time.tick_diff(first, latest) >= 0,

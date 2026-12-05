@@ -685,7 +685,7 @@ connection holding a sliver too.
 dial_pipe :: proc(u: ^Upstream, timeout, budget: time.Duration) -> (c: ^Pipe_Conn, err: Error) {
 	// A caller whose deadline went while it was getting here still makes one
 	// bounded attempt rather than handing a negative timeval to the socket.
-	spend := max(budget, time.Millisecond)
+	spend := max(budget, MIN_SOCKET_WAIT)
 	endpoint, epoch := endpoint_of(u) or_return
 	// `tls_ctx` is nil for `tcp` and for a `udp` upstream's retry, which then
 	// dial plain, with the same retry of a reset dial as `tls`.
@@ -1255,7 +1255,7 @@ pipe_wait :: proc(c: ^Pipe_Conn, w: ^Pipe_Waiter, id: u16) -> Error {
 		// Replies for the others arriving back to back never let this caller
 		// park; the reads yield between them (`loop.take_turn`), still marked as
 		// the reader, so nobody takes the reading over meanwhile.
-		rerr := pipe_read_one(c, remaining)
+		rerr := pipe_read_one(c, w.deadline)
 		sync.mutex_lock(&c.mu)
 		c.reading = false
 		// A read that only ran out of time consumed nothing, so the connection
@@ -1293,12 +1293,12 @@ untouched. Every other error means the stream can no longer be read as a
 sequence of messages and the connection is finished.
 
 The reads are bounded differently on purpose, and `PIPE_FRAMING_GRACE` says why:
-until a byte of the message has been taken, this caller is free to give up and
-hand the reading to somebody else; from the first byte on, the message has to
+until a byte of the message has been taken, this caller - whose deadline is
+`mine` - is free to give up and hand the reading to somebody else; from the first byte on, the message has to
 be finished or the connection is no longer readable at all.
 */
 @(private)
-pipe_read_one :: proc(c: ^Pipe_Conn, budget: time.Duration) -> Error {
+pipe_read_one :: proc(c: ^Pipe_Conn, mine: time.Tick) -> Error {
 	length_buf: [2]u8
 	/*
 	One byte on this caller's budget, because until a byte is taken the caller
@@ -1310,7 +1310,6 @@ pipe_read_one :: proc(c: ^Pipe_Conn, budget: time.Duration) -> Error {
 	records is, and a reader that gave up holding one byte of a length would
 	leave the stream unreadable for everyone on it.
 	*/
-	mine := time.tick_add(loop.tick_now(), budget)
 	if _, rerr := pipe_read_full(c, length_buf[:1], mine); rerr != .None {
 		return .Timeout if rerr == .Timeout else rerr
 	}
@@ -1465,11 +1464,9 @@ happened to find nobody else at it.
 @(private)
 pipe_read_full :: proc(c: ^Pipe_Conn, buf: []u8, deadline: time.Tick) -> (n: int, err: Error) {
 	for n < len(buf) {
-		remaining := time.tick_diff(loop.tick_now(), deadline)
-		if remaining <= 0 {
+		if !stream_set_read_deadline(&c.stream, deadline) {
 			return n, .Timeout
 		}
-		stream_set_read_timeout(&c.stream, remaining)
 		got := stream_read(&c.stream, buf[n:]) or_return
 		// Nothing read and no error is the peer having closed, reported as
 		// `roundtrip_failure` reports a TLS close so it is not read as an outage.
@@ -1565,7 +1562,9 @@ pipe_write_framed :: proc(c: ^Pipe_Conn, framed: []u8, deadline: time.Tick) -> (
 		// `tlsx.write` takes its deadline once per call rather than per
 		// syscall, so one call is already bounded; what it is bounded *by* is
 		// the connection's budget, so it is told this caller's instead.
-		tlsx.set_write_timeout(c.stream.tls, time.tick_diff(loop.tick_now(), pipe_framing_deadline(c, deadline)))
+		if !stream_set_write_deadline(&c.stream, pipe_framing_deadline(c, deadline)) {
+			return 0, .Timeout
+		}
 		/*
 		A failed `SSL_write` is reported as having sent something whatever it
 		wrote, and deliberately. OpenSSL may have put part of a record on the
@@ -1612,11 +1611,9 @@ pipe_write_framed :: proc(c: ^Pipe_Conn, framed: []u8, deadline: time.Tick) -> (
 		// told it: `SO_SNDTIMEO` left at the connection's figure would let one
 		// blocked send outlast the whole write, which is the overshoot this
 		// loop exists to close.
-		remaining := time.tick_diff(loop.tick_now(), bound)
-		if remaining <= 0 {
+		if !stream_set_write_deadline(&c.stream, bound) {
 			return sent, .Timeout
 		}
-		stream_set_write_timeout(&c.stream, remaining)
 		n, werr := loop.send_tcp(c.stream.socket, framed[sent:])
 		sent += n
 		if werr == nil {

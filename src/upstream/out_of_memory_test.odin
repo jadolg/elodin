@@ -325,7 +325,7 @@ test_a_pipelined_reply_without_room_ends_the_connection :: proc(t: ^testing.T) {
 		c.stream.socket = net.TCP_Socket(pair[0])
 		c.timeout = time.Second
 		c.allocator = mem.nil_allocator() if dry else context.allocator
-		err := pipe_read_one(c, time.Second)
+		err := pipe_read_one(c, time.tick_add(time.tick_now(), time.Second))
 		testing.expect_value(t, err, Error.Out_Of_Memory if dry else Error.None)
 		testing.expect_value(t, c.replies, 0 if dry else 1)
 	}

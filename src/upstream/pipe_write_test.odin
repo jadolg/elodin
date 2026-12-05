@@ -252,14 +252,16 @@ test_a_write_that_cannot_start_ends_on_the_callers_deadline :: proc(t: ^testing.
 	}
 
 	query: [64]u8
+	stream_waits_reset()
 	start := time.tick_now()
-	werr := pipe_write(r.c, query[:], time.tick_add(start, BUDGET))
+	deadline := time.tick_add(start, BUDGET)
+	werr := pipe_write(r.c, query[:], deadline)
 	took := time.tick_since(start)
 	_, dead := pipe_dead(r.c)
 
 	testing.expectf(t, werr == .Timeout, "a write into a shut window reported %v", werr)
 	testing.expectf(t, took >= BUDGET - 20 * time.Millisecond, "the write gave up after %v, before its budget of %v", took, BUDGET)
-	testing.expectf(t, took < BUDGET + 500 * time.Millisecond, "a write with a budget of %v held on for %v", BUDGET, took)
+	expect_stream_waits(t, 1, by = deadline)
 	testing.expectf(t, !dead, "a write that put nothing on the wire took the connection down")
 }
 
@@ -337,9 +339,11 @@ test_a_dribbling_peer_cannot_hold_a_write_past_the_framing_budget :: proc(t: ^te
 
 	query := make([]u8, STALL_QUERY_SIZE)
 	defer delete(query)
+	stream_waits_reset()
 	start := time.tick_now()
 	werr := pipe_write(r.c, query, time.tick_add(start, BUDGET))
 	took := time.tick_since(start)
+	waits := stream_waits_taken()
 	werr_dead, dead := pipe_dead(r.c)
 	sync.atomic_store(&r.peer.stop, true)
 	thread.join(r.th)
@@ -357,7 +361,8 @@ test_a_dribbling_peer_cannot_hold_a_write_past_the_framing_budget :: proc(t: ^te
 	)
 	testing.expectf(t, werr == .Timeout, "a write to a dribbling peer reported %v", werr)
 	testing.expectf(t, took >= PIPE_FRAMING_GRACE - 20 * time.Millisecond, "a started write gave up after %v, inside the grace", took)
-	testing.expectf(t, took < PIPE_FRAMING_GRACE + 500 * time.Millisecond, "a dribbling peer held the write for %v", took)
+	committed := expect_waits_framed(t, &waits, 2, start, BUDGET, PIPE_FRAMING_GRACE)
+	testing.expect(t, committed, "the write never went on to the framing budget")
 	testing.expectf(t, dead && werr_dead == .Timeout, "a message left half written did not take the connection down (%v)", werr_dead)
 }
 
@@ -387,7 +392,7 @@ test_writers_queued_behind_a_blocked_one_keep_their_deadlines :: proc(t: ^testin
 		c:        ^Pipe_Conn,
 		deadline: time.Tick,
 		err:      Error,
-		done:     time.Tick,
+		waits:    Stream_Waits,
 	}
 	start := time.tick_now()
 	writers: [WRITERS]Writer
@@ -397,7 +402,7 @@ test_writers_queued_behind_a_blocked_one_keep_their_deadlines :: proc(t: ^testin
 		threads[i] = must_start(t, thread.create_and_start_with_poly_data(&w, proc(w: ^Writer) {
 			query: [64]u8
 			w.err = pipe_write(w.c, query[:], w.deadline)
-			w.done = time.tick_now()
+			w.waits = stream_waits_taken()
 		}))
 	}
 	for th in threads {
@@ -406,11 +411,14 @@ test_writers_queued_behind_a_blocked_one_keep_their_deadlines :: proc(t: ^testin
 	}
 	_, dead := pipe_dead(r.c)
 
-	for w, i in writers {
-		took := time.tick_diff(start, w.done)
+	waited := 0
+	for &w, i in writers {
 		testing.expectf(t, w.err == .Timeout, "writer %v reported %v", i, w.err)
-		testing.expectf(t, took < BUDGET + 500 * time.Millisecond, "writer %v with a budget of %v was held %v", i, BUDGET, took)
+		// A writer queued until its budget was gone never waits on the socket.
+		expect_waits_by(t, &w.waits, 0, w.deadline, 0, #location())
+		waited += w.waits.count
 	}
+	testing.expect(t, waited > 0, "no writer waited on the shut window")
 	testing.expectf(t, !dead, "writes that put nothing on the wire took the connection down")
 }
 

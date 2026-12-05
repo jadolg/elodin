@@ -96,6 +96,9 @@ Pipe_Leg :: struct {
 	// the other leg's. Decided here rather than handed back, because the name
 	// would be a string on this thread's allocator.
 	own_question: bool,
+	// When the exchange began, and the stream waits it made.
+	started: time.Tick,
+	waits:   Stream_Waits,
 }
 
 @(private = "file")
@@ -113,7 +116,10 @@ pipe_leg :: proc(leg: ^Pipe_Leg) {
 	defer delete(wire)
 
 	timeout := leg.timeout if leg.timeout > 0 else 3 * time.Second
+	stream_waits_reset()
+	leg.started = time.tick_now()
 	resp, err := exchange(leg.u, wire, timeout, context.allocator)
+	leg.waits = stream_waits_taken()
 	leg.err = err
 	if err != .None {
 		return
@@ -1221,8 +1227,6 @@ stating it this way. It goes red when the last of them goes.
 @(test)
 test_one_send_costs_one_timeout :: proc(t: ^testing.T) {
 	BUDGET :: 500 * time.Millisecond
-	// One timeout and room for scheduling; two is what this is looking for.
-	LIMIT :: 8 * BUDGET / 5
 
 	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
 	if lerr != nil {
@@ -1308,20 +1312,13 @@ test_one_send_costs_one_timeout :: proc(t: ^testing.T) {
 		id      = 0xaaaa,
 		timeout = BUDGET,
 	}
-	start := time.tick_now()
 	second := must_start(t, thread.create_and_start_with_poly_data(&quiet, pipe_leg))
 	thread.join(second)
 	thread.destroy(second)
-	took := time.tick_since(start)
 
 	testing.expectf(t, quiet.err == .Timeout, "the query to the quiet connection ended as %v", quiet.err)
-	testing.expectf(
-		t,
-		took < LIMIT,
-		"one send took %v against a timeout of %v; its stages each started a clock of their own",
-		took,
-		BUDGET,
-	)
+	// The send and the read, and no stage after them on a clock of its own.
+	expect_waits_share(t, quiet.waits.kept[:], quiet.waits.count, "stream", quiet.started, BUDGET, 2, #location())
 }
 
 /*
@@ -1410,10 +1407,6 @@ test_a_half_read_message_gets_one_budget :: proc(t: ^testing.T) {
 	// Most of a budget, so the second byte lands well inside the first clock
 	// and leaves little of it for what follows.
 	SECOND_AT :: 400 * time.Millisecond
-	// One budget and a margin. Two clocks is SECOND_AT + BUDGET, a fifth of a
-	// second above this.
-	LIMIT :: 8 * BUDGET / 6
-	#assert(SECOND_AT + BUDGET - LIMIT == 200 * time.Millisecond)
 
 	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
 	if lerr != nil {
@@ -1471,20 +1464,13 @@ test_a_half_read_message_gets_one_budget :: proc(t: ^testing.T) {
 		id      = 0xcccc,
 		timeout = BUDGET,
 	}
-	start := time.tick_now()
 	th := must_start(t, thread.create_and_start_with_poly_data(&stalled, pipe_leg))
 	thread.join(th)
 	thread.destroy(th)
-	took := time.tick_since(start)
 
 	testing.expectf(t, stalled.err != .None, "a message that never arrived was answered")
-	testing.expectf(
-		t,
-		took < LIMIT,
-		"a half-read message held the reader %v on a budget of %v; each read started a clock of its own",
-		took,
-		BUDGET,
-	)
+	committed := expect_waits_framed(t, &stalled.waits, 2, stalled.started, BUDGET, PIPE_FRAMING_GRACE)
+	testing.expect(t, committed, "the reader never went on to the framing budget for the half-read message")
 }
 
 /*
@@ -1512,13 +1498,9 @@ test_a_late_reader_overruns_by_the_grace_not_the_timeout :: proc(t: ^testing.T) 
 	// Most of the budget, so what is left when the reader commits the framing
 	// is well under the grace and the grace is what it gets.
 	FIRST_AT :: 3 * BUDGET / 4
-	/*
-	The overrun this permits is one grace on top of the budget. The regression
-	it is written against is a whole second budget - FIRST_AT + BUDGET, half a
-	second above this - which is what granting the connection's timeout to a
-	reader that is already out of time costs.
-	*/
-	LIMIT :: FIRST_AT + PIPE_FRAMING_GRACE + BUDGET / 4
+	// The overrun this permits is one grace past the budget. The regression it
+	// is written against is the connection's timeout granted to a reader that
+	// is already out of time.
 
 	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
 	if lerr != nil {
@@ -1577,21 +1559,13 @@ test_a_late_reader_overruns_by_the_grace_not_the_timeout :: proc(t: ^testing.T) 
 		id      = 0xeeee,
 		timeout = BUDGET,
 	}
-	start := time.tick_now()
 	th := must_start(t, thread.create_and_start_with_poly_data(&late, pipe_leg))
 	thread.join(th)
 	thread.destroy(th)
-	took := time.tick_since(start)
 
 	testing.expectf(t, late.err != .None, "a message that never arrived was answered")
-	testing.expectf(
-		t,
-		took < LIMIT,
-		"a reader that committed the framing with %v left held on for %v against a budget of %v",
-		BUDGET - FIRST_AT,
-		took,
-		BUDGET,
-	)
+	committed := expect_waits_framed(t, &late.waits, 2, late.started, BUDGET, PIPE_FRAMING_GRACE)
+	testing.expectf(t, committed, "a reader that took the first bytes with %v left never went on to the framing budget", BUDGET - FIRST_AT)
 }
 
 /*

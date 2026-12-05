@@ -52,7 +52,7 @@ dial_tcp_timeout :: proc(endpoint: net.Endpoint, timeout: time.Duration) -> (soc
 		if cerr != .EINPROGRESS {
 			return 0, .Dial_Failed
 		}
-		deadline := time.tick_add(loop.tick_now(), max(timeout, time.Millisecond))
+		deadline := time.tick_add(loop.tick_now(), max(timeout, MIN_SOCKET_WAIT))
 		switch loop.wait_fd(linux.Fd(fd), {.Out}, deadline) {
 		case .Ready:
 		case .Timeout, .Cancelled, .Interrupted:
@@ -109,7 +109,7 @@ handshake_failure :: proc(terr: tlsx.Error) -> Error {
 // loader refuses an `upstream.timeout` under a millisecond (#499).
 @(private)
 set_socket_timeouts :: proc(socket: net.Any_Socket, timeout: time.Duration) {
-	bounded := max(timeout, time.Millisecond) if timeout != 0 else 0
-	_ = net.set_option(socket, .Receive_Timeout, bounded)
-	_ = net.set_option(socket, .Send_Timeout, bounded)
+	bounded := max(timeout, MIN_SOCKET_WAIT) if timeout != 0 else 0
+	_ = net.set_option(socket, .Receive_Timeout, bounded) // lint:allow the connection's own figure, which per-wait deadlines override
+	_ = net.set_option(socket, .Send_Timeout, bounded) // lint:allow the connection's own figure, which per-wait deadlines override
 }

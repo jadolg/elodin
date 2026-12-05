@@ -162,7 +162,7 @@ get_h2_conn :: proc(
 	// already spent waiting for the one in front of it. `dial_pipe` splits the
 	// two for the same reason. Floored, so a caller that is only just inside
 	// its deadline still makes one bounded attempt.
-	stream, proto, derr := negotiate_https(u, max(time.tick_diff(loop.tick_now(), deadline), time.Millisecond))
+	stream, proto, derr := negotiate_https(u, max(time.tick_diff(loop.tick_now(), deadline), MIN_SOCKET_WAIT))
 
 	/*
 	An h2 connection is built here, before `u.mu` is taken again: building it
@@ -175,7 +175,7 @@ get_h2_conn :: proc(
 		// Overrides the connect/handshake timeout `open_stream` applied: the
 		// reader now lives for as long as the connection does, and normal
 		// idle time between queries must not look like a read failure.
-		_ = net.set_option(stream.socket, .Receive_Timeout, H2_POLL_INTERVAL)
+		_ = net.set_option(stream.socket, .Receive_Timeout, H2_POLL_INTERVAL) // lint:allow a poll interval, not a deadline
 		if stream.tls != nil {
 			// A TLS connection stops taking its deadlines from the socket once the
 			// handshake is done - it waits outside the lock rather than in the

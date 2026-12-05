@@ -20,13 +20,13 @@ keeps every other file in the package off the `loop` UDP calls, so a new wait
 cannot go round the record.
 */
 @(private)
-Udp_Wait :: struct {
+Noted_Wait :: struct {
 	// When the wait began, and the deadline it was handed.
 	at, deadline: time.Tick,
 }
 
 @(private, thread_local)
-udp_waits: [16]Udp_Wait
+udp_waits: [16]Noted_Wait
 
 // How many waits there were since the test reset it, past the 16 kept too.
 @(private, thread_local)
