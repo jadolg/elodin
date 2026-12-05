@@ -71,7 +71,7 @@ run_metrics_cases :: proc(r: ^Runner) {
 				config = config_metrics(
 					udp_port,
 					upstream_port,
-					fmt.tprintf("metrics: {{ enabled: true, address: \"127.0.0.1\", port: %d }}\n", metrics_port),
+					metrics_at(metrics_port),
 				),
 				udp_port = udp_port,
 			},

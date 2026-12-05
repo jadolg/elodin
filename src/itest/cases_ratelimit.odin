@@ -370,7 +370,7 @@ run_rate_limit_cases :: proc(r: ^Runner) {
 			packing them when the next flood arrived, and admit it on the
 			refill the debt had not yet reached.
 			*/
-			_ = udp_flood(sized_port, big_query, QUERIES, drain = 10 * time.Second, want = BURST)
+			_ = udp_flood(sized_port, big_query, QUERIES, drain = 10 * time.Second, want = BURST) // lint:allow the burst only spends the budget; the flood after it is measured
 			by_size := udp_flood(sized_port, big_query, QUERIES)
 
 			// Counted: every answer is one token whatever it weighs, so the

@@ -209,6 +209,18 @@ for source, want in STOPS:
     if bool(hits) != want:
         failures.append(f"mock-stop-before-start on {source!r}: got {hits}, want {want}")
 
+CLOSES = [
+    ("\tclose_conn(&c)\n\tnet.close(c.socket)\n", True),
+    ("\tclose_conn(&held.c)\n\tnet.close(held.c.socket)\n", True),
+    ("\tclose_conn(&c)\n\tnet.close(other.socket)\n", False),
+    ("\tclose_conn(&c)\n", False),
+]
+for source, want in CLOSES:
+    hits = []
+    lint.socket_closed_twice("src/itest/x.odin", source, hits)
+    if bool(hits) != want:
+        failures.append(f"socket-closed-twice on {source!r}: got {hits}, want {want}")
+
 # (source, line checked, size-literal expected)
 CODE = [
     ("buf: [512]u8\n", 1, True),

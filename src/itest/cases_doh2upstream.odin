@@ -401,7 +401,7 @@ run_upstream_doh2_cases :: proc(r: ^Runner) {
 				fmt.tprintf("[%s]", doh_upstream("busy", upstream_port)),
 				timeout = "5s",
 				upstream_extra = "  attempts: 1",
-				extra = fmt.tprintf("metrics: {{ enabled: true, address: 127.0.0.1, port: %d }}", metrics_port),
+				extra = metrics_at(metrics_port),
 			)
 			srv, ok := start_server(r, Server_Options{config = config, udp_port = udp_port})
 			if ok {

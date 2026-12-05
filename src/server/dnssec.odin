@@ -27,7 +27,6 @@ client that never asked for DNSSEC records has them taken back out.
 // no code for "the responder's rcode is not one a client can be handed", and
 // inventing a nearer-sounding one - a network error, an unreachable authority -
 // would say something untrue about an upstream that answered.
-@(private)
 EDE_OTHER :: 0
 EDE_DNSSEC_BOGUS :: 6
 EDE_SIGNATURE_EXPIRED :: 7

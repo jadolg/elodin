@@ -3,7 +3,6 @@ package itest
 import "core:fmt"
 import "core:net"
 import "core:os"
-import "core:strings"
 import "elodin:tlsx"
 
 /*
@@ -23,10 +22,7 @@ config_for_reload :: proc(r: ^Runner, udp_port, dot_port, doh_port: int, cert_fi
 		`["127.0.0.1:1"]`,
 		log = "{ level: debug }",
 		tcp = tcp_at(udp_port),
-		listeners_extra = strings.concatenate(
-			[]string{dot_listener(r, dot_port, cert = cert_file, key = key_file), "\n", doh_listener(r, doh_port, cert = cert_file, key = key_file)},
-			context.temp_allocator,
-		),
+		listeners_extra = tls_listeners(r, dot_port, doh_port, cert = cert_file, key = key_file),
 	)
 }
 

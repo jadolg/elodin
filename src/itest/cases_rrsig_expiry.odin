@@ -52,7 +52,7 @@ run_rrsig_expiry_cases :: proc(r: ^Runner) {
 
 	// The clock is read once the server is up, so a slow start cannot spend the
 	// signature before the first query and leave both cases nothing to test.
-	expiration := u32(time.time_to_unix(time.now())) + 3
+	expiration := u32(time.time_to_unix(time.now())) + 3 // lint:allow wall-clock: an RRSIG expiration is an instant on it
 	answer := rx_answer(expiration)
 	if answer == nil {
 		fail(r, "cannot encode the signed answer for %s", RX_QNAME)
@@ -67,9 +67,9 @@ run_rrsig_expiry_cases :: proc(r: ^Runner) {
 
 	start_case(r, "cache: a signed answer is told no more ttl than its rrsig has left")
 	{
-		before := u32(time.time_to_unix(time.now()))
+		before := u32(time.time_to_unix(time.now())) // lint:allow wall-clock: an RRSIG expiration is an instant on it
 		res := query_udp(udp_port, build_query(RX_QNAME, u16(dns.Type.A), id = 1, edns_size = config.DEFAULT_MAX_UDP_RESPONSE, dnssec_ok = true))
-		after := u32(time.time_to_unix(time.now()))
+		after := u32(time.time_to_unix(time.now())) // lint:allow wall-clock: an RRSIG expiration is an instant on it
 		if check(r, res.ok, "no response to the query that filled the cache") {
 			ttl, has := min_answer_ttl(r, res.wire)
 			// Exactly what the signature had left when elodin read the clock,

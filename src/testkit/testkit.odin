@@ -279,3 +279,20 @@ expect_no_leaks :: proc(t: ^testing.T, track: ^mem.Tracking_Allocator, what := "
 	}
 	testing.expectf(t, len(track.bad_free_array) == 0, "%s%s%d bad frees", what, sep, len(track.bad_free_array), loc = loc)
 }
+
+// `LANDLOCK_CREATE_RULESET_VERSION`, the flag that asks `landlock_create_ruleset`
+// for the kernel's ABI. `sandbox` names it too; this package cannot import it.
+LANDLOCK_CREATE_RULESET_VERSION :: 1
+
+// The Landlock ABI this kernel offers to this process, 0 where it offers none.
+landlock_abi :: proc() -> int {
+	return max(int(linux.syscall(linux.SYS_landlock_create_ruleset, uintptr(0), uintptr(0), uintptr(LANDLOCK_CREATE_RULESET_VERSION))), 0)
+}
+
+// `prctl`'s `PR_GET_MDWE`, which is EINVAL before Linux 6.3.
+PR_GET_MDWE :: 66
+
+// Whether the kernel has MDWE (`PR_SET_MDWE`) to set.
+mdwe_available :: proc() -> bool {
+	return linux.syscall(linux.SYS_prctl, uintptr(PR_GET_MDWE), uintptr(0), uintptr(0), uintptr(0), uintptr(0)) >= 0
+}

@@ -4,8 +4,6 @@ import "core:fmt"
 import "core:os"
 import "core:strings"
 import "core:slice"
-import "core:sys/linux"
-import "core:sys/posix"
 import "elodin:dns"
 import "elodin:testkit"
 
@@ -27,10 +25,8 @@ run_sandbox_cases :: proc(r: ^Runner) {
 		skip_case(r, "server.sandbox", "this kernel reports no Seccomp_filters in /proc")
 		return
 	}
-	abi := max(linux.syscall(linux.SYS_landlock_create_ruleset, uintptr(0), uintptr(0), uintptr(1)), 0)
-	// Whether the kernel has MDWE to set: PR_GET_MDWE is EINVAL before 6.3.
-	PR_GET_MDWE :: 66
-	mdwe := linux.syscall(linux.SYS_prctl, uintptr(PR_GET_MDWE), uintptr(0), uintptr(0), uintptr(0), uintptr(0)) >= 0
+	abi := testkit.landlock_abi()
+	mdwe := testkit.mdwe_available()
 
 	Case :: struct {
 		name, setting: string,
@@ -171,14 +167,23 @@ sandbox_hashed_ca_case :: proc(r: ^Runner) {
 		return
 	}
 
-	for cert_dir, trusted in ([2]string{hashed, empty}) {
-		start_case(r, NAME if trusted == 0 else "server.sandbox: the same upstream is refused when the directory trusts nothing (#417)")
+	Cert_Dir :: struct {
+		name:    string,
+		dir:     string,
+		trusted: bool,
+	}
+	cert_dirs := [?]Cert_Dir {
+		{name = NAME, dir = hashed, trusted = true},
+		{name = "server.sandbox: the same upstream is refused when the directory trusts nothing (#417)", dir = empty, trusted = false},
+	}
+	for c in cert_dirs {
+		start_case(r, c.name)
 		defer end_case(r)
 		env, env_ok := environ_without(r, NAME, {"SSL_CERT_FILE=", "SSL_CERT_DIR="}, extra = 2)
 		if !env_ok {
 			continue
 		}
-		append(&env, fmt.tprintf("SSL_CERT_FILE=%s/sandbox-absent.pem", r.work_dir), fmt.tprintf("SSL_CERT_DIR=%s", cert_dir))
+		append(&env, fmt.tprintf("SSL_CERT_FILE=%s/sandbox-absent.pem", r.work_dir), fmt.tprintf("SSL_CERT_DIR=%s", c.dir))
 		servers := fmt.tprintf(`[{{ name: hashed, type: https, url: "https://127.0.0.1:%d/dns-query", verify: true }}]`, upstream_port)
 		udp_port := next_port(r)
 		srv, ok := start_server(r, Server_Options{config = base_config(udp_port, servers, timeout = "5s"), udp_port = udp_port, env = env[:]})
@@ -190,7 +195,7 @@ sandbox_hashed_ca_case :: proc(r: ^Runner) {
 		_, h, answered := ask(r, udp_port, fix.qname, fix.qtype)
 		h2_after, h1_after := doh2_mock_counts(mock)
 		before, after := h2_before + h1_before, h2_after + h1_after
-		if trusted == 0 {
+		if c.trusted {
 			if check(r, answered, "no answer:\n%s", read_log(&srv)) {
 				check(r, h.rcode == int(dns.Rcode.No_Error) && h.ancount == fix.ancount, "rcode %d with %d answers, want NOERROR and %d:\n%s", h.rcode, h.ancount, fix.ancount, read_log(&srv))
 			}
@@ -442,15 +447,14 @@ run_listener_arming_case :: proc(r: ^Runner) {
 	defer end_case(r)
 	// Without a `nobody` account the drop cannot be asked for; the sandbox
 	// line still orders the case.
-	root := posix.geteuid() == 0 && posix.getpwnam("nobody") != nil
+	user, _, root := nobody_drop()
 	udp_port, tcp_port, metrics_port := next_port(r), next_port(r), next_port(r)
-	user := "\n  user: nobody" if root else ""
 	config := base_config(
 		udp_port,
 		upstream_at(next_port(r)),
 		log = "{ level: info }",
 		tcp = tcp_at(tcp_port),
-		extra = fmt.tprintf("server:\n  sandbox: %s%s\nmetrics: {{ enabled: true, address: \"127.0.0.1\", port: %d }}", mode, user, metrics_port),
+		extra = fmt.tprintf("server:\n  sandbox: %s%s\n%s", mode, user, metrics_at(metrics_port)),
 	)
 	srv, ok := start_server(r, Server_Options{config = config, udp_port = udp_port, tcp_port = tcp_port})
 	if !ok {
@@ -525,9 +529,8 @@ run_startup_fetch_order_case :: proc(r: ^Runner) {
 	}
 	start_case(r, NAME)
 	defer end_case(r)
-	root := posix.geteuid() == 0 && posix.getpwnam("nobody") != nil
+	user, _, root := nobody_drop()
 	udp_port := next_port(r)
-	user := "\n  user: nobody" if root else ""
 	config := base_config(
 		udp_port,
 		fmt.tprintf(`[{{ name: named, type: udp, address: %q, port: 53 }}]`, HOST),

@@ -74,10 +74,10 @@ run_h2_stall_case :: proc(r: ^Runner) {
 		cache = "{ enabled: true, max_entries: 100 }",
 		// A write timeout far past the case, so nothing parked is let go during it.
 		extra = fmt.tprintf(
-			"server:\n  max_pending: %d\n  client_timeout: %ds\n  rate_limit: {{ enabled: false }}\nmetrics: {{ enabled: true, address: \"127.0.0.1\", port: %d }}",
+			"server:\n  max_pending: %d\n  client_timeout: %ds\n  rate_limit: {{ enabled: false }}\n%s",
 			STALL_PLACES,
 			int(STALL_CLIENT_TIMEOUT / time.Second),
-			metrics_port,
+			metrics_at(metrics_port),
 		),
 	)
 	srv, ok := start_server(r, Server_Options{config = config, udp_port = udp_port, doh_port = doh_port})

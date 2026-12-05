@@ -528,6 +528,22 @@ def mock_stop_before_start(path, source, hits):
                 break
 
 
+def socket_closed_twice(path, source, hits):
+    """`net.close(c.socket)` within a few lines after `close_conn(c)`."""
+    # `close_conn` closes the socket, the TLS session's close included, so a
+    # second close may shut a descriptor another thread has been handed since.
+    lines = source.splitlines()
+    for i, line in enumerate(lines):
+        m = re.search(r"\bclose_conn\(&?([\w.]+)\)", line)
+        if not m:
+            continue
+        again = re.compile(r"\bnet\.close\(" + re.escape(m.group(1)) + r"\.socket\)")
+        for j in range(i + 1, min(i + 4, len(lines))):
+            if again.search(lines[j]) and not ALLOW.search(lines[j]):
+                hits.append(f"{path}:{j + 1}: socket-closed-twice: close_conn already closed "
+                            f"the socket\n    {lines[j].strip()}")
+
+
 def test_only_procs(sources, hits):
     """Exported procedures outside test files that nothing outside test files calls."""
     # A procedure only tests use lives in a test file of its package. The itest
@@ -610,6 +626,7 @@ def main():
         expect_formats(path, source, hits)
         quoted_formats(path, source, hits)
         mock_stop_before_start(path, source, hits)
+        socket_closed_twice(path, source, hits)
     test_only_procs(sources, hits)
     for path in workflow_files():
         with open(os.path.join(ROOT, path), encoding="utf-8") as f:

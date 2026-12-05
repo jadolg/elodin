@@ -17,9 +17,13 @@ answers, the count is reported before a restart and refused when it is
 impossible, and what the kernel dropped is published.
 */
 
+// The server's `listeners.udp.readers`.
+@(private = "file")
+READERS :: 4
+
 @(private = "file")
 config_readers :: proc(udp_port, upstream_port: int, extra: string) -> string {
-	return base_config(udp_port, upstream_at(upstream_port), log = "{ level: info }", timeout = "3s", readers = 4, extra = extra)
+	return base_config(udp_port, upstream_at(upstream_port), log = "{ level: info }", timeout = "3s", readers = READERS, extra = extra)
 }
 
 run_udp_reader_cases :: proc(r: ^Runner) {
@@ -29,7 +33,7 @@ run_udp_reader_cases :: proc(r: ^Runner) {
 	}
 	defer mock_stop(mock)
 
-	start_case(r, "listeners.udp.readers: four readers share one port and every query is answered")
+	start_case(r, fmt.tprintf("listeners.udp.readers: %d readers share one port and every query is answered", READERS))
 	{
 		udp_port := next_port(r)
 		metrics_port := next_port(r)
@@ -39,7 +43,7 @@ run_udp_reader_cases :: proc(r: ^Runner) {
 				config = config_readers(
 					udp_port,
 					upstream_port,
-					fmt.tprintf("metrics: {{ enabled: true, address: \"127.0.0.1\", port: %d }}\n", metrics_port),
+					metrics_at(metrics_port),
 				),
 				udp_port = udp_port,
 			},
@@ -48,7 +52,7 @@ run_udp_reader_cases :: proc(r: ^Runner) {
 			defer stop_server(&srv)
 			check(
 				r,
-				log_contains(&srv, "4 readers"),
+				log_contains(&srv, fmt.tprintf("%d readers", READERS)),
 				"the startup line does not say how many readers there are; log:\n%s",
 				read_log(&srv),
 			)
@@ -59,7 +63,7 @@ run_udp_reader_cases :: proc(r: ^Runner) {
 			`query_udp` opens a socket per call, so every query arrives on a
 			4-tuple of its own - which is what the kernel hashes to pick a
 			reader. Sent to one address and one port throughout: the whole
-			claim is that these are one listener rather than four.
+			claim is that these are one listener rather than `READERS`.
 			*/
 			QUERIES :: 32
 			answered := 0
@@ -79,7 +83,7 @@ run_udp_reader_cases :: proc(r: ^Runner) {
 			if page := metrics_page(&srv, metrics_port); check(r, page != "", "the metrics endpoint never answered") {
 				total := 0
 				busy := 0
-				for i in 0 ..< 4 {
+				for i in 0 ..< READERS {
 					name := fmt.tprintf("elodin_udp_datagrams_total{{reader=\"%d\"}}", i)
 					n := metric_value(page, name)
 					if !check(r, n >= 0, "%s is missing from the scrape", name) {
@@ -96,12 +100,13 @@ run_udp_reader_cases :: proc(r: ^Runner) {
 				what a single socket could not have done: without `SO_REUSEPORT`
 				a second bind is refused.
 
-				The kernel could in principle hash all `QUERIES` onto one reader;
-				at 32 over four readers that is 4 x (1/4)^32, about 2e-19. Retried nowhere, because a failure
+				The kernel could in principle hash all `QUERIES` onto one reader:
+				`READERS` x (1/`READERS`)^`QUERIES`, about 2e-19 at the values here,
+				far below 1e-9. Retried nowhere, because a failure
 				here is far more likely to be the sharing having stopped
 				working.
 				*/
-				check(r, busy >= 2, "%d of 4 readers received anything: the port is not being shared", busy)
+				check(r, busy >= 2, "%d of %d readers received anything: the port is not being shared", busy, READERS)
 
 				// What the kernel dropped before any of them could read: the
 				// one loss no counter on the query path can see.

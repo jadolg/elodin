@@ -35,12 +35,20 @@ config_udp_size :: proc(udp_port, tcp_port, upstream_port: int, ceiling: string,
 	)
 }
 
+// The payload size the clients here ask with, and the mock's replies advertise.
+@(private = "file")
+EDNS_ASKED :: dns.MAX_EDNS_UDP_SIZE
+
+// TXT records in the large answer: about 2600 bytes, over the default ceiling
+// and under `EDNS_ASKED`.
+@(private = "file")
+BIG_RECORDS :: 10
+
 // A response of roughly `count * 260` bytes, built as TXT records so it is the
 // answer section rather than anything the server would strip that makes it big.
 //
-// Package-visible because the rate limit cases want the same thing for a
-// different reason: what they need is an answer whose size is worth charging,
-// and two builders of large answers would be two sizes to keep in step.
+// Package-visible so every case that needs a large answer builds this one: two
+// builders of large answers would be two sizes to keep in step.
 @(private)
 big_txt_answer :: proc(name: string, count: int, allocator := context.allocator) -> []u8 {
 	answers := make([]dns.Record, count, context.temp_allocator)
@@ -59,7 +67,7 @@ big_txt_answer :: proc(name: string, count: int, allocator := context.allocator)
 			data  = dns.Rdata_TXT{strings = strs},
 		}
 	}
-	return encode_reply(name, .TXT, {answer = answers, additional = []dns.Record{dns.make_opt(4096, false)}}, allocator)
+	return encode_reply(name, .TXT, {answer = answers, additional = []dns.Record{dns.make_opt(EDNS_ASKED, false)}}, allocator)
 }
 
 // Additional records behind the empty TXT: at about 260 bytes each, more than a
@@ -92,7 +100,7 @@ many_a_answer :: proc(name: string, allocator := context.allocator) -> []u8 {
 	for i in 0 ..< MANY_A {
 		answers[i] = {name = name, type = .A, class = .IN, ttl = 300, data = dns.Rdata_A{addr = {10, 0, u8(i >> 8), u8(i)}}}
 	}
-	return encode_reply(name, .A, {answer = answers, additional = []dns.Record{dns.make_opt(4096, false)}}, allocator)
+	return encode_reply(name, .A, {answer = answers, additional = []dns.Record{dns.make_opt(EDNS_ASKED, false)}}, allocator)
 }
 
 // One address, over `config.DEFAULT_MAX_UDP_RESPONSE` only by the padding in the
@@ -102,7 +110,7 @@ PADDING :: 1200
 
 @(private = "file")
 padded_answer :: proc(name: string, allocator := context.allocator) -> []u8 {
-	opt := dns.make_opt(4096, false)
+	opt := dns.make_opt(EDNS_ASKED, false)
 	opt.data = dns.Rdata_OPT {
 		options = []dns.EDNS_Option{{code = u16(dns.EDNS_Option_Code.Padding), data = make([]u8, PADDING, context.temp_allocator)}},
 	}
@@ -113,9 +121,8 @@ padded_answer :: proc(name: string, allocator := context.allocator) -> []u8 {
 run_udp_size_cases :: proc(r: ^Runner) {
 	upstream_port := next_port(r)
 	mock := mock_make("udpsize", upstream_port)
-	// About 2600 bytes: over the 1232 default, under the 4096 the client asks
-	// for, so the two configurations below give visibly different answers.
-	big := big_txt_answer("big.example.", 10, context.allocator)
+	// The two configurations below give visibly different answers to it.
+	big := big_txt_answer("big.example.", BIG_RECORDS, context.allocator)
 	defer delete(big)
 	mock_reply(mock, "big.example.", u16(dns.Type.TXT), big)
 	empty_txt := empty_txt_answer("empty-txt.example.", context.allocator)
@@ -137,7 +144,7 @@ run_udp_size_cases :: proc(r: ^Runner) {
 	}
 	defer mock_stop(mock)
 
-	query := build_query("big.example.", u16(dns.Type.TXT), id = 0x60, edns_size = 4096, allocator = context.allocator)
+	query := build_query("big.example.", u16(dns.Type.TXT), id = 0x60, edns_size = EDNS_ASKED, allocator = context.allocator)
 	defer delete(query)
 
 	// One server per configuration, and each case below asks it: the default
@@ -264,7 +271,7 @@ run_udp_size_cases :: proc(r: ^Runner) {
 			*/
 			start_case(r, "max_udp_response: an answer over it only by the upstream's EDNS options is not reported truncated")
 			{
-				q := build_query("padded.example.", u16(dns.Type.A), id = 0x63, edns_size = 4096, allocator = context.temp_allocator)
+				q := build_query("padded.example.", u16(dns.Type.A), id = 0x63, edns_size = EDNS_ASKED, allocator = context.temp_allocator)
 				if check(r, len(padded) > config.DEFAULT_MAX_UDP_RESPONSE, "the mock's answer is %d bytes, within the ceiling", len(padded)) {
 					res := query_udp(udp_port, q, context.temp_allocator)
 					if check(r, res.ok, "no answer came back") {
@@ -286,14 +293,15 @@ run_udp_size_cases :: proc(r: ^Runner) {
 			{
 				whole, derr := dns.decode_message(many, context.temp_allocator)
 				fitted: []u8
+				truncated := false
 				enc_err := dns.Encode_Error.None
 				if derr == .None {
-					fitted, _, enc_err = dns.encode_message(whole, context.temp_allocator, config.DEFAULT_MAX_UDP_RESPONSE)
+					fitted, truncated, enc_err = dns.encode_message(whole, context.temp_allocator, max_size = config.DEFAULT_MAX_UDP_RESPONSE)
 				}
 				want, want_err := dns.decode_message(fitted, context.temp_allocator)
 				if check(r, derr == .None && enc_err == .None && want_err == .None, "the mock's answer does not fit: %v %v %v", derr, enc_err, want_err) &&
-				   check(r, len(want.answer) > 0 && len(want.answer) < MANY_A, "the whole answer fits to %d records", len(want.answer)) {
-					q := build_query("many.example.", u16(dns.Type.A), id = 0x62, edns_size = 4096, allocator = context.temp_allocator)
+				   check(r, truncated && len(want.answer) > 0 && len(want.answer) < MANY_A, "the whole answer fits to %d records (truncated: %v)", len(want.answer), truncated) {
+					q := build_query("many.example.", u16(dns.Type.A), id = 0x62, edns_size = EDNS_ASKED, allocator = context.temp_allocator)
 					before := mock_total(mock)
 					for road in ([?]string{"forwarded", "cached"}) {
 						res := query_udp(udp_port, q, context.temp_allocator)
@@ -336,7 +344,7 @@ run_udp_size_cases :: proc(r: ^Runner) {
 		udp_port, tcp_port := next_port(r), next_port(r)
 		srv, ok := start_server(
 			r,
-			Server_Options{config = config_udp_size(udp_port, tcp_port, upstream_port, "max_udp_response: 4096"), udp_port = udp_port, tcp_port = tcp_port},
+			Server_Options{config = config_udp_size(udp_port, tcp_port, upstream_port, fmt.tprintf("max_udp_response: %d", config.MAX_UDP_RESPONSE)), udp_port = udp_port, tcp_port = tcp_port},
 		)
 		if ok {
 			defer stop_server(&srv)
@@ -349,7 +357,7 @@ run_udp_size_cases :: proc(r: ^Runner) {
 					check(r, len(res.wire) > config.DEFAULT_MAX_UDP_RESPONSE, "the answer is only %d bytes; the ceiling was not lifted", len(res.wire))
 					h := parse_header(r, res.wire)
 					check(r, !h.tc, "the answer carries TC even though it fits")
-					check_eq_int(r, h.ancount, 10, "answer count")
+					check_eq_int(r, h.ancount, BIG_RECORDS, "answer count")
 				}
 				check(
 					r,
@@ -364,7 +372,7 @@ run_udp_size_cases :: proc(r: ^Runner) {
 			{
 				res := query_udp(udp_port, query, context.temp_allocator)
 				if check(r, res.ok, "no answer came back") {
-					check_eq_int(r, int(dns.peek_udp_size(res.wire)), 4096, "the payload size the answer advertises")
+					check_eq_int(r, int(dns.peek_udp_size(res.wire)), config.MAX_UDP_RESPONSE, "the payload size the answer advertises")
 				}
 			}
 			end_case(r)
@@ -430,8 +438,8 @@ run_udp_size_cases :: proc(r: ^Runner) {
 	start_case(r, "upstream: a client's 65000-byte edns buffer is not forwarded upstream")
 	{
 		udp_port := next_port(r)
-		config := base_config(udp_port, upstreams_at({upstream_port}, scheme = "udp://"), timeout = "3s")
-		srv, ok := start_server(r, Server_Options{config = config, udp_port = udp_port})
+		cfg := base_config(udp_port, upstreams_at({upstream_port}, scheme = "udp://"), timeout = "3s")
+		srv, ok := start_server(r, Server_Options{config = cfg, udp_port = udp_port})
 		if ok {
 			defer stop_server(&srv)
 			asked := build_query(

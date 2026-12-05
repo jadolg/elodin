@@ -11,6 +11,7 @@ import "core:sys/linux"
 import "core:sys/posix"
 import "core:testing"
 import "core:thread"
+import "elodin:testkit"
 
 /*
 Each test sandboxes a forked child, since neither layer can be taken off the
@@ -506,8 +507,8 @@ test_landlock_confines_writes_and_under_strict_reads :: proc(t: ^testing.T) {
 		}
 		if out.exited && out.status == SKIP_STATUS {
 			// Only where this process sees no Landlock either.
-			abi := linux.syscall(linux.SYS_landlock_create_ruleset, uintptr(0), uintptr(0), uintptr(CREATE_RULESET_VERSION))
-			if !testing.expectf(t, abi <= 0, "the child found no Landlock where this process finds ABI %d", abi) {
+			abi := testkit.landlock_abi()
+			if !testing.expectf(t, abi == 0, "the child found no Landlock where this process finds ABI %d", abi) {
 				continue
 			}
 			fmt.eprintfln("sandbox: Landlock is not available here, so %s is not tested", c.name)
@@ -884,9 +885,6 @@ test_the_filter_refuses_executable_memory :: proc(t: ^testing.T) {
 	expect_passed(t, out)
 }
 
-@(private = "file")
-PR_GET_MDWE :: 66
-
 /*
 Basic and strict have the kernel refuse memory that is written and then run
 (`PR_SET_MDWE`, Linux 6.3), as the filter does under strict but on every
@@ -954,8 +952,7 @@ test_confine_refuses_memory_written_then_run_unless_off :: proc(t: ^testing.T) {
 		if out.exited && out.status == SKIP_STATUS {
 			// Only where this process cannot make memory executable either, or
 			// its kernel has no MDWE to ask for.
-			mdwe := linux.syscall(linux.SYS_prctl, uintptr(PR_GET_MDWE), uintptr(0), uintptr(0), uintptr(0), uintptr(0))
-			if !testing.expectf(t, !memory_can_become_executable() || mdwe < 0, "%v: skipped where this process can make memory executable and the kernel has MDWE", mode) {
+			if !testing.expectf(t, !memory_can_become_executable() || !testkit.mdwe_available(), "%v: skipped where this process can make memory executable and the kernel has MDWE", mode) {
 				continue
 			}
 			fmt.eprintfln("sandbox: %v: no MDWE here, or memory cannot be made executable at all, so W^X is not tested", mode)

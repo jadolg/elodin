@@ -35,22 +35,9 @@ EMPTY_STRINGS_COUNT :: 65000
 @(private = "file")
 empty_character_strings_answer :: proc(name: string, allocator := context.allocator) -> []u8 {
 	strs := make([]string, EMPTY_STRINGS_COUNT, context.temp_allocator)
-	m := dns.Message {
-		question = []dns.Question{{name = name, type = .TXT, class = .IN}},
-		answer = []dns.Record {
-			{name = name, type = .TXT, class = .IN, ttl = 300, data = dns.Rdata_TXT{strings = strs}},
-		},
-	}
-	m.flags.qr = true
-	// RD echoed from the query, as an upstream does: the bit is the client's,
+	// RD is echoed from the query, as an upstream does: the bit is the client's,
 	// and the byte-for-byte check below would otherwise read it as a change.
-	m.flags.rd = true
-	m.flags.ra = true
-	wire, truncated, err := dns.encode_message(m, allocator, dns.MAX_MESSAGE)
-	if err != .None || truncated {
-		return nil
-	}
-	return wire
+	return encode_reply(name, .TXT, {answer = []dns.Record{{name = name, type = .TXT, class = .IN, ttl = 300, data = dns.Rdata_TXT{strings = strs}}}}, allocator)
 }
 
 @(private = "file")
@@ -249,7 +236,7 @@ run_wire_cases :: proc(r: ^Runner) {
 	empty_strings := empty_character_strings_answer("manystrings.wire.test.")
 	defer delete(empty_strings)
 	if empty_strings == nil {
-		skip_case(r, "wire", "cannot build the empty-character-string answer")
+		fail(r, "cannot build the empty-character-string answer")
 		return
 	}
 	mock_truncate_udp(mock, "manystrings.wire.test.", u16(dns.Type.TXT), empty_strings)
@@ -262,7 +249,7 @@ run_wire_cases :: proc(r: ^Runner) {
 	name_bomb := name_bomb_answer(bomb_query)
 	defer delete(name_bomb)
 	if name_bomb == nil {
-		skip_case(r, "wire", "cannot build the name-bomb answer")
+		fail(r, "cannot build the name-bomb answer")
 		return
 	}
 	mock_reply(mock, "namebomb.wire.test.", u16(dns.Type.MX), name_bomb)
@@ -272,7 +259,7 @@ run_wire_cases :: proc(r: ^Runner) {
 	over_bomb := name_bomb_answer(over_query, extra = 1)
 	defer delete(over_bomb)
 	if over_bomb == nil {
-		skip_case(r, "wire", "cannot build the over-budget answer")
+		fail(r, "cannot build the over-budget answer")
 		return
 	}
 	mock_truncate_udp(mock, OVER_BUDGET_QNAME, u16(dns.Type.MX), over_bomb)
@@ -280,7 +267,7 @@ run_wire_cases :: proc(r: ^Runner) {
 	flat := flat_answer(context.allocator)
 	defer delete(flat)
 	if flat == nil {
-		skip_case(r, "wire", "cannot build the uncompressed answer")
+		fail(r, "cannot build the uncompressed answer")
 		return
 	}
 	mock_reply(mock, FLAT_QNAME, u16(dns.Type.A), flat)
@@ -305,7 +292,7 @@ run_wire_cases :: proc(r: ^Runner) {
 
 		// Large answers cannot come back over UDP without EDNS, so those
 		// fixtures are checked on TCP where the framing has room.
-		use_tcp := len(expected) > 512
+		use_tcp := len(expected) > dns.MAX_UDP_SIZE
 
 		start_case(r, fmt.tprintf("wire: %s (%s, %d bytes%s)", f.key, f.qname, len(expected), ", tcp" if use_tcp else ""))
 		{
@@ -314,9 +301,9 @@ run_wire_cases :: proc(r: ^Runner) {
 			query[0], query[1] = 0x7a, 0x5c
 
 			// The clock either side of the exchange: elodin read it between the two.
-			before := u32(time.time_to_unix(time.now()))
+			before := u32(time.time_to_unix(time.now())) // lint:allow wall-clock: an RRSIG expiration is an instant on it
 			res := use_tcp ? query_tcp(udp_port, query) : query_udp(udp_port, query)
-			after := u32(time.time_to_unix(time.now()))
+			after := u32(time.time_to_unix(time.now())) // lint:allow wall-clock: an RRSIG expiration is an instant on it
 			if check(r, res.ok, "no response") {
 				h := parse_header(r, res.wire)
 				check(r, h.id == 0x7a5c, "transaction ID: got %04x, want 7a5c", h.id)
@@ -442,8 +429,11 @@ run_wire_cases :: proc(r: ^Runner) {
 		// elodin builds the query it forwards from the question, DO and CD
 		// (issue #423), with an OPT record of its own. What matters is
 		// therefore what the upstream received.
+		// Asked with a size of the client's own, so the upstream's is not the
+		// client's copied.
+		#assert(dns.MAX_EDNS_UDP_SIZE != server.UPSTREAM_UDP_SIZE)
 		f := fixture("a")
-		query := build_query(f.qname, f.qtype, edns_size = config.DEFAULT_MAX_UDP_RESPONSE, dnssec_ok = true)
+		query := build_query(f.qname, f.qtype, edns_size = dns.MAX_EDNS_UDP_SIZE, dnssec_ok = true)
 		res := query_udp(udp_port, query)
 		if check(r, res.ok, "no response") {
 			seen := mock_last_query(mock)
@@ -500,7 +490,7 @@ run_wire_cases :: proc(r: ^Runner) {
 		query := build_query(FLAT_QNAME, u16(dns.Type.A), edns_size = config.DEFAULT_MAX_UDP_RESPONSE)
 		res := query_udp(udp_port, query)
 		if check(r, res.ok, "no response") {
-			if check(r, len(res.wire) == len(flat) + 11, "length: got %d, want %d", len(res.wire), len(flat) + 11) {
+			if check(r, len(res.wire) == len(flat) + dns.EMPTY_OPT_SIZE, "length: got %d, want %d", len(res.wire), len(flat) + dns.EMPTY_OPT_SIZE) {
 				check(
 					r,
 					slice.equal(res.wire[2:10], flat[2:10]) && slice.equal(res.wire[12:len(flat)], flat[12:]),
@@ -574,7 +564,7 @@ run_wire_cases :: proc(r: ^Runner) {
 				h := parse_header(r, res.wire)
 				check_eq_int(r, h.rcode, int(dns.Rcode.Serv_Fail), fmt.tprintf("query %d: rcode", i))
 				code, text := extended_error_with_text(r, res.wire)
-				check(r, code == 0 && text == server.OVER_BUDGET_TEXT, "query %d: extended error %d %q", i, code, text)
+				check(r, code == server.EDE_OTHER && text == server.OVER_BUDGET_TEXT, "query %d: extended error %d %q", i, code, text)
 				if i == 0 {
 					first_fetch = mock_total(mock) - before
 				}
@@ -608,7 +598,7 @@ run_wire_cases :: proc(r: ^Runner) {
 	{
 		garbled := []u8{0x42, 0x42, 0x81, 0x00, 0, 1, 0, 0, 0, 0, 0, 0, 5, 'a', 'b', 'c'}
 		check(r, expect_no_udp_reply(udp_port, garbled), "the server answered a garbled response over UDP")
-		res := query_tcp(udp_port, garbled, context.temp_allocator, 400 * time.Millisecond)
+		res := query_tcp(udp_port, garbled, context.temp_allocator, timeout = 400 * time.Millisecond)
 		check(r, !res.ok, "the server answered a garbled response over TCP")
 		// The premise: as a query, the same bytes are answered.
 		as_query := garbled
@@ -676,14 +666,14 @@ run_wire_cases :: proc(r: ^Runner) {
 	start_case(r, "malformed: an OPT record owned by a name other than root yields FORMERR")
 	{
 		// RFC 6891 section 6.1.2: the OPT record's NAME MUST be 0 (root). The
-		// OPT is the last eleven bytes; its root owner becomes a pointer to the
-		// question's name, which is one byte longer.
+		// OPT is the last `dns.EMPTY_OPT_SIZE` bytes; its root owner becomes a
+		// pointer to the question's name, which is one byte longer.
 		f := fixture("a")
 		q := build_query(f.qname, f.qtype, edns_size = config.DEFAULT_MAX_UDP_RESPONSE)
 		bad := make([dynamic]u8, 0, len(q) + 1, context.temp_allocator)
-		append(&bad, ..q[:len(q) - 11])
+		append(&bad, ..q[:len(q) - dns.EMPTY_OPT_SIZE])
 		append(&bad, 0xc0, 0x0c)
-		append(&bad, ..q[len(q) - 10:])
+		append(&bad, ..q[len(q) - (dns.EMPTY_OPT_SIZE - 1):])
 		before := mock_total(mock)
 		res := query_udp(udp_port, bad[:])
 		if check(r, res.ok, "no response") {
@@ -715,7 +705,7 @@ run_wire_cases :: proc(r: ^Runner) {
 		if check(r, res.ok, "no response") {
 			h := parse_header(r, res.wire)
 			check(r, h.tc, "the TC bit was not set")
-			check(r, len(res.wire) <= 512, "response is %d bytes, over the 512 limit", len(res.wire))
+			check(r, len(res.wire) <= dns.MAX_UDP_SIZE, "response is %d bytes, over the 512 limit", len(res.wire))
 			check_eq_int(r, h.qdcount, 1, "question count in a truncated reply")
 		}
 	}
@@ -799,7 +789,7 @@ run_wire_cases :: proc(r: ^Runner) {
 		if check(r, res.ok, "no response") {
 			h := parse_header(r, res.wire)
 			check(r, h.tc, "the TC bit was not set")
-			check(r, len(res.wire) <= 512, "response is %d bytes, over the 512 limit", len(res.wire))
+			check(r, len(res.wire) <= dns.MAX_UDP_SIZE, "response is %d bytes, over the 512 limit", len(res.wire))
 			check_eq_int(r, h.qdcount, 1, "question count in a truncated reply")
 			check_eq_int(r, h.rcode, 0, "rcode")
 		}

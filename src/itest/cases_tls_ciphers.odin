@@ -27,7 +27,7 @@ run_tls_cipher_cases :: proc(r: ^Runner) {
 	config := base_config(
 		udp_port,
 		upstream_at(next_port(r)),
-		listeners_extra = fmt.tprintf("%s\n%s", dot_listener(r, dot_port, cert = cert, key = key), doh_listener(r, doh_port, cert = cert, key = key)),
+		listeners_extra = tls_listeners(r, dot_port, doh_port, cert = cert, key = key),
 	)
 	srv, ok := start_server(r, Server_Options{config = config, udp_port = udp_port, dot_port = dot_port, doh_port = doh_port})
 	if !ok {

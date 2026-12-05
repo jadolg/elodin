@@ -93,7 +93,7 @@ run_pipeline_cases :: proc(r: ^Runner) {
 
 	start_case(r, "dot: a cache hit pipelined behind a held miss is answered first")
 	if conn, dialled := dial_tls(dot_port); check(r, dialled, "cannot connect over dot") {
-		defer close_tls(&conn)
+		defer close_conn(&conn)
 		hit_before_miss(r, &srv, &conn, mock, udp_port, "dot")
 	}
 	end_case(r)

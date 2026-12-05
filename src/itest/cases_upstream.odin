@@ -232,7 +232,8 @@ run_strategy_cases :: proc(r: ^Runner) {
 					// Three failures trip the cooldown; after that the dead
 					// upstream is skipped without waiting for its timeout.
 					for i in 0 ..< 3 {
-						_ = query_udp(udp_port, build_query(QNAME, u16(dns.Type.A), id = u16(100 + i)))
+						failing := query_udp(udp_port, build_query(QNAME, u16(dns.Type.A), id = u16(100 + i)))
+						check(r, failing.ok, "query %d, while the first upstream failed, was not answered", i)
 					}
 					started := time.tick_now()
 					res := query_udp(udp_port, build_query(QNAME, u16(dns.Type.A), id = 200))
@@ -330,7 +331,8 @@ run_upstream_transport_cases :: proc(r: ^Runner) {
 				{
 					mock_reset_counts(mock)
 					for i in 0 ..< 3 {
-						_ = query_udp(udp_port, build_query(fix.qname, fix.qtype, id = u16(300 + i)))
+						res := query_udp(udp_port, build_query(fix.qname, fix.qtype, id = u16(300 + i)))
+						check(r, res.ok, "query %d was not answered", i)
 					}
 					_, tcp_count, _ := mock_counts(mock)
 					check_eq_int(r, tcp_count, 3, "queries seen by the upstream")
@@ -371,7 +373,8 @@ run_upstream_transport_cases :: proc(r: ^Runner) {
 				{
 					mock_reset_counts(mock)
 					for i in 0 ..< 3 {
-						_ = query_udp(udp_port, build_query(fix.qname, fix.qtype, id = u16(400 + i)))
+						res := query_udp(udp_port, build_query(fix.qname, fix.qtype, id = u16(400 + i)))
+						check(r, res.ok, "query %d was not answered", i)
 					}
 					_, _, tls_count := mock_counts(mock)
 					check_eq_int(r, tls_count, 3, "queries seen over the TLS session")
@@ -483,14 +486,15 @@ run_upstream_transport_cases :: proc(r: ^Runner) {
 						h := parse_header(r, res.wire)
 						check(r, h.rcode == int(dns.Rcode.Serv_Fail), "rcode %d, want SERVFAIL", h.rcode)
 					}
-					// Two timeouts spent on the first two members, each of which was
-					// asked: a server refusing at once without forwarding is
-					// quicker and asks nobody. The floor allows the timers a little
-					// early; the ceiling, the gap to a third timeout.
-					check(r, spent >= 2 * HOLE_TIMEOUT - 100 * time.Millisecond, "the query took %v, short of the two timeouts of %v", spent, HOLE_TIMEOUT)
-					check(r, spent < 2 * HOLE_TIMEOUT + 600 * time.Millisecond, "the query took %v, where two timeouts are %v", spent, 2 * HOLE_TIMEOUT)
-					check(r, mock_total(holes[0]) >= 1, "the first upstream was never asked")
-					check(r, mock_total(holes[1]) >= 1, "the second upstream was never asked")
+					// Two timeouts spent on the first two members, each asked once: a
+					// server refusing at once without forwarding is quicker and asks
+					// nobody, and one going round the members again, as `attempts`
+					// would have it, asks one of them twice. The floor allows the
+					// timers a little early; no ceiling is read off a clock, which a
+					// loaded runner would cross.
+					check(r, spent >= 2 * HOLE_TIMEOUT - 100 * time.Millisecond, "the query took %v, short of the two timeouts of %v", spent, 2 * HOLE_TIMEOUT)
+					check_eq_int(r, mock_total(holes[0]), 1, "queries reaching the first upstream")
+					check_eq_int(r, mock_total(holes[1]), 1, "queries reaching the second upstream")
 					check_eq_int(r, mock_total(holes[2]), 0, "queries reaching the third upstream")
 				}
 				end_case(r)
@@ -670,8 +674,8 @@ run_upstream_header_cases :: proc(r: ^Runner) {
 	start_case(r, "upstream: a forwarded answer carries this server's AA, RA and Z")
 	{
 		expect(r, query_udp(udp_port, build_query(name, u16(dns.Type.A), id = 1)), true, "forwarded")
-		up, _ := mock_last_reply(mock)
-		if check(r, len(up) >= 4, "the mock recorded no reply") {
+		up, replies := mock_last_reply(mock)
+		if check(r, replies == 1 && len(up) >= 4, "the mock sent %d replies, not the one forwarded query's", replies) {
 			check(r, up[2] & 0x04 != 0 && up[3] & 0xc0 == 0x40, "premise: the upstream set AA and Z and cleared RA")
 		}
 	}

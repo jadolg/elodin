@@ -121,10 +121,10 @@ slow_server_start :: proc(r: ^Runner, s: ^Slow_Server, upstream_port: int, max_p
 				cache = "{ enabled: true }",
 				listeners_extra = dot_listener(r, s.dot_port),
 				extra = fmt.tprintf(
-					"server:\n  max_pending: %d\n  client_timeout: %s\n  rate_limit: {{ enabled: false }}\nmetrics: {{ enabled: true, address: \"127.0.0.1\", port: %d }}",
+					"server:\n  max_pending: %d\n  client_timeout: %s\n  rate_limit: {{ enabled: false }}\n%s",
 					max_pending,
 					SLOW_CLIENT_TIMEOUT,
-					s.metrics_port,
+					metrics_at(s.metrics_port),
 				),
 			),
 			udp_port = s.udp_port,
@@ -173,16 +173,10 @@ stall_queries :: proc(r: ^Runner, transport: Slow_Reader_Transport, port: int, q
 		}
 	}
 	if !check(r, conn_write(&c, frame_all(queries)), "the queries were not sent") {
-		close_slow(&c)
+		close_conn(&c)
 		return
 	}
 	return c, true
-}
-
-@(private = "file")
-close_slow :: proc(c: ^Test_Conn) {
-	close_tls(c)
-	net.close(c.socket)
 }
 
 // `count` queries for `BIG`, their ids counting from zero.
@@ -219,7 +213,7 @@ holds_no_place :: proc(r: ^Runner, s: ^Slow_Server, mock: ^Mock, transport: Slow
 	if !ok {
 		return
 	}
-	defer close_slow(&c)
+	defer close_conn(&c)
 	// The premise: the own place is held upstream, and every counted place has
 	// taken a query.
 	if !check(r, wait_held(mock, held + 1, srv), "the held query did not reach the mock: %s", mock_hold_report(mock)) {
@@ -271,7 +265,7 @@ kept_with_room :: proc(r: ^Runner, s: ^Slow_Server, transport: Slow_Reader_Trans
 	if !ok {
 		return
 	}
-	defer close_slow(&c)
+	defer close_conn(&c)
 	took, total := wait_metric_at_least(srv, metrics_port, "elodin_queries_total", before + OVER)
 	if !check(r, took, "elodin_queries_total read %d, short of the %d queries on top of %d", total, OVER, before) {
 		return

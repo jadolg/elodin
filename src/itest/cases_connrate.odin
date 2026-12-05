@@ -49,9 +49,9 @@ config_conn_rate :: proc(udp_port, tcp_port, metrics_port, upstream_port: int, l
   max_connections: 256
   max_connections_per_prefix: 256
   rate_limit: {{ %s }}
-metrics: {{ enabled: true, address: "127.0.0.1", port: %d }}`,
+%s`,
 			limiter,
-			metrics_port,
+			metrics_at(metrics_port),
 		),
 	)
 }

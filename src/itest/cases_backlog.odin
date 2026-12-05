@@ -51,7 +51,7 @@ run_tc_backlog_cases :: proc(r: ^Runner) {
 		fmt.tprintf("[{{ name: slow, type: udp, address: 127.0.0.1, port: %d }}]", upstream_port),
 		timeout = "1s",
 		upstream_extra = "  attempts: 1",
-		extra = fmt.tprintf("metrics: {{ enabled: true, address: 127.0.0.1, port: %d }}", metrics_port),
+		extra = metrics_at(metrics_port),
 	)
 	srv, ok := start_server(r, Server_Options{config = config, udp_port = udp_port})
 	if !ok {
@@ -219,9 +219,9 @@ slow_name_gate_case :: proc(r: ^Runner, tls: bool) {
 		fmt.tprintf("[{{ name: piped, type: %s, address: 127.0.0.1, port: %d%s }}]", transport, upstream_port, tls_extra),
 		timeout = fmt.tprintf("%dms", int(SLOW_NAME_TIMEOUT / time.Millisecond)),
 		extra = fmt.tprintf(
-			"server:\n  max_pending: %d\nmetrics: {{ enabled: true, address: 127.0.0.1, port: %d }}",
+			"server:\n  max_pending: %d\n%s",
 			SLOW_IN_FLIGHT_ROOM,
-			metrics_port,
+			metrics_at(metrics_port),
 		),
 	)
 	srv, ok := start_server(r, Server_Options{config = config, udp_port = udp_port})

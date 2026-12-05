@@ -76,7 +76,7 @@ h2_over :: proc(conn: Test_Conn, settings: H2_Settings = {}, allocator := contex
 	h2.dynamic_table_init(&c.decoder, 4096, allocator)
 
 	if !conn_write(&c.conn, transmute([]u8)string(h2.PREFACE)) {
-		close_tls(&c.conn)
+		close_conn(&c.conn)
 		return nil, false
 	}
 
@@ -100,7 +100,7 @@ h2_over :: proc(conn: Test_Conn, settings: H2_Settings = {}, allocator := contex
 	h2.write_frame_header(&out, len(payload), .Settings, 0, 0)
 	append(&out, ..payload[:])
 	if !conn_write(&c.conn, out[:]) {
-		close_tls(&c.conn)
+		close_conn(&c.conn)
 		return nil, false
 	}
 	return c, true
@@ -110,7 +110,7 @@ h2_close :: proc(c: ^H2_Client) {
 	if c == nil {
 		return
 	}
-	close_tls(&c.conn)
+	close_conn(&c.conn)
 }
 
 // Confirms the server picked h2 during the handshake.
@@ -119,7 +119,7 @@ h2_negotiated :: proc(port: int) -> string {
 	if !ok {
 		return ""
 	}
-	defer close_tls(&conn)
+	defer close_conn(&conn)
 	return strings.clone(tlsx.alpn_protocol(conn.tls), context.temp_allocator)
 }
 
