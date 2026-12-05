@@ -4,6 +4,7 @@ import "core:encoding/hex"
 import "core:fmt"
 import "core:net"
 import "core:strings"
+import "elodin:dns"
 import "elodin:netx"
 
 /*
@@ -32,13 +33,13 @@ parity_ask_elodin :: proc(srv: ^Server, q: Parity_Query) -> (answer: []u8, ok: b
 		return res.wire, res.ok
 	case .DoH:
 		res := doh_post(srv.doh_port, "/dns-query", q.wire, context.temp_allocator)
-		if !res.ok || res.status != 200 || len(res.body) < 12 {
+		if !res.ok || res.status != 200 || len(res.body) < dns.HEADER_SIZE {
 			return nil, false
 		}
 		return res.body, true
 	case .DoH_GET:
 		res := doh_get(srv.doh_port, "/dns-query", q.wire, context.temp_allocator)
-		if !res.ok || res.status != 200 || len(res.body) < 12 {
+		if !res.ok || res.status != 200 || len(res.body) < dns.HEADER_SIZE {
 			return nil, false
 		}
 		return res.body, true
@@ -60,7 +61,7 @@ parity_ask_h2 :: proc(port: int, query: []u8) -> (answer: []u8, ok: bool) {
 		return nil, false
 	}
 	res, found := h2_stream(c, 1)
-	if !found || res.status != 200 || len(res.body) < 12 {
+	if !found || res.status != 200 || len(res.body) < dns.HEADER_SIZE {
 		return nil, false
 	}
 	return res.body, true
@@ -120,9 +121,9 @@ Only meaningful over UDP; every other transport carries a length prefix and has
 no such ceiling.
 */
 @(private)
-parity_client_limit :: proc(q: Parity_Query, ceiling := PARITY_MAX_UDP_RESPONSE) -> int {
+parity_client_limit :: proc(q: Parity_Query, ceiling: int) -> int {
 	if q.transport != .UDP {
-		return 65535
+		return dns.MAX_MESSAGE
 	}
 	if !q.edns {
 		return 512
@@ -276,7 +277,7 @@ parity_check_local :: proc(
 	// RFC 6891 section 6.1.3: an unimplemented EDNS version is answered with
 	// BADVERS, an OPT advertising the highest version this server does
 	// implement, and nothing in the answer section.
-	if m.rcode != 16 {
+	if m.rcode != u16(dns.Rcode.Bad_Vers) {
 		stats.failures += 1
 		fail(r, "%s asked with edns version %d and got rcode %d, not badvers", q.desc, q.version, m.rcode)
 		return
@@ -369,49 +370,29 @@ parity_report :: proc(r: ^Runner, opts: Parity_Options, stats: Parity_Stats) {
 	}
 }
 
+// `b` in hex, or "(empty)" where there is nothing to show.
 @(private)
-parity_hex :: proc(b: []u8) -> string {
-	return string(hex.encode(b, context.temp_allocator))
+parity_hex :: proc(b: []u8, allocator := context.temp_allocator) -> string {
+	if len(b) == 0 {
+		return "(empty)"
+	}
+	return string(hex.encode(b, allocator))
 }
 
+/*
+`s` as a host and a port, on 53 where it names none; a port written as 0 is
+refused. `netx.split_port` reads it, so a bare IPv6 address comes back whole and
+a bracket anywhere but around one is refused.
+*/
 parity_split_host_port :: proc(s: string) -> (host: string, port: int, ok: bool) {
-	/*
-	A bare IPv6 address is all colons and no port.
-
-	`2001:db8::1` has to come back whole rather than as host `2001:db8:` on port
-	1, so the only forms that carry a port are a bracketed address and a name or
-	IPv4 address with exactly one colon. Everything else is a host on 53.
-	*/
-	if strings.has_prefix(s, "[") {
-		close := strings.index_byte(s, ']')
-		if close < 0 {
+	host, port = netx.split_port(s) or_return
+	if port == 0 {
+		// A port was written where something follows the host that is not the
+		// bracket closing an IPv6 literal.
+		if host != s && !strings.has_suffix(s, "]") {
 			return "", 0, false
 		}
-		host = s[1:close]
-		rest := s[close + 1:]
-		if rest == "" {
-			return host, 53, true
-		}
-		if !strings.has_prefix(rest, ":") {
-			return "", 0, false
-		}
-		p, digits := netx.parse_decimal(rest[1:], 65535)
-		port = int(p)
-		if !digits || port < 1 {
-			return "", 0, false
-		}
-		return host, port, true
+		port = 53
 	}
-
-	i := strings.last_index_byte(s, ':')
-	if i < 0 || strings.index_byte(s, ':') != i {
-		// No colon at all, or several - a bare address either way.
-		return s, 53, true
-	}
-	p, digits := netx.parse_decimal(s[i + 1:], 65535)
-	port = int(p)
-	if !digits || port < 1 {
-		return "", 0, false
-	}
-	return s[:i], port, true
+	return host, port, true
 }

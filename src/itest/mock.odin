@@ -148,7 +148,8 @@ Mock :: struct {
 	failed_starts: int,
 
 	mu:          sync.Mutex,
-	// Broadcast whenever a query arrives or a reply is held; see `mock_wait_until`.
+	// Broadcast whenever a query arrives, a reply is held or an idle connection
+	// is closed; see `mock_wait_until`.
 	changed:     sync.Cond,
 	udp_queries: int,
 	// `udp_queries` when the hold was set, so a report counts only what came after.
@@ -161,13 +162,39 @@ Mock :: struct {
 	// The most recent query of each type, by its QTYPE, for a case that needs
 	// one that a later query of another type would have replaced.
 	last_of_type: map[u16][]u8,
-	// The most recent reply as it went out, and how many have gone out. The
-	// parity check holds elodin's answer against these bytes, so it needs them
-	// exactly as this mock wrote them - not as anything downstream re-encoded
-	// them - and needs the count to know that one client query really did cause
-	// one upstream exchange.
-	last_reply:  []u8,
-	replies:     int,
+	replies:     Reply_Log,
+}
+
+/*
+The most recent reply a mock sent, as it went out, and how many have gone out
+since the last reset; under the owning mock's lock. The parity check holds
+elodin's answer against these bytes, so it needs them exactly as the mock wrote
+them - not as anything downstream re-encoded them - and needs the count to know
+that one client query really did cause one upstream exchange.
+*/
+Reply_Log :: struct {
+	last:  []u8,
+	count: int,
+}
+
+// Keep a copy of `reply` as the last one sent, and count it.
+@(private)
+reply_log_record :: proc(l: ^Reply_Log, reply: []u8) {
+	delete(l.last)
+	l.last = make([]u8, len(reply))
+	copy(l.last, reply)
+	l.count += 1
+}
+
+// A copy of the last reply, nil where none has gone out, and the count.
+@(private)
+reply_log_read :: proc(l: ^Reply_Log, allocator: runtime.Allocator) -> (reply: []u8, count: int) {
+	if l.last == nil {
+		return nil, l.count
+	}
+	out := make([]u8, len(l.last), allocator)
+	copy(out, l.last)
+	return out, l.count
 }
 
 @(private = "file")
@@ -263,10 +290,9 @@ mock_hold_report :: proc(m: ^Mock) -> string {
 	sync.mutex_lock(&m.mu)
 	received := m.udp_queries - m.udp_before_hold
 	sync.mutex_unlock(&m.mu)
-	inode := [1]u64{metrics.socket_inode(int(m.udp_socket))}
-	drops: [1]u64
+	drops, known := mock_drops(m)
 	// Unknown rather than 0 when `/proc` would not say, so it is not read as none.
-	dropped := metrics.socket_drops(inode[:], drops[:]) ? fmt.tprint(drops[0]) : "unknown"
+	dropped := fmt.tprint(drops) if known else "unknown"
 	return fmt.tprintf(
 		"mock %s held %d, received %d since the hold, dropped at its socket %s since it opened, failed thread starts %d",
 		m.name,
@@ -343,9 +369,18 @@ wait_held :: proc(m: ^Mock, want: int, srv: ^Server = nil) -> bool {
 @(private = "file")
 mock_lost :: proc(m: ^Mock) -> bool {
 	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
+	drops, known := mock_drops(m)
+	return sync.atomic_load(&m.failed_starts) > 0 || known && drops > 0
+}
+
+// The datagrams `m`'s UDP socket has dropped since it opened; `known` is false
+// where `/proc` does not say.
+@(private = "file")
+mock_drops :: proc(m: ^Mock) -> (n: u64, known: bool) {
 	inode := [1]u64{metrics.socket_inode(int(m.udp_socket))}
 	drops: [1]u64
-	return sync.atomic_load(&m.failed_starts) > 0 || (metrics.socket_drops(inode[:], drops[:]) && drops[0] > 0)
+	known = metrics.socket_drops(inode[:], drops[:])
+	return drops[0], known
 }
 
 // Whether `m` has received more than `count` queries over any transport; for
@@ -399,24 +434,14 @@ mock_last_query :: proc(m: ^Mock, allocator := context.temp_allocator) -> []u8 {
 record_reply :: proc(m: ^Mock, reply: []u8) {
 	sync.mutex_lock(&m.mu)
 	defer sync.mutex_unlock(&m.mu)
-	if m.last_reply != nil {
-		delete(m.last_reply)
-	}
-	m.last_reply = make([]u8, len(reply))
-	copy(m.last_reply, reply)
-	m.replies += 1
+	reply_log_record(&m.replies, reply)
 }
 
 // A copy of the last reply the mock sent, or nil if it has sent none.
 mock_last_reply :: proc(m: ^Mock, allocator := context.temp_allocator) -> (reply: []u8, count: int) {
 	sync.mutex_lock(&m.mu)
 	defer sync.mutex_unlock(&m.mu)
-	if m.last_reply == nil {
-		return nil, m.replies
-	}
-	out := make([]u8, len(m.last_reply), allocator)
-	copy(out, m.last_reply)
-	return out, m.replies
+	return reply_log_read(&m.replies, allocator)
 }
 
 // Answer anything from the parity check's synthetic zone.
@@ -429,7 +454,7 @@ mock_parity_all :: proc(m: ^Mock) {
 mock_reset_replies :: proc(m: ^Mock) {
 	sync.mutex_lock(&m.mu)
 	defer sync.mutex_unlock(&m.mu)
-	m.replies = 0
+	m.replies.count = 0
 }
 
 @(private)
@@ -546,9 +571,13 @@ mock_start :: proc(m: ^Mock, cert_file := "", key_file := "") -> bool {
 			tlsx.context_destroy(ctx)
 			return false
 		}
+		if net.set_option(sock, .Receive_Timeout, POLL_INTERVAL) != nil {
+			net.close(sock)
+			tlsx.context_destroy(ctx)
+			return false
+		}
 		m.tls_ctx = ctx
 		m.tcp_socket = sock
-		_ = net.set_option(sock, .Receive_Timeout, POLL_INTERVAL)
 		if !track_thread(&m.mu, &m.threads, thread.create_and_start_with_poly_data(m, mock_tls_loop)) {
 			m.tls_ctx = nil
 			m.tcp_socket = 0
@@ -575,12 +604,15 @@ mock_start :: proc(m: ^Mock, cert_file := "", key_file := "") -> bool {
 	names what was dropped.
 	*/
 	set_receive_buffer(udp, MOCK_UDP_RCVBUF)
+	if net.set_option(udp, .Receive_Timeout, POLL_INTERVAL) != nil || net.set_option(tcp, .Receive_Timeout, POLL_INTERVAL) != nil {
+		net.close(udp)
+		net.close(tcp)
+		return false
+	}
 	// Set only once both are open: `mock_stop` closes what is here, and a
 	// number closed by a failed start may by then be another socket's.
 	m.udp_socket = udp
 	m.tcp_socket = tcp
-	_ = net.set_option(udp, .Receive_Timeout, POLL_INTERVAL)
-	_ = net.set_option(tcp, .Receive_Timeout, POLL_INTERVAL)
 
 	if !track_thread(&m.mu, &m.threads, thread.create_and_start_with_poly_data(m, mock_udp_loop)) ||
 	   !track_thread(&m.mu, &m.threads, thread.create_and_start_with_poly_data(m, mock_tcp_loop)) {
@@ -601,14 +633,15 @@ mock_start :: proc(m: ^Mock, cert_file := "", key_file := "") -> bool {
 
 mock_stop :: proc(m: ^Mock) {
 	sync.atomic_store(&m.stop, true)
+	// Joined before the close: a loop still running could otherwise read, or a
+	// delayed reply write, a descriptor number another socket has since been given.
+	join_threads(&m.mu, &m.threads)
 	if m.udp_socket != 0 {
 		net.close(m.udp_socket)
 	}
 	if m.tcp_socket != 0 {
 		net.close(m.tcp_socket)
 	}
-
-	join_threads(&m.mu, &m.threads)
 	delete(m.threads)
 	delete(m.rules)
 	if m.last_query != nil {
@@ -618,9 +651,7 @@ mock_stop :: proc(m: ^Mock) {
 		delete(q)
 	}
 	delete(m.last_of_type)
-	if m.last_reply != nil {
-		delete(m.last_reply)
-	}
+	delete(m.replies.last)
 	tlsx.context_destroy(m.tls_ctx)
 	free(m)
 }
@@ -819,7 +850,8 @@ build_answer :: proc(
 	return nil, false
 }
 
-@(private = "file")
+// A copy of `payload` with its transaction ID set to `query`'s.
+@(private)
 clone_with_id :: proc(payload: []u8, query: []u8, allocator := context.allocator) -> []u8 {
 	out := make([]u8, len(payload), allocator)
 	copy(out, payload)
@@ -953,7 +985,7 @@ mock_udp_loop :: proc(m: ^Mock) {
 
 		reply, ok := build_reply(m, buf[:n], rule, false, context.temp_allocator)
 		if ok {
-			_, _ = net.send_udp(m.udp_socket, reply, client)
+			_, _ = net.send_udp(m.udp_socket, reply, client) // lint:allow a send that fails is a reply the client never gets, which it reports
 		}
 		free_all(context.temp_allocator)
 	}
@@ -984,7 +1016,7 @@ send_delayed_reply :: proc(job: ^Delayed_Reply) {
 	m := job.mock
 	reply, ok := build_reply(m, job.query, job.rule, false, context.temp_allocator)
 	if ok && !sync.atomic_load(&m.stop) {
-		_, _ = net.send_udp(m.udp_socket, reply, job.client)
+		_, _ = net.send_udp(m.udp_socket, reply, job.client) // lint:allow a send that fails is a reply the client never gets, which it reports
 	}
 	delete(job.query)
 	free(job)
@@ -1005,7 +1037,10 @@ mock_tcp_loop :: proc(m: ^Mock) {
 		if err != nil {
 			continue
 		}
-		_ = net.set_option(client, .Receive_Timeout, POLL_INTERVAL)
+		if net.set_option(client, .Receive_Timeout, POLL_INTERVAL) != nil {
+			net.close(client)
+			continue
+		}
 		conn := new(Mock_Conn)
 		conn.mock = m
 		conn.socket = client
@@ -1020,7 +1055,10 @@ mock_tls_loop :: proc(m: ^Mock) {
 		if err != nil {
 			continue
 		}
-		_ = net.set_option(client, .Receive_Timeout, HANDSHAKE_TIMEOUT)
+		if net.set_option(client, .Receive_Timeout, HANDSHAKE_TIMEOUT) != nil {
+			net.close(client)
+			continue
+		}
 		conn := new(Mock_Conn)
 		conn.mock = m
 		conn.socket = client

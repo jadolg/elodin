@@ -231,7 +231,7 @@ parity_settle :: proc(run: ^Parity_Mock_Run, q: Parity_Query, index: int) {
 	query without RD is not in that set: the block lists sit above the RD gate,
 	so a blocked name is blocked however it was asked.
 	*/
-	refused_first := q.local && (q.version != 0 || q.qclass != 1)
+	refused_first := q.local && (q.version != 0 || q.qclass != u16(dns.Class.IN))
 	if blocked, typed_only := parity_blocked_name(q.name, q.qtype); run.s.blocking && !refused_first && blocked {
 		parity_check_blocked(run.r, q, answer, asked, false, typed_only, stats)
 		return
@@ -327,14 +327,12 @@ parity_cookie_handshake :: proc(run: ^Parity_Mock_Run, q: Parity_Query) -> (show
 		problem = fmt.tprintf("the answer came back with id %d, not %d", m.id, q.id)
 	case asked:
 		problem = "the upstream was asked before the client had shown a server cookie"
-	case m.rcode != 23:
+	case m.rcode != u16(dns.Rcode.Bad_Cookie):
 		problem = fmt.tprintf("rcode %s, not badcookie", pc_rcode_text(m.rcode, context.temp_allocator))
 	case len(m.answer) != 0:
 		problem = fmt.tprintf("a badcookie carrying %d answer records", len(m.answer))
-	case !has || len(got) < 16 || len(got) > 40:
-		problem = "a badcookie without a well-formed cookie to come back with"
-	case string(got[:8]) != string(sent[:8]):
-		problem = "a badcookie whose cookie does not start with the client's own eight bytes"
+	case !has || !pc_cookie_echoes(got, sent):
+		problem = "a badcookie without a well-formed cookie that starts with the client's own"
 	}
 	if problem != "" {
 		stats.sent += 1
@@ -375,7 +373,7 @@ parity_check_route :: proc(run: ^Parity_Mock_Run, q: Parity_Query, from: int) {
 	parent zone and is asked of the default upstreams so the chain of trust
 	has the parent's answer (src/server/routes.odin, the apex carve-out).
 	*/
-	apex := q.qtype == 43 && pw_names_equal_fold(q.name, pg_encode_name(run.s.route, context.temp_allocator))
+	apex := q.qtype == u16(dns.Type.DS) && pw_names_equal_fold(q.name, pg_encode_name(run.s.route, context.temp_allocator))
 	routed := parity_name_under(q.name, run.s.route) && !apex
 	last := len(run.s.kinds) - 1
 	if routed != (from == last) {

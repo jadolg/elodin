@@ -1,12 +1,13 @@
 package itest
 
-import "core:encoding/hex"
 import "core:fmt"
 import "core:mem"
 import "core:slice"
+import "core:strings"
 import "core:time"
 import "elodin:cache"
 import "elodin:dns"
+import "elodin:server"
 
 /*
 Hold elodin's answer against the upstream's and say where they differ.
@@ -102,8 +103,8 @@ Parity_Policy :: struct {
 }
 
 // What a server cookie costs an answer: four bytes of option header and the
-// eight-byte client half with a sixteen-byte server half behind it.
-PC_COOKIE_OPTION :: 4 + 24
+// cookie this server sends back, client half and server half.
+PC_COOKIE_OPTION :: 4 + server.COOKIE_REPLY_LEN
 
 // The shipped `cache.max_ttl`, which no scenario moves.
 PARITY_CACHE_MAX_TTL :: cache.DEFAULT_MAX_TTL
@@ -188,7 +189,7 @@ parity_compare :: proc(
 	*/
 	if pc_opt_refused(up) {
 		reason := ""
-		if el.rcode == 2 && len(el.answer) == 0 {
+		if el.rcode == u16(dns.Rcode.Serv_Fail) && len(el.answer) == 0 {
 			reason = "the upstream's opt record is malformed (RFC 6891 sections 6.1.1 and 6.1.2), so the reply is refused rather than handed on"
 		}
 		pc_add(&c, .Rcode, "an upstream reply with a malformed opt record", "-", pc_rcode_text(el.rcode, c.allocator), reason)
@@ -476,7 +477,7 @@ pc_header :: proc(
 		pc_add(c, .Header, "reserved z bit is set", "0", "1", "")
 	}
 
-	if !el.ra && el.rcode != 5 {
+	if !el.ra && el.rcode != u16(dns.Rcode.Refused) {
 		pc_add(c, .Header, "ra (recursion available) is clear", "-", "0", "")
 	}
 
@@ -1652,7 +1653,7 @@ pc_client_cookie :: proc(c: ^Parity_Compare, q: Parity_Query, el: Pw_Msg, policy
 		// has none to send. A cookie here is then this server minting one it
 		// was configured not to.
 		if got, found := pw_find_option(el, u16(dns.EDNS_Option_Code.Cookie)); found {
-			pc_add(c, .Edns, "a cookie on the answer with cookies off", "-", pc_hex(got, c.allocator), "")
+			pc_add(c, .Edns, "a cookie on the answer with cookies off", "-", parity_hex(got, c.allocator), "")
 		}
 		return
 	}
@@ -1682,22 +1683,22 @@ pc_client_cookie :: proc(c: ^Parity_Compare, q: Parity_Query, el: Pw_Msg, policy
 					policy.client_udp_limit,
 					allocator = c.allocator,
 				),
-				pc_hex(sent[:8], c.allocator),
+				parity_hex(sent[:server.COOKIE_CLIENT_LEN], c.allocator),
 				"-",
 				"the cookie did not fit the client's datagram behind what was written, so it was left off rather than records dropped for it",
 			)
 			return
 		}
-		pc_add(c, .Edns, "no cookie for a client that sent one", pc_hex(sent[:8], c.allocator), "-", "")
+		pc_add(c, .Edns, "no cookie for a client that sent one", parity_hex(sent[:server.COOKIE_CLIENT_LEN], c.allocator), "-", "")
 		return
 	}
-	if len(got) < 16 || len(got) > 40 || !slice.equal(got[:8], sent[:8]) {
+	if !pc_cookie_echoes(got, sent) {
 		pc_add(
 			c,
 			.Edns,
 			"the cookie does not carry the client's own eight bytes at its front",
-			pc_hex(sent[:8], c.allocator),
-			pc_hex(got, c.allocator),
+			parity_hex(sent[:server.COOKIE_CLIENT_LEN], c.allocator),
+			parity_hex(got, c.allocator),
 			"",
 		)
 	}
@@ -1754,8 +1755,8 @@ pc_opt_contents :: proc(c: ^Parity_Compare, q: Parity_Query, up, el: Pw_Msg, pol
 						u.code,
 						allocator = c.allocator,
 					),
-					pc_hex(u.data, c.allocator),
-					pc_hex(e.data, c.allocator),
+					parity_hex(u.data, c.allocator),
+					parity_hex(e.data, c.allocator),
 					"",
 				)
 				break
@@ -1805,8 +1806,8 @@ pc_opt_contents :: proc(c: ^Parity_Compare, q: Parity_Query, up, el: Pw_Msg, pol
 						u.code,
 						allocator = c.allocator,
 					),
-					pc_hex(u.data, c.allocator),
-					pc_hex(e.data, c.allocator),
+					parity_hex(u.data, c.allocator),
+					parity_hex(e.data, c.allocator),
 					"",
 				)
 				break
@@ -1825,8 +1826,8 @@ pc_opt_contents :: proc(c: ^Parity_Compare, q: Parity_Query, up, el: Pw_Msg, pol
 					c,
 					.Edns,
 					"the upstream's server cookie reached the client behind a rewritten client half",
-					pc_hex(u.data, c.allocator),
-					pc_hex(e.data, c.allocator),
+					parity_hex(u.data, c.allocator),
+					parity_hex(e.data, c.allocator),
 					"",
 				)
 				break
@@ -1963,33 +1964,23 @@ pc_same_but_for_id :: proc(a, b: []u8) -> bool {
 }
 
 
-@(private = "file")
-pc_hex :: proc(b: []u8, allocator: mem.Allocator) -> string {
-	if len(b) == 0 {
-		return "(empty)"
+/*
+Whether `got` is a whole cookie, client half and server half (RFC 7873 section
+4), that starts with the client half `sent` does.
+*/
+@(private)
+pc_cookie_echoes :: proc(got, sent: []u8) -> bool {
+	if len(got) < server.COOKIE_MIN_LEN || len(got) > server.COOKIE_MAX_LEN || len(sent) < server.COOKIE_CLIENT_LEN {
+		return false
 	}
-	return string(hex.encode(b, allocator))
+	return slice.equal(got[:server.COOKIE_CLIENT_LEN], sent[:server.COOKIE_CLIENT_LEN])
 }
 
+// `dns.rcode_name` in lower case, or "rcode<n>" for a number it does not name.
 @(private)
 pc_rcode_text :: proc(rcode: u16, allocator: mem.Allocator) -> string {
-	switch rcode {
-	case 0:
-		return "noerror"
-	case 1:
-		return "formerr"
-	case 2:
-		return "servfail"
-	case 3:
-		return "nxdomain"
-	case 4:
-		return "notimp"
-	case 5:
-		return "refused"
-	case 16:
-		return "badvers"
-	case 23:
-		return "badcookie"
+	if name, known := dns.rcode_name(dns.Rcode(rcode)); known {
+		return strings.to_lower(name, allocator)
 	}
 	return fmt.aprintf("rcode%d", rcode, allocator = allocator)
 }

@@ -152,7 +152,7 @@ parity_upstreams_drain :: proc(ups: ^Parity_Upstreams, q: Parity_Query, deadline
 			if time.tick_diff(time.tick_now(), deadline) <= 0 {
 				return false
 			}
-			time.sleep(time.Millisecond)
+			time.sleep(time.Millisecond) // lint:allow a poll `deadline` bounds: no mock signals a reply recorded, and whether it answers `q` takes a parse
 		}
 	}
 	return true

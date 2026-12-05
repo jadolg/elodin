@@ -25,8 +25,8 @@ and each of which fails differently:
   - the reply may carry private addresses, since answering with private
     addresses is what a local authority is for.
 
-Everything else keeps going to `upstream.servers`, which is the fourth case and
-the one that would take the whole resolver down with it.
+Everything else keeps going to `upstream.servers` ("everything else still goes
+to upstream.servers"), the case that would take the whole resolver down with it.
 */
 
 @(private = "file")
@@ -46,9 +46,6 @@ for a reason nothing in it states. One key, written once, whoever is asking.
 DEFAULT_DNSSEC :: `dnssec:
   enabled: true
 `
-
-// Validation off, for a case about routing alone.
-DNSSEC_OFF :: "dnssec: { enabled: false }\n"
 
 /*
 A `DS` answer for `name`, as a parent that signs its delegation gives one.
@@ -193,7 +190,7 @@ run_route_warning_cases :: proc(r: ^Runner) {
 		body := fmt.tprintf(
 			"%sdnssec:\n  enabled: true\n  trust_anchors:\n    - %q\n    - %q\nrebind:\n  enabled: true\n",
 			ROUTE,
-			". IN DS 20326 8 2 E06D44B80B8F1D39A95C0B0D7C65D08458E880409BBC683457104237C7F8EC8D",
+			ROOT_DS,
 			"corp.example. IN DS 12345 8 2 0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF",
 		)
 		res := check_config_text(r, "route-warn-anchored", body)
@@ -306,8 +303,8 @@ run_zone_route_cases :: proc(r: ^Runner) {
 
 		// The half that closes the issue: the internal name did not also go to
 		// the public resolver, which is the leak RFC 8375 section 3 is about.
-		u, t, s := mock_counts(public)
-		check(r, u + t + s == 0, "the routed name leaked to the public upstream (%d queries)", u + t + s)
+		leaked := mock_total(public)
+		check(r, leaked == 0, "the routed name leaked to the public upstream (%d queries)", leaked)
 	}
 	end_case(r)
 
@@ -320,8 +317,7 @@ run_zone_route_cases :: proc(r: ^Runner) {
 		if check(r, res.ok, "no response") {
 			check_one_address(r, res.wire, "10.0.0.7", "address for the routed apex")
 		}
-		u, t, s := mock_counts(public)
-		check(r, u + t + s == 0, "the routed apex leaked to the public upstream")
+		check(r, mock_total(public) == 0, "the routed apex leaked to the public upstream")
 	}
 	end_case(r)
 
@@ -598,8 +594,8 @@ run_zone_route_cases :: proc(r: ^Runner) {
 		if _, h, answered := ask(r, udp_port, "www.example.com.", u16(dns.Type.A)); answered {
 			check_eq_int(r, h.rcode, int(dns.Rcode.Serv_Fail), "rcode for an unrouted name")
 		}
-		u, t, s := mock_counts(internal)
-		check(r, u + t + s == 0, "an unrouted name was sent to the route's server (%d queries)", u + t + s)
+		misrouted := mock_total(internal)
+		check(r, misrouted == 0, "an unrouted name was sent to the route's server (%d queries)", misrouted)
 	}
 	end_case(r)
 
@@ -612,8 +608,7 @@ run_zone_route_cases :: proc(r: ^Runner) {
 		if _, h, answered := ask(r, udp_port, "notcorp.example.", u16(dns.Type.A)); answered {
 			check_eq_int(r, h.rcode, int(dns.Rcode.Serv_Fail), "rcode for a suffix that is not a subtree")
 		}
-		u, t, s := mock_counts(internal)
-		check(r, u + t + s == 0, "a bare suffix match was routed")
+		check(r, mock_total(internal) == 0, "a bare suffix match was routed")
 	}
 	end_case(r)
 
@@ -639,9 +634,10 @@ run_zone_route_cases :: proc(r: ^Runner) {
 			`dnssec:
   enabled: true
   trust_anchors:
-    - ". IN DS 20326 8 2 E06D44B80B8F1D39A95C0B0D7C65D08458E880409BBC683457104237C7F8EC8D"
+    - %q
     - %q
 `,
+			ROOT_DS,
 			ANCHORED_CORP_ANCHOR,
 		)
 		anchored, started := start_server(

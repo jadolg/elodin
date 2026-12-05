@@ -284,7 +284,7 @@ run_cli_cases :: proc(r: ^Runner) {
 				log = "{ level: info }",
 				timeout = "",
 				cache = "{ enabled: true }",
-				extra = "dnssec: { enabled: false }\nserver: { user: root }",
+				extra = DNSSEC_OFF + "server: { user: root }",
 			)
 			// A write that did not land has failed the case already.
 			if path, written := write_work_file(r, "cannotdrop.yaml", cfg); written {

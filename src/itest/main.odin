@@ -3,10 +3,10 @@ package itest
 import "core:fmt"
 import "core:os"
 import "core:path/filepath"
-import "core:strconv"
 import "core:strings"
 import "core:sys/posix"
 import "core:time"
+import "elodin:netx"
 import "elodin:tlsx"
 
 /*
@@ -84,7 +84,7 @@ main :: proc() {
 			parity_opts.explain = true
 		case "--parity-runs":
 			i += 1
-			parity_opts.runs = int_arg(args, i, "--parity-runs")
+			parity_opts.runs = int(number_arg(args, i, "--parity-runs", u64(max(int))))
 			// Zero parses, sends nothing, and reports a pass: the loop does not
 			// run and the "compared almost nothing" floor is itself guarded by
 			// having sent something. The workflow interpolates this from a
@@ -95,7 +95,7 @@ main :: proc() {
 			}
 		case "--parity-seed":
 			i += 1
-			parity_opts.seed = u64(int_arg(args, i, "--parity-seed"))
+			parity_opts.seed = number_arg(args, i, "--parity-seed", max(u64))
 		case "--parity-upstream":
 			i += 1
 			parity_opts.upstream = str_arg(args, i, "--parity-upstream")
@@ -408,11 +408,13 @@ main :: proc() {
 	}
 }
 
+// A flag's value as a number no greater than `limit`, digits only: a workflow
+// fills these from free-text input, where `+5`, `1_000` and `0x10` are typos.
 @(private)
-int_arg :: proc(args: []string, i: int, flag: string) -> int {
-	value, ok := strconv.parse_int(str_arg(args, i, flag))
+number_arg :: proc(args: []string, i: int, flag: string, limit: u64) -> u64 {
+	value, ok := netx.parse_decimal(str_arg(args, i, flag), limit)
 	if !ok {
-		fmt.eprintfln("itest: %s needs a number", flag)
+		fmt.eprintfln("itest: %s needs a number of at most %d", flag, limit)
 		os.exit(2)
 	}
 	return value
@@ -507,35 +509,7 @@ ensure_certificate :: proc(work_dir: string) -> (cert, key: string, ok: bool) {
 	cert_path := fmt.aprintf("%s/cert.pem", work_dir)
 	key_path := fmt.aprintf("%s/key.pem", work_dir)
 
-	process, perr := os.process_start(
-		os.Process_Desc {
-			command = []string {
-				"openssl",
-				"req",
-				"-x509",
-				"-newkey",
-				"ec",
-				"-pkeyopt",
-				"ec_paramgen_curve:prime256v1",
-				"-nodes",
-				"-keyout",
-				key_path,
-				"-out",
-				cert_path,
-				"-days",
-				"2",
-				"-subj",
-				"/CN=elodin.local",
-				"-addext",
-				"subjectAltName=DNS:elodin.local,DNS:localhost,IP:127.0.0.1",
-			},
-		},
-	)
-	if perr != nil {
-		return "", "", false
-	}
-	state, werr := os.process_wait(process)
-	if werr != nil || state.exit_code != 0 {
+	if !generate_named_cert(cert_path, key_path, "elodin.local", san = "DNS:elodin.local,DNS:localhost,IP:127.0.0.1") {
 		return "", "", false
 	}
 

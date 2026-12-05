@@ -132,7 +132,7 @@ run_client_key_tag_forwarding_case :: proc(r: ^Runner) {
 	cfg := base_config(
 		udp_port,
 		upstreams_at({upstream_port}, "udp://"),
-		extra = "dnssec: { enabled: false }\nrewrites:\n  - { domain: alias.key-tag.test, answer: target.key-tag.test }\n",
+		extra = DNSSEC_OFF + "rewrites:\n  - { domain: alias.key-tag.test, answer: target.key-tag.test }\n",
 	)
 	srv, ok := start_server(r, Server_Options{config = cfg, udp_port = udp_port})
 	if !ok {

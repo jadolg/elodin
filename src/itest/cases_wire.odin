@@ -2,6 +2,7 @@ package itest
 
 import "core:fmt"
 import "core:slice"
+import "core:strings"
 import "core:time"
 import "elodin:config"
 import "elodin:dns"
@@ -220,6 +221,81 @@ run_wire_cases :: proc(r: ^Runner) {
 		short := parse_header(&scratch, bad[:8])
 		check_eq_int(r, len(scratch.failures), 8, "a reply too short for a header also fails")
 		check(r, short == Header{}, "a header read from too few bytes is not zeroed")
+	}
+	end_case(r)
+
+	start_case(r, "harness: a setup failure after a case names that case")
+	{
+		/*
+		A case name is often built in the temporary arena, which `end_case`
+		frees, and a group's setup failing before its first case is reported
+		after the case before it. The runner keeps its own copy of the name: the
+		caller's is overwritten here as the arena's next user would.
+		*/
+		scratch: Runner
+		defer {
+			for f in scratch.failures {
+				delete(f)
+			}
+			delete(scratch.failures)
+			delete(scratch.current)
+		}
+		name := fmt.tprintf("wire: %s", "the case before")
+		start_case(&scratch, name)
+		// As `end_case` leaves it, without freeing the arena under this case.
+		scratch.in_case = false
+		slice.fill(transmute([]u8)name, 'x')
+		fail(&scratch, "the next group's server never became ready")
+		check(
+			r,
+			len(scratch.failures) == 1 && strings.contains(scratch.failures[0], `after "wire: the case before"`),
+			"the setup failure reads %v",
+			scratch.failures[:],
+		)
+	}
+	end_case(r)
+
+	start_case(r, "harness: a signal mask is read as hex digits and nothing else")
+	{
+		Mask :: struct {
+			text: string,
+			n:    u64,
+			ok:   bool,
+		}
+		masks := [?]Mask {
+			{text = "0000000000004003", n = 0x4003, ok = true},
+			{text = "fffffffffffffffF", n = max(u64), ok = true},
+			{text = "", ok = false},
+			{text = "+4003", ok = false},
+			{text = "40_03", ok = false},
+			{text = "0x4003", ok = false},
+			{text = "10000000000000000", ok = false},
+		}
+		for m in masks {
+			n, ok := parse_hex_u64(m.text)
+			check(r, ok == m.ok && (!ok || n == m.n), "%q read as %x (ok: %v), want %x (ok: %v)", m.text, n, ok, m.n, m.ok)
+		}
+	}
+	end_case(r)
+
+	start_case(r, "harness: a header search folds ASCII case and nothing else")
+	{
+		Search :: struct {
+			head:   string,
+			needle: string,
+			found:  bool,
+		}
+		searches := [?]Search {
+			{head = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n", needle = "content-type: TEXT", found = true},
+			{head = "Vary: accept", needle = "Vary: accept", found = true},
+			{head = "Vary: accept", needle = "accepts", found = false},
+			{head = "x", needle = "", found = true},
+			// U+212A, the Kelvin sign, lowers to `k` in Unicode, never in a header name.
+			{head = "Content-Length: 2\r\nX-\u212aey: 1", needle = "x-key", found = false},
+		}
+		for f in searches {
+			check(r, header_contains(f.head, f.needle) == f.found, "%q in %q: want found %v", f.needle, f.head, f.found)
+		}
 	}
 	end_case(r)
 

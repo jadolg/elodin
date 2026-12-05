@@ -40,11 +40,10 @@ Doh2_Mock :: struct {
 	accepts:   int,
 
 	// Answer from the parity check's synthetic zone rather than with
-	// `payload`, and keep the last reply for it to compare against - the same
-	// pair `Mock.last_reply` and `Mock.replies` are for the plain mock.
+	// `payload`, and keep the last reply for it to compare against, as
+	// `Mock.replies` does for the plain mock.
 	parity:     bool,
-	last_reply: []u8,
-	replies:    int,
+	replies:    Reply_Log,
 
 	// Answer every query with this status instead, as a resolver behind a
 	// maintenance page or over its rate limit does: over HTTP/1.1 with a short
@@ -93,9 +92,13 @@ doh2_mock_start :: proc(m: ^Doh2_Mock, cert_file, key_file: string, alpn: []stri
 		tlsx.context_destroy(ctx)
 		return false
 	}
+	if net.set_option(sock, .Receive_Timeout, POLL_INTERVAL) != nil {
+		net.close(sock)
+		tlsx.context_destroy(ctx)
+		return false
+	}
 	m.tls_ctx = ctx
 	m.listener = sock
-	_ = net.set_option(sock, .Receive_Timeout, POLL_INTERVAL)
 	if !track_thread(&m.mu, &m.threads, thread.create_and_start_with_poly_data(m, doh2_mock_loop)) {
 		m.tls_ctx = nil
 		m.listener = 0
@@ -108,14 +111,12 @@ doh2_mock_start :: proc(m: ^Doh2_Mock, cert_file, key_file: string, alpn: []stri
 
 doh2_mock_stop :: proc(m: ^Doh2_Mock) {
 	sync.atomic_store(&m.stop, true)
+	join_threads(&m.mu, &m.threads) // before the close, as in `mock_stop`
 	if m.listener != 0 {
 		net.close(m.listener)
 	}
-	join_threads(&m.mu, &m.threads)
 	delete(m.threads)
-	if m.last_reply != nil {
-		delete(m.last_reply)
-	}
+	delete(m.replies.last)
 	tlsx.context_destroy(m.tls_ctx)
 	free(m)
 }
@@ -124,18 +125,13 @@ doh2_mock_stop :: proc(m: ^Doh2_Mock) {
 doh2_mock_last_reply :: proc(m: ^Doh2_Mock, allocator := context.temp_allocator) -> (reply: []u8, count: int) {
 	sync.mutex_lock(&m.mu)
 	defer sync.mutex_unlock(&m.mu)
-	if m.last_reply == nil {
-		return nil, m.replies
-	}
-	out := make([]u8, len(m.last_reply), allocator)
-	copy(out, m.last_reply)
-	return out, m.replies
+	return reply_log_read(&m.replies, allocator)
 }
 
 doh2_mock_reset_replies :: proc(m: ^Doh2_Mock) {
 	sync.mutex_lock(&m.mu)
 	defer sync.mutex_unlock(&m.mu)
-	m.replies = 0
+	m.replies.count = 0
 }
 
 // Requests answered over h2 and over HTTP/1.1, so a test can tell which
@@ -165,7 +161,10 @@ doh2_mock_loop :: proc(m: ^Doh2_Mock) {
 		sync.mutex_unlock(&m.mu)
 		// The handshake is bounded by this as a whole, not per read - see
 		// `HANDSHAKE_TIMEOUT`.
-		_ = net.set_option(client, .Receive_Timeout, HANDSHAKE_TIMEOUT)
+		if net.set_option(client, .Receive_Timeout, HANDSHAKE_TIMEOUT) != nil {
+			net.close(client)
+			continue
+		}
 		conn := new(Doh2_Conn)
 		conn.mock = m
 		conn.socket = client
@@ -307,7 +306,7 @@ doh2_respond_raw :: proc(hc: ^h2.Conn, stream_id: u32, status: int, body: []u8, 
 	for f in trailers {
 		h2.encode_header(&tail, f.name, f.value)
 	}
-	out := make([dynamic]u8, 0, len(head) + len(body) + len(tail) + 27, context.temp_allocator)
+	out := make([dynamic]u8, 0, len(head) + len(body) + len(tail) + 3 * h2.FRAME_HEADER_SIZE, context.temp_allocator)
 	h2.write_frame_header(&out, len(head), .Headers, h2.FLAG_END_HEADERS, stream_id)
 	append(&out, ..head[:])
 	h2.write_frame_header(&out, len(body), .Data, 0 if with_trailers else h2.FLAG_END_STREAM, stream_id)
@@ -406,7 +405,7 @@ doh2_serve_http1 :: proc(conn: ^Doh2_Conn) {
 	}
 
 	if path != m.path || content_length < 2 {
-		_, _ = tlsx.write(conn.tls, transmute([]u8)string("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+		_, _ = tlsx.write(conn.tls, transmute([]u8)string("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")) // lint:allow a refusal that fails leaves the client a short read, which it reports
 		return
 	}
 
@@ -420,7 +419,7 @@ doh2_serve_http1 :: proc(conn: ^Doh2_Conn) {
 			m.status,
 			fmt.tprintf("Retry-After: %s\r\n", m.retry_after) if m.retry_after != "" else "",
 		)
-		_, _ = tlsx.write(conn.tls, transmute([]u8)page)
+		_, _ = tlsx.write(conn.tls, transmute([]u8)page) // lint:allow a page that fails leaves the client a short read, which it reports
 		return
 	}
 
@@ -455,18 +454,8 @@ doh2_reply_body :: proc(m: ^Doh2_Mock, query: []u8, allocator := context.allocat
 		out := parity_synth_reply(query, true, allocator)
 		sync.mutex_lock(&m.mu)
 		defer sync.mutex_unlock(&m.mu)
-		if m.last_reply != nil {
-			delete(m.last_reply)
-		}
-		m.last_reply = make([]u8, len(out))
-		copy(m.last_reply, out)
-		m.replies += 1
+		reply_log_record(&m.replies, out)
 		return out
 	}
-	out := make([]u8, len(m.payload), allocator)
-	copy(out, m.payload)
-	if len(out) >= 2 {
-		out[0], out[1] = query[0], query[1]
-	}
-	return out
+	return clone_with_id(m.payload, query, allocator)
 }

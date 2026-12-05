@@ -72,8 +72,11 @@ http_mock_start :: proc(m: ^Http_Mock) -> bool {
 	if err != nil {
 		return false
 	}
+	if net.set_option(sock, .Receive_Timeout, POLL_INTERVAL) != nil {
+		net.close(sock)
+		return false
+	}
 	m.socket = sock
-	_ = net.set_option(sock, .Receive_Timeout, POLL_INTERVAL)
 	if !track_thread(&m.mu, &m.threads, thread.create_and_start_with_poly_data(m, http_mock_loop)) {
 		m.socket = 0
 		net.close(sock)
@@ -84,10 +87,10 @@ http_mock_start :: proc(m: ^Http_Mock) -> bool {
 
 http_mock_stop :: proc(m: ^Http_Mock) {
 	sync.atomic_store(&m.stop, true)
+	join_threads(&m.mu, &m.threads) // before the close, as in `mock_stop`
 	if m.socket != 0 {
 		net.close(m.socket)
 	}
-	join_threads(&m.mu, &m.threads)
 	delete(m.threads)
 	for route in m.routes {
 		delete(route.path)
@@ -111,7 +114,10 @@ http_mock_loop :: proc(m: ^Http_Mock) {
 		if err != nil {
 			continue
 		}
-		_ = net.set_option(client, .Receive_Timeout, POLL_INTERVAL)
+		if net.set_option(client, .Receive_Timeout, POLL_INTERVAL) != nil {
+			net.close(client)
+			continue
+		}
 		conn := new(Http_Mock_Conn)
 		conn.mock = m
 		conn.socket = client

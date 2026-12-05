@@ -651,7 +651,7 @@ run_upstream_header_cases :: proc(r: ^Runner) {
 		upstream_at(upstream_port),
 		tcp = tcp_at(udp_port),
 		cache = "{ enabled: true }",
-		extra = "dnssec: { enabled: false }",
+		extra = DNSSEC_OFF,
 	)
 	srv, ok := start_server(r, Server_Options{config = config, udp_port = udp_port})
 	if !ok {
