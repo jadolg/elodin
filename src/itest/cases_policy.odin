@@ -1204,8 +1204,9 @@ holds.
 
 An entry is the response as it arrived plus an offset and a TTL for each of its
 records, and the size of a response is decided by whoever answered the query -
-up to 64 KiB of it. So an entry count alone bounds nothing: ten thousand
-maximal entries are about 640 MB, and an attacker serving
+up to 64 KiB of it, and about half as much again in per-record offsets and
+TTLs. So an entry count alone bounds nothing: ten thousand maximal entries are
+on the order of 1 GB, and an attacker serving
 maximal answers from a zone it controls needs only distinct names to walk elodin
 there.
 

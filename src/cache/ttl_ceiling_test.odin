@@ -2,6 +2,7 @@ package cache
 
 import "core:testing"
 import "elodin:dns"
+import "elodin:loop"
 
 /*
 What the client is told a record is good for: `cache.max_ttl` bounds both how
@@ -10,44 +11,46 @@ so a downstream resolver or stub holds a record no longer than this cache does.
 */
 
 @(private = "file")
-served_ttl :: proc(t: ^testing.T, c: ^Cache, name: string, ttl: u32) -> (u32, bool) {
-	wire, msg := build_answer(name, ttl, context.temp_allocator)
+served_ttl :: proc(t: ^testing.T, c: ^Cache, name: string, ttl: u32) -> (served: u32, gone: u32, ok: bool) {
+	wire, msg := build_answer(name, ttl)
 	kb: [KEY_MAX]u8
 	key := key_for(kb[:], name)
+	before := loop.moment_now()
 	if !testing.expect(t, put(c, key, wire, msg), "the answer was not stored") {
-		return 0, false
+		return 0, 0, false
 	}
-	got, _, ok := get(c, key, context.temp_allocator)
-	if !testing.expect(t, ok, "the entry was not found") {
-		return 0, false
+	got, _, found := get(c, key, context.temp_allocator)
+	if !testing.expect(t, found, "the entry was not found") {
+		return 0, 0, false
 	}
+	gone = seconds_since(before)
 	decoded, derr := dns.decode_message(got, context.temp_allocator)
 	if !testing.expect(t, derr == .None, "the served copy did not decode") {
-		return 0, false
+		return 0, 0, false
 	}
 	if !testing.expect(t, len(decoded.answer) == 1, "the served copy carried no record") {
-		return 0, false
+		return 0, 0, false
 	}
-	return decoded.answer[0].ttl, true
+	return decoded.answer[0].ttl, gone, true
 }
 
 /*
-`cache.max_ttl` is applied to the TTL that goes out, as `cache.min_ttl` is
-(`patch_ttls` takes them as a ceiling and a floor): both settings are statements
-about what anybody else is told.
+`cache.max_ttl` is applied to the TTL that goes out, as `cache.min_ttl` is: the
+ceiling when the entry is stored, the floor when it is read. Both settings are
+statements about what anybody else is told.
 */
 @(test)
 test_max_ttl_bounds_the_ttl_the_client_is_given :: proc(t: ^testing.T) {
 	c := make_cache(Options{max_entries = 8, max_ttl = 60})
 	defer destroy(c)
 
-	ttl, ok := served_ttl(t, c, "example.com.", 86400)
+	ttl, gone, ok := served_ttl(t, c, "example.com.", 86400)
 	if !ok {
 		return
 	}
 	// The entry expires in 60 seconds and the client is told 60, not the 86400
 	// the upstream gave.
-	testing.expect_value(t, ttl, u32(60))
+	testing.expectf(t, ttl_fresh(ttl, 60, gone), "the client was told %d, not 60", ttl)
 	free_all(context.temp_allocator)
 }
 
@@ -61,11 +64,11 @@ test_a_ttl_with_the_high_bit_set_is_cached_at_max_ttl :: proc(t: ^testing.T) {
 	c := make_cache(Options{max_entries = 8, max_ttl = 86400})
 	defer destroy(c)
 
-	ttl, ok := served_ttl(t, c, "highbit.example.", 0x8000_0010)
+	ttl, gone, ok := served_ttl(t, c, "highbit.example.", 0x8000_0010)
 	if !ok {
 		return
 	}
-	testing.expect_value(t, ttl, u32(86400))
+	testing.expectf(t, ttl_fresh(ttl, 86400, gone), "the client was told %d, not 86400", ttl)
 	free_all(context.temp_allocator)
 }
 
@@ -76,7 +79,7 @@ test_min_ttl_raises_a_zero_ttl :: proc(t: ^testing.T) {
 	c := make_cache(Options{max_entries = 8, min_ttl = 300, max_ttl = 3600})
 	defer destroy(c)
 
-	ttl, ok := served_ttl(t, c, "floored.example.", 0)
+	ttl, _, ok := served_ttl(t, c, "floored.example.", 0) // lint:allow the floor serves the same TTL however long the read took
 	if !ok {
 		return
 	}
@@ -106,7 +109,7 @@ test_a_stale_answer_is_bounded_by_max_ttl :: proc(t: ^testing.T) {
 	c := make_cache(Options{max_entries = 8, max_ttl = 10, serve_stale = true})
 	defer destroy(c)
 
-	wire, msg := build_answer("stale.example.", 300, context.temp_allocator)
+	wire, msg := build_answer("stale.example.", 300)
 	kb: [KEY_MAX]u8
 	key := key_for(kb[:], "stale.example.")
 	if !testing.expect(t, put(c, key, wire, msg), "the answer was not stored") {

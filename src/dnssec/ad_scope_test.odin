@@ -347,7 +347,7 @@ Forgeries placed *ahead* of the genuine signature, in the authority section.
 
 This is the shape a plain count cap loses to, and the reason the cap exempts the
 signature that verified. The section order belongs to whoever wrote the answer,
-so eight RRSIGs at the head of a denial's NSEC RRset would fill any unexempted
+so `MAX_SIGNATURES_PER_RRSET` RRSIGs at the head of a denial's NSEC RRset would fill any unexempted
 allowance before the real signature is reached - and what would be evicted is
 the only record in the message that verifies. The answer would then go out under
 AD with a denial nothing supports, and be cached that way for every downstream
@@ -364,7 +364,7 @@ test_forgeries_ahead_of_the_real_signature_do_not_evict_it :: proc(t: ^testing.T
 	v := scenario_validator(&FIXTURES)
 	defer destroy_validator(v)
 
-	// Eight signatures signed by `com.`, ahead of everything the zone sent.
+	// `MAX_SIGNATURES_PER_RRSET` signatures signed by `com.`, ahead of everything the zone sent.
 	tampered, planted := ad_plant_ahead_of_nsec(t, "com.")
 	if !planted {
 		return
@@ -472,7 +472,7 @@ Junk in front of a real signature costs nothing, so it cannot starve anything.
 
 This is the half of the starvation problem that is actually solvable: were a
 signature tried whenever its signer named the zone - and the signer is a name in
-the RDATA - eight RRSIGs naming `cloudflare.com` in front of the genuine one
+the RDATA - `MAX_SIGNATURES_PER_RRSET` RRSIGs naming `cloudflare.com` in front of the genuine one
 would spend a per-RRset allowance before it was reached, the RRset would be
 dropped, and every NXDOMAIN in the zone would come back SERVFAIL.
 
@@ -506,7 +506,8 @@ test_free_rejectable_forgeries_do_not_touch_the_budget :: proc(t: ^testing.T) {
 	testing.expectf(
 		t,
 		result.status == .Secure,
-		"eight free-rejectable forgeries in front of the real one turned a good denial into %v (%s)",
+		"%d free-rejectable forgeries in front of the real one turned a good denial into %v (%s)",
+		MAX_SIGNATURES_PER_RRSET,
 		result.status,
 		result.reason,
 	)
@@ -659,7 +660,7 @@ test_a_near_copy_does_not_evict_the_record_that_verified :: proc(t: ^testing.T) 
 	append(&answer, genuine)
 	msg.answer = answer[:]
 
-	tampered, _, enc := dns.encode_message(msg, context.temp_allocator, dns.MAX_MESSAGE)
+	tampered, _, enc := dns.encode_message(msg, context.temp_allocator)
 	testing.expect_value(t, enc, dns.Encode_Error.None)
 
 	result := validate(v, "www.example.com.", .A, tampered, fixture_now())
@@ -798,6 +799,9 @@ test_a_messages_denial_records_are_verified_once :: proc(t: ^testing.T) {
 	}
 
 	seen := make([dynamic]Verified_Denial, 0, 1, context.temp_allocator)
+	// The walk above spent from the same budget, so the first pass is what it
+	// adds to that.
+	walked := budget.verifications
 	first := denial_records_for(
 		v,
 		&budget,
@@ -813,7 +817,7 @@ test_a_messages_denial_records_are_verified_once :: proc(t: ^testing.T) {
 	spent := budget.verifications
 	// Otherwise the comparison below holds for the wrong reason: nothing was
 	// verified on the first pass either.
-	if !testing.expect(t, spent > 0, "the first pass verified nothing, so the second cannot be shown to be free") {
+	if !testing.expect(t, spent > walked, "the first pass verified nothing, so the second cannot be shown to be free") {
 		return
 	}
 	if !testing.expect(t, len(first.nsecs) > 0 || len(first.nsec3s) > 0, "the fixture carried no denial records") {

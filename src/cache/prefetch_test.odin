@@ -1,5 +1,6 @@
 package cache
 
+import "core:sync"
 import "core:testing"
 import "core:time"
 import "elodin:loop"
@@ -12,7 +13,7 @@ without sleeping through the lifetime that leads up to it.
 */
 @(private = "file")
 age_into :: proc(c: ^Cache, key: string, lifetime: u32, left: time.Duration) -> bool {
-	wire, msg := build_answer("prefetch.example.", lifetime, context.temp_allocator)
+	wire, msg := build_answer("prefetch.example.", lifetime)
 	if !put(c, key, wire, msg) {
 		return false
 	}
@@ -49,8 +50,8 @@ test_prefetch_is_claimed_inside_the_last_tenth :: proc(t: ^testing.T) {
 	testing.expect(t, !early.prefetch, "an entry with 70s of 600 left was handed its refresh")
 
 	testing.expect(t, age_into(c, "late", 600, 50 * time.Second), "the entry was not stored")
-	_, late, _ := get(c, "late", context.temp_allocator, prefetch = true)
-	testing.expect(t, late.prefetch, "an entry with 50s of 600 left was not handed its refresh")
+	_, late, late_ok := get(c, "late", context.temp_allocator, prefetch = true)
+	testing.expect(t, late_ok && late.prefetch, "an entry with 50s of 600 left was not handed its refresh")
 	free_all(context.temp_allocator)
 }
 
@@ -69,15 +70,15 @@ test_prefetch_is_claimed_once_per_entry :: proc(t: ^testing.T) {
 	defer destroy(c)
 
 	testing.expect(t, age_into(c, "k", 600, 30 * time.Second), "the entry was not stored")
-	_, first, _ := get(c, "k", context.temp_allocator, prefetch = true)
-	_, second, _ := get(c, "k", context.temp_allocator, prefetch = true)
-	testing.expect(t, first.prefetch, "the first hit in the window was not handed the refresh")
-	testing.expect(t, !second.prefetch, "a second hit was handed the refresh the first one already had")
+	_, first, first_ok := get(c, "k", context.temp_allocator, prefetch = true)
+	_, second, second_ok := get(c, "k", context.temp_allocator, prefetch = true)
+	testing.expect(t, first_ok && first.prefetch, "the first hit in the window was not handed the refresh")
+	testing.expect(t, second_ok && !second.prefetch, "a second hit was handed the refresh the first one already had")
 
 	// Replaced, as a refresh that worked replaces it: the claim is the new entry's.
 	testing.expect(t, age_into(c, "k", 600, 30 * time.Second), "the entry was not replaced")
-	_, renewed_hit, _ := get(c, "k", context.temp_allocator, prefetch = true)
-	testing.expect(t, renewed_hit.prefetch, "a replaced entry kept the old one's claim")
+	_, renewed_hit, renewed_hit_ok := get(c, "k", context.temp_allocator, prefetch = true)
+	testing.expect(t, renewed_hit_ok && renewed_hit.prefetch, "a replaced entry kept the old one's claim")
 	free_all(context.temp_allocator)
 }
 
@@ -96,31 +97,39 @@ test_prefetch_is_claimed_only_where_asked_and_eligible :: proc(t: ^testing.T) {
 	c := prefetch_cache(min_ttl = 60)
 	defer destroy(c)
 
-	testing.expect(t, age_into(c, "unasked", 600, 1 * time.Second), "the entry was not stored")
-	_, unasked, _ := get(c, "unasked", context.temp_allocator)
-	testing.expect(t, !unasked.prefetch, "a lookup that did not ask was handed the refresh")
-	_, asked, _ := get(c, "unasked", context.temp_allocator, prefetch = true)
-	testing.expect(t, asked.prefetch, "the lookup that did not ask spent the entry's claim")
+	testing.expect(t, age_into(c, "unasked", 600, 30 * time.Second), "the entry was not stored")
+	_, unasked, unasked_ok := get(c, "unasked", context.temp_allocator)
+	testing.expect(t, unasked_ok && !unasked.prefetch, "a lookup that did not ask was handed the refresh")
+	_, asked, asked_ok := get(c, "unasked", context.temp_allocator, prefetch = true)
+	testing.expect(t, asked_ok && asked.prefetch, "the lookup that did not ask spent the entry's claim")
 
-	testing.expect(t, age_into(c, "short", 59, 1 * time.Second), "the entry was not stored")
-	_, short, _ := get(c, "short", context.temp_allocator, prefetch = true)
-	testing.expect(t, !short.prefetch, "an entry below prefetch_min_ttl was handed the refresh")
+	testing.expect(t, age_into(c, "short", 59, 5 * time.Second), "the entry was not stored")
+	_, short, short_ok := get(c, "short", context.temp_allocator, prefetch = true)
+	testing.expect(t, short_ok && !short.prefetch, "an entry below prefetch_min_ttl was handed the refresh")
 
-	testing.expect(t, age_into(c, "at", 60, 1 * time.Second), "the entry was not stored")
-	_, at, _ := get(c, "at", context.temp_allocator, prefetch = true)
-	testing.expect(t, at.prefetch, "an entry at prefetch_min_ttl was not handed the refresh")
+	testing.expect(t, age_into(c, "at", 60, 5 * time.Second), "the entry was not stored")
+	_, at, at_ok := get(c, "at", context.temp_allocator, prefetch = true)
+	testing.expect(t, at_ok && at.prefetch, "an entry at prefetch_min_ttl was not handed the refresh")
 
 	every := prefetch_cache(min_ttl = 0)
 	defer destroy(every)
-	testing.expect(t, age_into(every, "tiny", 1, 50 * time.Millisecond), "the entry was not stored")
-	_, tiny, _ := get(every, "tiny", context.temp_allocator, prefetch = true)
-	testing.expect(t, tiny.prefetch, "prefetch_min_ttl: 0 left a one-second entry out")
+	// Eight seconds, under the default's nine, judged at a moment the test picks
+	// inside its last tenth: the window is too short to reach through `get`'s clock.
+	if !testing.expect(t, age_into(every, "tiny", 8, 750 * time.Millisecond), "the entry was not stored") {
+		return
+	}
+	tiny := entry_of(every, "tiny")
+	s := shard_for(every, "tiny", sync.atomic_load(&every.shard_bits))
+	sync.mutex_lock(&s.mu)
+	claimed := claim_prefetch(every, tiny, loop.moment_add(tiny.expires, -500 * time.Millisecond))
+	sync.mutex_unlock(&s.mu)
+	testing.expect(t, claimed, "prefetch_min_ttl: 0 left an eight-second entry out")
 
 	off := make_cache(Options{max_entries = 8, max_ttl = 86400, prefetch = false})
 	defer destroy(off)
-	testing.expect(t, age_into(off, "k", 600, 1 * time.Second), "the entry was not stored")
-	_, disabled, _ := get(off, "k", context.temp_allocator, prefetch = true)
-	testing.expect(t, !disabled.prefetch, "prefetch: false handed out a refresh")
+	testing.expect(t, age_into(off, "k", 600, 30 * time.Second), "the entry was not stored")
+	_, disabled, disabled_ok := get(off, "k", context.temp_allocator, prefetch = true)
+	testing.expect(t, disabled_ok && !disabled.prefetch, "prefetch: false handed out a refresh")
 
 	stale := make_cache(Options{max_entries = 8, max_ttl = 86400, prefetch = true, serve_stale = true})
 	defer destroy(stale)
@@ -138,7 +147,10 @@ test_renewed_reads_the_entry_not_the_answer :: proc(t: ^testing.T) {
 	defer destroy(c)
 
 	testing.expect(t, age_into(c, "k", 600, 30 * time.Second), "the entry was not stored")
-	_, hit, _ := get(c, "k", context.temp_allocator)
+	_, hit, hit_ok := get(c, "k", context.temp_allocator)
+	if !testing.expect(t, hit_ok, "the entry was not found") {
+		return
+	}
 	testing.expect(t, !renewed(c, "k", hit.serial), "the entry that was looked at reads as renewed")
 	testing.expect(t, age_into(c, "k", 600, 600 * time.Second), "the entry was not replaced")
 	testing.expect(t, renewed(c, "k", hit.serial), "a replaced entry reads as not renewed")
@@ -162,21 +174,28 @@ test_a_renewal_that_ends_no_later_keeps_the_spent_claim :: proc(t: ^testing.T) {
 	defer destroy(c)
 
 	testing.expect(t, age_into(c, "k", 600, 30 * time.Second), "the entry was not stored")
-	_, claimed, _ := get(c, "k", context.temp_allocator, prefetch = true)
-	testing.expect(t, claimed.prefetch, "the entry was not handed its refresh")
+	_, claimed, claimed_ok := get(c, "k", context.temp_allocator, prefetch = true)
+	testing.expect(t, claimed_ok && claimed.prefetch, "the entry was not handed its refresh")
 
 	// The upstream's counted-down copy: thirty seconds, the time ours had left.
-	wire, msg := build_answer("prefetch.example.", 30, context.temp_allocator)
+	wire, msg := build_answer("prefetch.example.", 30)
 	testing.expect(t, put(c, "k", wire, msg), "the renewal was not stored")
 	testing.expect(t, !renewed(c, "k", claimed.serial), "a renewal ending at the old expiry reads as renewed")
-	c.shards[0].entries["k"].inserted = loop.moment_add(loop.moment_now(), -28 * time.Second)
-	c.shards[0].entries["k"].expires = loop.moment_add(loop.moment_now(), 2 * time.Second)
-	_, again, _ := get(c, "k", context.temp_allocator, prefetch = true)
-	testing.expect(t, !again.prefetch, "a renewal that did not extend the entry was handed another refresh")
+	renewal := entry_of(c, "k")
+	if !testing.expect(t, renewal != nil, "the renewal is not under its key") {
+		return
+	}
+	renewal.inserted = loop.moment_add(loop.moment_now(), -28 * time.Second)
+	renewal.expires = loop.moment_add(loop.moment_now(), 2 * time.Second)
+	_, again, again_ok := get(c, "k", context.temp_allocator, prefetch = true)
+	testing.expect(t, again_ok && !again.prefetch, "a renewal that did not extend the entry was handed another refresh")
 
 	// A renewal that does end later is a new entry, with its own claim.
-	full, full_msg := build_answer("prefetch.example.", 600, context.temp_allocator)
-	_, spent, _ := get(c, "k", context.temp_allocator)
+	full, full_msg := build_answer("prefetch.example.", 600)
+	_, spent, spent_ok := get(c, "k", context.temp_allocator)
+	if !testing.expect(t, spent_ok, "the renewal was not found") {
+		return
+	}
 	testing.expect(t, put(c, "k", full, full_msg), "the renewal was not stored")
 	testing.expect(t, renewed(c, "k", spent.serial), "a renewal that extended the entry reads as not renewed")
 	free_all(context.temp_allocator)

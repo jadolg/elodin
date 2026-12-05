@@ -126,7 +126,7 @@ strip_unauthenticated :: proc(
 	is a claim about: an additional record that will not fit is left out quietly,
 	since TC is not about additional data (RFC 2181 section 9).
 	*/
-	encoded, truncated, enc := dns.encode_message(msg, watching, dns.MAX_MESSAGE)
+	encoded, truncated, enc := dns.encode_message(msg, watching)
 	if enc != .None || truncated || dry {
 		return nil, false
 	}

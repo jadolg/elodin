@@ -572,8 +572,8 @@ test_a_lapsed_check_off_the_chain_is_named_in_the_detail :: proc(t: ^testing.T) 
 		key, qname, detail: string,
 	} {
 		{"lp_late_a", "late.lt.", "no valid signature"},
-		{"lp_nope_nxdomain", "nope.lt.", "denial of existence not proven"},
-		{"lp_x_a", "x.wl.", "wildcard expansion not proven"},
+		{"lp_nope_nxdomain", "nope.lt.", DENIAL_NOT_PROVEN},
+		{"lp_x_a", "x.wl.", WILDCARD_NOT_PROVEN},
 	}
 	for c in cases {
 		result := lp_validate(c.key, c.qname)
@@ -741,7 +741,7 @@ test_a_forgery_beside_a_lapse_is_a_forgery_end_to_end :: proc(t: ^testing.T) {
 	} {
 		{"lp_pair_lapse_first", "late.lt.", "no valid signature", "a lapsed CNAME before a forged A"},
 		{"lp_pair_forgery_first", "late.lt.", "no valid signature", "a forged A before a lapsed CNAME"},
-		{"lp_two_wildcards", "x.wl.", "wildcard expansion not proven", "a lapsed wildcard proof before a refuted one"},
+		{"lp_two_wildcards", "x.wl.", WILDCARD_NOT_PROVEN, "a lapsed wildcard proof before a refuted one"},
 		{"lp_cn_www", "www.cn.lt.", BROKEN_CHAIN, "a lapsed CNAME at a DS question beside a refuted denial"},
 		{"lp_cn2_www", "www.cn2.lt.", BROKEN_CHAIN, "a refuted CNAME at a DS question beside a lapsed denial that proves nothing"},
 		{"lp_xl_a", "x.late.lt.", BROKEN_CHAIN, "a lapsed DNAME beside a refuted DS set on the walk to its CNAME"},

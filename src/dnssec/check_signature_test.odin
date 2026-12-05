@@ -171,17 +171,21 @@ test_check_signature_reads_the_validity_window_itself :: proc(t: ^testing.T) {
 	keys := ed25519_key()
 
 	lapsed := cs_sig(CS_PLAIN_SIG)
-	result, _ := check_signature(lapsed, "www.example.com.", .IN, records, keys, CS_EXPIRATION + 1, context.temp_allocator)
+	result, result_encloser := check_signature(lapsed, "www.example.com.", .IN, records, keys, CS_EXPIRATION + 1, context.temp_allocator)
+	testing.expectf(t, result_encloser == "", "no wildcard was expanded, yet the encloser %q was claimed", result_encloser)
 	testing.expect_value(t, result, Verify_Result.Bad)
 
-	early, _ := check_signature(lapsed, "www.example.com.", .IN, records, keys, CS_INCEPTION - SIG_INCEPTION_SKEW - 1, context.temp_allocator)
+	early, early_encloser := check_signature(lapsed, "www.example.com.", .IN, records, keys, CS_INCEPTION - SIG_INCEPTION_SKEW - 1, context.temp_allocator)
+	testing.expectf(t, early_encloser == "", "no wildcard was expanded, yet the encloser %q was claimed", early_encloser)
 	testing.expect_value(t, early, Verify_Result.Bad)
 
 	// And the boundaries themselves are inside the window, the inception's
 	// with its skew.
-	on_inception, _ := check_signature(lapsed, "www.example.com.", .IN, records, keys, CS_INCEPTION - SIG_INCEPTION_SKEW, context.temp_allocator)
+	on_inception, on_inception_encloser := check_signature(lapsed, "www.example.com.", .IN, records, keys, CS_INCEPTION - SIG_INCEPTION_SKEW, context.temp_allocator)
+	testing.expectf(t, on_inception_encloser == "", "no wildcard was expanded, yet the encloser %q was claimed", on_inception_encloser)
 	testing.expect_value(t, on_inception, Verify_Result.Ok)
-	on_expiration, _ := check_signature(lapsed, "www.example.com.", .IN, records, keys, CS_EXPIRATION, context.temp_allocator)
+	on_expiration, on_expiration_encloser := check_signature(lapsed, "www.example.com.", .IN, records, keys, CS_EXPIRATION, context.temp_allocator)
+	testing.expectf(t, on_expiration_encloser == "", "no wildcard was expanded, yet the encloser %q was claimed", on_expiration_encloser)
 	testing.expect_value(t, on_expiration, Verify_Result.Ok)
 	free_all(context.temp_allocator)
 }
@@ -246,7 +250,7 @@ test_check_signature_refuses_a_labels_field_the_owner_contradicts :: proc(t: ^te
 	moved.labels = 1
 	sig, keys := cs_resign(t, moved, "*.com.")
 	result, result_encloser := check_signature(sig, "www.example.com.", .IN, records, keys, FIXTURE_TIME, context.temp_allocator)
-	testing.expectf(t, result_encloser == "", "no wildcard was expanded, yet the encloser %q was claimed", result_encloser)
+	testing.expectf(t, result_encloser == "", "a refused wildcard claim must report no encloser, got %q", result_encloser)
 	testing.expect_value(t, result, Verify_Result.Bad)
 	free_all(context.temp_allocator)
 }
@@ -282,7 +286,7 @@ test_check_signature_reports_the_encloser_a_wildcard_expansion_claims :: proc(t:
 	// owner name's own count: the bytes it was made over name the wildcard, not
 	// the queried name.
 	as_plain := cs_sig(CS_WILDCARD_SIG)
-	plain_result, _ := check_signature(
+	plain_result, plain_result_encloser := check_signature(
 		as_plain,
 		"www.example.com.",
 		.IN,
@@ -291,6 +295,7 @@ test_check_signature_reports_the_encloser_a_wildcard_expansion_claims :: proc(t:
 		FIXTURE_TIME,
 		context.temp_allocator,
 	)
+	testing.expectf(t, plain_result_encloser == "", "no wildcard was expanded, yet the encloser %q was claimed", plain_result_encloser)
 	testing.expect_value(t, plain_result, Verify_Result.Bad)
 	free_all(context.temp_allocator)
 }
@@ -406,7 +411,7 @@ test_check_signature_bounds_the_keys_one_signature_is_tried_against :: proc(t: ^
 	// A handful of collisions is a rollover's bad luck rather than an attack,
 	// so everything up to the bound still reaches the key that signed.
 	within := cs_colliding(MAX_KEYS_PER_SIGNATURE - 1)
-	result, _ := check_signature(
+	result, result_encloser := check_signature(
 		cs_sig(CS_PLAIN_SIG),
 		"www.example.com.",
 		.IN,
@@ -415,13 +420,14 @@ test_check_signature_bounds_the_keys_one_signature_is_tried_against :: proc(t: ^
 		FIXTURE_TIME,
 		context.temp_allocator,
 	)
+	testing.expectf(t, result_encloser == "", "no wildcard was expanded, yet the encloser %q was claimed", result_encloser)
 	testing.expect_value(t, result, Verify_Result.Ok)
 
 	// Past it the attempts stop, and the genuine key sitting behind the padding
 	// is never reached - the same trade `MAX_VERIFICATIONS_PER_QUERY` makes for
 	// the signatures themselves.
 	padded := cs_colliding(MAX_KEYS_PER_ZONE)
-	bounded, _ := check_signature(
+	bounded, bounded_encloser := check_signature(
 		cs_sig(CS_PLAIN_SIG),
 		"www.example.com.",
 		.IN,
@@ -430,6 +436,7 @@ test_check_signature_bounds_the_keys_one_signature_is_tried_against :: proc(t: ^
 		FIXTURE_TIME,
 		context.temp_allocator,
 	)
+	testing.expectf(t, bounded_encloser == "", "no wildcard was expanded, yet the encloser %q was claimed", bounded_encloser)
 	testing.expectf(
 		t,
 		bounded == .Bad,

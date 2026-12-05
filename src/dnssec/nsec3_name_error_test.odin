@@ -170,7 +170,7 @@ test_an_nsec3_name_error_on_unknown_flags_is_bogus :: proc(t: ^testing.T) {
 	testing.expectf(t, result.status == .Bogus, "a denial resting on ignored records should be bogus, got %v (%q)", result.status, result.reason)
 	// "no denial of existence" would be Bogus too, but for records that did not
 	// verify: this reason says they verified and were then ignored.
-	testing.expect_value(t, result.reason, "denial of existence not proven")
+	testing.expect_value(t, result.reason, DENIAL_NOT_PROVEN)
 	free_all(context.temp_allocator)
 }
 

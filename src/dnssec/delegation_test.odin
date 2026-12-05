@@ -307,10 +307,11 @@ test_a_ds_set_of_only_unknown_algorithms_is_insecure_not_bogus :: proc(t: ^testi
 test_a_ds_set_of_only_unknown_digests_is_insecure_not_bogus :: proc(t: ^testing.T) {
 	/*
 	The same conclusion reached through the other field. `udtest.`'s DS names
-	Ed25519, which we implement, and digest type 3 - GOST, withdrawn by RFC 6986
-	- which we do not. Both fields have to be consulted, and checking only the
-	algorithm would have this delegation look followable right up to the point
-	the digest fails to match, which is bogus rather than insecure.
+	Ed25519, which we implement, and digest type 3, GOST R 34.11-94, which we do
+	not implement: RFC 8624 section 3.3 leaves it a MAY for validation. Both
+	fields have to be consulted, and checking only the algorithm would have this
+	delegation look followable right up to the point the digest fails to match,
+	which is bogus rather than insecure.
 	*/
 	result := scenario_validate(&UD_FIXTURES, "www.udtest.", .A, scenario_fixture(UD_FIXTURES, "ud_answer"), UD_ANCHOR)
 	testing.expectf(

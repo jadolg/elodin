@@ -239,30 +239,21 @@ test_nsec_name_error_refuses_an_empty_non_terminal :: proc(t: ^testing.T) {
 	free_all(context.temp_allocator)
 }
 
-
 @(test)
 test_ent_nodata_replayed_as_nxdomain_is_bogus :: proc(t: ^testing.T) {
-	{
-		nodata := scenario_validate(&EX_FIXTURES, "b.enxtest.", .A, scenario_fixture(EX_FIXTURES, "ex_b_nodata"), EX_ANCHOR)
-		testing.expectf(t, nodata.status == .Secure, "premise: the NODATA should validate, got %v (%q / %q)", nodata.status, nodata.reason, nodata.detail)
-	}
-	{
-		nx := scenario_validate(&EX_FIXTURES, "b.enxtest.", .A, scenario_fixture(EX_FIXTURES, "ex_b_nx"), EX_ANCHOR)
-		testing.expectf(t, nx.status == .Bogus, "NXDOMAIN for an existing empty non-terminal: got %v (%q)", nx.status, nx.reason)
-	}
+	nodata := scenario_validate(&EX_FIXTURES, "b.enxtest.", .A, scenario_fixture(EX_FIXTURES, "ex_b_nodata"), EX_ANCHOR)
+	testing.expectf(t, nodata.status == .Secure, "premise: the NODATA should validate, got %v (%q / %q)", nodata.status, nodata.reason, nodata.detail)
+	nx := scenario_validate(&EX_FIXTURES, "b.enxtest.", .A, scenario_fixture(EX_FIXTURES, "ex_b_nx"), EX_ANCHOR)
+	testing.expectf(t, nx.status == .Bogus, "NXDOMAIN for an existing empty non-terminal: got %v (%q)", nx.status, nx.reason)
 	free_all(context.temp_allocator)
 }
 
 @(test)
 test_wildcard_answer_below_an_empty_non_terminal_is_bogus :: proc(t: ^testing.T) {
-	{
-		wild := scenario_validate(&EX_FIXTURES, "x.enxtest.", .A, scenario_fixture(EX_FIXTURES, "ex_x_wildcard"), EX_ANCHOR)
-		testing.expectf(t, wild.status == .Secure, "premise: the wildcard answer should validate, got %v (%q / %q)", wild.status, wild.reason, wild.detail)
-	}
-	{
-		forged := scenario_validate(&EX_FIXTURES, "x.b.enxtest.", .A, scenario_fixture(EX_FIXTURES, "ex_xb_wildcard"), EX_ANCHOR)
-		testing.expectf(t, forged.status == .Bogus, "wildcard answer below an empty non-terminal: got %v (%q)", forged.status, forged.reason)
-	}
+	wild := scenario_validate(&EX_FIXTURES, "x.enxtest.", .A, scenario_fixture(EX_FIXTURES, "ex_x_wildcard"), EX_ANCHOR)
+	testing.expectf(t, wild.status == .Secure, "premise: the wildcard answer should validate, got %v (%q / %q)", wild.status, wild.reason, wild.detail)
+	forged := scenario_validate(&EX_FIXTURES, "x.b.enxtest.", .A, scenario_fixture(EX_FIXTURES, "ex_xb_wildcard"), EX_ANCHOR)
+	testing.expectf(t, forged.status == .Bogus, "wildcard answer below an empty non-terminal: got %v (%q)", forged.status, forged.reason)
 	free_all(context.temp_allocator)
 }
 
@@ -284,13 +275,9 @@ test_a_wildcard_shown_as_a_node_proves_nodata_not_nxdomain :: proc(t: ^testing.T
 
 @(test)
 test_empty_non_terminal_wildcard_answers_nodata_not_nxdomain :: proc(t: ^testing.T) {
-	{
-		nodata := scenario_validate(&EX_FIXTURES, "nx.exwild.", .A, scenario_fixture(EX_FIXTURES, "ex_nx_nodata"), EX_ANCHOR)
-		testing.expectf(t, nodata.status == .Secure, "NODATA from an empty non-terminal wildcard: got %v (%q / %q)", nodata.status, nodata.reason, nodata.detail)
-	}
-	{
-		nx := scenario_validate(&EX_FIXTURES, "ny.exwild.", .A, scenario_fixture(EX_FIXTURES, "ex_ny_nx"), EX_ANCHOR)
-		testing.expectf(t, nx.status == .Bogus, "NXDOMAIN under an empty non-terminal wildcard: got %v (%q)", nx.status, nx.reason)
-	}
+	nodata := scenario_validate(&EX_FIXTURES, "nx.exwild.", .A, scenario_fixture(EX_FIXTURES, "ex_nx_nodata"), EX_ANCHOR)
+	testing.expectf(t, nodata.status == .Secure, "NODATA from an empty non-terminal wildcard: got %v (%q / %q)", nodata.status, nodata.reason, nodata.detail)
+	nx := scenario_validate(&EX_FIXTURES, "ny.exwild.", .A, scenario_fixture(EX_FIXTURES, "ex_ny_nx"), EX_ANCHOR)
+	testing.expectf(t, nx.status == .Bogus, "NXDOMAIN under an empty non-terminal wildcard: got %v (%q)", nx.status, nx.reason)
 	free_all(context.temp_allocator)
 }

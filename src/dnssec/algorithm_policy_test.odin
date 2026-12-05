@@ -177,7 +177,7 @@ message :: proc(qname: string, qtype: dns.Type, answer: []dns.Record, allocator:
 	msg.flags.qr = true
 	msg.flags.rd = true
 	msg.flags.ra = true
-	out, _, err := dns.encode_message(msg, allocator, dns.MAX_MESSAGE)
+	out, _, err := dns.encode_message(msg, allocator)
 	if err != .None {
 		panic("a fixture response did not encode")
 	}
@@ -273,16 +273,19 @@ chain_validator :: proc(allocator: mem.Allocator, tamper: ^Tamper = nil) -> ^Val
 
 /*
 The policy table is one table for the whole package, and the test runner runs
-tests on several threads. Everything that writes it holds this, so that a test
-asking what a refusing host does cannot be read by a test asking what this host
-does.
+tests on several threads. Every test that writes it holds this, and so does a
+test that reads it to decide what to expect, as `ds_digest_test.odin` does, so
+that a test asking what a refusing host does cannot be read by a test asking
+what this host does.
 
 The lock only covers the tests that take it, so what these tests refuse has to
 be something no other test in the package uses. RSA/SHA-1 is the one such
-algorithm: every captured chain is signed with 8, 13 or 15, and `crypto.odin`'s
-own vectors are 8, 13 and 15 too. Nothing here may refuse any of those, and the
-next fixture added in RSA/SHA-1 will have to take this lock or move the tests
-here onto an algorithm nobody else wants.
+algorithm: every captured chain is signed with 8, 13 or 15, and where
+`crypto_unit_test.odin` names RSA/SHA-1 it reads `algorithm_bit`, which the
+table does not change. `ALGORITHM_PROBES` does probe RSA/SHA-1, which is why a
+test that runs the probes and reads the result takes the lock. Nothing here may
+refuse 8, 13 or 15, and the next fixture added in RSA/SHA-1 will have to take
+this lock or move the tests here onto an algorithm nobody else wants.
 */
 @(private)
 policy_lock: sync.Mutex
@@ -599,7 +602,7 @@ test_a_zone_signed_only_with_a_refused_algorithm_stays_insecure :: proc(t: ^test
 		got.status,
 		got.reason,
 	)
-	testing.expect_value(t, got.reason, "unsigned zone")
+	testing.expect_value(t, got.reason, UNSIGNED_ZONE)
 	free_all(context.temp_allocator)
 }
 

@@ -94,7 +94,7 @@ fill :: proc(c: ^Cache, n: int, edns := false) -> (stored: int) {
 	kb: [KEY_MAX]u8
 	for i in 0 ..< n {
 		name := fmt.tprintf("n%d.example.", i)
-		wire, msg := build_nxdomain(name, 300, context.temp_allocator, edns = edns)
+		wire, msg := build_nxdomain(name, 300, edns = edns)
 		if put(c, key_for(kb[:], name), wire, msg) {
 			stored += 1
 		}
@@ -178,7 +178,7 @@ test_a_cached_answer_is_one_block :: proc(t: ^testing.T) {
 	kb: [KEY_MAX]u8
 	for i in 0 ..< ENTRIES {
 		name := fmt.tprintf("a%d.example.", i)
-		wire, msg := build_answer(name, 300, context.temp_allocator)
+		wire, msg := build_answer(name, 300)
 		testing.expect(t, put(c, key_for(kb[:], name), wire, msg), "an answer was refused")
 		free_all(context.temp_allocator)
 	}
@@ -203,7 +203,7 @@ in a `u16`, so one of 64 KiB and more would be stored under a key it wrapped.
 test_put_refuses_a_key_past_key_max :: proc(t: ^testing.T) {
 	c := make_cache(Options{max_entries = 8, max_ttl = 3600})
 	defer destroy(c)
-	wire, msg := build_answer("example.com.", 300, context.temp_allocator)
+	wire, msg := build_answer("example.com.", 300)
 	defer free_all(context.temp_allocator)
 
 	kb: [KEY_MAX]u8
@@ -279,7 +279,7 @@ something else: `put` reports the entry stored, and it is.
 @(test)
 test_put_keeps_the_entry_its_table_tipped_over :: proc(t: ^testing.T) {
 	kb: [KEY_MAX]u8
-	wire, msg := build_nxdomain("tipped.example.", 300, context.temp_allocator)
+	wire, msg := build_nxdomain("tipped.example.", 300)
 	defer free_all(context.temp_allocator)
 	key := key_for(kb[:], "tipped.example.")
 
@@ -463,7 +463,7 @@ to have copied, and on a stale hit the TTLs were written into nothing.
 test_get_misses_when_the_copy_cannot_be_allocated :: proc(t: ^testing.T) {
 	c := make_cache(Options{max_entries = 8, max_ttl = 3600, serve_stale = true})
 	defer destroy(c)
-	wire, msg := build_answer("example.com.", 300, context.temp_allocator)
+	wire, msg := build_answer("example.com.", 300)
 	defer free_all(context.temp_allocator)
 	kb: [KEY_MAX]u8
 	key := key_for(kb[:], "example.com.")
@@ -519,7 +519,7 @@ test_put_refuses_when_its_ttls_cannot_be_read :: proc(t: ^testing.T) {
 	defer destroy(c)
 	// `make_cache` took the first allocation; the scan is the next, then `read_ttls`.
 	state.allocs = 0
-	wire, msg := build_answer("example.com.", 300, context.temp_allocator)
+	wire, msg := build_answer("example.com.", 300)
 	defer free_all(context.temp_allocator)
 	kb: [KEY_MAX]u8
 	key := key_for(kb[:], "example.com.")

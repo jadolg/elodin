@@ -408,7 +408,7 @@ test_a_strip_that_rebuilds_still_holds_the_udp_ceiling :: proc(t: ^testing.T) {
 	if !testing.expect_value(t, derr, dns.Decode_Error.None) {
 		return
 	}
-	reencoded, _, eerr := dns.encode_message(decoded, context.temp_allocator, dns.MAX_MESSAGE)
+	reencoded, _, eerr := dns.encode_message(decoded, context.temp_allocator)
 	if !testing.expect_value(t, eerr, dns.Encode_Error.None) {
 		return
 	}

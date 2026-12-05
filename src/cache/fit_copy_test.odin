@@ -76,7 +76,8 @@ test_get_copies_a_large_entry_cut_to_fit :: proc(t: ^testing.T) {
 	if !testing.expect(t, e != nil, "there is no entry") {
 		return
 	}
-	e.inserted = loop.moment_add(loop.moment_now(), -100 * time.Second)
+	aged := loop.moment_now()
+	e.inserted = loop.moment_add(aged, -100 * time.Second)
 
 	whole, _, found := get(c, key, context.temp_allocator, checked_against = 7)
 	if !testing.expect(t, found, "the entry was not found") {
@@ -95,7 +96,7 @@ test_get_copies_a_large_entry_cut_to_fit :: proc(t: ^testing.T) {
 	}
 	testing.expectf(t, len(ttls) > 0 && len(ttls) < RECORDS, "the copy holds %d of %d answer records", len(ttls), RECORDS)
 	for ttl, i in ttls {
-		if !testing.expectf(t, ttl == 200, "record %d of the copy says %d, not the 200 left of 300", i, ttl) {
+		if !testing.expectf(t, ttl_fresh(ttl, 200, seconds_since(aged)), "record %d of the copy says %d, not the 200 left of 300", i, ttl) {
 			break
 		}
 	}

@@ -76,7 +76,7 @@ test_a_refused_answer_forgets_the_entry_it_supersedes :: proc(t: ^testing.T) {
 		defer destroy(answers)
 		kb: [KEY_MAX]u8
 		key := make_key(kb[:], "example.com.", .A, .IN, false)
-		held_wire, held := build_answer("example.com.", 300, context.temp_allocator)
+		held_wire, held := build_answer("example.com.", 300)
 		if !testing.expectf(t, put(answers, key, held_wire, held), "%s: the held answer was not stored", c.name) {
 			continue
 		}
@@ -89,14 +89,10 @@ test_a_refused_answer_forgets_the_entry_it_supersedes :: proc(t: ^testing.T) {
 			sync.atomic_store(&answers.max_bytes, 1)
 		}
 		if c.share {
-			answers.shards[0].max_bytes = 1
+			shard_for(answers, key, sync.atomic_load(&answers.shard_bits)).max_bytes = 1
 		}
 
-		wire, _, err := dns.encode_message(c.msg, context.temp_allocator)
-		msg, derr := dns.decode_message(wire, context.temp_allocator)
-		if !testing.expectf(t, err == .None && derr == .None, "%s: the candidate would not round-trip", c.name) {
-			continue
-		}
+		wire, msg := wire_and_msg(c.msg)
 		testing.expectf(t, !put(answers, key, wire, msg, supersedes = serial + c.off), "%s: the candidate was stored", c.name)
 		e := entry_of(answers, key)
 		found := e != nil
