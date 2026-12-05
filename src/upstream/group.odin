@@ -79,10 +79,11 @@ release_racer :: proc(b: ^Racer_Budget) {
 }
 
 /*
-The group of `cfg`'s servers, in `allocator`. `Out_Of_Memory` when any
-allocation is refused, with nothing kept: a group short a member would apply a
-configuration nobody wrote. A server that cannot be built otherwise is logged
-and left out, and `Not_Resolved` comes back when that leaves none.
+The group of `cfg`'s servers, in `allocator`. `Out_Of_Memory` when `allocator`
+refuses an allocation, with nothing kept: a group short a member would apply a
+configuration nobody wrote. A server that cannot be built otherwise, OpenSSL
+failing a TLS context included, is logged and left out, and `Not_Resolved`
+comes back when that leaves none.
 */
 make_group :: proc(
 	cfg: config.Upstream_Config,
