@@ -376,7 +376,7 @@ build_upstreams :: proc(s: ^Server, l: ^Live, resolve: bool) -> bool {
 		resolve = resolve,
 	)
 	if gerr != .None {
-		logx.errorf("no usable upstream servers")
+		logx.errorf("no usable upstream servers (%v)", gerr)
 		return false
 	}
 	routes := make([]Zone_Route, len(cfg.upstream.zones))
@@ -389,7 +389,7 @@ build_upstreams :: proc(s: ^Server, l: ^Live, resolve: bool) -> bool {
 			resolve = resolve,
 		)
 		if zerr != .None {
-			logx.errorf("upstream.zones[%d]: no usable servers for %s", i, zone.domains[0])
+			logx.errorf("upstream.zones[%d]: no usable servers for %s (%v)", i, zone.domains[0], zerr)
 			// The routes built so far and the slice under them, which this
 			// sub-slice starts at and so releases.
 			l.group, l.routes = group, routes[:i]

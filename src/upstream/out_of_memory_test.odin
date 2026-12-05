@@ -700,3 +700,47 @@ test_an_upstream_without_room_is_not_built :: proc(t: ^testing.T) {
 	testing.expectf(t, refused >= 10, "only %d allocations were refused", refused)
 	testkit.expect_no_leaks(t, &track, "an upstream refused an allocation")
 }
+
+/*
+A group that is refused an allocation is not built at all: not as a nil `Group`
+written through, and not with a member missing. Short a member, a reload would
+apply a configuration the operator did not write, with nothing but a log line to
+say so; refused, it keeps the running one.
+*/
+@(test)
+test_a_group_without_room_is_not_built :: proc(t: ^testing.T) {
+	cfg := config.Upstream_Config {
+		servers = {
+			{name = "first", kind = .UDP, address = "192.0.2.1", port = 53},
+			{name = "second", kind = .TCP, address = "192.0.2.2", port = 53},
+		},
+		timeout = time.Second,
+	}
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+	refused := 0
+	for at := 1; ; at += 1 {
+		f := testkit.Fail_Nth {
+			backing  = mem.tracking_allocator(&track),
+			fail_at  = at,
+			fail_for = 1,
+		}
+		g, err := make_group(cfg, testkit.fail_nth(&f), resolve = false)
+		if f.seen < at {
+			// Nothing was refused: the group is whole.
+			if testing.expectf(t, err == .None, "built with nothing refused: %v", err) {
+				testing.expect_value(t, len(g.servers), len(cfg.servers))
+				destroy_group(g)
+			}
+			break
+		}
+		refused += 1
+		if !testing.expectf(t, g == nil && err == .Out_Of_Memory, "allocation %d refused: built with %d of %d servers (%v)", at, len(g.servers) if g != nil else 0, len(cfg.servers), err) {
+			destroy_group(g)
+		}
+	}
+	// The group, its server list, and each server's own.
+	testing.expectf(t, refused >= 4, "only %d allocations were refused", refused)
+	testkit.expect_no_leaks(t, &track, "a group refused an allocation")
+}
