@@ -1579,15 +1579,18 @@ test_a_rebuild_downloads_each_list_once :: proc(t: ^testing.T) {
 			servers[l], urls[l] = server, url
 		}
 		cfg, dir := list_test_dir(t, fmt.tprintf("once-%d", fail_at))
-		defer os.remove(dir)
+		// Runs after the copies' removal below, and fails on one left behind.
+		defer if err := os.remove(dir); err != nil {
+			testing.expectf(t, false, "run %d: %s not removed: %v", fail_at, dir, err)
+		}
 		// Never fresh, so every build would download.
 		cfg.blocking.refresh = 0
 		cfg.blocking.lists = []config.Block_List {
 			{name = "a", url = urls[0], format = .Hosts, enabled = true},
 			{name = "b", url = urls[1], format = .Hosts, enabled = true},
 		}
-		for list in cfg.blocking.lists {
-			defer os.remove(list_cache_path(&cfg, list))
+		defer for list in cfg.blocking.lists {
+			os.remove(list_cache_path(&cfg, list))
 		}
 		s := list_server(&cfg)
 		defer close_list_server(&s)
