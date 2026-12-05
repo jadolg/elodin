@@ -436,7 +436,7 @@ run_special_use_counter_cases :: proc(r: ^Runner) {
 			config = logged_config(
 				udp_port,
 				upstream_port,
-				fmt.tprintf("metrics: {{ enabled: true, address: \"127.0.0.1\", port: %d }}\n", metrics_port),
+				metrics_at(metrics_port),
 			),
 			udp_port = udp_port,
 		},

@@ -6,9 +6,17 @@ import "core:net"
 import "core:time"
 import "elodin:dns"
 
-// How many of `max_pending`'s eight may wait on an upstream: all but the quarter.
+// The server's `max_pending`.
 @(private = "file")
-UPSTREAM_WAITS :: 6
+MAX_PENDING :: 8
+
+// How many of `MAX_PENDING` may wait on an upstream: all but the quarter.
+@(private = "file")
+UPSTREAM_WAITS :: MAX_PENDING - MAX_PENDING / 4
+
+// The misses sent at once: twice what may be in flight.
+@(private = "file")
+MISSES :: 2 * MAX_PENDING
 
 /*
 How long each query waits for its answer: well inside the upstream `timeout`
@@ -23,7 +31,7 @@ ANSWER_WAIT :: 10 * time.Second
 Issue #623: misses held by a dead upstream fill `server.max_pending`, and then
 the readers shed cache hits with them.
 
-`max_pending` is 8, so `UPSTREAM_WAITS` may wait on an upstream and the rest are
+`max_pending` is `MAX_PENDING`, so `UPSTREAM_WAITS` may wait on an upstream and the rest are
 kept for answers that need none. Once the cache is filled the mock holds every
 reply until the case ends, under a timeout far longer than the case, so every
 miss sent to it holds its place however long the steps take; were one to time
@@ -60,8 +68,9 @@ run_upstream_wait_cases :: proc(r: ^Runner) {
 		upstream_extra = "  attempts: 1",
 		cache = "{ enabled: true, max_entries: 100, serve_stale: true, stale_timeout: 30s }",
 		extra = fmt.tprintf(
-			"server:\n  max_pending: 8\n  rate_limit: {{ enabled: false }}\nmetrics: {{ enabled: true, address: \"127.0.0.1\", port: %d }}",
-			metrics_port,
+			"server:\n  max_pending: %d\n  rate_limit: {{ enabled: false }}\n%s",
+			MAX_PENDING,
+			metrics_at(metrics_port),
 		),
 	)
 	srv, ok := start_server(r, Server_Options{config = config, udp_port = udp_port})
@@ -92,20 +101,23 @@ run_upstream_wait_cases :: proc(r: ^Runner) {
 		}
 		defer net.close(flood)
 		to := net.Endpoint{address = net.IP4_Loopback, port = udp_port}
-		// Twice what may be in flight: without a bound of their own the misses
-		// would take all eight.
-		for i in 0 ..< 16 {
-			_, _ = net.send_udp(flood, build_query(fmt.tprintf("miss%d.waits.example.", i), u16(dns.Type.A), id = u16(100 + i)), to)
+		// Without a bound of their own the misses would take every place.
+		for i in 0 ..< MISSES {
+			miss := build_query(fmt.tprintf("miss%d.waits.example.", i), u16(dns.Type.A), id = u16(100 + i))
+			if _, serr := net.send_udp(flood, miss, to); !check(r, serr == nil, "miss %d was not sent: %v", i, serr) {
+				end_case(r)
+				return
+			}
 		}
 		check(r, mock_wait_for(mock, asked_more_than, UPSTREAM_WAITS - 1, &srv), "fewer than %d misses reached the silent upstream", UPSTREAM_WAITS)
 		check_eq_int(r, mock_total(mock), UPSTREAM_WAITS, "misses that reached the silent upstream")
 		/*
-		The ten past the bound are each settled before the hit goes out: refused at
+		The misses past the bound are each settled before the hit goes out: refused at
 		once, or dropped while `max_pending` is full of the others' refusals. Until
 		then a hit can meet that full count and be shed for a reason this case is
 		not about; which way each one goes is the readers' timing.
 		*/
-		check(r, misses_settled(&srv, flood, metrics_port, 10), "the misses past the bound were not all refused or dropped")
+		check(r, misses_settled(&srv, flood, metrics_port, MISSES - UPSTREAM_WAITS), "the misses past the bound were not all refused or dropped")
 
 		back, inflight := places_back(&srv, metrics_port)
 		check(r, back, "the refused misses kept their places: %d in flight", inflight)
@@ -157,7 +169,7 @@ its own, as for `wait_started`.
 @(private = "file")
 misses_settled :: proc(srv: ^Server, socket: net.UDP_Socket, metrics_port: int, want: int) -> bool {
 	refused := 0
-	buf: [512]u8
+	buf: [dns.MAX_UDP_SIZE]u8
 	hang := wait_on(srv)
 	for !stop_waiting(hang) {
 		runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()

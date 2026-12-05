@@ -1,6 +1,5 @@
 package itest
 
-import "core:fmt"
 import "elodin:dns"
 
 // An upstream's NXDOMAIN for `name` A, with the zone's SOA.
@@ -86,6 +85,6 @@ run_rewrite_ent_cases :: proc(r: ^Runner) {
 		check(r, len(msg.answer) == 0, "%s: %d answers", row.name, len(msg.answer))
 		check(r, len(msg.authority) == 1 && msg.authority[0].type == .SOA, "%s: authority %v, want the upstream's SOA", row.name, msg.authority)
 	}
-	check_eq_int(r, mock_total(mock), len(rows), fmt.tprintf("upstream queries"))
+	check_eq_int(r, mock_total(mock), len(rows), "upstream queries")
 	end_case(r)
 }

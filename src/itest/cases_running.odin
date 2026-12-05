@@ -107,6 +107,10 @@ udp_burst :: proc(udp_port: int, queries: [][]u8) -> (answered: int, elapsed: ti
 	return answered, time.tick_since(start), rcodes
 }
 
+// The misses one burst sends at once, which the mock must hold whole.
+@(private = "file")
+HELD_BURST :: 500
+
 @(private = "file")
 burst_queries :: proc(prefix: string, n: int, first_id: u16) -> [][]u8 {
 	queries := make([][]u8, n, context.temp_allocator)
@@ -327,7 +331,7 @@ run_one_loop_cases :: proc(r: ^Runner, cert_ok: bool) {
 
 	/*
 	The burst case after this one reads its answer off the mock, so the mock has
-	to hold a burst of 500 whatever pace it arrives at (#568). Sent back to back
+	to hold a burst of `HELD_BURST` whatever pace it arrives at (#568). Sent back to back
 	from one socket, faster than any server would forward them, so a mock that
 	drains its socket more slowly than that drops datagrams and leaves the hold
 	short.
@@ -336,34 +340,36 @@ run_one_loop_cases :: proc(r: ^Runner, cert_ok: bool) {
 	datagram on the queue: below that a busy machine drops some whatever the mock
 	does. CI raises `net.core.rmem_max` so the case always runs there.
 	*/
-	if room := mock_udp_room(); room < 500 * 1024 {
+	held_name := fmt.aprintf("mock: holds a burst of %d sent back to back", HELD_BURST)
+	defer delete(held_name)
+	if room := mock_udp_room(); room < HELD_BURST * 1024 {
 		skip_case(
 			r,
-			"mock: holds a burst of 500 sent back to back",
-			fmt.tprintf("the mock's socket gets %d bytes, under the 500 KiB the burst needs; raise net.core.rmem_max", room),
+			held_name,
+			fmt.tprintf("the mock's socket gets %d bytes, under the %d KiB the burst needs; raise net.core.rmem_max", room, HELD_BURST),
 		)
 	} else {
-		start_case(r, "mock: holds a burst of 500 sent back to back")
+		start_case(r, held_name)
 		burst_mock := mock_make("running-burst", next_port(r))
 		mock_delay_all(burst_mock, 0, nil)
 		// Stopped whether or not it started: `mock_stop` frees a failed start too.
 		defer mock_stop(burst_mock)
 		if check(r, mock_start(burst_mock), "cannot start the burst mock upstream") {
-			mock_hold_until(burst_mock, 500)
+			mock_hold_until(burst_mock, HELD_BURST)
 			s, err := net.make_unbound_udp_socket(.IP4)
 			if check(r, err == nil, "cannot open a client socket") {
 				defer net.close(s)
 				to := net.Endpoint{address = net.IP4_Loopback, port = burst_mock.port}
 				unsent := 0
-				for q in burst_queries("held", 500, 0x5700) {
+				for q in burst_queries("held", HELD_BURST, 0x5700) {
 					if _, serr := net.send_udp(s, q, to); serr != nil {
 						unsent += 1
 					}
 				}
 				check_eq_int(r, unsent, 0, "burst queries the client could not send")
 				// Only on a failure: the report reads `/proc/net/udp`.
-				if !wait_held(burst_mock, 500) {
-					fail(r, "the hold of 500 was not reached: %s", mock_hold_report(burst_mock))
+				if !wait_held(burst_mock, HELD_BURST) {
+					fail(r, "the hold of %d was not reached: %s", HELD_BURST, mock_hold_report(burst_mock))
 				}
 			}
 		}
@@ -372,14 +378,14 @@ run_one_loop_cases :: proc(r: ^Runner, cert_ok: bool) {
 
 	/*
 	What is in flight is not a thread count. One loop, with `max_pending` raised
-	to 1024, carries a burst of 500 misses at once, all on one thread.
+	to 1024, carries a burst of `HELD_BURST` misses at once, all on one thread.
 
 	Read off the upstream rather than a clock: a mock of its own holds every
-	reply until all 500 questions are waiting on it, which only a server with all
+	reply until all the questions are waiting on it, which only a server with all
 	of them in flight at once can bring about. One that ran fewer would leave the
 	hold unreached and the burst unanswered.
 	*/
-	start_case(r, "one loop: carries a burst of 500 misses at once")
+	start_case(r, fmt.tprintf("one loop: carries a burst of %d misses at once", HELD_BURST))
 	{
 		derived_mock := mock_make("running-derived", next_port(r))
 		mock_delay_all(derived_mock, 0, nil)
@@ -396,17 +402,18 @@ run_one_loop_cases :: proc(r: ^Runner, cert_ok: bool) {
 			)
 			if dok {
 				defer stop_server(&dsrv)
-				mock_hold_until(derived_mock, 500)
-				answered, _, rcodes := udp_burst(derived_port, burst_queries("derived", 500, 0x5400))
-				if mock_held(derived_mock) < 500 {
+				mock_hold_until(derived_mock, HELD_BURST)
+				answered, _, rcodes := udp_burst(derived_port, burst_queries("derived", HELD_BURST, 0x5400))
+				if mock_held(derived_mock) < HELD_BURST {
 					fail(
 						r,
-						"not every one of 500 misses reached the upstream at once: %s; answers by rcode %v",
+						"not every one of %d misses reached the upstream at once: %s; answers by rcode %v",
+						HELD_BURST,
 						mock_hold_report(derived_mock),
 						rcodes,
 					)
 				}
-				check_eq_int(r, answered, 500, "queries answered")
+				check_eq_int(r, answered, HELD_BURST, "queries answered")
 			}
 		}
 	}

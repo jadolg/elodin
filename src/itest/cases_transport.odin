@@ -4,6 +4,7 @@ import "core:encoding/base64"
 import "core:fmt"
 import "core:slice"
 import "core:strings"
+import "core:time"
 import "elodin:config"
 import "elodin:dns"
 import "elodin:server"
@@ -14,6 +15,10 @@ import "elodin:tlsx"
 Listener-side coverage: the four ways a client can reach elodin, plus the DoH
 endpoint's HTTP behaviour.
 */
+
+// The server's `client_timeout`, which the keepalive cases read back off the wire.
+@(private = "file")
+TRANSPORT_CLIENT_TIMEOUT :: 10 * time.Second
 
 // A stream answer to a query that asked for edns-tcp-keepalive: it states `want`
 // in 100ms units, and carries `ancount` answers.
@@ -41,12 +46,11 @@ config_all_transports :: proc(r: ^Runner, udp_port, dot_port, doh_port, upstream
 		log = "{ level: debug, queries: true }",
 		timeout = "3s",
 		tcp = tcp_at(udp_port),
-		listeners_extra = fmt.tprintf("%s\n%s", dot_listener(r, dot_port), doh_listener(r, doh_port)),
-		extra = `server:
-  # Named rather than left at the shipped default, because the keepalive cases
-  # below read it back off the wire: what a client is told has to be the idle
-  # timeout this server is actually holding its connections for.
-  client_timeout: 10s`,
+		listeners_extra = tls_listeners(r, dot_port, doh_port),
+		// Named rather than left at the shipped default, because the keepalive
+		// cases below read it back off the wire: what a client is told has to be
+		// the idle timeout this server is actually holding its connections for.
+		extra = fmt.tprintf("server:\n  client_timeout: %ds", int(TRANSPORT_CLIENT_TIMEOUT / time.Second)),
 	)
 }
 
@@ -473,9 +477,8 @@ run_transport_cases :: proc(r: ^Runner) {
 		)
 		defer delete(asking)
 
-		// 10s in the units of section 3.1, written as the arithmetic so the
-		// configuration above is the one place the number is stated.
-		want := 10 * 1000 / 100
+		// `client_timeout` in the 100 ms units of RFC 7828 section 3.1.
+		want := int(TRANSPORT_CLIENT_TIMEOUT / (100 * time.Millisecond))
 
 		start_case(r, "tcp: a client that asks is told the idle timeout")
 		check_keepalive(r, query_tcp(udp_port, asking), "TCP", want, fix.ancount)
@@ -805,7 +808,7 @@ run_transport_cases :: proc(r: ^Runner) {
 	{
 		conn, dialled := dial_tls(doh_port, []string{"http/1.1"})
 		if check(r, dialled, "cannot connect") {
-			defer close_tls(&conn)
+			defer close_conn(&conn)
 			head := fmt.tprintf("POST /dns-query HTTP/1.1\r\nHost: elodin.local\r\nContent-Type: application/dns-message\r\nContent-Length: %d\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n", len(query))
 			check(r, conn_write(&conn, transmute([]u8)head), "cannot send the header block")
 			got: [64]u8

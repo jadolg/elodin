@@ -100,8 +100,7 @@ run_idle_stack_cases :: proc(r: ^Runner) {
 		}
 		conns := make([dynamic]Test_Conn, 0, IDLE_HELD, context.temp_allocator)
 		defer for &c in conns {
-			close_tls(&c)
-			net.close(c.socket)
+			close_conn(&c)
 		}
 		for _ in 0 ..< IDLE_HELD {
 			c, answered := idle_hold_one(transport, s.tcp_port, s.dot_port, s.doh_port, query)
@@ -234,7 +233,7 @@ stuck_write_holds_the_answer :: proc(r: ^Runner, transport: Idle_Transport, upst
 		log = "{ level: warn }",
 		timeout = "5s",
 		cache = "{ enabled: true }",
-		extra = fmt.tprintf("metrics: {{ enabled: true, address: \"127.0.0.1\", port: %d }}", metrics_port),
+		extra = metrics_at(metrics_port),
 	)
 	if !started {
 		return false
@@ -258,8 +257,7 @@ stuck_write_holds_the_answer :: proc(r: ^Runner, transport: Idle_Transport, upst
 	}
 	conns := make([dynamic]Stuck_Conn, 0, IDLE_HELD, context.temp_allocator)
 	defer for &held in conns {
-		close_tls(&held.c)
-		net.close(held.c.socket)
+		close_conn(&held.c)
 	}
 	for _ in 0 ..< IDLE_HELD {
 		stuck, asked := stuck_hold_one(transport, s.tcp_port, s.dot_port, s.doh_port, query)
@@ -348,8 +346,8 @@ stuck_hold_one :: proc(transport: Idle_Transport, tcp_port, dot_port, doh_port: 
 		s.c = tls_over(socket, []string{"h2"}) or_return
 		h, over := h2_over(s.c)
 		if !over {
-			// `h2_over` closed the session; the socket is left to close.
-			s.c.tls = nil
+			// `h2_over` closed the connection, socket and all, so none is left.
+			s.c = {}
 			return s, false
 		}
 		s.h = h
@@ -450,7 +448,7 @@ start_idle_server :: proc(
 		timeout = timeout,
 		tcp = tcp_at(s.tcp_port),
 		cache = cache,
-		listeners_extra = fmt.tprintf("%s\n%s", dot_listener(r, s.dot_port), doh_listener(r, s.doh_port)),
+		listeners_extra = tls_listeners(r, s.dot_port, s.doh_port),
 		extra = fmt.tprintf(
 			"server:\n  client_timeout: %s\n  max_connections: %d\n  max_connections_per_prefix: %d\n  rate_limit: {{ enabled: false }}\n%s",
 			client_timeout,

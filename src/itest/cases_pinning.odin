@@ -2,11 +2,11 @@ package itest
 
 import "core:fmt"
 import "core:slice"
-import "core:strconv"
 import "core:time"
 import "elodin:config"
 import "elodin:dns"
 import "elodin:loop"
+import "elodin:netx"
 
 /*
 `server.pin_loops` against the running binary (#610): with it each event loop's
@@ -42,31 +42,28 @@ pinned_thread_cpus :: proc(pid: int) -> (cpus: []int, ok: bool) {
 			continue // a thread that has just ended
 		}
 		// "3" is one CPU; "0-3" or "0,2" is more.
-		if cpu, single := strconv.parse_int(list, 10); single {
-			append(&found, cpu)
+		if cpu, single := netx.parse_decimal(list, u64(max(int))); single {
+			append(&found, int(cpu))
 		}
 	}
 	slice.sort(found[:])
 	return found[:], true
 }
 
-@(private = "file")
-PIN_WAIT :: 5 * time.Second
-
 /*
-The pinned threads' CPUs once they equal `want`, or as they last stood when
-`PIN_WAIT` ran out. Each loop pins itself on its own thread, and the server
-answering is not ordered after every loop has done so.
+`srv`'s pinned threads' CPUs once they equal `want`, or as they last stood when
+`stop_waiting` ended a failing run. Each loop pins itself on its own thread, and
+the server answering is not ordered after every loop has done so.
 */
 @(private = "file")
-wait_pinned :: proc(pid: int, want: []int) -> (cpus: []int, ok: bool) {
-	start := time.tick_now()
+wait_pinned :: proc(srv: ^Server, want: []int) -> (cpus: []int, ok: bool) {
+	hang := wait_on(srv)
 	for {
-		cpus, ok = pinned_thread_cpus(pid)
-		if !ok || slice.equal(cpus, want) || time.tick_since(start) >= PIN_WAIT {
+		cpus, ok = pinned_thread_cpus(srv.process.pid)
+		if !ok || slice.equal(cpus, want) || stop_waiting(hang) {
 			return
 		}
-		time.sleep(10 * time.Millisecond)
+		time.sleep(10 * time.Millisecond) // lint:allow a poll `stop_waiting` bounds: nothing signals a loop pinned
 	}
 }
 
@@ -89,7 +86,7 @@ run_pinning_cases :: proc(r: ^Runner) {
 		if ok {
 			defer stop_server(&srv)
 			check(r, query_udp(udp_port, build_query("pin.example.", u16(dns.Type.A), id = 0x610, allocator = context.temp_allocator), context.temp_allocator).ok, "a query was not answered")
-			cpus, read := wait_pinned(srv.process.pid, allowed[:2])
+			cpus, read := wait_pinned(&srv, allowed[:2])
 			if check(r, read, "the server's threads could not be listed") {
 				check(r, slice.equal(cpus, allowed[:2]), "pinned threads are on CPUs %v, not one loop on each of %v", cpus, allowed[:2])
 			}

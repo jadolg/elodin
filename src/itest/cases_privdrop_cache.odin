@@ -24,6 +24,12 @@ run_privdrop_cache_cases :: proc(r: ^Runner) {
 		skip_case(r, NAME, "starting as root and dropping to nobody needs root")
 		return
 	}
+	// Whatever uid `nobody` is here: 65534 on most systems, 99 on older ones.
+	_, nobody_uid, can_drop := nobody_drop()
+	if !can_drop {
+		fail(r, "%s: there is no nobody account to drop to", NAME)
+		return
+	}
 
 	http_port := next_port(r)
 	http := http_mock_make(http_port)
@@ -77,12 +83,6 @@ run_privdrop_cache_cases :: proc(r: ^Runner) {
 		blocking = fmt.tprintf(`{{ enabled: true, cache_dir: %q, lists: ["http://127.0.0.1:%d/hosts.txt"] }}`, cache_dir, http_port),
 		extra = "server: { user: nobody }",
 	)
-	// Whatever uid `nobody` is here: 65534 on most systems, 99 on older ones.
-	account := posix.getpwnam("nobody")
-	if !check(r, account != nil, "there is no nobody account") {
-		return
-	}
-	nobody_uid := account.pw_uid
 	srv, ok := start_server(r, Server_Options{config = conf, udp_port = udp_port, allow_fetch = true})
 	if !ok {
 		return

@@ -175,7 +175,7 @@ run_extended_rcode_cases :: proc(r: ^Runner) {
 				config = config_for(
 					udp_port,
 					fmt.tprintf("[{{ name: badvers, type: udp, address: 127.0.0.1, port: %d }}]", mock_port),
-					fmt.tprintf("metrics: {{ enabled: true, address: \"127.0.0.1\", port: %d }}\n", metrics_port),
+					metrics_at(metrics_port),
 				),
 				udp_port = udp_port,
 			},

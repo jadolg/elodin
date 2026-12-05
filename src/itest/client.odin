@@ -152,7 +152,7 @@ query_dot :: proc(dot_port: int, query: []u8, allocator := context.allocator) ->
 	if !ok {
 		return {}
 	}
-	defer close_tls(&conn)
+	defer close_conn(&conn)
 	return stream_query(&conn, query, allocator)
 }
 
@@ -187,11 +187,15 @@ tls_over :: proc(socket: net.TCP_Socket, alpn: []string = nil) -> (conn: Test_Co
 	return Test_Conn{socket = socket, tls = tls_conn}, true
 }
 
+// Closes `conn`: its TLS session, whose close closes the socket as well, or
+// the socket alone where there is none.
 @(private)
-close_tls :: proc(conn: ^Test_Conn) {
+close_conn :: proc(conn: ^Test_Conn) {
 	if conn.tls != nil {
 		tlsx.close(conn.tls)
 		conn.tls = nil
+	} else {
+		net.close(conn.socket)
 	}
 }
 
@@ -529,7 +533,7 @@ doh_raw_until_close :: proc(doh_port: int, request: string, allocator := context
 	if !dialled {
 		return "", false
 	}
-	defer close_tls(&conn)
+	defer close_conn(&conn)
 
 	if !conn_write(&conn, transmute([]u8)request) {
 		return "", false
@@ -553,7 +557,7 @@ doh_post_twice :: proc(doh_port: int, path: string, query: []u8, allocator := co
 	if !ok {
 		return {}, {}
 	}
-	defer close_tls(&conn)
+	defer close_conn(&conn)
 
 	req := build_http_request("POST", path, "application/dns-message", query)
 	if !conn_write(&conn, req) {
@@ -603,7 +607,7 @@ http_roundtrip :: proc(doh_port: int, request: []u8, allocator: mem.Allocator) -
 	if !ok {
 		return {}
 	}
-	defer close_tls(&conn)
+	defer close_conn(&conn)
 
 	if !conn_write(&conn, request) {
 		return {}

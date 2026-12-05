@@ -52,10 +52,10 @@ config_conn_limits :: proc(udp_port, tcp_port, metrics_port, upstream_port, max_
   # A connection that is refused is closed on accept, and a connection that is
   # served holds its slot until its client goes away. Left at the shipped ten
   # seconds either way; nothing here waits on it.
-metrics: {{ enabled: true, address: "127.0.0.1", port: %d }}`,
+%s`,
 			max_conns,
 			per_prefix,
-			metrics_port,
+			metrics_at(metrics_port),
 		),
 	)
 }

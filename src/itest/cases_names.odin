@@ -52,7 +52,7 @@ run_name_cases :: proc(r: ^Runner) {
 		timeout = "3s",
 		upstream_extra = "  strategy: failover",
 		blocking = fmt.tprintf(`{{ enabled: true, response: nxdomain, cache_dir: %q, lists: ["http://127.0.0.1:%d/hosts.txt?key=SECRET3"] }}`, cache_dir, http_port),
-		extra = fmt.tprintf(`metrics: {{ enabled: true, address: "127.0.0.1", port: %d }}`, metrics_port),
+		extra = metrics_at(metrics_port),
 	)
 	srv, ok := start_server(r, Server_Options{config = conf, udp_port = udp_port, allow_fetch = true})
 	if !ok {

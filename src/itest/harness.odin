@@ -581,9 +581,36 @@ dot_listener :: proc(r: ^Runner, port: int, extra := "", cert := "", key := "") 
 	)
 }
 
+// The DoT and DoH listeners on loopback at `dot_port` and `doh_port`, as
+// `listeners_extra` lines for `base_config`; `cert` and `key` as for `doh_listener`.
+tls_listeners :: proc(r: ^Runner, dot_port, doh_port: int, cert := "", key := "") -> string {
+	return fmt.tprintf("%s\n%s", dot_listener(r, dot_port, cert = cert, key = key), doh_listener(r, doh_port, cert = cert, key = key))
+}
+
 // A stream listener on loopback at `port`, as a `tcp` value for `base_config`.
 tcp_at :: proc(port: int) -> string {
 	return fmt.tprintf(`{{ enabled: true, address: "127.0.0.1", port: %d }}`, port)
+}
+
+/*
+Whether the server can be asked to drop to `nobody`: the run is root and the
+account exists. `user` is then the `user: nobody` line to go under `server:`,
+led by its newline, and `uid` is the account's.
+*/
+nobody_drop :: proc() -> (user: string, uid: posix.uid_t, ok: bool) {
+	if posix.geteuid() != 0 {
+		return
+	}
+	account := posix.getpwnam("nobody")
+	if account == nil {
+		return
+	}
+	return "\n  user: nobody", account.pw_uid, true
+}
+
+// The metrics endpoint on loopback at `port`, as a configuration line.
+metrics_at :: proc(port: int) -> string {
+	return fmt.tprintf("metrics: {{ enabled: true, address: \"127.0.0.1\", port: %d }}\n", port)
 }
 
 // One loopback upstream, as a `servers` value for `base_config`.
@@ -825,7 +852,7 @@ wait_started :: proc(srv: ^Server, port: int, over: Probe) -> bool {
 			case .Doh:
 				conn, ok := dial_tls(port, []string{"h2", "http/1.1"})
 				if ok {
-					close_tls(&conn)
+					close_conn(&conn)
 				}
 				answered = ok
 			}
@@ -1325,7 +1352,7 @@ append_name :: proc(buf: ^[dynamic]u8, name: string) {
 /*
 Encode `msg` as the reply to one `name`/`qtype` question: the question is set
 and QR, RD and RA are on, whatever else `msg` carries. Nil when it cannot be
-encoded, which a mock serves as no reply at all.
+encoded whole, which a mock serves as no reply at all.
 */
 encode_reply :: proc(name: string, qtype: dns.Type, msg: dns.Message, allocator := context.allocator) -> []u8 {
 	msg := msg
@@ -1339,8 +1366,8 @@ encode_reply :: proc(name: string, qtype: dns.Type, msg: dns.Message, allocator 
 	msg.flags.qr = true
 	msg.flags.rd = true
 	msg.flags.ra = true
-	wire, _, err := dns.encode_message(msg, allocator)
-	if err != .None {
+	wire, truncated, err := dns.encode_message(msg, allocator)
+	if err != .None || truncated {
 		return nil
 	}
 	return wire

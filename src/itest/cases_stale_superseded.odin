@@ -1,7 +1,6 @@
 package itest
 
 import "base:runtime"
-import "core:fmt"
 import "core:time"
 import "elodin:dns"
 
@@ -33,7 +32,7 @@ run_stale_superseded_cases :: proc(r: ^Runner) {
 		timeout = "3s",
 		upstream_extra = "  attempts: 1",
 		cache = "{ enabled: true, max_entries: 100, max_ttl: 1, serve_stale: true, stale_timeout: 300ms }",
-		extra = fmt.tprintf(`metrics: {{ enabled: true, address: "127.0.0.1", port: %d }}`, metrics_port),
+		extra = metrics_at(metrics_port),
 	)
 
 	before := mock_make("superseded-before", upstream_port)
@@ -82,13 +81,9 @@ run_stale_superseded_cases :: proc(r: ^Runner) {
 	check_eq_str(r, first_address(r, lent.wire), "203.0.113.41", "the lent copy")
 
 	// Until the refresh lands, with no deadline of its own, as for `wait_started`.
-	hang := wait_on(&srv)
-	for v := superseded_entries(&srv, metrics_port); (v < 0 || v >= held) && !stop_waiting(hang); v = superseded_entries(&srv, metrics_port) {
-		time.sleep(50 * time.Millisecond) // lint:allow a poll of a gauge, which raises no event
-	}
+	settled, left := wait_metric_at_most(&srv, metrics_port, "elodin_cache_entries", held - 1)
 	check_eq_int(r, mock_total(after), 1, "upstream queries for the refresh")
-	left := superseded_entries(&srv, metrics_port)
-	if !check(r, left >= 0 && left < held, "the expired copy outlived the upstream's TTL-0 answer (%d entries)", left) {
+	if !check(r, settled, "the expired copy outlived the upstream's TTL-0 answer (%d entries)", left) {
 		return
 	}
 
@@ -120,7 +115,7 @@ run_stale_rd_cases :: proc(r: ^Runner) {
 		udp_port,
 		upstream_at(upstream_port),
 		cache = "{ enabled: true, max_entries: 100, max_ttl: 1, serve_stale: true, stale_timeout: 300ms }",
-		extra = fmt.tprintf(`metrics: {{ enabled: true, address: "127.0.0.1", port: %d }}`, metrics_port),
+		extra = metrics_at(metrics_port),
 	)
 	mock := mock_make("stale-rd", upstream_port)
 	mock_synth_all(mock, {203, 0, 113, 51})

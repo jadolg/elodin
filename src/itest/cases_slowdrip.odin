@@ -119,7 +119,7 @@ run_slow_drip_cases :: proc(r: ^Runner) {
 	start_case(r, "drip: a trickled TCP message is given up on at client_timeout")
 	{
 		// The read between the drips waits one drip - see `drip_until_closed`.
-		conn, dialled := dial_tcp(tcp_port, DRIP)
+		conn, dialled := dial_tcp(tcp_port, timeout = DRIP)
 		if check(r, dialled, "cannot open a TCP connection") {
 			defer net.close(conn.socket)
 			// A bare DNS header behind its length prefix. Nothing parses a message
@@ -144,7 +144,7 @@ run_slow_drip_cases :: proc(r: ^Runner) {
 	{
 		conn, dialed := dial_tls(doh_port, []string{"h2"})
 		if check(r, dialed, "cannot open an h2 connection") {
-			defer close_tls(&conn)
+			defer close_conn(&conn)
 			// `dial_tls` carries the suite's own timeout over to the TLS connection;
 			// the read between the drips wants one drip, as the TCP case sets.
 			tlsx.set_read_timeout(conn.tls, DRIP)
