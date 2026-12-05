@@ -62,7 +62,7 @@ nx_target_soa :: proc(zone: string, ttl: u32 = 3600, minimum: u32 = 600) -> []dn
 }
 
 @(private)
-build_answer :: proc(name: string, ttl: u32, allocator := context.allocator) -> ([]u8, dns.Message) {
+build_answer :: proc(name: string, ttl: u32) -> ([]u8, dns.Message) {
 	m := dns.Message {
 		id       = 0x1111,
 		question = []dns.Question{{name = name, type = .A, class = .IN}},
@@ -72,11 +72,11 @@ build_answer :: proc(name: string, ttl: u32, allocator := context.allocator) -> 
 	}
 	m.flags.qr = true
 	m.flags.ra = true
-	return wire_and_msg(m, allocator)
+	return wire_and_msg(m)
 }
 
 @(private)
-build_nxdomain :: proc(name: string, soa_min: u32, allocator := context.allocator, edns := false) -> ([]u8, dns.Message) {
+build_nxdomain :: proc(name: string, soa_min: u32, edns := false) -> ([]u8, dns.Message) {
 	opt := []dns.Record{dns.make_opt(1232, false)}
 	m := dns.Message {
 		id        = 0x2222,
@@ -89,7 +89,7 @@ build_nxdomain :: proc(name: string, soa_min: u32, allocator := context.allocato
 	if edns {
 		m.additional = opt
 	}
-	return wire_and_msg(m, allocator)
+	return wire_and_msg(m)
 }
 
 @(private)
@@ -102,7 +102,7 @@ test_put_and_get :: proc(t: ^testing.T) {
 	c := make_cache(Options{max_entries = 8, max_ttl = 3600})
 	defer destroy(c)
 
-	wire, msg := build_answer("example.com.", 300, context.temp_allocator)
+	wire, msg := build_answer("example.com.", 300)
 	kb: [KEY_MAX]u8
 	key := key_for(kb[:], "example.com.")
 
@@ -114,10 +114,13 @@ test_put_and_get :: proc(t: ^testing.T) {
 	testing.expect(t, !hit.stale, "entry should be fresh")
 
 	decoded, derr := dns.decode_message(got, context.temp_allocator)
-	testing.expect_value(t, derr, dns.Decode_Error.None)
-	testing.expect_value(t, len(decoded.answer), 1)
-	// No measurable time has passed, so the TTL comes back intact.
-	testing.expect_value(t, decoded.answer[0].ttl, u32(300))
+	if !testing.expect_value(t, derr, dns.Decode_Error.None) || !testing.expect_value(t, len(decoded.answer), 1) {
+		return
+	}
+	// Under a second has passed, so the TTL comes back intact, or one less
+	// when the clock crossed a second meanwhile.
+	ttl := decoded.answer[0].ttl
+	testing.expectf(t, ttl == 300 || ttl == 299, "the TTL came back as %d, not the 300 stored", ttl)
 
 	_, _, miss := get(c, key_for(kb[:], "other.com."), context.temp_allocator)
 	testing.expect(t, !miss, "expected a miss for an unrelated name")
@@ -134,7 +137,7 @@ test_ttl_clamping :: proc(t: ^testing.T) {
 	defer destroy(c)
 
 	// A 3600s answer must be held no longer than max_ttl.
-	wire, msg := build_answer("long.example.", 3600, context.temp_allocator)
+	wire, msg := build_answer("long.example.", 3600)
 	kb: [KEY_MAX]u8
 	key := key_for(kb[:], "long.example.")
 	testing.expect(t, put(c, key, wire, msg), "put should succeed")
@@ -157,7 +160,7 @@ test_zero_ttl_not_cached :: proc(t: ^testing.T) {
 	c := make_cache(Options{max_entries = 8, max_ttl = 3600})
 	defer destroy(c)
 
-	wire, msg := build_answer("nocache.example.", 0, context.temp_allocator)
+	wire, msg := build_answer("nocache.example.", 0)
 	kb: [KEY_MAX]u8
 	testing.expect(t, !put(c, key_for(kb[:], "nocache.example."), wire, msg), "TTL 0 must not be cached")
 	testing.expect_value(t, len_entries(c), 0)
@@ -169,7 +172,7 @@ test_negative_caching_uses_soa_minimum :: proc(t: ^testing.T) {
 	c := make_cache(Options{max_entries = 8, max_ttl = 86400, negative_ttl = 600})
 	defer destroy(c)
 
-	wire, msg := build_nxdomain("gone.example.com.", 120, context.temp_allocator)
+	wire, msg := build_nxdomain("gone.example.com.", 120)
 	kb: [KEY_MAX]u8
 	key := key_for(kb[:], "gone.example.com.")
 	testing.expect(t, put(c, key, wire, msg), "nxdomain should be cached")
@@ -189,7 +192,7 @@ test_servfail_not_cached :: proc(t: ^testing.T) {
 	c := make_cache(Options{max_entries = 8, max_ttl = 3600})
 	defer destroy(c)
 
-	wire, msg := build_answer("fail.example.", 300, context.temp_allocator)
+	wire, msg := build_answer("fail.example.", 300)
 	msg.flags.rcode = u8(dns.Rcode.Serv_Fail)
 	kb: [KEY_MAX]u8
 	testing.expect(t, !put(c, key_for(kb[:], "fail.example."), wire, msg), "SERVFAIL must not be cached")
@@ -212,7 +215,7 @@ test_a_bogus_verdict_is_kept_for_its_own_minute :: proc(t: ^testing.T) {
 	c := make_cache(Options{max_entries = 8, min_ttl = 3600, max_ttl = 86400})
 	defer destroy(c)
 
-	wire, msg := build_answer("bogus.example.", 300, context.temp_allocator)
+	wire, msg := build_answer("bogus.example.", 300)
 	msg.flags.rcode = u8(dns.Rcode.Serv_Fail)
 	kb: [KEY_MAX]u8
 	key := key_for(kb[:], "bogus.example.")
@@ -233,7 +236,7 @@ test_a_bogus_verdict_is_kept_for_its_own_minute :: proc(t: ^testing.T) {
 	// And the flag admits the refusal and nothing else: an answer handed in
 	// with it set would be pinned for the minute under none of the rules an
 	// answer is kept by.
-	answer_wire, answer_msg := build_answer("answer.example.", 300, context.temp_allocator)
+	answer_wire, answer_msg := build_answer("answer.example.", 300)
 	ab: [KEY_MAX]u8
 	testing.expect(
 		t,
@@ -248,7 +251,7 @@ test_truncated_not_cached :: proc(t: ^testing.T) {
 	c := make_cache(Options{max_entries = 8, max_ttl = 3600})
 	defer destroy(c)
 
-	wire, msg := build_answer("tc.example.", 300, context.temp_allocator)
+	wire, msg := build_answer("tc.example.", 300)
 	msg.flags.tc = true
 	kb: [KEY_MAX]u8
 	testing.expect(t, !put(c, key_for(kb[:], "tc.example."), wire, msg), "truncated answers must not be cached")
@@ -261,15 +264,15 @@ test_lru_eviction :: proc(t: ^testing.T) {
 	defer destroy(c)
 	kb: [KEY_MAX]u8
 
-	w1, m1 := build_answer("a.example.", 300, context.temp_allocator)
+	w1, m1 := build_answer("a.example.", 300)
 	testing.expect(t, put(c, key_for(kb[:], "a.example."), w1, m1), "the entry was not stored")
-	w2, m2 := build_answer("b.example.", 300, context.temp_allocator)
+	w2, m2 := build_answer("b.example.", 300)
 	testing.expect(t, put(c, key_for(kb[:], "b.example."), w2, m2), "the entry was not stored")
 
 	// Touch "a" so "b" becomes the least recently used entry.
 	_, _, _ = get(c, key_for(kb[:], "a.example."), context.temp_allocator) // lint:allow the read is the touch the case is about, not its result
 
-	w3, m3 := build_answer("c.example.", 300, context.temp_allocator)
+	w3, m3 := build_answer("c.example.", 300)
 	testing.expect(t, put(c, key_for(kb[:], "c.example."), w3, m3), "the entry was not stored")
 
 	testing.expect_value(t, len_entries(c), 2)
@@ -288,7 +291,7 @@ test_expiry_and_sweep :: proc(t: ^testing.T) {
 	defer destroy(c)
 	kb: [KEY_MAX]u8
 
-	wire, msg := build_answer("short.example.", 1, context.temp_allocator)
+	wire, msg := build_answer("short.example.", 1)
 	key := key_for(kb[:], "short.example.")
 	testing.expect(t, put(c, key, wire, msg), "the entry was not stored")
 
@@ -307,7 +310,7 @@ test_serve_stale :: proc(t: ^testing.T) {
 	defer destroy(c)
 	kb: [KEY_MAX]u8
 
-	wire, msg := build_answer("stale.example.", 60, context.temp_allocator)
+	wire, msg := build_answer("stale.example.", 60)
 	key := key_for(kb[:], "stale.example.")
 	testing.expect(t, put(c, key, wire, msg), "the entry was not stored")
 	sync_expire(t, c, key)
@@ -341,7 +344,7 @@ nobody will serve is only memory held for no reason.
 test_sweep_keeps_stale_entries :: proc(t: ^testing.T) {
 	kb: [KEY_MAX]u8
 	key := key_for(kb[:], "stale.example.")
-	wire, msg := build_answer("stale.example.", 60, context.temp_allocator)
+	wire, msg := build_answer("stale.example.", 60)
 
 	c := make_cache(Options{max_entries = 8, max_ttl = 3600, serve_stale = true})
 	defer destroy(c)
@@ -381,7 +384,7 @@ test_stale_entries_do_not_outlive_max_stale :: proc(t: ^testing.T) {
 	defer destroy(c)
 	kb: [KEY_MAX]u8
 	key := key_for(kb[:], "ancient.example.")
-	wire, msg := build_answer("ancient.example.", 60, context.temp_allocator)
+	wire, msg := build_answer("ancient.example.", 60)
 
 	testing.expect(t, put(c, key, wire, msg), "the entry was not stored")
 	sync_expire(t, c, key, MAX_STALE + time.Minute)
@@ -421,7 +424,7 @@ test_a_stale_lookup_is_counted_as_a_miss :: proc(t: ^testing.T) {
 	kb: [KEY_MAX]u8
 	key := key_for(kb[:], "counted.example.")
 
-	wire, msg := build_answer("counted.example.", 60, context.temp_allocator)
+	wire, msg := build_answer("counted.example.", 60)
 	testing.expect(t, put(c, key, wire, msg), "the entry was not stored")
 
 	_, _, fresh := get(c, key, context.temp_allocator)
@@ -469,12 +472,11 @@ build_bulky_answer :: proc(
 	name: string,
 	count: int,
 	ttl: u32,
-	allocator := context.allocator,
 ) -> (
 	[]u8,
 	dns.Message,
 ) {
-	answers := make([]dns.Record, count, allocator)
+	answers := make([]dns.Record, count, context.temp_allocator)
 	for i in 0 ..< count {
 		answers[i] = dns.Record {
 			name = name,
@@ -491,7 +493,7 @@ build_bulky_answer :: proc(
 	}
 	m.flags.qr = true
 	m.flags.ra = true
-	return wire_and_msg(m, allocator)
+	return wire_and_msg(m)
 }
 
 /*
@@ -532,7 +534,7 @@ test_cache_holds_to_its_byte_budget :: proc(t: ^testing.T) {
 	names := make([]string, INSERTS, context.temp_allocator)
 	for i in 0 ..< INSERTS {
 		names[i] = fmt.tprintf("host%d.example.", i)
-		wire, msg := build_bulky_answer(names[i], RECORDS, 300, context.temp_allocator)
+		wire, msg := build_bulky_answer(names[i], RECORDS, 300)
 		testing.expectf(t, put(c, key_for(kb[:], names[i]), wire, msg), "put %d failed", i)
 	}
 
@@ -585,10 +587,10 @@ test_an_entry_larger_than_the_budget_is_refused :: proc(t: ^testing.T) {
 	defer destroy(c)
 	kb: [KEY_MAX]u8
 
-	small, small_msg := build_answer("small.example.", 300, context.temp_allocator)
+	small, small_msg := build_answer("small.example.", 300)
 	testing.expect(t, put(c, key_for(kb[:], "small.example."), small, small_msg), "the small answer was refused")
 
-	wire, msg := build_bulky_answer("huge.example.", 500, 300, context.temp_allocator)
+	wire, msg := build_bulky_answer("huge.example.", 500, 300)
 	testing.expect(t, !put(c, key_for(kb[:], "huge.example."), wire, msg), "an entry past the whole budget was stored")
 
 	testing.expect_value(t, len_entries(c), 1)
@@ -616,7 +618,7 @@ test_byte_accounting_comes_back_to_the_table :: proc(t: ^testing.T) {
 	kb: [KEY_MAX]u8
 
 	put_one :: proc(t: ^testing.T, c: ^Cache, kb: []u8, name: string) {
-		wire, msg := build_answer(name, 300, context.temp_allocator)
+		wire, msg := build_answer(name, 300)
 		testing.expect(t, put(c, key_for(kb, name), wire, msg), "the entry was not stored")
 	}
 
@@ -688,7 +690,7 @@ one made against the rules in force. See `Entry.checked`.
 */
 
 @(private = "file")
-build_cname_answer :: proc(name, target: string, ttl: u32, allocator := context.allocator) -> ([]u8, dns.Message) {
+build_cname_answer :: proc(name, target: string, ttl: u32) -> ([]u8, dns.Message) {
 	m := dns.Message {
 		id       = 0x3333,
 		question = []dns.Question{{name = name, type = .A, class = .IN}},
@@ -699,7 +701,7 @@ build_cname_answer :: proc(name, target: string, ttl: u32, allocator := context.
 	}
 	m.flags.qr = true
 	m.flags.ra = true
-	return wire_and_msg(m, allocator)
+	return wire_and_msg(m)
 }
 
 @(test)
@@ -707,7 +709,7 @@ test_an_entry_stored_under_the_current_number_is_not_flagged :: proc(t: ^testing
 	c := make_cache(Options{max_entries = 8, max_ttl = 3600})
 	defer destroy(c)
 
-	wire, msg := build_cname_answer("www.example.com.", "cdn.example.net.", 300, context.temp_allocator)
+	wire, msg := build_cname_answer("www.example.com.", "cdn.example.net.", 300)
 	kb: [KEY_MAX]u8
 	key := key_for(kb[:], "www.example.com.")
 	testing.expect(t, put(c, key, wire, msg, 7), "the entry was not stored")
@@ -726,12 +728,12 @@ test_an_entry_that_leads_nowhere_is_never_flagged :: proc(t: ^testing.T) {
 	// An address, and an NXDOMAIN with nothing in the answer section at all:
 	// neither has anywhere to send a client, so no change of rules can make
 	// where they lead worth looking at again.
-	wire, msg := build_answer("plain.example.com.", 300, context.temp_allocator)
+	wire, msg := build_answer("plain.example.com.", 300)
 	kb: [KEY_MAX]u8
 	key := key_for(kb[:], "plain.example.com.")
 	testing.expect(t, put(c, key, wire, msg, 1), "the entry was not stored")
 
-	nx_wire, nx_msg := build_nxdomain("gone.example.com.", 300, context.temp_allocator)
+	nx_wire, nx_msg := build_nxdomain("gone.example.com.", 300)
 	nb: [KEY_MAX]u8
 	nx_key := key_for(nb[:], "gone.example.com.")
 	testing.expect(t, put(c, nx_key, nx_wire, nx_msg, 1), "the nxdomain was not stored")
@@ -748,7 +750,7 @@ test_a_redirecting_entry_is_flagged_until_it_is_looked_at_again :: proc(t: ^test
 	c := make_cache(Options{max_entries = 8, max_ttl = 3600})
 	defer destroy(c)
 
-	wire, msg := build_cname_answer("www.example.com.", "cdn.example.net.", 300, context.temp_allocator)
+	wire, msg := build_cname_answer("www.example.com.", "cdn.example.net.", 300)
 	kb: [KEY_MAX]u8
 	key := key_for(kb[:], "www.example.com.")
 	testing.expect(t, put(c, key, wire, msg, 1), "the entry was not stored")
@@ -797,7 +799,7 @@ test_a_verdict_does_not_land_on_an_answer_that_replaced_the_one_it_was_reached_o
 	c := make_cache(Options{max_entries = 8, max_ttl = 3600})
 	defer destroy(c)
 
-	wire, msg := build_cname_answer("www.example.com.", "cdn.example.net.", 300, context.temp_allocator)
+	wire, msg := build_cname_answer("www.example.com.", "cdn.example.net.", 300)
 	kb: [KEY_MAX]u8
 	key := key_for(kb[:], "www.example.com.")
 	testing.expect(t, put(c, key, wire, msg, 1), "the entry was not stored")
@@ -807,7 +809,7 @@ test_a_verdict_does_not_land_on_an_answer_that_replaced_the_one_it_was_reached_o
 
 	// Another worker's answer takes the key, stored under an older number than
 	// the one the first worker was checking against.
-	other_wire, other_msg := build_cname_answer("www.example.com.", "tracker.example.org.", 300, context.temp_allocator)
+	other_wire, other_msg := build_cname_answer("www.example.com.", "tracker.example.org.", 300)
 	testing.expect(t, put(c, key, other_wire, other_msg, 2), "the replacement was not stored")
 
 	note_checked(c, key, hit.serial, 3, 0)
@@ -927,7 +929,7 @@ test_a_lookup_that_will_not_read_the_bytes_takes_no_copy :: proc(t: ^testing.T) 
 	c := make_cache(Options{max_entries = 8, max_ttl = 3600, serve_stale = true})
 	defer destroy(c)
 
-	wire, msg := build_cname_answer("www.example.com.", "cdn.example.net.", 300, context.temp_allocator)
+	wire, msg := build_cname_answer("www.example.com.", "cdn.example.net.", 300)
 	kb: [KEY_MAX]u8
 	key := make_key(kb[:], "www.example.com.", .A, .IN, false)
 	testing.expect(t, put(c, key, wire, msg, 1), "the entry was not stored")
@@ -942,8 +944,8 @@ test_a_lookup_that_will_not_read_the_bytes_takes_no_copy :: proc(t: ^testing.T) 
 	testing.expect(t, ok && out == nil && refused.refused == 1, "a refusal that stands came back without its flags or with bytes")
 
 	// Owed a look under rules that moved on, the bytes are what the look reads.
-	moved, owed, _ := get(c, key, context.temp_allocator, checked_against = 3, copy_refused = false)
-	testing.expect(t, owed.recheck && len(moved) == len(wire), "an entry owed a re-walk came back without its bytes")
+	moved, owed, owed_ok := get(c, key, context.temp_allocator, checked_against = 3, copy_refused = false)
+	testing.expect(t, owed_ok && owed.recheck && len(moved) == len(wire), "an entry owed a re-walk came back without its bytes")
 
 	sync_expire(t, c, key)
 	held, stale, sok := get(c, key, none, checked_against = 2, copy_stale = false)

@@ -66,7 +66,7 @@ test_a_flood_fills_every_shard_within_the_limits :: proc(t: ^testing.T) {
 	kb: [KEY_MAX]u8
 	for i in 0 ..< 3 * MAX {
 		name := fmt.tprintf("f%d.example.", i)
-		wire, msg := build_nxdomain(name, 300, context.temp_allocator)
+		wire, msg := build_nxdomain(name, 300)
 		testing.expect(t, put(c, key_for(kb[:], name), wire, msg), "the entry was not stored")
 		free_all(context.temp_allocator)
 	}
@@ -108,7 +108,7 @@ test_a_reload_counts_the_shards_again :: proc(t: ^testing.T) {
 	kb: [KEY_MAX]u8
 	for i in 0 ..< 2000 {
 		name := fmt.tprintf("m%d.example.", i)
-		wire, msg := build_answer(name, 300, context.temp_allocator)
+		wire, msg := build_answer(name, 300)
 		testing.expect(t, put(c, key_for(kb[:], name), wire, msg))
 		free_all(context.temp_allocator)
 	}
@@ -186,7 +186,7 @@ test_a_reload_hands_no_serial_out_twice :: proc(t: ^testing.T) {
 	for i in 0 ..< 200 {
 		defer free_all(context.temp_allocator)
 		name := fmt.tprintf("q%d.example.", i)
-		wire, msg := build_answer(name, 300, context.temp_allocator)
+		wire, msg := build_answer(name, 300)
 		key = key_for(kb[:], name)
 		testing.expect(t, put(c, key, wire, msg), "the entry was not stored")
 		_, hit, hit_found := get(c, key, context.temp_allocator)
@@ -200,7 +200,7 @@ test_a_reload_hands_no_serial_out_twice :: proc(t: ^testing.T) {
 	for i in 0 ..< 200 {
 		defer free_all(context.temp_allocator)
 		name := fmt.tprintf("q%d.example.", i)
-		wire, msg := build_answer(name, 300, context.temp_allocator)
+		wire, msg := build_answer(name, 300)
 		key = key_for(kb[:], name)
 		testing.expect(t, put(c, key, wire, msg), "the entry was not stored")
 		_, hit, hit_found := get(c, key, context.temp_allocator)
@@ -219,7 +219,7 @@ test_stats_add_up_across_shards :: proc(t: ^testing.T) {
 	kb: [KEY_MAX]u8
 	for i in 0 ..< 100 {
 		name := fmt.tprintf("s%d.example.", i)
-		wire, msg := build_answer(name, 300, context.temp_allocator)
+		wire, msg := build_answer(name, 300)
 		testing.expect(t, put(c, key_for(kb[:], name), wire, msg))
 		_, _, ok := get(c, key_for(kb[:], name), context.temp_allocator)
 		testing.expect(t, ok)
@@ -332,7 +332,7 @@ test_shards_account_under_concurrency :: proc(t: ^testing.T) {
 			for i in 0 ..< ROUNDS {
 				name := fmt.tprintf("r%d.example.", (i * 7 + r.id) % 3000)
 				key := key_for(kb[:], name)
-				wire, msg := build_nxdomain(name, 300, context.temp_allocator)
+				wire, msg := build_nxdomain(name, 300)
 				_ = put(r.c, key, wire, msg) // lint:allow a store the race refuses is part of the race; the counts are checked after
 				if _, hit, ok := get(r.c, key, context.temp_allocator); ok && i % 5 == 0 {
 					forget(r.c, key, hit.serial)
@@ -343,8 +343,14 @@ test_shards_account_under_concurrency :: proc(t: ^testing.T) {
 				free_all(context.temp_allocator)
 			}
 		})
+		if !testing.expectf(t, ts[i] != nil, "cannot start racer %d", i) {
+			break
+		}
 	}
 	for th in ts {
+		if th == nil {
+			continue
+		}
 		thread.join(th)
 		thread.destroy(th)
 	}

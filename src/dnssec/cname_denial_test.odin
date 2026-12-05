@@ -422,7 +422,7 @@ cd_validate :: proc(key: string, unreachable: ^string = nil, edit: proc(msg: ^dn
 			panic("the fixture does not decode")
 		}
 		edit(&msg)
-		encoded, _, eerr := dns.encode_message(msg, context.temp_allocator, dns.MAX_MESSAGE)
+		encoded, _, eerr := dns.encode_message(msg, context.temp_allocator)
 		if eerr != .None {
 			panic("the edited fixture does not encode")
 		}
@@ -591,6 +591,6 @@ test_an_opt_out_wildcard_does_not_buy_past_the_denial_after_a_cname :: proc(t: ^
 	testing.expectf(t, unproven.status == .Bogus, "an unproven denial behind an opt-out wildcard: got %v (%q)", unproven.status, unproven.reason)
 	proven := cd_validate("cd_opt_out_wildcard_proven")
 	testing.expectf(t, proven.status == .Insecure, "a proven denial behind an opt-out wildcard: got %v (%q)", proven.status, proven.reason)
-	testing.expectf(t, proven.reason == "unsigned zone", "the reason is %q", proven.reason)
+	testing.expectf(t, proven.reason == UNSIGNED_ZONE, "the reason is %q", proven.reason)
 	free_all(context.temp_allocator)
 }

@@ -138,15 +138,12 @@ test_cname_a_dname_does_not_account_for_is_refused :: proc(t: ^testing.T) {
 	DNAME in existence - which is a great deal worse than the bug it set out
 	to fix.
 	*/
-	v := scenario_validator(&DNAME_FIXTURES, DNAME_ANCHOR)
-	defer destroy_validator(v)
-
-	result := validate(
-		v,
+	result := scenario_validate(
+		&DNAME_FIXTURES,
 		"a.dnametest.",
 		.A,
 		scenario_fixture(DNAME_FIXTURES, "dname_answer_mismatched"),
-		fixture_now(),
+		DNAME_ANCHOR,
 	)
 	testing.expectf(
 		t,
@@ -260,9 +257,6 @@ a second is not one a DNAME produced.
 */
 @(test)
 test_a_second_cname_beside_a_dname_synthesis_is_not_authenticated :: proc(t: ^testing.T) {
-	v := scenario_validator(&DNAME_FIXTURES, DNAME_ANCHOR)
-	defer destroy_validator(v)
-
 	msg, derr := dns.decode_message(scenario_fixture(DNAME_FIXTURES, "dname_answer"), context.temp_allocator)
 	if !testing.expect(t, derr == .None, "the fixture did not decode") {
 		return
@@ -292,10 +286,10 @@ test_a_second_cname_beside_a_dname_synthesis_is_not_authenticated :: proc(t: ^te
 	}
 	msg.answer = answer[:]
 
-	tampered, _, enc := dns.encode_message(msg, context.temp_allocator, dns.MAX_MESSAGE)
+	tampered, _, enc := dns.encode_message(msg, context.temp_allocator)
 	testing.expect_value(t, enc, dns.Encode_Error.None)
 
-	result := validate(v, "a.dnametest.", .A, tampered, fixture_now())
+	result := scenario_validate(&DNAME_FIXTURES, "a.dnametest.", .A, tampered, DNAME_ANCHOR)
 	if result.status == .Secure {
 		// If the verdict stands, the planted record must not be in what it covers.
 		out, ok := strip_unauthenticated(tampered, result, context.temp_allocator)
@@ -329,11 +323,8 @@ with, held to the DNAME's signature, and never with zero for want of one (#337).
 */
 @(test)
 test_a_synthesized_cname_keeps_its_ttl :: proc(t: ^testing.T) {
-	v := scenario_validator(&DNAME_FIXTURES, DNAME_ANCHOR)
-	defer destroy_validator(v)
-
 	wire := scenario_fixture(DNAME_FIXTURES, "dname_answer")
-	result := validate(v, "a.dnametest.", .A, wire, fixture_now())
+	result := scenario_validate(&DNAME_FIXTURES, "a.dnametest.", .A, wire, DNAME_ANCHOR)
 	testing.expect_value(t, result.status, Status.Secure)
 	out, ok := strip_unauthenticated(wire, result)
 	if !testing.expect(t, ok, "the prune failed") {
@@ -496,6 +487,19 @@ dname_judged :: proc(t: ^testing.T, cnames: int, forge: bool) -> (verifications:
 	return budget.verifications, verdict, true
 }
 
+// What the walk to `dnametest.` costs alone, which judging any answer there spends first.
+@(private = "file")
+dname_walk_cost :: proc(t: ^testing.T) -> (verifications: int, ok: bool) {
+	v := scenario_validator(&DNAME_FIXTURES, DNAME_ANCHOR)
+	defer destroy_validator(v)
+	budget := query_budget(v)
+	status, _, _ := zone_trust(v, &budget, "dnametest.", fixture_now(), context.temp_allocator) // lint:allow the keys and zone are not errors; only what the walk spends is wanted
+	if !testing.expectf(t, status == .Secure, "the walk to dnametest. did not establish, got %v", status) {
+		return 0, false
+	}
+	return budget.verifications, true
+}
+
 /*
 A DNAME is judged once however many CNAMEs it is asked to cover. Checked again
 for each, a forged one costs a verification per CNAME, and the signatures around
@@ -505,13 +509,14 @@ it a pass each (issue #795).
 test_a_forged_dname_is_checked_once :: proc(t: ^testing.T) {
 	one, one_verdict, one_ok := dname_judged(t, 1, forge = true)
 	many, many_verdict, many_ok := dname_judged(t, 16, forge = true)
-	if !one_ok || !many_ok {
+	walk, walk_ok := dname_walk_cost(t)
+	if !one_ok || !many_ok || !walk_ok {
 		return
 	}
 	testing.expect_value(t, one_verdict.worst, Status.Bogus)
 	testing.expect_value(t, many_verdict.worst, Status.Bogus)
-	// The forged signature was tried, which is what costs.
-	testing.expectf(t, one > 0, "judging a forged DNAME verified nothing")
+	// The forged signature was tried, which is what costs past the walk.
+	testing.expectf(t, one > walk, "judging a forged DNAME verified nothing past the %d the walk took", walk)
 	testing.expectf(t, many == one, "a forged DNAME covering 16 more CNAMEs took %d verifications against %d for one", many, one)
 	free_all(context.temp_allocator)
 }

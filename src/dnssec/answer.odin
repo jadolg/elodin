@@ -779,7 +779,7 @@ validate_denial :: proc(
 		if budget.walk_past_ceiling {
 			return {status = .Indeterminate, reason = NSEC3_OVER_CEILING}
 		}
-		return {status = .Bogus, reason = "no denial of existence", lapsed = records.lapsed}
+		return {status = .Bogus, reason = NO_DENIAL, lapsed = records.lapsed}
 	}
 
 	before := nsec3_refusals(&budget.nsec3)

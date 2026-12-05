@@ -187,7 +187,7 @@ test_answer_roundtrip_all_rdata :: proc(t: ^testing.T) {
 	m.flags.qr = true
 	m.flags.ra = true
 
-	wire, trunc, err := encode_message(m, context.temp_allocator, MAX_MESSAGE)
+	wire, trunc, err := encode_message(m, context.temp_allocator)
 	testing.expect_value(t, err, Encode_Error.None)
 	testing.expect(t, !trunc, "unexpected truncation")
 
@@ -241,9 +241,9 @@ test_compression_is_used :: proc(t: ^testing.T) {
 			{name = "www.example.com.", type = .A, class = .IN, ttl = 60, data = Rdata_A{addr = {5, 6, 7, 8}}},
 		},
 	}
-	compressed, _, err := encode_message(m, context.temp_allocator, MAX_MESSAGE, compress = true)
+	compressed, _, err := encode_message(m, context.temp_allocator, compress = true)
 	testing.expect_value(t, err, Encode_Error.None)
-	plain, _, err2 := encode_message(m, context.temp_allocator, MAX_MESSAGE, compress = false)
+	plain, _, err2 := encode_message(m, context.temp_allocator, compress = false)
 	testing.expect_value(t, err2, Encode_Error.None)
 	testing.expect(t, len(compressed) < len(plain), "compression did not shrink the message")
 

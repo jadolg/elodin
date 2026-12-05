@@ -11,7 +11,7 @@ so a downstream resolver or stub holds a record no longer than this cache does.
 
 @(private = "file")
 served_ttl :: proc(t: ^testing.T, c: ^Cache, name: string, ttl: u32) -> (u32, bool) {
-	wire, msg := build_answer(name, ttl, context.temp_allocator)
+	wire, msg := build_answer(name, ttl)
 	kb: [KEY_MAX]u8
 	key := key_for(kb[:], name)
 	if !testing.expect(t, put(c, key, wire, msg), "the answer was not stored") {
@@ -32,9 +32,9 @@ served_ttl :: proc(t: ^testing.T, c: ^Cache, name: string, ttl: u32) -> (u32, bo
 }
 
 /*
-`cache.max_ttl` is applied to the TTL that goes out, as `cache.min_ttl` is
-(`patch_ttls` takes them as a ceiling and a floor): both settings are statements
-about what anybody else is told.
+`cache.max_ttl` is applied to the TTL that goes out, as `cache.min_ttl` is: the
+ceiling when the entry is stored, the floor when it is read. Both settings are
+statements about what anybody else is told.
 */
 @(test)
 test_max_ttl_bounds_the_ttl_the_client_is_given :: proc(t: ^testing.T) {
@@ -106,7 +106,7 @@ test_a_stale_answer_is_bounded_by_max_ttl :: proc(t: ^testing.T) {
 	c := make_cache(Options{max_entries = 8, max_ttl = 10, serve_stale = true})
 	defer destroy(c)
 
-	wire, msg := build_answer("stale.example.", 300, context.temp_allocator)
+	wire, msg := build_answer("stale.example.", 300)
 	kb: [KEY_MAX]u8
 	key := key_for(kb[:], "stale.example.")
 	if !testing.expect(t, put(c, key, wire, msg), "the answer was not stored") {

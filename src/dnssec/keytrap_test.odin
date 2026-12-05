@@ -142,7 +142,7 @@ kt_pad :: proc(wire: []u8, pad: Padding, allocator: mem.Allocator) -> []u8 {
 	}
 	msg.answer = answer[:]
 
-	out, _, enc := dns.encode_message(msg, allocator, dns.MAX_MESSAGE)
+	out, _, enc := dns.encode_message(msg, allocator)
 	if enc != .None {
 		panic("the padded response did not re-encode")
 	}

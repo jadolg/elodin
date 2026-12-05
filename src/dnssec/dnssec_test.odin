@@ -35,12 +35,6 @@ trust :: proc(v: ^Validator, name: string) -> (Status, []Dnskey, string) {
 	return zone_trust(v, &budget, name, fixture_now(), context.temp_allocator)
 }
 
-@(private = "file")
-validate_fixture :: proc(v: ^Validator, key: string, qname: string, qtype: dns.Type) -> Result {
-	f := fixture(key)
-	return validate(v, qname, qtype, testkit.unhex(f.wire), fixture_now())
-}
-
 // ---------------------------------------------------------------------------
 // Pieces
 // ---------------------------------------------------------------------------
@@ -356,20 +350,17 @@ test_validates_ecdsa_answer :: proc(t: ^testing.T) {
 	v := scenario_validator(&FIXTURES)
 	defer destroy_validator(v)
 
-	result := validate_fixture(v, "example_a", "www.example.com.", .A)
+	result := validate(v, "www.example.com.", .A, scenario_fixture(FIXTURES, "example_a"), fixture_now())
 	testing.expect_value(t, result.status, Status.Secure)
 
-	other := validate_fixture(v, "cloudflare_a", "www.cloudflare.com.", .A)
+	other := validate(v, "www.cloudflare.com.", .A, scenario_fixture(FIXTURES, "cloudflare_a"), fixture_now())
 	testing.expect_value(t, other.status, Status.Secure)
 	free_all(context.temp_allocator)
 }
 
 @(test)
 test_validates_ed25519_answer :: proc(t: ^testing.T) {
-	v := scenario_validator(&FIXTURES)
-	defer destroy_validator(v)
-
-	result := validate_fixture(v, "ed25519_a", "ed25519.nl.", .A)
+	result := scenario_validate(&FIXTURES, "ed25519.nl.", .A, scenario_fixture(FIXTURES, "ed25519_a"))
 	testing.expect_value(t, result.status, Status.Secure)
 	free_all(context.temp_allocator)
 }
@@ -377,10 +368,7 @@ test_validates_ed25519_answer :: proc(t: ^testing.T) {
 @(test)
 test_validates_nsec_name_error :: proc(t: ^testing.T) {
 	// The root zone uses NSEC, so a nonexistent top-level name is denied with it.
-	v := scenario_validator(&FIXTURES)
-	defer destroy_validator(v)
-
-	result := validate_fixture(v, "nxdomain_root", "zzzz-does-not-exist-xq7.", .A)
+	result := scenario_validate(&FIXTURES, "zzzz-does-not-exist-xq7.", .A, scenario_fixture(FIXTURES, "nxdomain_root"))
 	testing.expect_value(t, result.status, Status.Secure)
 	free_all(context.temp_allocator)
 }
@@ -388,10 +376,7 @@ test_validates_nsec_name_error :: proc(t: ^testing.T) {
 @(test)
 test_validates_nsec3_name_error :: proc(t: ^testing.T) {
 	// com uses NSEC3 with opt-out.
-	v := scenario_validator(&FIXTURES)
-	defer destroy_validator(v)
-
-	result := validate_fixture(v, "nxdomain_com", "zzzz-does-not-exist-xq7.com.", .A)
+	result := scenario_validate(&FIXTURES, "zzzz-does-not-exist-xq7.com.", .A, scenario_fixture(FIXTURES, "nxdomain_com"))
 	// com's chain to the name is opt-out, so the walk settles it as an
 	// unsigned delegation: insecure, and never bogus.
 	testing.expectf(t, result.status == .Insecure, "an NSEC3 name error under an opt-out span should be insecure, got %v", result.status)
@@ -477,7 +462,7 @@ test_an_nsec_denial_that_fails_is_bogus_even_with_the_hashing_spent :: proc(t: ^
 	spent.nsec3.spent = 3
 	result := validate_denial(v, &spent, msg, qname, .NSEC, .IN, u32(FIXTURE_TIME), fixture_now(), context.temp_allocator)
 	testing.expect_value(t, result.status, Status.Bogus)
-	testing.expect_value(t, result.reason, "denial of existence not proven")
+	testing.expect_value(t, result.reason, DENIAL_NOT_PROVEN)
 	free_all(context.temp_allocator)
 }
 
@@ -485,10 +470,7 @@ test_an_nsec_denial_that_fails_is_bogus_even_with_the_hashing_spent :: proc(t: ^
 test_validates_nodata :: proc(t: ^testing.T) {
 	// cloudflare.com answers a nonexistent name with NODATA and an NSEC that
 	// spans it, the "black lies" arrangement.
-	v := scenario_validator(&FIXTURES)
-	defer destroy_validator(v)
-
-	result := validate_fixture(v, "nodata_cloudflare", "nosuchname-xq7.cloudflare.com.", .A)
+	result := scenario_validate(&FIXTURES, "nosuchname-xq7.cloudflare.com.", .A, scenario_fixture(FIXTURES, "nodata_cloudflare"))
 	testing.expect_value(t, result.status, Status.Secure)
 	free_all(context.temp_allocator)
 }
@@ -530,13 +512,10 @@ test_injected_signer_cannot_downgrade_a_denial :: proc(t: ^testing.T) {
 	insecure - a forged NXDOMAIN accepted on the strength of one added record.
 	The zone has to come from the name that was asked about.
 	*/
-	v := scenario_validator(&FIXTURES)
-	defer destroy_validator(v)
-
 	// reddit.com is unsigned in the captured set.
 	tampered := plant_in_nxdomain(junk_rrsig("zzzz-does-not-exist-xq7.", "reddit.com.", .NSEC, 1), as_answer = false)
 
-	result := validate(v, "zzzz-does-not-exist-xq7.", .A, tampered, fixture_now())
+	result := scenario_validate(&FIXTURES, "zzzz-does-not-exist-xq7.", .A, tampered)
 	testing.expect_value(t, result.status, Status.Secure)
 	free_all(context.temp_allocator)
 }
@@ -557,12 +536,9 @@ test_injected_answer_record_cannot_skip_a_denial :: proc(t: ^testing.T) {
 	proves the name is absent. A forged NXDOMAIN for a name in the signed root
 	has to be refused.
 	*/
-	v := scenario_validator(&FIXTURES)
-	defer destroy_validator(v)
-
 	tampered := plant_in_nxdomain(junk_rrsig("zzzz-does-not-exist-xq7.", "reddit.com.", .NSEC, 1), as_answer = true)
 
-	result := validate(v, "zzzz-does-not-exist-xq7.", .A, tampered, fixture_now())
+	result := scenario_validate(&FIXTURES, "zzzz-does-not-exist-xq7.", .A, tampered)
 	testing.expect(
 		t,
 		result.status == .Bogus || result.status == .Indeterminate,
@@ -579,12 +555,9 @@ test_rrsig_question_has_nothing_to_authenticate :: proc(t: ^testing.T) {
 	answered by records that carry no signature - insecure rather than bogus,
 	and no denial of existence to demand.
 	*/
-	v := scenario_validator(&FIXTURES)
-	defer destroy_validator(v)
-
 	tampered := plant_in_nxdomain(junk_rrsig("example.com.", "example.com.", .A, 2), as_answer = true)
 
-	result := validate(v, "example.com.", .RRSIG, tampered, fixture_now())
+	result := scenario_validate(&FIXTURES, "example.com.", .RRSIG, tampered)
 	testing.expect_value(t, result.status, Status.Insecure)
 	free_all(context.temp_allocator)
 }
@@ -593,10 +566,7 @@ test_rrsig_question_has_nothing_to_authenticate :: proc(t: ^testing.T) {
 test_unsigned_delegation_is_insecure :: proc(t: ^testing.T) {
 	// reddit.com has no DS record in com, so its data is unsigned - which is a
 	// different thing from forged, and must not be refused.
-	v := scenario_validator(&FIXTURES)
-	defer destroy_validator(v)
-
-	result := validate_fixture(v, "reddit_a", "www.reddit.com.", .A)
+	result := scenario_validate(&FIXTURES, "www.reddit.com.", .A, scenario_fixture(FIXTURES, "reddit_a"))
 	testing.expect_value(t, result.status, Status.Insecure)
 	free_all(context.temp_allocator)
 }
@@ -615,12 +585,10 @@ test_a_ds_question_is_settled_by_the_parents_opt_out_span :: proc(t: ^testing.T)
 	all, which reaches the same verdict for every DS NODATA under an insecure
 	delegation, including those the parent has proven outright.
 	*/
-	v := scenario_validator(&FIXTURES)
-	defer destroy_validator(v)
-	result := validate_fixture(v, "reddit_ds", "reddit.com.", .DS)
+	result := scenario_validate(&FIXTURES, "reddit.com.", .DS, scenario_fixture(FIXTURES, "reddit_ds"))
 	testing.expectf(
 		t,
-		result.status == .Insecure && result.reason == "opt-out span",
+		result.status == .Insecure && result.reason == OPT_OUT_SPAN,
 		"got %v (%q)",
 		result.status,
 		result.reason,
@@ -636,18 +604,18 @@ test_a_ds_question_is_settled_by_the_parents_opt_out_span :: proc(t: ^testing.T)
 test_upstream_errors_are_not_called_forgeries :: proc(t: ^testing.T) {
 	// A REFUSED carries nothing to authenticate. Insisting on a denial of
 	// existence would turn every upstream error into a DNSSEC failure.
-	v := scenario_validator(&FIXTURES)
-	defer destroy_validator(v)
-
 	msg := dns.Message {
 		id       = 1,
 		question = []dns.Question{{name = "www.example.com.", type = .A, class = .IN}},
 	}
 	msg.flags.qr = true
 	msg.flags.rcode = u8(dns.Rcode.Refused)
-	wire, _, _ := dns.encode_message(msg, context.temp_allocator)
+	wire, _, enc := dns.encode_message(msg, context.temp_allocator)
+	if !testing.expect_value(t, enc, dns.Encode_Error.None) {
+		return
+	}
 
-	result := validate(v, "www.example.com.", .A, wire, fixture_now())
+	result := scenario_validate(&FIXTURES, "www.example.com.", .A, wire)
 	testing.expect_value(t, result.status, Status.Insecure)
 	free_all(context.temp_allocator)
 }
@@ -657,11 +625,11 @@ test_an_answer_of_only_signatures_is_not_secure :: proc(t: ^testing.T) {
 	// An RRSIG RRset is never itself signed, so a question about one cannot be
 	// answered authentically. Reporting the empty check as a pass would put the
 	// AD bit on data nothing vouched for.
-	v := scenario_validator(&FIXTURES)
-	defer destroy_validator(v)
-
 	wire := scenario_fixture(FIXTURES, "example_a")
-	msg, _ := dns.decode_message(wire, context.temp_allocator)
+	msg, derr := dns.decode_message(wire, context.temp_allocator)
+	if !testing.expect_value(t, derr, dns.Decode_Error.None) {
+		return
+	}
 
 	only_sigs := make([dynamic]dns.Record, 0, len(msg.answer), context.temp_allocator)
 	for rec in msg.answer {
@@ -672,8 +640,11 @@ test_an_answer_of_only_signatures_is_not_secure :: proc(t: ^testing.T) {
 	testing.expect(t, len(only_sigs) > 0, "fixture should carry a signature")
 	msg.answer = only_sigs[:]
 
-	rebuilt, _, _ := dns.encode_message(msg, context.temp_allocator)
-	result := validate(v, "www.example.com.", .RRSIG, rebuilt, fixture_now())
+	rebuilt, _, enc := dns.encode_message(msg, context.temp_allocator)
+	if !testing.expect_value(t, enc, dns.Encode_Error.None) {
+		return
+	}
+	result := scenario_validate(&FIXTURES, "www.example.com.", .RRSIG, rebuilt)
 	testing.expect_value(t, result.status, Status.Insecure)
 	free_all(context.temp_allocator)
 }
@@ -734,7 +705,9 @@ test_one_question_cannot_provoke_unbounded_lookups :: proc(t: ^testing.T) {
 	}
 	msg.flags.qr = true
 	wire, _, enc := dns.encode_message(msg, context.temp_allocator)
-	testing.expect_value(t, enc, dns.Encode_Error.None)
+	if !testing.expect_value(t, enc, dns.Encode_Error.None) {
+		return
+	}
 
 	result := validate(v, "a0.example.com.", .A, wire, fixture_now())
 	testing.expect(t, result.status != .Secure, "none of these signatures are real")
@@ -817,11 +790,11 @@ test_key_tag_collision_does_not_satisfy_the_ds :: proc(t: ^testing.T) {
 
 @(test)
 test_tampered_answer_is_bogus :: proc(t: ^testing.T) {
-	v := scenario_validator(&FIXTURES)
-	defer destroy_validator(v)
-
 	wire := scenario_fixture(FIXTURES, "example_a")
-	msg, _ := dns.decode_message(wire, context.temp_allocator)
+	msg, derr := dns.decode_message(wire, context.temp_allocator)
+	if !testing.expect_value(t, derr, dns.Decode_Error.None) {
+		return
+	}
 
 	// Rewrite the address the client would use, leaving the signature alone.
 	touched := false
@@ -837,20 +810,22 @@ test_tampered_answer_is_bogus :: proc(t: ^testing.T) {
 	testing.expect(t, touched, "fixture should contain an A record")
 
 	forged, _, enc := dns.encode_message(msg, context.temp_allocator)
-	testing.expect_value(t, enc, dns.Encode_Error.None)
+	if !testing.expect_value(t, enc, dns.Encode_Error.None) {
+		return
+	}
 
-	result := validate(v, "www.example.com.", .A, forged, fixture_now())
+	result := scenario_validate(&FIXTURES, "www.example.com.", .A, forged)
 	testing.expect_value(t, result.status, Status.Bogus)
 	free_all(context.temp_allocator)
 }
 
 @(test)
 test_stripped_signature_is_bogus :: proc(t: ^testing.T) {
-	v := scenario_validator(&FIXTURES)
-	defer destroy_validator(v)
-
 	wire := scenario_fixture(FIXTURES, "example_a")
-	msg, _ := dns.decode_message(wire, context.temp_allocator)
+	msg, derr := dns.decode_message(wire, context.temp_allocator)
+	if !testing.expect_value(t, derr, dns.Decode_Error.None) {
+		return
+	}
 
 	kept := make([dynamic]dns.Record, 0, len(msg.answer), context.temp_allocator)
 	for rec in msg.answer {
@@ -860,21 +835,20 @@ test_stripped_signature_is_bogus :: proc(t: ^testing.T) {
 	}
 	msg.answer = kept[:]
 
-	stripped, _, _ := dns.encode_message(msg, context.temp_allocator)
-	result := validate(v, "www.example.com.", .A, stripped, fixture_now())
+	stripped, _, enc := dns.encode_message(msg, context.temp_allocator)
+	if !testing.expect_value(t, enc, dns.Encode_Error.None) {
+		return
+	}
+	result := scenario_validate(&FIXTURES, "www.example.com.", .A, stripped)
 	testing.expect_value(t, result.status, Status.Bogus)
 	free_all(context.temp_allocator)
 }
 
 @(test)
 test_expired_signature_is_bogus :: proc(t: ^testing.T) {
-	v := scenario_validator(&FIXTURES)
-	defer destroy_validator(v)
-
 	f := fixture("example_a")
 	// A year past every signature in the set.
-	late := time.unix(FIXTURE_TIME + 365 * 24 * 3600, 0)
-	result := validate(v, "www.example.com.", .A, testkit.unhex(f.wire), late)
+	result := scenario_validate(&FIXTURES, "www.example.com.", .A, testkit.unhex(f.wire), now = FIXTURE_TIME + 365 * 24 * 3600)
 	testing.expect_value(t, result.status, Status.Bogus)
 	free_all(context.temp_allocator)
 }
@@ -890,7 +864,7 @@ test_wrong_trust_anchor_is_bogus :: proc(t: ^testing.T) {
 	v := make_validator(scenario_query, &FIXTURES, Options{anchors = anchors})
 	defer destroy_validator(v)
 
-	result := validate_fixture(v, "example_a", "www.example.com.", .A)
+	result := validate(v, "www.example.com.", .A, scenario_fixture(FIXTURES, "example_a"), fixture_now())
 	testing.expect_value(t, result.status, Status.Bogus)
 	free_all(context.temp_allocator)
 }
@@ -977,7 +951,9 @@ test_answer_for_another_name_is_not_authentic :: proc(t: ^testing.T) {
 	msg.question = question
 
 	tampered, _, enc := dns.encode_message(msg, context.temp_allocator)
-	testing.expect_value(t, enc, dns.Encode_Error.None)
+	if !testing.expect_value(t, enc, dns.Encode_Error.None) {
+		return
+	}
 
 	result := validate(v, "www.example.com.", .A, tampered, fixture_now())
 	testing.expectf(
@@ -1004,7 +980,7 @@ test_cached_key_set_holds_no_gaps :: proc(t: ^testing.T) {
 	`validate_rrset` turns into insecure. A cache quietly holding entries that
 	mean "treat this zone as unsigned" is the wrong way round for a validator.
 	*/
-	v := make_validator(scenario_query, &FIXTURES, Options{})
+	v := scenario_validator(&FIXTURES)
 	defer destroy_validator(v)
 
 	// One key that parses, one that cannot: too short to hold a public key.
@@ -1378,7 +1354,9 @@ test_reason_belongs_to_the_returned_verdict :: proc(t: ^testing.T) {
 	msg.flags.ra = true
 
 	wire, _, enc := dns.encode_message(msg, context.temp_allocator)
-	testing.expect_value(t, enc, dns.Encode_Error.None)
+	if !testing.expect_value(t, enc, dns.Encode_Error.None) {
+		return
+	}
 
 	result := validate(v, "a.example.com.", .A, wire, fixture_now())
 	testing.expect_value(t, result.status, Status.Indeterminate)

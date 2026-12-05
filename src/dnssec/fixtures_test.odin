@@ -202,10 +202,6 @@ arena_used :: proc() -> int {
 // against it is refused.
 SPENT :: dns.REQUEST_DECODE_BUDGET + 1
 
-// The reason a proof that proves nothing gets. Production writes it as a
-// literal, so the tests name it once here.
-NO_DENIAL :: "no denial of existence"
-
 // The fixture under `key` in `table`, the captured set when that is nil. A key
 // the table lacks is a broken test.
 fixture :: proc(key: string, table: []Fixture = nil) -> Fixture {
@@ -277,15 +273,33 @@ scenario_validate :: proc(fixtures: ^[]Fixture, qname: string, qtype: dns.Type, 
 
 /*
 An upstream that counts what it is asked: every lookup, the lookups no fixture
-answers, and the first name asked. It answers from `fixtures`, so with none it
-answers nothing. A nil ctx refuses without counting, for a test that reaches no
-upstream at all.
+answers, the first name asked, and every name and type in order, on the
+temporary allocator. It answers from `fixtures`, so with none it answers
+nothing. A nil ctx refuses without counting, for a test that reaches no upstream
+at all.
 */
 Counting_Upstream :: struct {
 	fixtures: []Fixture,
 	calls:    int,
 	misses:   int,
 	first:    string,
+	asked:    [dynamic]Lookup,
+}
+
+// One name and type a `Counting_Upstream` was asked for.
+Lookup :: struct {
+	name: string,
+	type: dns.Type,
+}
+
+// Whether `u` was asked for `type` at `name`.
+counting_asked :: proc(u: Counting_Upstream, name: string, type: dns.Type) -> bool {
+	for ask in u.asked {
+		if ask.type == type && dns.name_equal_fold(ask.name, name) {
+			return true
+		}
+	}
+	return false
 }
 
 counting_query :: proc(ctx: rawptr, name: string, type: dns.Type, allocator: mem.Allocator, _: ^time.Tick) -> ([]u8, bool) {
@@ -297,6 +311,10 @@ counting_query :: proc(ctx: rawptr, name: string, type: dns.Type, allocator: mem
 	if u.first == "" {
 		u.first = strings.clone(name, context.temp_allocator)
 	}
+	if u.asked == nil {
+		u.asked = make([dynamic]Lookup, context.temp_allocator)
+	}
+	append(&u.asked, Lookup{strings.clone(name, context.temp_allocator), type})
 	wire, ok := fixture_answer(u.fixtures, name, type, allocator)
 	if !ok {
 		u.misses += 1

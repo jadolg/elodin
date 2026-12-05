@@ -342,9 +342,9 @@ What the cache may hold when the operator has not said.
 A count on its own is not a bound on memory. An entry holds the response as it
 arrived - up to 64 KiB, since a query over TCP, DoT or DoH is answered with the
 whole message rather than a 512-byte UDP one - plus an offset and a TTL for
-every record in it, which for a response packed with minimal records comes to
-about twice the wire size again. Ten thousand of those is on the order of 640 MB
-for a setting that reads like a modest cache, and an attacker serving maximal
+every record in it, six bytes against the eleven of the smallest record, so a
+response packed with minimal records costs about half its wire size again. Ten
+thousand of those is on the order of 1 GB for a setting that reads like a modest cache, and an attacker serving maximal
 answers from a zone it controls needs only distinct names to walk elodin there.
 The end of that is the resolver being killed for the memory it took, which on a
 box where elodin is the system resolver takes name resolution with it.
@@ -1355,8 +1355,8 @@ put :: proc(
 	What sends one is an attacker. Take a zone's own signed answer - the TLSA
 	record for a mail host, say - rewrite the low nibble of byte 3, and the
 	records and their signatures are untouched and still verify. `validate_answer`
-refuses that outright, which is where the harm is actually closed; this is
-the same shape stopped one layer further out, on the paths no validator
+	refuses that outright, which is where the harm is actually closed; this is
+	the same shape stopped one layer further out, on the paths no validator
 	runs on. Cached, it is far worse than forwarded: the negative branch below
 	reads the lifetime from an SOA, and the one the zone's own denials carry
 	would do - up to `negative_ttl`, five minutes by default, of every client
@@ -1490,8 +1490,8 @@ the same shape stopped one layer further out, on the paths no validator
 	that outlives the poisoning. It is why dnsmasq's `--max-ttl`, Unbound's
 	`cache-max-ttl` and BIND's `max-cache-ttl` all rewrite the TTL in the answer
 	they hand out. The mirror of `min_ttl`, which reaches the client as well -
-`patch_ttls` takes it as a floor - so the pair says the same kind of
-thing in both directions.
+	`patch_ttls` takes it as a floor - so the pair says the same kind of
+	thing in both directions.
 
 	And no longer than its signatures. RFC 4034 section 3.1.5: an RRSIG "MUST
 	NOT be used for authentication after the expiration date", and a DO client

@@ -934,7 +934,7 @@ encode_rebuilt :: proc(m: Message, allocator: mem.Allocator, every_opt := false)
 	if every_opt {
 		encoded, truncated, eerr = encode_with_every_opt(m, context.temp_allocator)
 	} else {
-		encoded, truncated, eerr = encode_message(m, context.temp_allocator, MAX_MESSAGE)
+		encoded, truncated, eerr = encode_message(m, context.temp_allocator)
 	}
 	if eerr != .None || truncated {
 		return nil, false

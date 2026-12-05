@@ -139,17 +139,12 @@ test_a_key_above_the_anchor_does_not_vouch_for_a_name_inside_it :: proc(t: ^test
 	// (RFC 6840 Appendix C.1), so a signer above it - a public ancestor's view
 	// of a split-horizon name - is not a key the zone's names are read against.
 	answer := scenario_fixture(BA_FIXTURES, "ba_root_signed_answer")
-	now := fixture_now()
 
 	// The premise: with only the root anchored, the root's signature holds.
-	public := scenario_validator(&BA_FIXTURES, BA_ROOT_ANCHOR)
-	defer destroy_validator(public)
-	premise := validate(public, "www.corp.", .A, answer, now)
+	premise := scenario_validate(&BA_FIXTURES, "www.corp.", .A, answer, BA_ROOT_ANCHOR)
 	testing.expectf(t, premise.status == .Secure, "root anchor only: want Secure, got %v (%q)", premise.status, premise.reason)
 
-	v := scenario_validator(&BA_FIXTURES, BA_ROOT_ANCHOR, BA_CORP_ANCHOR)
-	defer destroy_validator(v)
-	result := validate(v, "www.corp.", .A, answer, now)
+	result := scenario_validate(&BA_FIXTURES, "www.corp.", .A, answer, BA_ROOT_ANCHOR, BA_CORP_ANCHOR)
 	testing.expectf(t, result.status == .Bogus, "a root signature under a corp. anchor: want Bogus, got %v (%q)", result.status, result.reason)
 	free_all(context.temp_allocator)
 }
@@ -159,11 +154,8 @@ test_a_ds_at_an_anchored_zone_is_the_parents :: proc(t: ^testing.T) {
 	// A DS lives in the parent (RFC 4035 section 5.3.1), so `corp. DS` is
 	// walked to the root and read against the root's key - the `corp.` anchor
 	// sits below the zone that answers it and has no say.
-	v := scenario_validator(&BA_FIXTURES, BA_ROOT_ANCHOR, BA_CORP_ANCHOR)
-	defer destroy_validator(v)
-
 	denial := scenario_fixture(BA_FIXTURES, "ba_corp_ds")
-	result := validate(v, "corp.", .DS, denial, fixture_now())
+	result := scenario_validate(&BA_FIXTURES, "corp.", .DS, denial, BA_ROOT_ANCHOR, BA_CORP_ANCHOR)
 	testing.expectf(t, result.status == .Secure, "the root's signed denial of corp. DS: want Secure, got %v (%q)", result.status, result.reason)
 	free_all(context.temp_allocator)
 }

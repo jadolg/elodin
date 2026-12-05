@@ -324,7 +324,7 @@ test_an_answer_insecure_over_the_iteration_ceiling_carries_ede_27 :: proc(t: ^te
 @(test)
 test_ede_27_is_only_for_the_ceilings_insecure_answers :: proc(t: ^testing.T) {
 	testing.expect_value(t, ceiling_ede({status = .Insecure, reason = dnssec.NSEC3_OVER_CEILING}), u16(EDE_UNSUPPORTED_NSEC3_ITERATIONS))
-	testing.expect_value(t, ceiling_ede({status = .Insecure, reason = "unsigned zone"}), u16(0))
+	testing.expect_value(t, ceiling_ede({status = .Insecure, reason = dnssec.UNSIGNED_ZONE}), u16(0))
 	testing.expect_value(t, ceiling_ede({status = .Secure}), u16(0))
 
 	answer := dns.Message {

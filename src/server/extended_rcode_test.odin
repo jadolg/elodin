@@ -576,7 +576,7 @@ test_a_dnssec_refusal_names_which_refusal_it_was :: proc(t: ^testing.T) {
 		code:   int,
 		what:   string,
 	} {
-		{{status = .Bogus, reason = "denial of existence not proven"}, EDE_DNSSEC_BOGUS, "a forgery"},
+		{{status = .Bogus, reason = dnssec.DENIAL_NOT_PROVEN}, EDE_DNSSEC_BOGUS, "a forgery"},
 		// RFC 8914 sections 4.8 and 4.9: a forgery verdict that rests on a
 		// signature's validity period says which side of it (issue #360).
 		{

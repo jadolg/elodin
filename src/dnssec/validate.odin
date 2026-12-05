@@ -642,8 +642,8 @@ The other reasons more than one path gives, named once like `BROKEN_CHAIN`.
 the last lookup was for. Both go out as RFC 8914 extra text beside code 22. The
 rest are the verdicts a proof reaches: an unsigned zone and an opt-out span
 (RFC 5155 section 6) are `Insecure`, a wildcard expansion or denial left
-unproven (RFC 4035 section 5.4) is `Bogus`, and a response with nothing in it
-to check is `Insecure`.
+unproven (RFC 4035 section 5.4) is `Bogus`, as is a negative answer that carries
+no denial at all, and a response with nothing in it to check is `Insecure`.
 */
 CHAIN_UNAVAILABLE :: "chain of trust unavailable"
 LOOKUPS_SPENT :: "lookup budget spent"
@@ -652,6 +652,7 @@ OPT_OUT_SPAN :: "opt-out span"
 WILDCARD_NOT_PROVEN :: "wildcard expansion not proven"
 DENIAL_NOT_PROVEN :: "denial of existence not proven"
 NOTHING_TO_AUTHENTICATE :: "nothing to authenticate"
+NO_DENIAL :: "no denial of existence"
 
 // Say which step of the walk broke, for the log only: the first call in a walk
 // wins, since what is tried after the step that broke is a consequence of it.

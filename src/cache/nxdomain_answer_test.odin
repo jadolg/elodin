@@ -27,7 +27,6 @@ nx_with_answer :: proc(
 	name: string,
 	type: dns.Type,
 	qtype := dns.Type.A,
-	allocator := context.allocator,
 ) -> (
 	[]u8,
 	dns.Message,
@@ -48,7 +47,7 @@ nx_with_answer :: proc(
 	m.flags.qr = true
 	m.flags.ra = true
 	m.flags.rcode = u8(dns.Rcode.NX_Domain)
-	return wire_and_msg(m, allocator)
+	return wire_and_msg(m)
 }
 
 @(test)
@@ -56,7 +55,7 @@ test_nxdomain_carrying_data_is_not_cached :: proc(t: ^testing.T) {
 	c := make_cache(Options{max_entries = 8, max_ttl = 3600, negative_ttl = 300})
 	defer destroy(c)
 
-	wire, msg := nx_with_answer("mail.example.com.", .A, allocator = context.temp_allocator)
+	wire, msg := nx_with_answer("mail.example.com.", .A)
 	kb: [KEY_MAX]u8
 	key := key_for(kb[:], "mail.example.com.")
 
@@ -77,7 +76,7 @@ test_nxdomain_after_a_cname_is_still_cached :: proc(t: ^testing.T) {
 	c := make_cache(Options{max_entries = 8, max_ttl = 3600, negative_ttl = 300})
 	defer destroy(c)
 
-	wire, msg := nx_with_answer("www.example.com.", .CNAME, allocator = context.temp_allocator)
+	wire, msg := nx_with_answer("www.example.com.", .CNAME)
 	kb: [KEY_MAX]u8
 	key := key_for(kb[:], "www.example.com.")
 
@@ -101,7 +100,7 @@ test_nxdomain_over_the_cname_that_was_asked_for_is_not_cached :: proc(t: ^testin
 	c := make_cache(Options{max_entries = 8, max_ttl = 3600, negative_ttl = 300})
 	defer destroy(c)
 
-	wire, msg := nx_with_answer("www.example.com.", .CNAME, .CNAME, context.temp_allocator)
+	wire, msg := nx_with_answer("www.example.com.", .CNAME, .CNAME)
 	kb: [KEY_MAX]u8
 	key := make_key(kb[:], "www.example.com.", .CNAME, .IN, false)
 

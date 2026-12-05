@@ -1,9 +1,6 @@
 package dnssec
 
-import "core:mem"
-import "core:strings"
 import "core:testing"
-import "core:time"
 import "elodin:dns"
 
 /*
@@ -254,54 +251,6 @@ SH_FIXTURES := []Fixture{
 	},
 }
 
-// What the query callback was asked for, so a test can say what a hint cost.
-// `misses` counts the lookups no fixture answers, which for these responses is
-// exactly the probe into a target's own zone.
-@(private = "file")
-Sh_Calls :: struct {
-	lookups: int,
-	misses:  int,
-	asked:   [dynamic]Sh_Lookup,
-}
-
-@(private = "file")
-Sh_Lookup :: struct {
-	name: string,
-	type: dns.Type,
-}
-
-// Answers from `SH_FIXTURES`, counting into the `^Sh_Calls` in `ctx` when there
-// is one. The list of what was asked lives on the temporary allocator, freed
-// with everything else the test made.
-@(private = "file")
-sh_query :: proc(ctx: rawptr, name: string, type: dns.Type, allocator: mem.Allocator, _: ^time.Tick) -> ([]u8, bool) {
-	calls := (^Sh_Calls)(ctx)
-	if calls == nil {
-		return fixture_answer(SH_FIXTURES, name, type, allocator)
-	}
-	calls.lookups += 1
-	if calls.asked == nil {
-		calls.asked = make([dynamic]Sh_Lookup, context.temp_allocator)
-	}
-	append(&calls.asked, Sh_Lookup{strings.clone(name, context.temp_allocator), type})
-	wire, ok := fixture_answer(SH_FIXTURES, name, type, allocator)
-	if !ok {
-		calls.misses += 1
-	}
-	return wire, ok
-}
-
-// Whether the walk asked for `type` at `name`.
-@(private = "file")
-sh_asked :: proc(calls: Sh_Calls, name: string, type: dns.Type) -> bool {
-	for ask in calls.asked {
-		if ask.type == type && dns.name_equal_fold(ask.name, name) {
-			return true
-		}
-	}
-	return false
-}
-
 // Validate one fixture and hand back the message a client would be sent.
 @(private = "file")
 sh_resolve :: proc(
@@ -309,13 +258,16 @@ sh_resolve :: proc(
 	key: string,
 	qname: string,
 	qtype: dns.Type,
-	calls: ^Sh_Calls,
+	calls: ^Counting_Upstream,
 ) -> (
 	result: Result,
 	pruned: dns.Message,
 	ok: bool,
 ) {
-	v := make_validator(sh_query, calls, Options{anchors = fixture_anchors(SH_ANCHOR)})
+	own := Counting_Upstream {
+		fixtures = SH_FIXTURES,
+	}
+	v := make_validator(counting_query, calls if calls != nil else &own, Options{anchors = fixture_anchors(SH_ANCHOR)})
 	defer destroy_validator(v)
 	return sh_prune(t, v, scenario_fixture(SH_FIXTURES, key), qname, qtype)
 }
@@ -381,7 +333,7 @@ sh_pad_hint :: proc(damage: bit_set[Rrsig_Damage]) -> []u8 {
 	append(&padded, ..msg.additional)
 	msg.additional = padded[:]
 
-	wire, _, enc := dns.encode_message(msg, context.temp_allocator, dns.MAX_MESSAGE)
+	wire, _, enc := dns.encode_message(msg, context.temp_allocator)
 	if enc != .None {
 		panic("the padded hint does not encode")
 	}
@@ -420,7 +372,9 @@ implementation that walked the chain again for each of them, which is the cost
 */
 @(test)
 test_hints_in_the_answers_own_zone_are_kept :: proc(t: ^testing.T) {
-	calls := Sh_Calls{}
+	calls := Counting_Upstream {
+		fixtures = SH_FIXTURES,
+	}
 	result, pruned, ok := sh_resolve(t, "sh_srv_same_zone", "_svc._tcp.hinttest.", .SRV, &calls)
 	if !ok {
 		return
@@ -448,9 +402,9 @@ test_hints_in_the_answers_own_zone_are_kept :: proc(t: ^testing.T) {
 	// target's zone is the answer's zone.
 	testing.expectf(
 		t,
-		calls.lookups == 3,
+		calls.calls == 3,
 		"a hint inside the answer's own zone cost %d lookups; it should reuse the keys already in hand",
-		calls.lookups,
+		calls.calls,
 	)
 	free_all(context.temp_allocator)
 }
@@ -465,7 +419,9 @@ rather than avoided.
 */
 @(test)
 test_a_hint_in_a_second_zone_is_walked_to :: proc(t: ^testing.T) {
-	calls := Sh_Calls{}
+	calls := Counting_Upstream {
+		fixtures = SH_FIXTURES,
+	}
 	result, pruned, ok := sh_resolve(t, "sh_https_cross_zone", "alt.hinttest.", .HTTPS, &calls)
 	if !ok {
 		return
@@ -488,14 +444,14 @@ test_a_hint_in_a_second_zone_is_walked_to :: proc(t: ^testing.T) {
 	// second chain was walked, so the walk has to show up in what was asked for.
 	testing.expect(
 		t,
-		sh_asked(calls, "other.", .DS) && sh_asked(calls, "other.", .DNSKEY),
+		counting_asked(calls, "other.", .DS) && counting_asked(calls, "other.", .DNSKEY),
 		"the walk never asked for the second zone's DS and DNSKEY",
 	)
 	testing.expectf(
 		t,
-		calls.lookups == 5,
+		calls.calls == 5,
 		"reaching a target in a second zone took %d lookups, not the answer's three plus that zone's two",
-		calls.lookups,
+		calls.calls,
 	)
 	free_all(context.temp_allocator)
 }
@@ -716,7 +672,9 @@ before any of them ran.
 */
 @(test)
 test_many_targets_do_not_buy_a_walk_apiece :: proc(t: ^testing.T) {
-	calls := Sh_Calls{}
+	calls := Counting_Upstream {
+		fixtures = SH_FIXTURES,
+	}
 	result, pruned, ok := sh_resolve(t, "sh_many_targets", "hinttest.", .MX, &calls)
 	if !ok {
 		return
@@ -737,9 +695,9 @@ test_many_targets_do_not_buy_a_walk_apiece :: proc(t: ^testing.T) {
 	)
 	testing.expectf(
 		t,
-		calls.lookups <= MAX_LOOKUPS_PER_QUERY,
+		calls.calls <= MAX_LOOKUPS_PER_QUERY,
 		"one question cost %d lookups, past the %d it is allowed",
-		calls.lookups,
+		calls.calls,
 		MAX_LOOKUPS_PER_QUERY,
 	)
 	free_all(context.temp_allocator)
@@ -946,12 +904,12 @@ test_a_hint_of_another_class_hides_no_hint :: proc(t: ^testing.T) {
 	append(&additional, dns.Record{name = "svc.hinttest.", type = .A, class = .CH, ttl = 300, data = dns.Rdata_A{addr = {192, 0, 2, 99}}})
 	append(&additional, ..msg.additional)
 	msg.additional = additional[:]
-	wire, truncated, enc := dns.encode_message(msg, context.temp_allocator, dns.MAX_MESSAGE)
+	wire, truncated, enc := dns.encode_message(msg, context.temp_allocator)
 	if !testing.expect_value(t, enc, dns.Encode_Error.None) || !testing.expect(t, !truncated, "the answer was truncated rebuilding it") {
 		return
 	}
 
-	v := make_validator(sh_query, nil, Options{anchors = fixture_anchors(SH_ANCHOR)})
+	v := scenario_validator(&SH_FIXTURES, SH_ANCHOR)
 	defer destroy_validator(v)
 	result, pruned, ok := sh_prune(t, v, wire, "_svc._tcp.hinttest.", .SRV)
 	if !ok {

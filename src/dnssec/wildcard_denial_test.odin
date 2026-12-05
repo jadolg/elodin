@@ -631,7 +631,7 @@ test_a_relocated_wildcard_dname_does_not_redirect :: proc(t: ^testing.T) {
 	result := wc_validate("dw_relocated_dname", "x.real.dwtest.", .A)
 	testing.expectf(
 		t,
-		result.status == .Bogus && result.reason == "wildcard expansion not proven",
+		result.status == .Bogus && result.reason == WILDCARD_NOT_PROVEN,
 		"a wildcard DNAME re-owned elsewhere cannot redirect, got %v (%q)",
 		result.status,
 		result.reason,

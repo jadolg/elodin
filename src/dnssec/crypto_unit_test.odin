@@ -367,7 +367,8 @@ test_digest_tables_and_a_known_vector :: proc(t: ^testing.T) {
 	testing.expect_value(t, digest_size(DIGEST_SHA1), 20)
 	testing.expect_value(t, digest_size(DIGEST_SHA256), 32)
 	testing.expect_value(t, digest_size(DIGEST_SHA384), 48)
-	// Digest type 3 is GOST, withdrawn by RFC 6986 and not implemented here.
+	// Digest type 3 is GOST R 34.11-94, which RFC 8624 section 3.3 makes MUST NOT
+	// for delegation and only MAY for validation; it is not implemented here.
 	testing.expect_value(t, digest_size(3), 0)
 	testing.expect(t, !digest_supported(3), "GOST is not supported")
 	testing.expect(t, !digest_supported(0), "nor is the reserved zero")

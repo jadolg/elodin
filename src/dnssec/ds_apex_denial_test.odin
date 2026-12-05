@@ -196,7 +196,7 @@ DA_FIXTURES := []Fixture{
 }
 
 /*
-The reason every refusal in this file has to carry, `NO_DENIAL`.
+The reason each denial refusal in this file carries, `NO_DENIAL`.
 
 `Bogus` on its own is a weak thing to assert here, because a fixture chain that
 has quietly come apart produces it too - a lookup that matches the wrong record
