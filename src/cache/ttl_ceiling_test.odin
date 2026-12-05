@@ -47,7 +47,7 @@ test_max_ttl_bounds_the_ttl_the_client_is_given :: proc(t: ^testing.T) {
 	}
 	// The entry expires in 60 seconds and the client is told 60, not the 86400
 	// the upstream gave.
-	testing.expect_value(t, ttl, u32(60))
+	testing.expectf(t, ttl_fresh(ttl, 60), "the client was told %d, not 60", ttl)
 	free_all(context.temp_allocator)
 }
 
@@ -65,7 +65,7 @@ test_a_ttl_with_the_high_bit_set_is_cached_at_max_ttl :: proc(t: ^testing.T) {
 	if !ok {
 		return
 	}
-	testing.expect_value(t, ttl, u32(86400))
+	testing.expectf(t, ttl_fresh(ttl, 86400), "the client was told %d, not 86400", ttl)
 	free_all(context.temp_allocator)
 }
 

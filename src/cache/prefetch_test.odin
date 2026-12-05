@@ -96,17 +96,17 @@ test_prefetch_is_claimed_only_where_asked_and_eligible :: proc(t: ^testing.T) {
 	c := prefetch_cache(min_ttl = 60)
 	defer destroy(c)
 
-	testing.expect(t, age_into(c, "unasked", 600, 1 * time.Second), "the entry was not stored")
+	testing.expect(t, age_into(c, "unasked", 600, 30 * time.Second), "the entry was not stored")
 	_, unasked, unasked_ok := get(c, "unasked", context.temp_allocator)
 	testing.expect(t, unasked_ok && !unasked.prefetch, "a lookup that did not ask was handed the refresh")
 	_, asked, asked_ok := get(c, "unasked", context.temp_allocator, prefetch = true)
 	testing.expect(t, asked_ok && asked.prefetch, "the lookup that did not ask spent the entry's claim")
 
-	testing.expect(t, age_into(c, "short", 59, 1 * time.Second), "the entry was not stored")
+	testing.expect(t, age_into(c, "short", 59, 5 * time.Second), "the entry was not stored")
 	_, short, short_ok := get(c, "short", context.temp_allocator, prefetch = true)
 	testing.expect(t, short_ok && !short.prefetch, "an entry below prefetch_min_ttl was handed the refresh")
 
-	testing.expect(t, age_into(c, "at", 60, 1 * time.Second), "the entry was not stored")
+	testing.expect(t, age_into(c, "at", 60, 5 * time.Second), "the entry was not stored")
 	_, at, at_ok := get(c, "at", context.temp_allocator, prefetch = true)
 	testing.expect(t, at_ok && at.prefetch, "an entry at prefetch_min_ttl was not handed the refresh")
 
@@ -119,7 +119,7 @@ test_prefetch_is_claimed_only_where_asked_and_eligible :: proc(t: ^testing.T) {
 
 	off := make_cache(Options{max_entries = 8, max_ttl = 86400, prefetch = false})
 	defer destroy(off)
-	testing.expect(t, age_into(off, "k", 600, 1 * time.Second), "the entry was not stored")
+	testing.expect(t, age_into(off, "k", 600, 30 * time.Second), "the entry was not stored")
 	_, disabled, disabled_ok := get(off, "k", context.temp_allocator, prefetch = true)
 	testing.expect(t, disabled_ok && !disabled.prefetch, "prefetch: false handed out a refresh")
 

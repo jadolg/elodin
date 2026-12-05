@@ -344,8 +344,9 @@ arrived - up to 64 KiB, since a query over TCP, DoT or DoH is answered with the
 whole message rather than a 512-byte UDP one - plus an offset and a TTL for
 every record in it, six bytes against the eleven of the smallest record, so a
 response packed with minimal records costs about half its wire size again. Ten
-thousand of those is on the order of 1 GB for a setting that reads like a modest cache, and an attacker serving maximal
-answers from a zone it controls needs only distinct names to walk elodin there.
+thousand of those is on the order of 1 GB for a setting that reads like a
+modest cache, and an attacker serving maximal answers from a zone it controls
+needs only distinct names to walk elodin there.
 The end of that is the resolver being killed for the memory it took, which on a
 box where elodin is the system resolver takes name resolution with it.
 

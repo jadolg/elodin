@@ -24,6 +24,12 @@ wire_and_msg :: proc(m: dns.Message, allocator := context.temp_allocator) -> ([]
 	return wire, decoded
 }
 
+// Whether a TTL read back is the `want` stored: whole seconds since the store
+// are taken off it, so it is one less when a second boundary passed meanwhile.
+ttl_fresh :: proc(got, want: u32) -> bool {
+	return got == want || got == want - 1
+}
+
 // An RRSIG over `covered` at `name`, expiring at `expiration`, carried with
 // `section_ttl` and stating `original_ttl`; signed by example.com., algorithm 8,
 // with a signature nothing verifies.
@@ -117,10 +123,8 @@ test_put_and_get :: proc(t: ^testing.T) {
 	if !testing.expect_value(t, derr, dns.Decode_Error.None) || !testing.expect_value(t, len(decoded.answer), 1) {
 		return
 	}
-	// Under a second has passed, so the TTL comes back intact, or one less
-	// when the clock crossed a second meanwhile.
 	ttl := decoded.answer[0].ttl
-	testing.expectf(t, ttl == 300 || ttl == 299, "the TTL came back as %d, not the 300 stored", ttl)
+	testing.expectf(t, ttl_fresh(ttl, 300), "the TTL came back as %d, not the 300 stored", ttl)
 
 	_, _, miss := get(c, key_for(kb[:], "other.com."), context.temp_allocator)
 	testing.expect(t, !miss, "expected a miss for an unrelated name")
@@ -151,7 +155,7 @@ test_ttl_clamping :: proc(t: ^testing.T) {
 	// And handed out no longer either: the stored figure is clamped with the
 	// lifetime, so what the client is told cannot outlast the entry it came
 	// from. See `ttl_ceiling_test.odin` for what that is worth.
-	testing.expect_value(t, decoded.answer[0].ttl, u32(120))
+	testing.expectf(t, ttl_fresh(decoded.answer[0].ttl, 120), "the TTL went out as %d, not the 120 it was clamped to", decoded.answer[0].ttl)
 	free_all(context.temp_allocator)
 }
 
@@ -898,7 +902,7 @@ test_a_denial_whose_soa_ttl_has_the_top_bit_set_is_kept :: proc(t: ^testing.T) {
 		return
 	}
 	// Each record goes out at its own TTL up to `max_ttl`: positive and capped.
-	testing.expect_value(t, served.authority[0].ttl, u32(86400))
+	testing.expectf(t, ttl_fresh(served.authority[0].ttl, 86400), "the SOA went out at %d, not the 86400 max_ttl allows", served.authority[0].ttl)
 	free_all(context.temp_allocator)
 }
 

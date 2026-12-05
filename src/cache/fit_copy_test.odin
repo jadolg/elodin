@@ -95,8 +95,7 @@ test_get_copies_a_large_entry_cut_to_fit :: proc(t: ^testing.T) {
 	}
 	testing.expectf(t, len(ttls) > 0 && len(ttls) < RECORDS, "the copy holds %d of %d answer records", len(ttls), RECORDS)
 	for ttl, i in ttls {
-		// 199 when the clock crosses a second between the store and the read.
-		if !testing.expectf(t, ttl == 200 || ttl == 199, "record %d of the copy says %d, not the 200 left of 300", i, ttl) {
+		if !testing.expectf(t, ttl_fresh(ttl, 200), "record %d of the copy says %d, not the 200 left of 300", i, ttl) {
 			break
 		}
 	}
