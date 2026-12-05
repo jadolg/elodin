@@ -144,7 +144,7 @@ test_no_request_goes_out_after_a_server_goaway :: proc(t: ^testing.T) {
 	payload := goaway_payload(0)
 	testing.expect(t, client_handle_frame(c, Frame_Header{length = len(payload), type = .Goaway}, payload), "the GOAWAY was refused")
 	clear(&log.frames)
-	_, err := client_request(c, Client_Request{method = "GET", scheme = "https", authority = "a.example", path = "/dns-query"}, 50 * time.Millisecond)
+	_, err := client_request(c, Client_Request{method = "GET", scheme = "https", authority = "a.example", path = "/dns-query"}, time.tick_add(time.tick_now(), 50 * time.Millisecond))
 	testing.expect_value(t, err, Client_Error.Closed)
 	testing.expect(t, !saw_frame(&log, .Headers), "a request went out after the peer's GOAWAY")
 

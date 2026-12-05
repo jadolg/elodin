@@ -974,14 +974,16 @@ client_goaway :: proc(c: ^Client, code: Error_Code) {
 Send one request and wait for its response.
 
 Opens a new stream on `c`, writes it, and waits until the response completes,
-the connection dies, or `timeout` passes. Safe to call from many fibers at
+the connection dies, or `deadline` passes. The deadline is the caller's, taken
+as it is rather than minted again from what was left of it. Safe to call from many fibers at
 once, on any loop — that concurrency is the reason this client exists rather than the
 HTTP/1.1 request-per-connection pool.
 */
 client_request :: proc(
 	c: ^Client,
 	req: Client_Request,
-	timeout: time.Duration,
+	// A `Tick`, not a `Time`: this bounds waiting, and the wall clock steps.
+	deadline: time.Tick,
 	allocator := context.allocator,
 ) -> (
 	resp: Client_Response,
@@ -992,8 +994,6 @@ client_request :: proc(
 	if !built {
 		return {}, .Out_Of_Memory
 	}
-	// A `Tick`, not a `Time`: this bounds waiting, and the wall clock steps.
-	deadline := time.tick_add(loop.tick_now(), timeout)
 
 	s, sent, open_err := open_stream(c, req, block, deadline)
 	if open_err != .None {

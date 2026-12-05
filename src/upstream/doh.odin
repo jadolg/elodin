@@ -86,12 +86,10 @@ exchange_doh_h2 :: proc(
 		if cerr != .None {
 			return nil, cerr
 		}
-		// What the dial and the wait in front of it left, rather than what
-		// this attempt started with: a caller queued behind somebody else's
-		// handshake has already spent part of its budget by the time it gets
-		// a connection.
-		remaining := time.tick_diff(loop.tick_now(), deadline)
-		if remaining <= 0 {
+		// Again after the dial and the wait in front of it: a caller queued
+		// behind somebody else's handshake may have spent its budget by the
+		// time it gets a connection.
+		if time.tick_diff(loop.tick_now(), deadline) <= 0 {
 			if is_h2 {
 				h2.client_unref(conn)
 			}
@@ -119,7 +117,7 @@ exchange_doh_h2 :: proc(
 				accept = "application/dns-message",
 				body = body,
 			},
-			remaining,
+			deadline,
 			allocator,
 		)
 		h2.client_unref(conn)
