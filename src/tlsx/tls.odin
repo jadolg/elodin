@@ -591,9 +591,9 @@ hold_to_floor :: proc(ptr: ^SSL_CTX) -> Error {
 	n := 0
 	names := TLS12_CIPHERS
 	for name in strings.split_iterator(&names, ":") {
-		// `kept` holds every name of `TLS12_CIPHERS` and its NUL, so this fits.
-		if cipher_listed(allowed, name) && !join_name(kept[:], &n, name) {
-			return .Context_Failed
+		if cipher_listed(allowed, name) {
+			fits := join_name(kept[:], &n, name)
+			assert(fits, "`kept` holds every name of `TLS12_CIPHERS` and its NUL")
 		}
 	}
 	// 0 is no ceiling.
@@ -1104,7 +1104,9 @@ handshake_loop :: proc(conn: ^Conn, side: Handshake_Side) -> Error {
 	}
 }
 
-// Both halves, for a caller with no context lifetime to worry about.
+// `server_session` then `server_handshake` in one call: the tests' and itest's
+// form, for a caller with no context lifetime to worry about. The server keeps
+// the two apart.
 server_accept :: proc(ctx: ^Context, socket: net.TCP_Socket, allocator := context.allocator) -> (conn: ^Conn, err: Error) {
 	session := server_session(ctx, socket) or_return
 	return server_handshake(session, allocator)

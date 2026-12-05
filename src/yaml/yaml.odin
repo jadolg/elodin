@@ -567,7 +567,28 @@ parse_block_scalar :: proc(p: ^Parser, header: string, indent: int, line_num: in
 	if len(header) > 1 {
 		chomp = header[1]
 	}
+	s := block_text(p, indent, folded)
+	switch chomp {
+	case '-':
+		s = strings.trim_right(s, "\n ")
+	case '+':
+	// keep: leave the trailing newline as written
+	case:
+		s = strings.trim_right(s, "\n ")
+		if !folded && len(s) > 0 {
+			s = strings.concatenate({s, "\n"}, p.allocator)
+		}
+	}
+	return new_scalar(p, s, true)
+}
 
+/*
+The text of the block scalar whose lines start at `p.pos` and sit deeper than
+`indent`, before chomping: folded into paragraphs when `folded`, else each line
+with its newline. Leaves `p.pos` past the block.
+*/
+@(private)
+block_text :: proc(p: ^Parser, indent: int, folded: bool) -> string {
 	b := strings.builder_make(p.allocator)
 	block_indent := -1
 	// Folding joins consecutive lines with a space, but a blank line between
@@ -620,20 +641,7 @@ parse_block_scalar :: proc(p: ^Parser, header: string, indent: int, line_num: in
 	// No flush of a trailing `blanks` run: the scanner drops the blank lines
 	// that merely trail a block, so the last line it hands over is always
 	// content. `|+` therefore keeps only the final line's own newline.
-
-	s := strings.to_string(b)
-	switch chomp {
-	case '-':
-		s = strings.trim_right(s, "\n ")
-	case '+':
-	// keep: leave the trailing newline as written
-	case:
-		s = strings.trim_right(s, "\n ")
-		if !folded && len(s) > 0 {
-			s = strings.concatenate({s, "\n"}, p.allocator)
-		}
-	}
-	return new_scalar(p, s, true)
+	return strings.to_string(b)
 }
 
 @(private)
@@ -695,84 +703,101 @@ parse_flow :: proc(p: ^Parser, text: string, line_num: int) -> (node: ^Node, con
 		}
 		want_entry = false
 		// Any other bracket here closes a collection this one never opened, as
-		// in `[1, 2}`. It has to be rejected on the spot: the item scanner
-		// below stops on a closer without consuming it, so leaving it would
-		// park the loop on that byte and append an empty item forever.
+		// in `[1, 2}`. It has to be rejected on the spot: `flow_entry` stops an
+		// item on a closer without consuming it, so leaving it would park the
+		// loop on that byte and append an empty item forever.
 		if text[i] == ']' || text[i] == '}' {
 			return nil, 0, false
 		}
 
-		if text[i] == '[' || text[i] == '{' {
-			child, used := parse_flow(p, text[i:], line_num) or_return
-			if !is_seq {
-				return nil, 0, false
-			}
-			append(&node.seq, child)
-			i += used
-			continue
-		}
-
-		start := i
-		// Inside this collection already, so the item ends at a `,` or a
-		// closer back at depth 1.
-		q := Quote_State {
-			at_start = true,
-			depth    = 1,
-		}
-		for i < len(text) {
-			c := text[i]
-			if !q.in_single && !q.in_double && q.depth == 1 && (c == ',' || c == ']' || c == '}') {
-				break
-			}
-			n, _ := quote_step(&q, text, i)
-			i += n
-		}
-		if i > len(text) {
-			return nil, 0, false
-		}
-		item := strings.trim_space(text[start:i])
-
-		if is_seq {
-			value, bad := unquote_scalar(p, item, line_num, flow = true)
-			if bad {
-				return nil, 0, false
-			}
-			quoted := is_quoted(item)
-			append(&node.seq, new_scalar(p, value, quoted))
-		} else {
-			colon := find_key_colon(item) or_return
-			key, kbad := unquote_scalar(p, strings.trim_space(item[:colon]), line_num, flow = true, key = true)
-			if kbad {
-				return nil, 0, false
-			}
-			val_text := strings.trim_space(item[colon + 1:])
-			// As in `parse_mapping`. `fail` keeps the first message, so this one
-			// is what the caller's "malformed flow collection" gives way to.
-			if key in node.fields {
-				fail(p, line_num, strings.concatenate({"duplicate key \"", key, "\": a mapping names each key once"}, p.allocator))
-				return nil, 0, false
-			}
-			append(&node.keys, key)
-
-			// A flow map's value may itself be a flow collection, as in
-			// `{answers: [a, b]}`.
-			if len(val_text) > 0 && (val_text[0] == '[' || val_text[0] == '{') {
-				child, used := parse_flow(p, val_text, line_num) or_return
-				if strings.trim_space(val_text[used:]) != "" {
-					return nil, 0, false
-				}
-				node.fields[key] = child
-				continue
-			}
-
-			value, vbad := unquote_scalar(p, val_text, line_num, flow = true)
-			if vbad {
-				return nil, 0, false
-			}
-			quoted := is_quoted(val_text)
-			node.fields[key] = new_scalar(p, value, quoted)
-		}
+		used := flow_entry(p, node, text[i:], line_num) or_return
+		i += used
 	}
+}
+
+/*
+Add the entry `text` starts with to `node`, the flow collection it sits in, and
+say how many bytes of `text` it took: a nested collection, or a scalar or
+`key: value` ending at the `,` or closer after it. False when it is malformed.
+*/
+@(private)
+flow_entry :: proc(p: ^Parser, node: ^Node, text: string, line_num: int) -> (used: int, ok: bool) {
+	is_seq := node.kind == .Sequence
+	if text[0] == '[' || text[0] == '{' {
+		child: ^Node
+		child, used = parse_flow(p, text, line_num) or_return
+		if !is_seq {
+			return 0, false
+		}
+		append(&node.seq, child)
+		return used, true
+	}
+
+	// Inside this collection already, so the item ends at a `,` or a closer
+	// back at depth 1.
+	q := Quote_State {
+		at_start = true,
+		depth    = 1,
+	}
+	for used < len(text) {
+		c := text[used]
+		if !q.in_single && !q.in_double && q.depth == 1 && (c == ',' || c == ']' || c == '}') {
+			break
+		}
+		n, _ := quote_step(&q, text, used)
+		used += n
+	}
+	if used > len(text) {
+		return 0, false
+	}
+	item := strings.trim_space(text[:used])
+	if is_seq {
+		append(&node.seq, flow_scalar(p, item, line_num) or_return)
+		return used, true
+	}
+	return used, flow_pair(p, node, item, line_num)
+}
+
+// Add `item`, a `key: value` entry of flow mapping `node`, to it; false when it
+// is malformed.
+@(private)
+flow_pair :: proc(p: ^Parser, node: ^Node, item: string, line_num: int) -> bool {
+	colon := find_key_colon(item) or_return
+	key, kbad := unquote_scalar(p, strings.trim_space(item[:colon]), line_num, flow = true, key = true)
+	if kbad {
+		return false
+	}
+	val_text := strings.trim_space(item[colon + 1:])
+	// As in `parse_mapping`. `fail` keeps the first message, so this one is
+	// what the caller's "malformed flow collection" gives way to.
+	if key in node.fields {
+		fail(p, line_num, strings.concatenate({"duplicate key \"", key, "\": a mapping names each key once"}, p.allocator))
+		return false
+	}
+	append(&node.keys, key)
+
+	// A flow map's value may itself be a flow collection, as in
+	// `{answers: [a, b]}`.
+	if len(val_text) > 0 && (val_text[0] == '[' || val_text[0] == '{') {
+		child, used := parse_flow(p, val_text, line_num) or_return
+		if strings.trim_space(val_text[used:]) != "" {
+			return false
+		}
+		node.fields[key] = child
+		return true
+	}
+	node.fields[key] = flow_scalar(p, val_text, line_num) or_return
+	return true
+}
+
+// The scalar node `text`, a flow item or value; false when it is malformed.
+@(private)
+flow_scalar :: proc(p: ^Parser, text: string, line_num: int) -> (node: ^Node, ok: bool) {
+	value, bad := unquote_scalar(p, text, line_num, flow = true)
+	if bad {
+		return nil, false
+	}
+	return new_scalar(p, value, is_quoted(text)), true
 }
 
 // Finds the ':' that separates a key from its value: it must be followed by a
@@ -824,133 +849,160 @@ is_quoted :: proc(s: string) -> bool {
 	return len(s) >= 2 && (s[0] == '"' || s[0] == '\'')
 }
 
+/*
+The text scalar `s` stands for: a plain one as written, a quoted one with its
+quotes and escapes undone. `bad` when it is malformed; a plain scalar YAML would
+read as something else also fails `p` with the reason. `flow` is a flow
+collection's item, and `key` a mapping key.
+*/
 @(private)
 unquote_scalar :: proc(p: ^Parser, s: string, line_num: int, flow := false, key := false) -> (out: string, bad: bool) {
 	if !is_quoted(s) {
-		if len(s) > 0 && !plain_first_ok(s) {
-			fail(p, line_num, strings.concatenate({"a plain scalar may not start with `", s[:1], "` (YAML 1.2.2 section 7.3.3): quote it"}, p.allocator))
-			return "", true
-		}
-		// A key is followed by its own `: `, so only a value can end on a `:`
-		// that YAML would read as a mapping indicator.
-		why := ""
-		switch {
-		case strings.contains(s, ": ") || strings.contains(s, ":\t"):
-			why = "a plain scalar may not hold `: `"
-		case !key && strings.has_suffix(s, ":"):
-			why = "a plain value may not end in `:`"
-		case flow && strings.contains_any(s, "[]{}"):
-			why = "a plain scalar in a flow collection may not hold a bracket"
-		}
-		if why != "" {
-			fail(p, line_num, strings.concatenate({why, " (YAML 1.2.2 section 7.3.3): quote it"}, p.allocator))
+		if !plain_ok(p, s, line_num, flow = flow, key = key) {
 			return "", true
 		}
 		return s, false
 	}
-	switch s[0] {
-	case '\'':
-		if s[len(s) - 1] != '\'' {
+	if s[len(s) - 1] != s[0] {
+		return "", true
+	}
+	inner := s[1:len(s) - 1]
+	if s[0] == '\'' {
+		return unquote_single(p, inner)
+	}
+	return unquote_double(p, inner)
+}
+
+/*
+Whether `s` may stand as a plain scalar (YAML 1.2.2 section 7.3.3); when it may
+not, `p` fails with the reason and the remedy.
+*/
+@(private)
+plain_ok :: proc(p: ^Parser, s: string, line_num: int, flow, key: bool) -> bool {
+	if len(s) > 0 && !plain_first_ok(s) {
+		fail(p, line_num, strings.concatenate({"a plain scalar may not start with `", s[:1], "` (YAML 1.2.2 section 7.3.3): quote it"}, p.allocator))
+		return false
+	}
+	// A key is followed by its own `: `, so only a value can end on a `:`
+	// that YAML would read as a mapping indicator.
+	why := ""
+	switch {
+	case strings.contains(s, ": ") || strings.contains(s, ":\t"):
+		why = "a plain scalar may not hold `: `"
+	case !key && strings.has_suffix(s, ":"):
+		why = "a plain value may not end in `:`"
+	case flow && strings.contains_any(s, "[]{}"):
+		why = "a plain scalar in a flow collection may not hold a bracket"
+	}
+	if why != "" {
+		fail(p, line_num, strings.concatenate({why, " (YAML 1.2.2 section 7.3.3): quote it"}, p.allocator))
+		return false
+	}
+	return true
+}
+
+// The text between a single-quoted scalar's quotes stands for; `bad` when a
+// lone `'` inside it ends the scalar early.
+@(private)
+unquote_single :: proc(p: ^Parser, inner: string) -> (out: string, bad: bool) {
+	if strings.index_byte(inner, '\'') < 0 {
+		return inner, false
+	}
+	// Inside single quotes a `'` is written `''`; a lone one ends the
+	// scalar, so `'x' 'y'` is two scalars rather than the text `x' 'y`.
+	b := strings.builder_make(p.allocator)
+	i := 0
+	for i < len(inner) {
+		if inner[i] == '\'' {
+			if i + 1 >= len(inner) || inner[i + 1] != '\'' {
+				return "", true
+			}
+			strings.write_byte(&b, '\'')
+			i += 2
+			continue
+		}
+		strings.write_byte(&b, inner[i])
+		i += 1
+	}
+	return strings.to_string(b), false
+}
+
+// The text between a double-quoted scalar's quotes stands for; `bad` when an
+// unescaped `"` ends it early or an escape is unknown or cut short.
+@(private)
+unquote_double :: proc(p: ^Parser, inner: string) -> (out: string, bad: bool) {
+	if strings.index_any(inner, "\\\"") < 0 {
+		return inner, false
+	}
+	b := strings.builder_make(p.allocator)
+	i := 0
+	for i < len(inner) {
+		// An unescaped `"` ends the scalar, as in `"x" "y"`.
+		if inner[i] == '"' {
 			return "", true
 		}
-		inner := s[1:len(s) - 1]
-		if strings.index_byte(inner, '\'') < 0 {
-			return inner, false
-		}
-		// Inside single quotes a `'` is written `''`; a lone one ends the
-		// scalar, so `'x' 'y'` is two scalars rather than the text `x' 'y`.
-		b := strings.builder_make(p.allocator)
-		i := 0
-		for i < len(inner) {
-			if inner[i] == '\'' {
-				if i + 1 >= len(inner) || inner[i + 1] != '\'' {
-					return "", true
-				}
-				strings.write_byte(&b, '\'')
-				i += 2
-				continue
-			}
+		if inner[i] != '\\' {
 			strings.write_byte(&b, inner[i])
 			i += 1
+			continue
 		}
-		return strings.to_string(b), false
-
-	case '"':
-		if s[len(s) - 1] != '"' {
+		used, ok := write_escape(&b, inner, i + 1)
+		if !ok {
 			return "", true
 		}
-		inner := s[1:len(s) - 1]
-		if strings.index_any(inner, "\\\"") < 0 {
-			return inner, false
-		}
-		b := strings.builder_make(p.allocator)
-		i := 0
-		for i < len(inner) {
-			// An unescaped `"` ends the scalar, as in `"x" "y"`.
-			if inner[i] == '"' {
-				return "", true
-			}
-			if inner[i] != '\\' {
-				strings.write_byte(&b, inner[i])
-				i += 1
-				continue
-			}
-			i += 1
-			if i >= len(inner) {
-				return "", true
-			}
-			switch inner[i] {
-			case 'n':
-				strings.write_byte(&b, '\n')
-			case 't':
-				strings.write_byte(&b, '\t')
-			case 'r':
-				strings.write_byte(&b, '\r')
-			case '0':
-				strings.write_byte(&b, 0)
-			case '\\':
-				strings.write_byte(&b, '\\')
-			case '"':
-				strings.write_byte(&b, '"')
-			case '/':
-				strings.write_byte(&b, '/')
-			// The rest of YAML 1.2 section 5.7's list.
-			case ' ', '\t':
-				strings.write_byte(&b, inner[i])
-			case 'a':
-				strings.write_byte(&b, 0x07)
-			case 'b':
-				strings.write_byte(&b, 0x08)
-			case 'e':
-				strings.write_byte(&b, 0x1b)
-			case 'f':
-				strings.write_byte(&b, 0x0c)
-			case 'v':
-				strings.write_byte(&b, 0x0b)
-			case 'N':
-				strings.write_rune(&b, 0x85)
-			case '_':
-				strings.write_rune(&b, 0xa0)
-			case 'L':
-				strings.write_rune(&b, 0x2028)
-			case 'P':
-				strings.write_rune(&b, 0x2029)
-			case 'x', 'u', 'U':
-				width := 2 if inner[i] == 'x' else 4 if inner[i] == 'u' else 8
-				r, rok := hex_escape(inner, i + 1, width)
-				if !rok {
-					return "", true
-				}
-				strings.write_rune(&b, r)
-				i += width
-			case:
-				return "", true
-			}
-			i += 1
-		}
-		return strings.to_string(b), false
+		i += 1 + used
 	}
-	return s, false
+	return strings.to_string(b), false
+}
+
+/*
+Write to `b` the character the escape at `inner[at:]`, just past its `\`, stands
+for (YAML 1.2 section 5.7), and say how many bytes of `inner` it took; false for
+an escape that is unknown or cut short.
+*/
+@(private)
+write_escape :: proc(b: ^strings.Builder, inner: string, at: int) -> (used: int, ok: bool) {
+	if at >= len(inner) {
+		return 0, false
+	}
+	switch inner[at] {
+	case 'n':
+		strings.write_byte(b, '\n')
+	case 't':
+		strings.write_byte(b, '\t')
+	case 'r':
+		strings.write_byte(b, '\r')
+	case '0':
+		strings.write_byte(b, 0)
+	case '\\', '"', '/', ' ', '\t':
+		strings.write_byte(b, inner[at])
+	case 'a':
+		strings.write_byte(b, 0x07)
+	case 'b':
+		strings.write_byte(b, 0x08)
+	case 'e':
+		strings.write_byte(b, 0x1b)
+	case 'f':
+		strings.write_byte(b, 0x0c)
+	case 'v':
+		strings.write_byte(b, 0x0b)
+	case 'N':
+		strings.write_rune(b, 0x85)
+	case '_':
+		strings.write_rune(b, 0xa0)
+	case 'L':
+		strings.write_rune(b, 0x2028)
+	case 'P':
+		strings.write_rune(b, 0x2029)
+	case 'x', 'u', 'U':
+		width := 2 if inner[at] == 'x' else 4 if inner[at] == 'u' else 8
+		r := hex_escape(inner, at + 1, width) or_return
+		strings.write_rune(b, r)
+		return 1 + width, true
+	case:
+		return 0, false
+	}
+	return 1, true
 }
 
 /*

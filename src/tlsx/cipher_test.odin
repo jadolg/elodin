@@ -38,28 +38,20 @@ test_tls12_offers_only_ecdhe_with_aead :: proc(t: ^testing.T) {
 			log.infof("skipped for the %s: this host's OpenSSL policy leaves no TLS 1.2", end)
 			continue
 		}
-		ciphers := SSL_CTX_get_ciphers(ctx.ptr)
-		if !testing.expectf(t, ciphers != nil, "%s: no cipher list", end) {
-			continue
-		}
-		tls12 := 0
-		for j in 0 ..< OPENSSL_sk_num(ciphers) {
-			cipher := (^SSL_CIPHER)(OPENSSL_sk_value(ciphers, j))
-			kx := SSL_CIPHER_get_kx_nid(cipher)
-			if kx == NID_KX_ANY {
-				continue
-			}
-			tls12 += 1
+		tls12 := suites(ctx.ptr, tls13 = false)
+		defer delete(tls12)
+		for cipher in tls12 {
 			testing.expectf(
 				t,
-				kx == NID_KX_ECDHE && SSL_CIPHER_is_aead(cipher) == 1,
+				SSL_CIPHER_get_kx_nid(cipher) == NID_KX_ECDHE && SSL_CIPHER_is_aead(cipher) == 1,
 				"%s offers %s over TLS 1.2",
 				end,
 				SSL_CIPHER_get_name(cipher),
 			)
 		}
-		// Without this, an empty TLS 1.2 list would pass everything above.
-		testing.expectf(t, tls12 > 0, "%s offers no TLS 1.2 suite at all", end)
+		// Without this, an empty TLS 1.2 list, or none at all, would pass
+		// everything above.
+		testing.expectf(t, len(tls12) > 0, "%s offers no TLS 1.2 suite at all", end)
 	}
 	testing.expect(t, SSL_CTX_get_options(server.ptr) & SSL_OP_CIPHER_SERVER_PREFERENCE != 0, "the server does not pick by its own order")
 }
@@ -69,14 +61,6 @@ test_tls12_offers_only_ecdhe_with_aead :: proc(t: ^testing.T) {
 NID_KX_ECDHE :: 1038
 @(private = "file")
 NID_KX_ANY :: 1063
-
-foreign import cipher_ssl "system:ssl"
-
-@(default_calling_convention = "c")
-foreign cipher_ssl {
-	SSL_CIPHER_get_kx_nid :: proc(cipher: ^SSL_CIPHER) -> c.int ---
-	SSL_CIPHER_is_aead :: proc(cipher: ^SSL_CIPHER) -> c.int ---
-}
 
 /*
 `hold_to_floor` only ever narrows: a context a host policy already holds to
@@ -200,17 +184,29 @@ test_order_tls13_reorders_and_never_adds :: proc(t: ^testing.T) {
 	}
 }
 
-// The names of `ptr`'s suites in its order: the TLS 1.3 ones, which name no key
-// exchange (`NID_KX_ANY`), or the rest. The caller deletes the list.
+// `ptr`'s suites in its order: the TLS 1.3 ones, which name no key exchange
+// (`NID_KX_ANY`), or the rest. The caller deletes the list.
 @(private = "file")
-suite_names :: proc(ptr: ^SSL_CTX, tls13: bool) -> [dynamic]string {
-	names: [dynamic]string
+suites :: proc(ptr: ^SSL_CTX, tls13: bool) -> [dynamic]^SSL_CIPHER {
+	found: [dynamic]^SSL_CIPHER
 	ciphers := SSL_CTX_get_ciphers(ptr)
 	for j in 0 ..< OPENSSL_sk_num(ciphers) {
 		cipher := (^SSL_CIPHER)(OPENSSL_sk_value(ciphers, j))
 		if (SSL_CIPHER_get_kx_nid(cipher) == NID_KX_ANY) == tls13 {
-			append(&names, string(SSL_CIPHER_get_name(cipher)))
+			append(&found, cipher)
 		}
+	}
+	return found
+}
+
+// The names of `suites(ptr, tls13)`. The caller deletes the list.
+@(private = "file")
+suite_names :: proc(ptr: ^SSL_CTX, tls13: bool) -> [dynamic]string {
+	ciphers := suites(ptr, tls13 = tls13)
+	defer delete(ciphers)
+	names: [dynamic]string
+	for cipher in ciphers {
+		append(&names, string(SSL_CIPHER_get_name(cipher)))
 	}
 	return names
 }

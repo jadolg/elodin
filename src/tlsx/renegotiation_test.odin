@@ -1,18 +1,9 @@
 package tlsx
 
-import "core:c"
 import "core:net"
 import "core:testing"
 import "core:thread"
 import "core:time"
-
-foreign import reneg_ssl "system:ssl"
-
-@(default_calling_convention = "c")
-foreign reneg_ssl {
-	SSL_renegotiate :: proc(ssl: ^SSL) -> c.int ---
-	SSL_CTX_clear_options :: proc(ctx: ^SSL_CTX, op: u64) -> u64 ---
-}
 
 @(private = "file")
 SSL_CTRL_GET_TOTAL_RENEGOTIATIONS :: 12
