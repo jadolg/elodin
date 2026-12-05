@@ -42,7 +42,7 @@ run_rrsig_expiry_cases :: proc(r: ^Runner) {
 		timeout = "1s",
 		upstream_extra = "  attempts: 1",
 		cache = "{ enabled: true, max_entries: 100, serve_stale: true, stale_timeout: 300ms }",
-		extra = "dnssec: { enabled: false }",
+		extra = DNSSEC_OFF,
 	)
 	srv, ok := start_server(r, Server_Options{config = cfg, udp_port = udp_port})
 	if !ok {

@@ -10,7 +10,8 @@ import "elodin:dns"
 /*
 An independent reader for the DNS messages the parity check compares.
 
-Deliberately does not import `elodin:dns`. The parity check asks whether elodin
+Deliberately decodes nothing through `elodin:dns`, whose constants are all it
+takes from there. The parity check asks whether elodin
 handed the client what its upstream handed elodin, and a comparator built on the
 codec under test cannot answer that: a decoder that loses an option, mis-walks an
 RDATA or drops a record loses it identically on both sides of the comparison and

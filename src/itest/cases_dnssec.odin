@@ -391,7 +391,7 @@ run_dnssec_cases :: proc(r: ^Runner) {
 			upstreams_at({upstream_port}, "udp://"),
 			log = "{ level: info }",
 			timeout = "",
-			extra = "dnssec: { enabled: false }",
+			extra = DNSSEC_OFF,
 		)
 		plain, started := start_server(r, Server_Options{config = cfg, udp_port = plain_port})
 		if started {

@@ -91,7 +91,9 @@ expect_no_udp_reply :: proc(udp_port: int, query: []u8, wait := 400 * time.Milli
 		return false
 	}
 	defer net.close(socket)
-	_ = net.set_option(socket, .Receive_Timeout, wait)
+	if net.set_option(socket, .Receive_Timeout, wait) != nil {
+		return false
+	}
 
 	endpoint := net.Endpoint {
 		address = net.IP4_Loopback,
@@ -115,8 +117,10 @@ dial_tcp :: proc(port: int, timeout := CLIENT_TIMEOUT, address: net.Address = ne
 	if err != nil {
 		return {}, false
 	}
-	_ = net.set_option(socket, .Receive_Timeout, timeout)
-	_ = net.set_option(socket, .Send_Timeout, timeout)
+	if net.set_option(socket, .Receive_Timeout, timeout) != nil || net.set_option(socket, .Send_Timeout, timeout) != nil {
+		net.close(socket)
+		return {}, false
+	}
 	return Test_Conn{socket = socket}, true
 }
 
@@ -296,8 +300,9 @@ udp_flood :: proc(udp_port: int, query: []u8, count: int, drain := 700 * time.Mi
 		return {}
 	}
 	defer net.close(socket)
-	_ = net.set_option(socket, .Receive_Timeout, 50 * time.Millisecond)
-	_ = net.set_option(socket, .Send_Timeout, time.Second)
+	if net.set_option(socket, .Receive_Timeout, 50 * time.Millisecond) != nil || net.set_option(socket, .Send_Timeout, time.Second) != nil {
+		return {}
+	}
 	set_receive_buffer(socket, 4 << 20)
 
 	send_burst(socket, query, count, net.Endpoint{address = net.IP4_Loopback, port = udp_port})
@@ -369,20 +374,18 @@ tcp_pipeline_flood :: proc(tcp_port: int, query: []u8, count: int, drain := 700 
 	}
 	socket := conn.socket
 	defer net.close(socket)
-	_ = net.set_option(socket, .Receive_Timeout, drain)
+	// As a failed dial: unbounded, the read below could wait for ever.
+	if net.set_option(socket, .Receive_Timeout, drain) != nil {
+		return {}
+	}
 
-	stride := 2 + len(query)
-	framed := make([]u8, count * stride, context.temp_allocator)
+	copies := make([][]u8, count, context.temp_allocator)
 	for i in 0 ..< count {
-		message := framed[i * stride:][:stride]
-		message[0] = u8(len(query) >> 8)
-		message[1] = u8(len(query))
-		copy(message[2:], query)
 		// A transaction ID of its own per query, as a real client would.
-		message[2], message[3] = u8(i >> 8), u8(i)
+		copies[i] = clone_with_id(query, []u8{u8(i >> 8), u8(i)}, context.temp_allocator)
 	}
 	// What did not go out is read as what was not answered.
-	_, _ = net.send_tcp(socket, framed) // lint:allow a send that fails is read as the answers that never came
+	_, _ = net.send_tcp(socket, frame_all(copies)) // lint:allow a send that fails is read as the answers that never came
 
 	res: Flood_Result
 	buf := make([]u8, dns.MAX_MESSAGE, context.temp_allocator)
@@ -708,8 +711,14 @@ header_value :: proc(head: string, name: string) -> string {
 	}
 }
 
+// Whether `needle` appears in `head`, ASCII case ignored, as `header_value` compares.
 header_contains :: proc(head: string, needle: string) -> bool {
-	return strings.contains(strings.to_lower(head, context.temp_allocator), strings.to_lower(needle, context.temp_allocator))
+	for i in 0 ..= len(head) - len(needle) {
+		if dns.name_equal_fold(head[i:i + len(needle)], needle) {
+			return true
+		}
+	}
+	return false
 }
 
 // --- plain HTTP -----------------------------------------------------------
@@ -832,8 +841,9 @@ wildcard_flood :: proc(udp_port: int, query: []u8, count: int, drain := 700 * ti
 	}
 	defer net.close(v6)
 	for socket in ([]net.UDP_Socket{v4, v6}) {
-		_ = net.set_option(socket, .Receive_Timeout, 50 * time.Millisecond)
-		_ = net.set_option(socket, .Send_Timeout, time.Second)
+		if net.set_option(socket, .Receive_Timeout, 50 * time.Millisecond) != nil || net.set_option(socket, .Send_Timeout, time.Second) != nil {
+			return res
+		}
 		set_receive_buffer(socket, 4 << 20)
 	}
 

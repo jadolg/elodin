@@ -5,7 +5,6 @@ import "core:fmt"
 import "core:net"
 import "core:os"
 import "core:path/filepath"
-import "core:strconv"
 import "core:strings"
 import "core:sys/posix"
 import "core:time"
@@ -60,11 +59,11 @@ Runner :: struct {
 /*
 How long one wait may go without what it waits for before it gives up.
 
-The waits in this suite have no deadlines of their own: what a wait is for
-either happens or the server it waits on ends, and `stop_waiting` sees either at
-once. The one exception is a metric wait given `within`, for a case whose
-server would make the awaited thing happen anyway after a timeout of its own:
-the wait has to fail before that, so it cannot wait on the event alone
+The waits on a server's own progress have no deadlines of their own: what a
+wait is for either happens or the server it waits on ends, and `stop_waiting`
+sees either at once. A metric wait given `within` is for a case whose server
+would make the awaited thing happen anyway after a timeout of its own: the wait
+has to fail before that, so it cannot wait on the event alone
 (`run_h2_stall_case`). This is not a guess at how slow a runner can be - the longest wait in the
 suite is ten times shorter - but what is left when something neither happens
 nor ends: a hang. Without it that would hold the run until the CI job's own
@@ -630,6 +629,9 @@ upstreams_at :: proc(ports: []int, scheme := "") -> string {
 	return strings.to_string(b)
 }
 
+// Validation off, as a configuration line, for a case about something else.
+DNSSEC_OFF :: "dnssec: { enabled: false }\n"
+
 /*
 Turn DNSSEC validation off for cases that are not about it.
 
@@ -1003,8 +1005,8 @@ stop_server :: proc(srv: ^Server) {
 		}
 	}
 	if srv.running {
-		_ = os.process_kill(srv.process)
-		_, _ = os.process_wait(srv.process)
+		_ = os.process_kill(srv.process) // lint:allow it may have ended on its own meanwhile, and the wait below reaps it either way
+		_, _ = os.process_wait(srv.process) // lint:allow reaped only; how it ended was judged by the shutdown above
 		srv.running = false
 	}
 	// Unconditional: a server that has already been stopped by other means
@@ -1111,6 +1113,9 @@ log_count :: proc(srv: ^Server, needle: string) -> int {
 	return strings.count(read_log(srv), needle)
 }
 
+// SIGHUP, SIGINT and SIGTERM in a thread's signal mask.
+STOP_AND_RELOAD_MASK :: u64(1) << (u64(posix.Signal.SIGHUP) - 1) | u64(1) << (u64(posix.Signal.SIGINT) - 1) | u64(1) << (u64(posix.Signal.SIGTERM) - 1)
+
 /*
 Which of the server's threads would take SIGTERM, SIGINT or SIGHUP (#416).
 
@@ -1126,8 +1131,6 @@ act - ask an upstream, answer - before `loop.spawn_thread` returns and restores
 the mask. So the masks are read again until the main thread takes them or
 `stop_waiting` says to stop, and the last reading is returned.
 */
-STOP_AND_RELOAD_MASK :: u64(1) << (u64(posix.Signal.SIGHUP) - 1) | u64(1) << (u64(posix.Signal.SIGINT) - 1) | u64(1) << (u64(posix.Signal.SIGTERM) - 1)
-
 threads_taking_signals :: proc(srv: ^Server) -> (main_takes: bool, others, taking: int, ok: bool) {
 	hang := wait_on(srv)
 	for {
@@ -1155,7 +1158,7 @@ read_signal_masks :: proc(pid: int) -> (main_takes: bool, others, taking: int, o
 		if !read {
 			continue // a thread that has just ended
 		}
-		blocked, parsed := strconv.parse_u64_of_base(mask, 16)
+		blocked, parsed := parse_hex_u64(mask)
 		if !parsed {
 			return
 		}
@@ -1204,7 +1207,20 @@ task_ids :: proc(pid: int, allocator := context.temp_allocator) -> (ids: []strin
 // from `smaps_rollup`.
 proc_status_int :: proc(pid: int, field: string, file := "status") -> (n: int, ok: bool) {
 	value := proc_status_field(fmt.tprintf("/proc/%d/%s", pid, file), field) or_return
-	return strconv.parse_int(strings.trim_space(strings.trim_suffix(value, "kB")))
+	n64 := netx.parse_decimal(strings.trim_space(strings.trim_suffix(value, "kB")), u64(max(int))) or_return
+	return int(n64), true
+}
+
+// A hex number of at most 64 bits, digits only, as `/proc` writes a signal mask.
+parse_hex_u64 :: proc(s: string) -> (n: u64, ok: bool) {
+	if s == "" || len(s) > 16 {
+		return
+	}
+	for i in 0 ..< len(s) {
+		v := netx.hex_digit(s[i]) or_return
+		n = n << 4 | u64(v)
+	}
+	return n, true
 }
 
 // One field of a /proc status file, such as `VmRSS` or `SigBlk`, trimmed; not
@@ -1689,10 +1705,14 @@ open_descriptor_count :: proc(pid: int = 0) -> (n: int, ok: bool) {
 	return int(count), count_ok
 }
 
-// A self-signed pair naming `name` in both CN and SAN, so a verifying client
-// dialling `name` accepts one and refuses the other. P-256 unless `rsa`, which
-// is RSA-2048: the key static-RSA key exchange needs.
-generate_named_cert :: proc(cert_path, key_path, name: string, rsa := false) -> bool {
+/*
+A self-signed pair naming `name` in both CN and SAN, so a verifying client
+dialling `name` accepts one and refuses the other; `san` replaces the SAN where
+given. P-256 unless `rsa`, which is RSA-2048: the key static-RSA key exchange
+needs. OpenSSL's output goes beside `cert_path`, and to stderr when it fails;
+its run is bounded as `run_command`'s are.
+*/
+generate_named_cert :: proc(cert_path, key_path, name: string, rsa := false, san := "") -> bool {
 	key_args := []string{"-newkey", "rsa:2048"} if rsa else []string{"-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1"}
 	command := make([dynamic]string, context.temp_allocator)
 	append(&command, "openssl", "req", "-x509")
@@ -1709,14 +1729,13 @@ generate_named_cert :: proc(cert_path, key_path, name: string, rsa := false) -> 
 		"-subj",
 		fmt.tprintf("/CN=%s", name),
 		"-addext",
-		fmt.tprintf("subjectAltName=DNS:%s", name),
+		fmt.tprintf("subjectAltName=%s", san if san != "" else fmt.tprintf("DNS:%s", name)),
 	)
-	process, perr := os.process_start(os.Process_Desc{command = command[:]})
-	if perr != nil {
-		return false
+	run := run_command(command[:], nil, fmt.tprintf("%s.openssl.log", cert_path))
+	if run.ok && run.exit_code != 0 {
+		fmt.eprintf("openssl exited %d:\n%s", run.exit_code, run.output)
 	}
-	state, werr := os.process_wait(process)
-	return werr == nil && state.exit_code == 0
+	return run.ok && run.exit_code == 0
 }
 
 // Complete a DoT handshake verifying the peer against `ca_file`, under the

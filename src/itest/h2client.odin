@@ -276,15 +276,15 @@ h2_send_get :: proc(c: ^H2_Client, stream_id: u32, path: string, query: []u8, hu
 }
 
 h2_send_rst :: proc(c: ^H2_Client, stream_id: u32) -> bool {
-	out := make([dynamic]u8, 0, 13, context.temp_allocator)
+	out := make([dynamic]u8, 0, h2.FRAME_HEADER_SIZE + 4, context.temp_allocator)
 	h2.write_frame_header(&out, 4, .Rst_Stream, 0, stream_id)
 	h2.append_u32(&out, u32(h2.Error_Code.Cancel))
 	return conn_write(&c.conn, out[:])
 }
 
 h2_send_ping :: proc(c: ^H2_Client, payload: [8]u8) -> bool {
-	out := make([dynamic]u8, 0, 17, context.temp_allocator)
-	h2.write_frame_header(&out, 8, .Ping, 0, 0)
+	out := make([dynamic]u8, 0, h2.FRAME_HEADER_SIZE + len(payload), context.temp_allocator)
+	h2.write_frame_header(&out, len(payload), .Ping, 0, 0)
 	data := payload
 	append(&out, ..data[:])
 	return conn_write(&c.conn, out[:])
@@ -299,7 +299,7 @@ h2_send_frame :: proc(c: ^H2_Client, type: h2.Frame_Type, flags: u8, stream_id: 
 }
 
 h2_send_window_update :: proc(c: ^H2_Client, stream_id: u32, increment: int) -> bool {
-	out := make([dynamic]u8, 0, 13, context.temp_allocator)
+	out := make([dynamic]u8, 0, h2.FRAME_HEADER_SIZE + 4, context.temp_allocator)
 	h2.write_frame_header(&out, 4, .Window_Update, 0, stream_id)
 	h2.append_u32(&out, u32(increment))
 	return conn_write(&c.conn, out[:])
@@ -478,13 +478,6 @@ h2_stream :: proc(c: ^H2_Client, stream_id: u32) -> (r: ^H2_Stream_Result, ok: b
 	return res, found
 }
 
-// The result of `stream_id`, failing the case when the client holds none for it:
-// a stream `h2_collect` did not finish is not one to read a status from.
-h2_finished :: proc(r: ^Runner, c: ^H2_Client, stream_id: u32) -> (res: ^H2_Stream_Result, ok: bool) {
-	res, ok = c.results[stream_id]
-	return res, check(r, ok, "stream %d has no result", stream_id)
-}
-
 h2_header_value :: proc(r: ^H2_Stream_Result, name: string) -> string {
 	if r == nil {
 		return ""
@@ -499,11 +492,11 @@ h2_header_value :: proc(r: ^H2_Stream_Result, name: string) -> string {
 
 /*
 The result of stream `id`, which `h2_collect` has reported finished; when the
-client holds none, the case fails (`h2_finished`) and an empty result is
-returned, so the reads after it fail their own checks rather than crash.
+client holds none, the case fails and an empty result is returned, so the
+reads after it fail their own checks rather than crash.
 */
 stream_result :: proc(r: ^Runner, c: ^H2_Client, id: u32) -> ^H2_Stream_Result {
-	if res, ok := h2_finished(r, c, id); ok {
+	if res, ok := c.results[id]; check(r, ok, "stream %d has no result", id) {
 		return res
 	}
 	return new(H2_Stream_Result, context.temp_allocator)

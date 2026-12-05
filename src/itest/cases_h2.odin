@@ -77,8 +77,8 @@ run_h2_cases :: proc(r: ^Runner) {
 			slow := build_query(GOAWAY_QNAME, u16(dns.Type.A), id = 0x3333, allocator = context.temp_allocator)
 			check(r, h2_send_request(c, 1, "POST", "/dns-query", slow, then = goaway[:]), "cannot send the request and the GOAWAY")
 			if check(r, h2_collect(c, []u32{1}), "the request was not answered after the client's GOAWAY") {
-				res, found := h2_stream(c, 1)
-				check(r, found && res.status == 200, "stream 1 (found %v) is not a 200", found)
+				res := stream_result(r, c, 1)
+				check(r, res.status == 200, "stream 1 is a %d, not a 200", res.status)
 			}
 			// Until it comes or the connection ends; each read is bounded by the socket's own timeout.
 			hang := wait_on(&srv)
@@ -497,10 +497,7 @@ run_h2_cases :: proc(r: ^Runner) {
 			if check(r, h2_await_interim(c, 1), "no 100 came back before the body was sent") {
 				check(r, h2_send_data(c, 1, query), "cannot send the body")
 				if check(r, h2_collect(c, []u32{1}), "stream 1 never completed") {
-					res, found := h2_stream(c, 1)
-					if check(r, found, "no result for stream 1") {
-						check_eq_int(r, res.status, 200, "status after the 100")
-					}
+					check_eq_int(r, stream_result(r, c, 1).status, 200, "status after the 100")
 				}
 			}
 		}
