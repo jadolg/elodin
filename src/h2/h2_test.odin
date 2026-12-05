@@ -2,7 +2,6 @@ package h2
 
 import "core:fmt"
 import "core:mem"
-import "core:slice"
 import "core:strings"
 import "core:sync"
 import "core:testing"
@@ -232,9 +231,10 @@ test_teardown_releases_parked_request :: proc(t: ^testing.T) {
 
 	// HEADERS without END_STREAM: the request is complete but its body is not,
 	// so it is parked on the stream and no handler ever takes ownership of it.
-	block := request_block()
-	ok := handle_headers(c, Frame_Header{length = len(block), type = .Headers, flags = FLAG_END_HEADERS, stream_id = 1}, block)
-	testing.expect(t, ok, "handle_headers failed")
+	if !open_request(t, c, 1) {
+		conn_done(t, c, &track, "parked request")
+		return
+	}
 
 	s, found := c.streams[1]
 	if !testing.expect(t, found, "stream 1 was not created") {
@@ -253,9 +253,11 @@ test_oversized_body_drops_the_stream :: proc(t: ^testing.T) {
 	allocator := track_allocations(&track)
 
 	c := make_conn(IO{read = no_read, write = discard_write}, ignore_request, nil, allocator)
+	defer conn_done(t, c, &track, "oversized body")
 
-	block := request_block()
-	testing.expect(t, handle_headers(c, Frame_Header{length = len(block), type = .Headers, flags = FLAG_END_HEADERS, stream_id = 1}, block), "a frame the case builds on was refused")
+	if !open_request(t, c, 1) {
+		return
+	}
 
 	body := make([]u8, MAX_BODY + 1, context.temp_allocator)
 	ok := handle_data(c, Frame_Header{length = len(body), type = .Data, stream_id = 1}, body)
@@ -265,8 +267,6 @@ test_oversized_body_drops_the_stream :: proc(t: ^testing.T) {
 	// MAX_CONCURRENT slots for as long as the connection lasted.
 	_, still_open := c.streams[1]
 	testing.expect(t, !still_open, "the reset stream is still in the table")
-
-	conn_done(t, c, &track, "oversized body")
 }
 
 /*
@@ -284,8 +284,8 @@ test_parked_bodies_are_bounded_per_connection :: proc(t: ^testing.T) {
 
 	log: Request_Log
 	c := make_conn(IO{user = &log, read = no_read, write = request_log_write}, ignore_request, nil, allocator)
+	defer conn_done(t, c, &track, "parked bodies")
 
-	block := request_block()
 	// In frames of the size a peer may send by default, so each body grows its
 	// buffer the way a real one does.
 	frame := make([]u8, DEFAULT_MAX_FRAME, context.temp_allocator)
@@ -293,7 +293,9 @@ test_parked_bodies_are_bounded_per_connection :: proc(t: ^testing.T) {
 		id := u32(2 * n + 1)
 		// About the body bound, not the stream-error budget it would spend.
 		c.control.frames = 0
-		testing.expect(t, handle_headers(c, Frame_Header{length = len(block), type = .Headers, flags = FLAG_END_HEADERS, stream_id = id}, block), "a frame the case builds on was refused")
+		if !open_request(t, c, id) {
+			return
+		}
 		for _ in 0 ..< MAX_BODY / DEFAULT_MAX_FRAME {
 			// A peer stops sending on a stream once it is refused.
 			if _, open := c.streams[id]; !open {
@@ -324,8 +326,6 @@ test_parked_bodies_are_bounded_per_connection :: proc(t: ^testing.T) {
 		close_stream(c, u32(id))
 	}
 	testing.expect_value(t, c.request_bytes, 0)
-
-	conn_done(t, c, &track, "parked bodies")
 }
 
 /*
@@ -393,23 +393,23 @@ test_answered_request_gives_its_charge_back :: proc(t: ^testing.T) {
 	allocator := track_allocations(&track)
 
 	c := make_conn(IO{read = no_read, write = discard_write}, destroying_handler, nil, allocator)
+	defer conn_done(t, c, &track, "answered request")
 
-	block := request_block()
-	testing.expect(t, handle_headers(c, Frame_Header{length = len(block), type = .Headers, flags = FLAG_END_HEADERS, stream_id = 1}, block), "a frame the case builds on was refused")
+	if !open_request(t, c, 1) {
+		return
+	}
 	body := make([]u8, MAX_BODY, context.temp_allocator)
 	ok := handle_data(c, Frame_Header{length = len(body), type = .Data, flags = FLAG_END_STREAM, stream_id = 1}, body)
 	testing.expect(t, ok, "handle_data failed")
-	testing.expect(t, c.request_bytes > MAX_BODY, "a dispatched request is no longer charged")
+	testing.expect(t, c.request_bytes > MAX_BODY, "a dispatched request is not charged")
 	s, found := c.streams[1]
 	testing.expect(t, found, "the dispatched stream was retired before it was answered")
 	if found {
 		testing.expect(t, cap(s.body) == 0, "the stream still holds a body it handed over")
 	}
 
-	respond(c, 1, Response{status = 200, content_type = "application/dns-message", body = []u8{1, 2, 3, 4}})
+	testing.expect(t, respond(c, 1, Response{status = 200, content_type = "application/dns-message", body = []u8{1, 2, 3, 4}}), "the answer was refused")
 	testing.expect_value(t, c.request_bytes, 0)
-
-	conn_done(t, c, &track, "answered request")
 }
 
 /*
@@ -477,10 +477,11 @@ test_data_on_an_even_stream_is_rejected :: proc(t: ^testing.T) {
 
 	log: Frame_Log
 	c := logged_conn(&log, ignore_request, allocator)
+	defer conn_done(t, c, &track, "data on an even stream", &log)
 
-	block := request_block()
-	ok := handle_headers(c, Frame_Header{length = len(block), type = .Headers, flags = FLAG_END_HEADERS, stream_id = 3}, block)
-	testing.expect(t, ok, "handle_headers failed")
+	if !open_request(t, c, 3) {
+		return
+	}
 
 	clear(&log.frames)
 	body := []u8{'x'}
@@ -489,8 +490,6 @@ test_data_on_an_even_stream_is_rejected :: proc(t: ^testing.T) {
 	testing.expect_value(t, c.closed_stream_rst_budget, MAX_CLOSED_STREAM_RST)
 
 	testing.expect(t, saw_frame(&log, .Goaway), "no GOAWAY was sent for DATA on an even stream")
-
-	conn_done(t, c, &track, "data on an even stream", &log)
 }
 
 /*
@@ -507,14 +506,15 @@ test_data_on_a_closed_stream_is_answered_with_stream_closed :: proc(t: ^testing.
 
 	log: Frame_Log
 	c := logged_conn(&log, ignore_request, allocator)
+	defer conn_done(t, c, &track, "data on a closed stream", &log)
 
 	// HEADERS without END_STREAM opens the stream (advancing last_stream_id)
 	// without dispatching it, so the inbound RST_STREAM below finds it an
 	// orphan and retires it via close_stream - opened, then gone, same as a
 	// stream a handler finished answering.
-	block := request_block()
-	ok := handle_headers(c, Frame_Header{length = len(block), type = .Headers, flags = FLAG_END_HEADERS, stream_id = 1}, block)
-	testing.expect(t, ok, "handle_headers failed")
+	if !open_request(t, c, 1) {
+		return
+	}
 
 	rst := RST_CANCEL
 	rok := handle_frame(c, Frame_Header{length = len(rst), type = .Rst_Stream, stream_id = 1}, rst[:])
@@ -531,8 +531,6 @@ test_data_on_a_closed_stream_is_answered_with_stream_closed :: proc(t: ^testing.
 
 	testing.expect(t, saw_frame(&log, .Rst_Stream, 1), "no RST_STREAM was sent for DATA on a closed stream")
 	testing.expect(t, saw_frame(&log, .Window_Update, 0), "the connection window was not replenished for a frame that was refused")
-
-	conn_done(t, c, &track, "data on a closed stream", &log)
 }
 
 /*
@@ -549,10 +547,11 @@ test_data_on_a_closed_stream_stops_drawing_rst_once_the_budget_is_spent :: proc(
 
 	log: Frame_Log
 	c := logged_conn(&log, ignore_request, allocator)
+	defer conn_done(t, c, &track, "closed stream rst budget", &log)
 
-	block := request_block()
-	ok := handle_headers(c, Frame_Header{length = len(block), type = .Headers, flags = FLAG_END_HEADERS, stream_id = 1}, block)
-	testing.expect(t, ok, "handle_headers failed")
+	if !open_request(t, c, 1) {
+		return
+	}
 	rst := RST_CANCEL
 	testing.expect(t, handle_frame(c, Frame_Header{length = len(rst), type = .Rst_Stream, stream_id = 1}, rst[:]), "a frame the case builds on was refused")
 
@@ -570,8 +569,6 @@ test_data_on_a_closed_stream_stops_drawing_rst_once_the_budget_is_spent :: proc(
 
 	testing.expect(t, !saw_frame(&log, .Rst_Stream), "an RST_STREAM was sent after the closed-stream budget was spent")
 	testing.expect(t, saw_frame(&log, .Window_Update, 0), "the connection window was not replenished for a frame that was refused")
-
-	conn_done(t, c, &track, "closed stream rst budget", &log)
 }
 
 /*
@@ -590,9 +587,11 @@ test_data_in_flight_on_a_stream_this_end_reset_is_ignored :: proc(t: ^testing.T)
 
 	log: Frame_Log
 	c := logged_conn(&log, ignore_request, allocator)
+	defer conn_done(t, c, &track, "data in flight on a reset stream", &log)
 
-	block := request_block()
-	testing.expect(t, handle_headers(c, Frame_Header{length = len(block), type = .Headers, flags = FLAG_END_HEADERS, stream_id = 1}, block), "a frame the case builds on was refused")
+	if !open_request(t, c, 1) {
+		return
+	}
 	body := make([]u8, MAX_BODY + 1, context.temp_allocator)
 	testing.expect(t, handle_data(c, Frame_Header{length = len(body), type = .Data, stream_id = 1}, body), "a frame the case builds on was refused")
 	testing.expect_value(t, count_frames(&log, .Rst_Stream, 1), 1)
@@ -610,8 +609,6 @@ test_data_in_flight_on_a_stream_this_end_reset_is_ignored :: proc(t: ^testing.T)
 	testing.expectf(t, count_frames(&log, .Rst_Stream, 1) == 0, "RST_STREAM frames sent for in-flight DATA on a stream this end reset: %d, want 0", count_frames(&log, .Rst_Stream, 1))
 	testing.expect_value(t, c.closed_stream_rst_budget, MAX_CLOSED_STREAM_RST)
 	testing.expectf(t, log.credit + c.credit_owed - owed == 4 * len(chunk), "connection credit returned: %d, want %d", log.credit + c.credit_owed - owed, 4 * len(chunk))
-
-	conn_done(t, c, &track, "data in flight on a reset stream", &log)
 }
 
 /*
@@ -632,6 +629,7 @@ test_body_in_flight_behind_a_refused_headers_is_ignored :: proc(t: ^testing.T) {
 
 		log: Frame_Log
 		c := logged_conn(&log, ignore_request, allocator)
+		defer conn_done(t, c, &track, "body behind a refused headers", &log)
 
 		block := request_block()
 		id := u32(1)
@@ -639,7 +637,9 @@ test_body_in_flight_behind_a_refused_headers_is_ignored :: proc(t: ^testing.T) {
 		case .Concurrency:
 			// Parked for their bodies, so all still open.
 			for _ in 0 ..< MAX_CONCURRENT {
-				testing.expect(t, handle_headers(c, Frame_Header{length = len(block), type = .Headers, flags = FLAG_END_HEADERS, stream_id = id}, block), "a frame the case builds on was refused")
+				if !open_request(t, c, id) {
+					return
+				}
 				id += 2
 			}
 		case .Room:
@@ -648,7 +648,10 @@ test_body_in_flight_behind_a_refused_headers_is_ignored :: proc(t: ^testing.T) {
 			// :method GET, :scheme http, and no :path.
 			block = []u8{0x82, 0x86}
 		}
-		testing.expect(t, handle_headers(c, Frame_Header{length = len(block), type = .Headers, flags = FLAG_END_HEADERS, stream_id = id}, block), "a frame the case builds on was refused")
+		carried := handle_headers(c, Frame_Header{length = len(block), type = .Headers, flags = FLAG_END_HEADERS, stream_id = id}, block)
+		if !testing.expect(t, carried, "a frame the case builds on was refused") {
+			return
+		}
 		if cause == .Room {
 			c.request_bytes = 0
 		}
@@ -661,8 +664,6 @@ test_body_in_flight_behind_a_refused_headers_is_ignored :: proc(t: ^testing.T) {
 		testing.expect(t, handle_data(c, Frame_Header{length = len(body), type = .Data, flags = FLAG_END_STREAM, stream_id = id}, body), "a frame the case builds on was refused")
 		testing.expectf(t, count_frames(&log, .Rst_Stream, id) == 1, "%v: RST_STREAM frames after the body in flight: %d, want 1", cause, count_frames(&log, .Rst_Stream, id))
 		testing.expectf(t, c.closed_stream_rst_budget == MAX_CLOSED_STREAM_RST, "%v: closed_stream_rst_budget %d, want %d", cause, c.closed_stream_rst_budget, MAX_CLOSED_STREAM_RST)
-
-		conn_done(t, c, &track, "body behind a refused headers", &log)
 	}
 }
 
@@ -680,9 +681,11 @@ test_trailers_in_flight_on_a_stream_this_end_reset_are_decoded_and_ignored :: pr
 
 	log: Frame_Log
 	c := logged_conn(&log, ignore_request, allocator)
+	defer conn_done(t, c, &track, "trailers on a reset stream", &log)
 
-	block := request_block()
-	testing.expect(t, handle_headers(c, Frame_Header{length = len(block), type = .Headers, flags = FLAG_END_HEADERS, stream_id = 1}, block), "a frame the case builds on was refused")
+	if !open_request(t, c, 1) {
+		return
+	}
 	body := make([]u8, MAX_BODY + 1, context.temp_allocator)
 	testing.expect(t, handle_data(c, Frame_Header{length = len(body), type = .Data, stream_id = 1}, body), "a frame the case builds on was refused")
 	testing.expect_value(t, count_frames(&log, .Rst_Stream, 1), 1)
@@ -699,8 +702,6 @@ test_trailers_in_flight_on_a_stream_this_end_reset_are_decoded_and_ignored :: pr
 
 	// Trailers end the stream, so a second block on it cannot be in flight.
 	testing.expect(t, !handle_headers(c, Frame_Header{length = 1, type = .Headers, flags = FLAG_END_HEADERS | FLAG_END_STREAM, stream_id = 1}, []u8{0x82}), "a second block on a stream this end reset was accepted")
-
-	conn_done(t, c, &track, "trailers on a reset stream", &log)
 }
 
 /*
@@ -717,17 +718,17 @@ test_headers_after_drawing_stream_closed_is_a_connection_error :: proc(t: ^testi
 
 	log: Frame_Log
 	c := logged_conn(&log, ignore_request, allocator)
+	defer conn_done(t, c, &track, "headers after stream closed", &log)
 
-	block := request_block()
 	body := []u8{'x'}
-	testing.expect(t, handle_headers(c, Frame_Header{length = len(block), type = .Headers, flags = FLAG_END_HEADERS, stream_id = 1}, block), "a frame the case builds on was refused")
+	if !open_request(t, c, 1) {
+		return
+	}
 	rst := RST_CANCEL
 	testing.expect(t, handle_frame(c, Frame_Header{length = len(rst), type = .Rst_Stream, stream_id = 1}, rst[:]), "a frame the case builds on was refused")
 	testing.expect(t, handle_data(c, Frame_Header{length = len(body), type = .Data, stream_id = 1}, body), "a frame the case builds on was refused")
 	testing.expect_value(t, count_frames(&log, .Rst_Stream, 1), 1)
 	testing.expect(t, !handle_headers(c, Frame_Header{length = 1, type = .Headers, flags = FLAG_END_HEADERS | FLAG_END_STREAM, stream_id = 1}, []u8{0x82}), "HEADERS on a stream the peer reset was accepted")
-
-	conn_done(t, c, &track, "headers after stream closed", &log)
 }
 
 /*
@@ -743,10 +744,12 @@ test_a_reset_id_the_peer_then_ends_takes_no_header_block :: proc(t: ^testing.T) 
 
 		log: Frame_Log
 		c := logged_conn(&log, ignore_request, allocator)
+		defer conn_done(t, c, &track, "reset id the peer then ends", &log)
 
-		block := request_block()
 		c.request_bytes = MAX_CONN_REQUEST
-		testing.expect(t, handle_headers(c, Frame_Header{length = len(block), type = .Headers, flags = FLAG_END_HEADERS, stream_id = 1}, block), "a frame the case builds on was refused")
+		if !open_request(t, c, 1) {
+			return
+		}
 		c.request_bytes = 0
 		if end_with_rst {
 			rst := RST_CANCEL
@@ -757,8 +760,6 @@ test_a_reset_id_the_peer_then_ends_takes_no_header_block :: proc(t: ^testing.T) 
 		}
 		ok := handle_headers(c, Frame_Header{length = 1, type = .Headers, flags = FLAG_END_HEADERS | FLAG_END_STREAM, stream_id = 1}, []u8{0x82})
 		testing.expectf(t, !ok, "end_with_rst=%v: a header block after the peer ended the stream was accepted", end_with_rst)
-
-		conn_done(t, c, &track, "reset id the peer then ends", &log)
 	}
 }
 
@@ -774,15 +775,16 @@ test_a_block_without_end_stream_on_a_reset_id_is_a_connection_error :: proc(t: ^
 
 	log: Frame_Log
 	c := logged_conn(&log, ignore_request, allocator)
+	defer conn_done(t, c, &track, "block without end_stream on a reset id", &log)
 
 	block := request_block()
 	c.request_bytes = MAX_CONN_REQUEST
-	testing.expect(t, handle_headers(c, Frame_Header{length = len(block), type = .Headers, flags = FLAG_END_HEADERS, stream_id = 1}, block), "a frame the case builds on was refused")
+	if !open_request(t, c, 1) {
+		return
+	}
 	c.request_bytes = 0
 	ok := handle_headers(c, Frame_Header{length = len(block), type = .Headers, flags = FLAG_END_HEADERS, stream_id = 1}, block)
 	testing.expect(t, !ok, "a block without END_STREAM on a reset id was taken as trailers")
-
-	conn_done(t, c, &track, "block without end_stream on a reset id", &log)
 }
 
 /*
@@ -804,6 +806,7 @@ test_a_stream_refused_on_its_end_stream_is_not_remembered :: proc(t: ^testing.T)
 
 		log: Frame_Log
 		c := logged_conn(&log, ignore_request, allocator)
+		defer conn_done(t, c, &track, "refused on its end stream", &log)
 
 		block := request_block()
 		id := u32(1)
@@ -811,7 +814,9 @@ test_a_stream_refused_on_its_end_stream_is_not_remembered :: proc(t: ^testing.T)
 		switch cause {
 		case .Concurrency:
 			for _ in 0 ..< MAX_CONCURRENT {
-				testing.expect(t, handle_headers(c, Frame_Header{length = len(block), type = .Headers, flags = FLAG_END_HEADERS, stream_id = id}, block), "a frame the case builds on was refused")
+				if !open_request(t, c, id) {
+					return
+				}
 				id += 2
 			}
 		case .Room:
@@ -821,7 +826,10 @@ test_a_stream_refused_on_its_end_stream_is_not_remembered :: proc(t: ^testing.T)
 		case .Oversized:
 			flags = FLAG_END_HEADERS
 		}
-		testing.expect(t, handle_headers(c, Frame_Header{length = len(block), type = .Headers, flags = flags, stream_id = id}, block), "a frame the case builds on was refused")
+		carried := handle_headers(c, Frame_Header{length = len(block), type = .Headers, flags = flags, stream_id = id}, block)
+		if !testing.expect(t, carried, "a frame the case builds on was refused") {
+			return
+		}
 		c.request_bytes = 0
 		if cause == .Oversized {
 			big := make([]u8, MAX_BODY + 1, context.temp_allocator)
@@ -830,8 +838,6 @@ test_a_stream_refused_on_its_end_stream_is_not_remembered :: proc(t: ^testing.T)
 		testing.expectf(t, count_frames(&log, .Rst_Stream, id) == 1, "%v: RST_STREAM frames: %d, want 1", cause, count_frames(&log, .Rst_Stream, id))
 		ok := handle_headers(c, Frame_Header{length = 1, type = .Headers, flags = FLAG_END_HEADERS | FLAG_END_STREAM, stream_id = id}, []u8{0x82})
 		testing.expectf(t, !ok, "%v: a block after END_STREAM on a refused stream was taken as trailers", cause)
-
-		conn_done(t, c, &track, "refused on its end stream", &log)
 	}
 }
 
@@ -851,8 +857,9 @@ test_headers_on_a_reset_stream_still_being_answered_are_ignored :: proc(t: ^test
 	c := make_conn(IO{user = &log, read = no_read, write = log_write}, destroying_handler, nil, context.allocator)
 	defer conn_unref(c)
 
-	block := request_block()
-	testing.expect(t, handle_headers(c, Frame_Header{length = len(block), type = .Headers, flags = FLAG_END_HEADERS | FLAG_END_STREAM, stream_id = 1}, block), "a frame the case builds on was refused")
+	if !open_request(t, c, 1, flags = FLAG_END_HEADERS | FLAG_END_STREAM) {
+		return
+	}
 	body := []u8{'x'}
 	testing.expect(t, handle_data(c, Frame_Header{length = len(body), type = .Data, stream_id = 1}, body), "a frame the case builds on was refused")
 	testing.expect_value(t, count_frames(&log, .Rst_Stream, 1), 1)
@@ -882,15 +889,16 @@ test_a_reset_id_pushed_out_of_the_ring_falls_back_to_the_budget :: proc(t: ^test
 	// Every slot starts empty, and empty is 0: never a hit.
 	testing.expect(t, !was_reset_here(c, 0), "stream 0 read as a remembered reset")
 
-	block := request_block()
 	big := make([]u8, MAX_BODY + 1, context.temp_allocator)
-	open_and_overflow :: proc(t: ^testing.T, c: ^Conn, id: u32, block, big: []u8) {
-		testing.expect(t, handle_headers(c, Frame_Header{length = len(block), type = .Headers, flags = FLAG_END_HEADERS, stream_id = id}, block), "a frame the case builds on was refused")
+	open_and_overflow :: proc(t: ^testing.T, c: ^Conn, id: u32, big: []u8) {
+		if !open_request(t, c, id) {
+			return
+		}
 		testing.expect(t, handle_data(c, Frame_Header{length = len(big), type = .Data, stream_id = id}, big), "a frame the case builds on was refused")
 	}
 	// Streams 1 and 3 first, then enough after them to push out 1 but not 3.
 	for i in 0 ..< RESET_IDS + 1 {
-		open_and_overflow(t, c, u32(2 * i + 1), block, big)
+		open_and_overflow(t, c, u32(2 * i + 1), big)
 		c.control = {}
 	}
 	clear(&log.frames)
@@ -916,17 +924,14 @@ test_data_after_end_stream_is_refused :: proc(t: ^testing.T) {
 
 	log: Frame_Log
 	c := logged_conn(&log, destroying_handler, allocator)
+	defer conn_done(t, c, &track, "data after end stream", &log)
 
 	// END_STREAM on the HEADERS dispatches straight away and marks the stream
 	// half-closed (remote); the handler frees the request but leaves the
 	// stream itself for whoever answers it.
-	block := request_block()
-	ok := handle_headers(
-		c,
-		Frame_Header{length = len(block), type = .Headers, flags = FLAG_END_HEADERS | FLAG_END_STREAM, stream_id = 1},
-		block,
-	)
-	testing.expect(t, ok, "handle_headers failed")
+	if !open_request(t, c, 1, flags = FLAG_END_HEADERS | FLAG_END_STREAM) {
+		return
+	}
 
 	clear(&log.frames)
 	// One byte short of a batch, so the refused frame's credit is due on the wire.
@@ -954,8 +959,6 @@ test_data_after_end_stream_is_refused :: proc(t: ^testing.T) {
 	dok2 := handle_data(c, Frame_Header{length = len(body), type = .Data, stream_id = 1}, body)
 	testing.expect(t, dok2, "a repeat violation should still be a stream error, not a connection error")
 	testing.expect(t, !saw_frame(&log, .Rst_Stream), "a second RST_STREAM was sent for a stream already marked cancelled")
-
-	conn_done(t, c, &track, "data after end stream", &log)
 }
 
 /*
@@ -974,14 +977,11 @@ test_data_on_a_peer_reset_stream_is_refused :: proc(t: ^testing.T) {
 
 	log: Frame_Log
 	c := logged_conn(&log, destroying_handler, allocator)
+	defer conn_done(t, c, &track, "data on a peer-reset stream", &log)
 
-	block := request_block()
-	ok := handle_headers(
-		c,
-		Frame_Header{length = len(block), type = .Headers, flags = FLAG_END_HEADERS | FLAG_END_STREAM, stream_id = 1},
-		block,
-	)
-	testing.expect(t, ok, "handle_headers failed")
+	if !open_request(t, c, 1, flags = FLAG_END_HEADERS | FLAG_END_STREAM) {
+		return
+	}
 
 	rst := RST_CANCEL
 	rok := handle_frame(c, Frame_Header{length = len(rst), type = .Rst_Stream, stream_id = 1}, rst[:])
@@ -1006,8 +1006,6 @@ test_data_on_a_peer_reset_stream_is_refused :: proc(t: ^testing.T) {
 
 	testing.expect(t, !saw_frame(&log, .Rst_Stream), "an RST_STREAM was sent answering a stream the peer had already reset")
 	testing.expect(t, saw_frame(&log, .Window_Update, 0), "the connection window was not replenished for a frame that was refused")
-
-	conn_done(t, c, &track, "data on a peer-reset stream", &log)
 }
 
 @(test)
@@ -1091,6 +1089,7 @@ test_data_frame_cannot_touch_a_closed_stream :: proc(t: ^testing.T) {
 
 	hook := Close_Hook{}
 	c := make_conn(IO{user = &hook, read = no_read, write = close_on_write}, destroying_handler, nil, allocator)
+	defer conn_done(t, c, &track, "data after close")
 	hook.conn = c
 	hook.stream_id = 1
 
@@ -1103,9 +1102,9 @@ test_data_frame_cannot_touch_a_closed_stream :: proc(t: ^testing.T) {
 	for this DATA to reach but the now-`already_ended` short-circuit, which
 	returns before ever writing a WINDOW_UPDATE.
 	*/
-	block := request_block()
-	ok := handle_headers(c, Frame_Header{length = len(block), type = .Headers, flags = FLAG_END_HEADERS, stream_id = 1}, block)
-	testing.expect(t, ok, "handle_headers failed")
+	if !open_request(t, c, 1) {
+		return
+	}
 
 	hook.armed = true
 	// One byte short of a batch, so this DATA's credit is written.
@@ -1126,7 +1125,6 @@ test_data_frame_cannot_touch_a_closed_stream :: proc(t: ^testing.T) {
 	testing.expect(t, !back_in_map, "the retired stream was put back in the table")
 
 	stream_destroy(c, hook.closed)
-	conn_done(t, c, &track, "data after close")
 }
 
 // ---------------------------------------------------------------------------
@@ -1218,11 +1216,12 @@ test_continuation_flood_is_refused :: proc(t: ^testing.T) {
 	allocator := track_allocations(&track)
 
 	c := make_conn(IO{read = no_read, write = discard_write}, ignore_request, nil, allocator)
+	defer conn_done(t, c, &track, "continuation flood")
 
 	// END_HEADERS clear, so the block stays open.
-	block := request_block()
-	ok := handle_headers(c, Frame_Header{length = len(block), type = .Headers, flags = 0, stream_id = 1}, block)
-	testing.expect(t, ok, "handle_headers failed")
+	if !open_request(t, c, 1, flags = 0) {
+		return
+	}
 
 	chunk := make([]u8, DEFAULT_MAX_FRAME, context.temp_allocator)
 	refused := false
@@ -1245,8 +1244,6 @@ test_continuation_flood_is_refused :: proc(t: ^testing.T) {
 		len(c.header_block),
 		MAX_HEADER_LIST,
 	)
-
-	conn_done(t, c, &track, "continuation flood")
 }
 
 /*
@@ -1266,10 +1263,11 @@ test_empty_continuation_flood_is_refused :: proc(t: ^testing.T) {
 	allocator := track_allocations(&track)
 
 	c := make_conn(IO{read = no_read, write = discard_write}, ignore_request, nil, allocator)
+	defer conn_done(t, c, &track, "empty continuation flood")
 
-	block := request_block()
-	ok := handle_headers(c, Frame_Header{length = len(block), type = .Headers, flags = 0, stream_id = 1}, block)
-	testing.expect(t, ok, "handle_headers failed")
+	if !open_request(t, c, 1, flags = 0) {
+		return
+	}
 
 	// Far more than the cap, and far fewer than a peer would need to send to
 	// make this worth doing.
@@ -1283,8 +1281,6 @@ test_empty_continuation_flood_is_refused :: proc(t: ^testing.T) {
 		}
 	}
 	testing.expectf(t, refused, "%d empty CONTINUATION frames were all accepted", sent)
-
-	conn_done(t, c, &track, "empty continuation flood")
 }
 
 /*
@@ -1302,20 +1298,16 @@ test_reset_stream_is_retired :: proc(t: ^testing.T) {
 	allocator := track_allocations(&track)
 
 	c := make_conn(IO{read = no_read, write = discard_write}, ignore_request, nil, allocator)
+	defer conn_done(t, c, &track, "reset stream")
 
 	// END_HEADERS without END_STREAM: the request is parked awaiting a body, so
 	// no handler owns it.
-	block := request_block()
-	ok := handle_headers(
-		c,
-		Frame_Header{length = len(block), type = .Headers, flags = FLAG_END_HEADERS, stream_id = 1},
-		block,
-	)
-	testing.expect(t, ok, "handle_headers failed")
+	if !open_request(t, c, 1) {
+		return
+	}
 
 	s, found := c.streams[1]
 	if !testing.expect(t, found, "stream 1 was not created") {
-		conn_done(t, c, &track, "reset stream")
 		return
 	}
 	testing.expect(t, s.pending != nil, "no request was parked on the stream")
@@ -1326,8 +1318,6 @@ test_reset_stream_is_retired :: proc(t: ^testing.T) {
 
 	_, still_open := c.streams[1]
 	testing.expect(t, !still_open, "the reset stream is still in the table")
-
-	conn_done(t, c, &track, "reset stream")
 }
 
 /*
@@ -1385,33 +1375,26 @@ test_reset_streams_do_not_exhaust_concurrency :: proc(t: ^testing.T) {
 	allocator := track_allocations(&track)
 
 	c := make_conn(IO{read = no_read, write = discard_write}, ignore_request, nil, allocator)
+	defer conn_done(t, c, &track, "reset stream flood")
 
 	rst := RST_CANCEL
 	for i in 0 ..< MAX_CONCURRENT {
-		block := request_block()
 		id := u32(1 + 2 * i)
-		handle_headers(
-			c,
-			Frame_Header{length = len(block), type = .Headers, flags = FLAG_END_HEADERS, stream_id = id},
-			block,
-		)
+		if !open_request(t, c, id) {
+			return
+		}
 		testing.expect(t, handle_frame(c, Frame_Header{length = len(rst), type = .Rst_Stream, stream_id = id}, rst[:]), "a frame the case builds on was refused")
 	}
 
 	testing.expectf(t, len(c.streams) == 0, "%d reset streams are still held on the connection", len(c.streams))
 
 	// So the next one is still accepted rather than refused.
-	fresh := request_block()
 	next := u32(1 + 2 * MAX_CONCURRENT)
-	handle_headers(
-		c,
-		Frame_Header{length = len(fresh), type = .Headers, flags = FLAG_END_HEADERS, stream_id = next},
-		fresh,
-	)
+	if !open_request(t, c, next) {
+		return
+	}
 	_, accepted := c.streams[next]
 	testing.expect(t, accepted, "a fresh stream was refused after MAX_CONCURRENT resets")
-
-	conn_done(t, c, &track, "reset stream flood")
 }
 
 /*
@@ -1429,15 +1412,12 @@ test_reset_stream_with_a_handler_is_left_for_it :: proc(t: ^testing.T) {
 
 	log: Frame_Log
 	c := logged_conn(&log, destroying_handler, allocator)
+	defer conn_done(t, c, &track, "reset with handler", &log)
 
 	// END_STREAM dispatches straight away, so a handler owns this one.
-	block := request_block()
-	ok := handle_headers(
-		c,
-		Frame_Header{length = len(block), type = .Headers, flags = FLAG_END_HEADERS | FLAG_END_STREAM, stream_id = 1},
-		block,
-	)
-	testing.expect(t, ok, "handle_headers failed")
+	if !open_request(t, c, 1, flags = FLAG_END_HEADERS | FLAG_END_STREAM) {
+		return
+	}
 
 	rst := RST_CANCEL
 	testing.expect(t, handle_frame(c, Frame_Header{length = len(rst), type = .Rst_Stream, stream_id = 1}, rst[:]), "a frame the case builds on was refused")
@@ -1450,25 +1430,25 @@ test_reset_stream_with_a_handler_is_left_for_it :: proc(t: ^testing.T) {
 
 	// The handler answers late, and must find the cancellation rather than write.
 	clear(&log.frames)
-	respond(c, 1, Response{status = 200, content_type = "application/dns-message", body = []u8{1, 2, 3, 4}})
+	testing.expect(t, respond(c, 1, Response{status = 200, content_type = "application/dns-message", body = []u8{1, 2, 3, 4}}), "the late answer to a cancelled stream was refused")
 	testing.expectf(t, len(log.frames) == 0, "respond wrote %d frames for a cancelled stream", len(log.frames))
 
 	_, after := c.streams[1]
 	testing.expect(t, !after, "respond did not retire the cancelled stream")
-
-	conn_done(t, c, &track, "reset with handler", &log)
 }
 
 @(private = "file")
 Respond_Ctx :: struct {
-	conn: ^Conn,
-	done: sync.Sema,
+	conn:      ^Conn,
+	done:      sync.Sema,
+	// What `respond` said, set before `done` is posted.
+	responded: bool,
 }
 
 @(private = "file")
 respond_worker :: proc(r: ^Respond_Ctx) {
 	body := []u8{1, 2, 3, 4}
-	respond(r.conn, 1, Response{status = 200, content_type = "application/dns-message", body = body})
+	r.responded = respond(r.conn, 1, Response{status = 200, content_type = "application/dns-message", body = body})
 	sync.sema_post(&r.done)
 }
 
@@ -1485,17 +1465,14 @@ test_response_gives_up_when_no_window_is_granted :: proc(t: ^testing.T) {
 	allocator := track_allocations(&track)
 
 	c := make_conn(IO{read = no_read, write = discard_write}, destroying_handler, nil, allocator)
+	defer conn_done(t, c, &track, "no window granted")
 	// The peer grants nothing, so no stream ever has room for a DATA frame.
 	c.peer_initial_window = 0
 	c.write_timeout = 200 * time.Millisecond
 
-	block := request_block()
-	ok := handle_headers(
-		c,
-		Frame_Header{length = len(block), type = .Headers, flags = FLAG_END_HEADERS | FLAG_END_STREAM, stream_id = 1},
-		block,
-	)
-	testing.expect(t, ok, "handle_headers failed")
+	if !open_request(t, c, 1, flags = FLAG_END_HEADERS | FLAG_END_STREAM) {
+		return
+	}
 
 	r := Respond_Ctx {
 		conn = c,
@@ -1512,8 +1489,7 @@ test_response_gives_up_when_no_window_is_granted :: proc(t: ^testing.T) {
 	}
 	thread.join(worker)
 	thread.destroy(worker)
-
-	conn_done(t, c, &track, "no window granted")
+	testing.expect(t, !r.responded, "a body no window had room for was reported sent")
 }
 
 /*
@@ -1528,18 +1504,15 @@ test_data_after_end_stream_wakes_a_parked_responder :: proc(t: ^testing.T) {
 	allocator := track_allocations(&track)
 
 	c := make_conn(IO{read = no_read, write = discard_write}, destroying_handler, nil, allocator)
+	defer conn_done(t, c, &track, "parked responder woken")
 	// No room for the body, ever - so `respond` parks in `write_body` waiting
 	// on credit that this test, not the peer, is what ends the wait for.
 	c.peer_initial_window = 0
 	c.write_timeout = 2 * time.Second
 
-	block := request_block()
-	ok := handle_headers(
-		c,
-		Frame_Header{length = len(block), type = .Headers, flags = FLAG_END_HEADERS | FLAG_END_STREAM, stream_id = 1},
-		block,
-	)
-	testing.expect(t, ok, "handle_headers failed")
+	if !open_request(t, c, 1, flags = FLAG_END_HEADERS | FLAG_END_STREAM) {
+		return
+	}
 
 	r := Respond_Ctx {
 		conn = c,
@@ -1561,8 +1534,10 @@ test_data_after_end_stream_wakes_a_parked_responder :: proc(t: ^testing.T) {
 	}
 	thread.join(worker)
 	thread.destroy(worker)
-
-	conn_done(t, c, &track, "parked responder woken")
+	if finished {
+		// A cancelled stream's answer is dropped, not refused.
+		testing.expect(t, r.responded, "the answer to the cancelled stream was refused")
+	}
 }
 
 /*
@@ -1580,17 +1555,14 @@ test_write_body_deadline_marks_the_stream_cancelled :: proc(t: ^testing.T) {
 
 	log: Frame_Log
 	c := logged_conn(&log, destroying_handler, allocator)
+	defer conn_done(t, c, &track, "write_body deadline cancelled", &log)
 	// No room for the body, ever, and a short timeout so the test does not wait long.
 	c.peer_initial_window = 0
 	c.write_timeout = 50 * time.Millisecond
 
-	block := request_block()
-	ok := handle_headers(
-		c,
-		Frame_Header{length = len(block), type = .Headers, flags = FLAG_END_HEADERS | FLAG_END_STREAM, stream_id = 1},
-		block,
-	)
-	testing.expect(t, ok, "handle_headers failed")
+	if !open_request(t, c, 1, flags = FLAG_END_HEADERS | FLAG_END_STREAM) {
+		return
+	}
 
 	clear(&log.frames)
 	// write_body blocks here for c.write_timeout, then gives up - synchronous,
@@ -1613,8 +1585,6 @@ test_write_body_deadline_marks_the_stream_cancelled :: proc(t: ^testing.T) {
 	dok := handle_data(c, Frame_Header{length = len(body), type = .Data, stream_id = 1}, body)
 	testing.expect(t, dok, "DATA after the deadline RST should still be a stream error, not a connection error")
 	testing.expect(t, !saw_frame(&log, .Rst_Stream), "a second RST_STREAM was sent on a stream write_body had already reset")
-
-	conn_done(t, c, &track, "write_body deadline cancelled", &log)
 }
 
 // ---------------------------------------------------------------------------
@@ -1636,9 +1606,11 @@ test_oversized_body_returns_connection_credit :: proc(t: ^testing.T) {
 
 	log: Frame_Log
 	c := logged_conn(&log, ignore_request, allocator)
+	defer conn_done(t, c, &track, "oversized body credit", &log)
 
-	block := request_block()
-	testing.expect(t, handle_headers(c, Frame_Header{length = len(block), type = .Headers, flags = FLAG_END_HEADERS, stream_id = 1}, block), "a frame the case builds on was refused")
+	if !open_request(t, c, 1) {
+		return
+	}
 
 	clear(&log.frames)
 	body := make([]u8, MAX_BODY + 1, context.temp_allocator)
@@ -1649,8 +1621,6 @@ test_oversized_body_returns_connection_credit :: proc(t: ^testing.T) {
 		saw_frame(&log, .Window_Update, 0),
 		"the connection window was not replenished for a body that was refused",
 	)
-
-	conn_done(t, c, &track, "oversized body credit", &log)
 }
 
 /*
@@ -1671,9 +1641,11 @@ test_settings_window_change_is_bounded :: proc(t: ^testing.T) {
 
 	log: Frame_Log
 	c := logged_conn(&log, ignore_request, allocator)
+	defer conn_done(t, c, &track, "settings window overflow", &log)
 
-	block := request_block()
-	testing.expect(t, handle_headers(c, Frame_Header{length = len(block), type = .Headers, flags = FLAG_END_HEADERS, stream_id = 1}, block), "a frame the case builds on was refused")
+	if !open_request(t, c, 1) {
+		return
+	}
 
 	// Exactly the maximum is allowed, and is where a peer parks a stream before
 	// nudging it over with a settings change.
@@ -1691,8 +1663,6 @@ test_settings_window_change_is_bounded :: proc(t: ^testing.T) {
 	testing.expect(t, !accepted, "a settings change past the maximum window was accepted")
 
 	testing.expect(t, saw_frame(&log, .Goaway), "no GOAWAY was sent for a flow-control violation")
-
-	conn_done(t, c, &track, "settings window overflow", &log)
 }
 
 // ---------------------------------------------------------------------------
@@ -1712,22 +1682,19 @@ test_frame_larger_than_advertised_max_is_refused :: proc(t: ^testing.T) {
 
 	// Preface, then a frame header claiming a payload one byte over the
 	// advertised maximum - well under the receive window.
-	input := make([dynamic]u8, 0, len(PREFACE) + FRAME_HEADER_SIZE, context.temp_allocator)
-	append(&input, ..transmute([]u8)string(PREFACE))
-	write_frame_header(&input, DEFAULT_MAX_FRAME + 1, .Data, 0, 1)
+	oversized := make([dynamic]u8, 0, FRAME_HEADER_SIZE, context.temp_allocator)
+	write_frame_header(&oversized, DEFAULT_MAX_FRAME + 1, .Data, 0, 1)
+	input := serve_input(oversized[:])
+	defer delete(input)
 
-	h := Serve_Harness {
-		in_data = input[:],
-		written = make([dynamic]u8, 0, 64, allocator),
-	}
-	c := make_conn(IO{user = &h, read = serve_harness_read, write = serve_harness_write}, ignore_request, nil, allocator)
+	h := serve_harness(input)
+	defer serve_harness_destroy(&h)
+	c := make_conn(IO{user = &h, read = wire_read, write = serve_harness_write}, ignore_request, nil, allocator)
+	defer conn_done(t, c, &track, "oversized frame")
 	serve(c)
 
-	testing.expect(t, h.saw_goaway, "an oversized frame was accepted without a GOAWAY")
-	testing.expect_value(t, h.code, Error_Code.Frame_Size_Error)
-
-	delete(h.written)
-	conn_done(t, c, &track, "oversized frame")
+	testing.expect(t, saw_frame(&h, .Goaway), "an oversized frame was accepted without a GOAWAY")
+	testing.expect_value(t, h.goaway_code, Error_Code.Frame_Size_Error)
 }
 
 // ---------------------------------------------------------------------------
@@ -2558,10 +2525,11 @@ test_tiny_data_frames_are_not_reflected :: proc(t: ^testing.T) {
 
 	log: Frame_Log
 	c := logged_conn(&log, ignore_request, allocator)
+	defer conn_done(t, c, &track, "tiny data frames", &log)
 
-	block := request_block()
-	ok := handle_headers(c, Frame_Header{length = len(block), type = .Headers, flags = FLAG_END_HEADERS, stream_id = 1}, block)
-	testing.expect(t, ok, "handle_headers failed")
+	if !open_request(t, c, 1) {
+		return
+	}
 
 	clear(&log.frames)
 	body := []u8{'x'}
@@ -2581,8 +2549,6 @@ test_tiny_data_frames_are_not_reflected :: proc(t: ^testing.T) {
 	testing.expectf(t, written * 10 < sent, "%d bytes of 1-byte DATA frames drew %d bytes back", sent, written)
 	testing.expectf(t, log.credit >= CREDIT_BATCH, "%d bytes read, only %d of credit returned", frames, log.credit)
 	testing.expectf(t, log.credit + c.credit_owed == frames, "%d bytes read, %d returned and %d owed", frames, log.credit, c.credit_owed)
-
-	conn_done(t, c, &track, "tiny data frames", &log)
 }
 
 /*
@@ -2619,9 +2585,10 @@ test_refused_body_spends_the_control_budget :: proc(t: ^testing.T) {
 
 	log: Frame_Log
 	c := logged_conn(&log, ignore_request, allocator)
-	block := request_block()
-	ok := handle_headers(c, Frame_Header{length = len(block), type = .Headers, flags = FLAG_END_HEADERS, stream_id = 1}, block)
-	testing.expect(t, ok, "handle_headers failed")
+	defer conn_done(t, c, &track, "refused body budget", &log)
+	if !open_request(t, c, 1) {
+		return
+	}
 
 	c.control.window = time.tick_add(time.tick_now(), time.Hour)
 	c.control.frames = MAX_CONTROL_FRAMES_PER_SECOND
@@ -2631,8 +2598,6 @@ test_refused_body_spends_the_control_budget :: proc(t: ^testing.T) {
 	testing.expect(t, !dok, "a body refused past the budget drew a reset and kept the connection")
 	testing.expect(t, !saw_frame(&log, .Rst_Stream), "a body refused past the budget still drew a RST_STREAM")
 	testing.expect(t, saw_frame(&log, .Goaway), "a body refused past the budget was dropped without a GOAWAY")
-
-	conn_done(t, c, &track, "refused body budget", &log)
 }
 
 /*
@@ -2650,6 +2615,7 @@ test_reset_streams_free_their_slot_for_the_peer :: proc(t: ^testing.T) {
 
 	log: Frame_Log
 	c := logged_conn(&log, destroying_handler, allocator)
+	defer conn_done(t, c, &track, "reset stream slots", &log)
 	c.control.window = time.tick_add(time.tick_now(), time.Hour)
 
 	// Dispatched to a handler that never answers, then reset by the peer.
@@ -2663,7 +2629,9 @@ test_reset_streams_free_their_slot_for_the_peer :: proc(t: ^testing.T) {
 	}
 	for _ in 0 ..< MAX_CONCURRENT {
 		sid := id
-		testing.expect(t, open(c, &id, block), "handle_headers failed")
+		if !testing.expect(t, open(c, &id, block), "a frame the case builds on was refused") {
+			return
+		}
 		testing.expect(t, handle_frame(c, Frame_Header{length = len(rst), type = .Rst_Stream, stream_id = sid}, rst[:]), "a frame the case builds on was refused")
 	}
 	testing.expect_value(t, len(c.streams), MAX_CONCURRENT)
@@ -2672,7 +2640,9 @@ test_reset_streams_free_their_slot_for_the_peer :: proc(t: ^testing.T) {
 	clear(&log.frames)
 	for _ in 0 ..< MAX_CONCURRENT {
 		sid := id
-		testing.expect(t, open(c, &id, block), "handle_headers failed")
+		if !testing.expect(t, open(c, &id, block), "a frame the case builds on was refused") {
+			return
+		}
 		testing.expect(t, handle_frame(c, Frame_Header{length = len(rst), type = .Rst_Stream, stream_id = sid}, rst[:]), "a frame the case builds on was refused")
 	}
 	testing.expect_value(t, len(c.streams), MAX_HELD_STREAMS)
@@ -2693,7 +2663,6 @@ test_reset_streams_free_their_slot_for_the_peer :: proc(t: ^testing.T) {
 		close_stream(c, sid)
 	}
 	testing.expect_value(t, c.closed_held, 0)
-	conn_done(t, c, &track, "reset stream slots", &log)
 }
 
 /*
@@ -2708,10 +2677,11 @@ test_padding_cannot_stall_a_stream :: proc(t: ^testing.T) {
 	allocator := track_allocations(&track)
 
 	c := make_conn(IO{read = no_read, write = discard_write}, ignore_request, nil, allocator)
+	defer conn_done(t, c, &track, "padded stream")
 
-	block := request_block()
-	ok := handle_headers(c, Frame_Header{length = len(block), type = .Headers, flags = FLAG_END_HEADERS, stream_id = 1}, block)
-	testing.expect(t, ok, "handle_headers failed")
+	if !open_request(t, c, 1) {
+		return
+	}
 
 	// One byte of body in 257 bytes of window, each.
 	frame := make([]u8, 257, context.temp_allocator)
@@ -2731,7 +2701,6 @@ test_padding_cannot_stall_a_stream :: proc(t: ^testing.T) {
 	}
 	_, open = c.streams[1]
 	testing.expectf(t, !open, "a stream that spent %d bytes of its window was left open", spent)
-	conn_done(t, c, &track, "padded stream")
 }
 
 /*
@@ -2746,9 +2715,10 @@ test_data_after_end_stream_spends_the_control_budget :: proc(t: ^testing.T) {
 
 	log: Frame_Log
 	c := logged_conn(&log, destroying_handler, allocator)
-	block := request_block()
-	h := Frame_Header{length = len(block), type = .Headers, flags = FLAG_END_HEADERS | FLAG_END_STREAM, stream_id = 1}
-	testing.expect(t, handle_headers(c, h, block), "handle_headers failed")
+	defer conn_done(t, c, &track, "data after end stream budget", &log)
+	if !open_request(t, c, 1, flags = FLAG_END_HEADERS | FLAG_END_STREAM) {
+		return
+	}
 
 	c.control.window = time.tick_add(time.tick_now(), time.Hour)
 	c.control.frames = MAX_CONTROL_FRAMES_PER_SECOND
@@ -2757,8 +2727,6 @@ test_data_after_end_stream_spends_the_control_budget :: proc(t: ^testing.T) {
 	testing.expect(t, !dok, "DATA after END_STREAM past the budget drew a reset and kept the connection")
 	testing.expect(t, !saw_frame(&log, .Rst_Stream), "DATA after END_STREAM past the budget still drew a RST_STREAM")
 	testing.expect(t, saw_frame(&log, .Goaway), "DATA after END_STREAM past the budget was dropped without a GOAWAY")
-
-	conn_done(t, c, &track, "data after end stream budget", &log)
 }
 
 /*
@@ -3052,8 +3020,10 @@ test_trailers_end_a_parked_request :: proc(t: ^testing.T) {
 
 			log: Request_Log
 			c := make_conn(IO{user = &log, read = no_read, write = request_log_write}, counting_handler, &log, allocator)
-			block := request_block()
-			testing.expect(t, handle_headers(c, Frame_Header{length = len(block), type = .Headers, flags = FLAG_END_HEADERS, stream_id = 1}, block), "a frame the case builds on was refused")
+			defer conn_done(t, c, &track, "trailers on a parked request")
+			if !open_request(t, c, 1) {
+				return
+			}
 			if len(body) > 0 {
 				testing.expect(t, handle_data(c, Frame_Header{length = len(body), type = .Data, stream_id = 1}, transmute([]u8)body), "a frame the case builds on was refused")
 			}
@@ -3072,10 +3042,10 @@ test_trailers_end_a_parked_request :: proc(t: ^testing.T) {
 			testing.expectf(t, found && s.state == .Half_Closed_Remote, "split=%v body=%q: the stream is not half-closed (remote)", split, body)
 
 			// The connection carries on: the next request is served.
-			testing.expect(t, handle_headers(c, Frame_Header{length = len(block), type = .Headers, flags = FLAG_END_HEADERS | FLAG_END_STREAM, stream_id = 3}, block), "a frame the case builds on was refused")
+			if !open_request(t, c, 3, flags = FLAG_END_HEADERS | FLAG_END_STREAM) {
+				return
+			}
 			testing.expectf(t, log.dispatched == 2, "split=%v body=%q: the next stream was not served", split, body)
-
-			conn_done(t, c, &track, "trailers on a parked request")
 		}
 	}
 }
@@ -3108,8 +3078,10 @@ test_malformed_trailers_are_a_stream_error :: proc(t: ^testing.T) {
 
 			log: Request_Log
 			c := make_conn(IO{user = &log, read = no_read, write = request_log_write}, counting_handler, &log, allocator)
-			block := request_block()
-			testing.expect(t, handle_headers(c, Frame_Header{length = len(block), type = .Headers, flags = FLAG_END_HEADERS, stream_id = 1}, block), "a frame the case builds on was refused")
+			defer conn_done(t, c, &track, "malformed trailers")
+			if !open_request(t, c, 1) {
+				return
+			}
 			body := []u8{'x'}
 			testing.expect(t, handle_data(c, Frame_Header{length = len(body), type = .Data, stream_id = 1}, body), "a frame the case builds on was refused")
 
@@ -3128,8 +3100,6 @@ test_malformed_trailers_are_a_stream_error :: proc(t: ^testing.T) {
 				ok = handle_data(c, Frame_Header{length = len(body), type = .Data, flags = FLAG_END_STREAM, stream_id = 1}, body)
 				testing.expectf(t, ok && log.rsts == 1, "%s split=%v: DATA behind the reset was not ignored", tc.what, split)
 			}
-
-			conn_done(t, c, &track, "malformed trailers")
 		}
 	}
 }
@@ -3150,8 +3120,10 @@ test_headers_after_end_stream_is_a_stream_error :: proc(t: ^testing.T) {
 		log: Request_Log
 		// Takes the request and never answers: the stream stays its to retire.
 		c := make_conn(IO{user = &log, read = no_read, write = request_log_write}, destroying_handler, &log, allocator)
-		block := request_block()
-		testing.expect(t, handle_headers(c, Frame_Header{length = len(block), type = .Headers, flags = FLAG_END_HEADERS | FLAG_END_STREAM, stream_id = 1}, block), "a frame the case builds on was refused")
+		defer conn_done(t, c, &track, "headers after end stream")
+		if !open_request(t, c, 1, flags = FLAG_END_HEADERS | FLAG_END_STREAM) {
+			return
+		}
 		s := c.streams[1]
 
 		trailer := TRAILER
@@ -3172,8 +3144,6 @@ test_headers_after_end_stream_is_a_stream_error :: proc(t: ^testing.T) {
 			testing.expect(t, ok && log.rsts == 1, "a second block drew another RST_STREAM")
 			close_stream(c, 1)
 		}
-
-		conn_done(t, c, &track, "headers after end stream")
 	}
 }
 
@@ -3206,8 +3176,9 @@ test_repeated_headers_on_a_held_stream_are_budgeted :: proc(t: ^testing.T) {
 	log: Request_Log
 	c := make_conn(IO{user = &log, read = no_read, write = request_log_write}, destroying_handler, &log, context.allocator)
 	defer conn_unref(c)
-	block := request_block()
-	testing.expect(t, handle_headers(c, Frame_Header{length = len(block), type = .Headers, flags = FLAG_END_HEADERS | FLAG_END_STREAM, stream_id = 1}, block), "a frame the case builds on was refused")
+	if !open_request(t, c, 1, flags = FLAG_END_HEADERS | FLAG_END_STREAM) {
+		return
+	}
 	repeat := Frame_Header{length = 1, type = .Headers, flags = FLAG_END_HEADERS | FLAG_END_STREAM, stream_id = 1}
 	testing.expect(t, handle_headers(c, repeat, []u8{0x82}), "the first block past taking one dropped the connection")
 	testing.expect_value(t, log.rsts, 1)
@@ -3265,42 +3236,37 @@ test_an_expected_continue_is_sent_before_the_body :: proc(t: ^testing.T) {
 	for row in cases {
 		track: mem.Tracking_Allocator
 		allocator := track_allocations(&track)
-		h := Serve_Harness {
-			written = make([dynamic]u8, 0, 64, allocator),
-		}
+		// The frames written, and the block of the first HEADERS among them.
+		sent: Header_Log
+		defer delete(sent.block)
+		h := serve_harness(nil)
+		defer serve_harness_destroy(&h)
+		h.write = log_headers
+		h.user = &sent
 		// The request with no body to come is dispatched, and freed by it.
 		c := make_conn(IO{user = &h, read = no_read, write = serve_harness_write}, destroying_handler, nil, allocator)
+		defer conn_done(t, c, &track, row.what)
 		block := make([dynamic]u8, 0, 64, context.temp_allocator)
 		append(&block, ..request_block())
 		if row.expect != "" {
 			encode_header(&block, "expect", row.expect)
 		}
 		ok := handle_headers(c, Frame_Header{length = len(block), type = .Headers, flags = FLAG_END_HEADERS | row.flags, stream_id = 1}, block[:])
-		testing.expectf(t, ok, "%s: the connection was dropped", row.what)
-
-		interim := false
-		pos := 0
-		for pos + FRAME_HEADER_SIZE <= len(h.written) {
-			fh, fok := parse_frame_header(h.written[pos:])
-			if !fok || pos + FRAME_HEADER_SIZE + fh.length > len(h.written) {
-				break
-			}
-			if fh.type == .Headers && fh.stream_id == 1 {
-				table: Dynamic_Table
-				dynamic_table_init(&table, DEFAULT_HEADER_TABLE_SIZE, context.temp_allocator)
-				fields, err := decode(&table, h.written[pos + FRAME_HEADER_SIZE:][:fh.length], context.temp_allocator)
-				interim =
-					err == .None &&
-					fh.flags & FLAG_END_STREAM == 0 &&
-					len(fields) == 1 &&
-					fields[0].name == ":status" &&
-					fields[0].value == "100"
-			}
-			pos += FRAME_HEADER_SIZE + fh.length
+		if !testing.expectf(t, ok, "%s: the connection was dropped", row.what) {
+			return
 		}
+
+		fields, err := logged_headers(&sent)
+		testing.expectf(t, err == .None, "%s: the HEADERS written did not decode: %v", row.what, err)
+		// A 100 is one HEADERS on the stream, not ending it, that holds only `:status`.
+		interim :=
+			count_frames(&h, .Headers) == 1 &&
+			count_frames(&h, .Headers, 1) == 1 &&
+			count_frames(&h, .Headers, 1, flags = FLAG_END_STREAM) == 0 &&
+			len(fields) == 1 &&
+			fields[0].name == ":status" &&
+			fields[0].value == "100"
 		testing.expectf(t, interim == row.continue_, "%s: a 100 sent: %v, want %v", row.what, interim, row.continue_)
-		delete(h.written)
-		conn_done(t, c, &track, row.what)
 	}
 }
 
@@ -3317,10 +3283,11 @@ test_a_refused_write_closes_the_server_connection :: proc(t: ^testing.T) {
 		allowed = max(int),
 	}
 	c := make_conn(IO{user = &w, read = no_read, write = refusing_write}, counting_handler, nil, allocator)
-	block := request_block()
+	defer conn_done(t, c, &track, "refused write")
 	for id in ([?]u32{1, 3}) {
-		opened := handle_headers(c, Frame_Header{length = len(block), type = .Headers, flags = FLAG_END_HEADERS | FLAG_END_STREAM, stream_id = id}, block)
-		testing.expectf(t, opened, "stream %d was refused", id)
+		if !open_request(t, c, id, flags = FLAG_END_HEADERS | FLAG_END_STREAM) {
+			return
+		}
 	}
 
 	sync.atomic_store(&w.allowed, 0)
@@ -3328,7 +3295,6 @@ test_a_refused_write_closes_the_server_connection :: proc(t: ^testing.T) {
 	testing.expect(t, c.closed, "the connection is open after a refused write")
 	testing.expect(t, !respond(c, 3, Response{status = 404}), "a response went out after a refused write")
 	testing.expect_value(t, w.refused, 1)
-	conn_done(t, c, &track, "refused write")
 }
 
 // Refuses every write that carries a HEADERS frame, so the connection's own
@@ -3345,29 +3311,23 @@ refuse_responses :: proc(user: rawptr, buf: []u8) -> bool {
 	return true
 }
 
+// The requests `answer_at_once` was handed, and the answers `respond` took.
 @(private = "file")
-Refused_Serve :: struct {
-	harness: Serve_Harness,
-	refused: int,
-}
-
-@(private = "file")
-refused_serve_read :: proc(user: rawptr, buf: []u8) -> (n: int, ok: bool) {
-	return serve_harness_read(&(cast(^Refused_Serve)user).harness, buf)
-}
-
-@(private = "file")
-refused_serve_write :: proc(user: rawptr, buf: []u8) -> bool {
-	return refuse_responses(&(cast(^Refused_Serve)user).refused, buf)
+Answers :: struct {
+	handed:    int,
+	responded: int,
 }
 
 // Answers each request at once, and counts it.
 @(private = "file")
 answer_at_once :: proc(c: ^Conn, req: ^Request) {
-	(cast(^int)c.user)^ += 1
+	a := cast(^Answers)c.user
+	a.handed += 1
 	id := req.stream_id
 	request_destroy(c, req)
-	respond(c, id, Response{status = 404})
+	if respond(c, id, Response{status = 404}) {
+		a.responded += 1
+	}
 }
 
 /*
@@ -3379,31 +3339,25 @@ out.
 test_a_refused_write_ends_the_server_read :: proc(t: ^testing.T) {
 	track: mem.Tracking_Allocator
 	allocator := track_allocations(&track)
-	// Off the temp allocator, which `serve` resets between frames.
-	input, err := slice.concatenate(
-		[][]u8 {
-			transmute([]u8)string(PREFACE),
-			frame_bytes(.Settings, 0, 0, nil),
-			frame_bytes(.Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 1, request_block()),
-			frame_bytes(.Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 3, request_block()),
-		},
-		context.allocator,
+	input := serve_input(
+		frame_bytes(.Settings, 0, 0, nil),
+		frame_bytes(.Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 1, request_block()),
+		frame_bytes(.Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 3, request_block()),
 	)
-	if !testing.expectf(t, err == nil, "no room for the input: %v", err) {
-		return
-	}
 	defer delete(input)
-	io := Refused_Serve {
-		harness = {in_data = input},
-	}
-	answered := 0
-	c := make_conn(IO{user = &io, read = refused_serve_read, write = refused_serve_write}, answer_at_once, &answered, allocator)
+	refused := 0
+	h := serve_harness(input)
+	defer serve_harness_destroy(&h)
+	h.write = refuse_responses
+	h.user = &refused
+	answers: Answers
+	c := make_conn(IO{user = &h, read = wire_read, write = serve_harness_write}, answer_at_once, &answers, allocator)
+	defer conn_done(t, c, &track, "refused response")
 
 	serve(c)
 
 	// The premise: the first response was the write refused.
-	testing.expect_value(t, io.refused, 1)
-	testing.expectf(t, answered == 1, "%d requests handed to a handler on a connection a refused write closed", answered)
-	delete(io.harness.written)
-	conn_done(t, c, &track, "refused response")
+	testing.expect_value(t, refused, 1)
+	testing.expect_value(t, answers.responded, 0)
+	testing.expectf(t, answers.handed == 1, "%d requests handed to a handler on a connection a refused write closed", answers.handed)
 }

@@ -106,7 +106,7 @@ test_confine_sets_no_new_privs_unless_off :: proc(t: ^testing.T) {
 	}
 	for body, mode in bodies {
 		if out, ok := run_child(t, body); ok {
-			testing.expectf(t, out.exited && out.status == 0, "%v: killed by %v, failed checks %b", mode, out.signal, out.status)
+			expect_passed(t, out, child = fmt.tprint(mode))
 		}
 	}
 }
@@ -129,9 +129,9 @@ CLONE_NEWUSER :: 0x10000000
 @(private = "file")
 IPPROTO_UDPLITE :: 136
 @(private = "file")
-SOCK_NONBLOCK :: 0o4000
+SOCK_NONBLOCK :: uintptr(1 << uint(linux.Socket_FD_Flags_Bits.NONBLOCK))
 @(private = "file")
-SOCK_CLOEXEC :: 0o2000000
+SOCK_CLOEXEC :: uintptr(1 << uint(linux.Socket_FD_Flags_Bits.CLOEXEC))
 
 // What the filter lets through, and how it refuses what it refuses with an
 // error rather than the kill.
@@ -363,7 +363,7 @@ test_a_foreign_architecture_kills_the_process :: proc(t: ^testing.T) {
 @(private = "file")
 i386_getpid_page :: proc() -> (call: proc "c" (), ok: bool) {
 	code := [?]u8{0xB8, I386_GETPID, 0, 0, 0, 0xCD, 0x80, 0xC3}
-	page, err := linux.mmap(0, 4096, {.READ, .WRITE, .EXEC}, {.PRIVATE, .ANONYMOUS})
+	page, err := linux.mmap(0, PAGE, {.READ, .WRITE, .EXEC}, {.PRIVATE, .ANONYMOUS})
 	if err != .NONE {
 		return nil, false
 	}
@@ -665,7 +665,7 @@ test_the_filter_lets_fcntl_set_flags_and_never_name_an_owner :: proc(t: ^testing
 		failed: u8
 		NONBLOCK :: uintptr(1 << uint(linux.Open_Flags_Bits.NONBLOCK))
 		APPEND :: uintptr(1 << uint(linux.Open_Flags_Bits.APPEND))
-		ASYNC :: uintptr(1 << uint(linux.Open_Flags_Bits.ASYNC))
+		ASYNC :: uintptr(O_ASYNC)
 		flags := fcntl(fd, .GETFL)
 		if flags < 0 || fcntl(fd, .SETFL, uintptr(flags) | NONBLOCK | APPEND) != 0 || fcntl(fd, .GETFL) & int(NONBLOCK) == 0 {
 			failed |= 1 << 2
@@ -696,38 +696,67 @@ test_the_filter_lets_fcntl_set_flags_and_never_name_an_owner :: proc(t: ^testing
 /*
 What `probe_signal_through_socket`'s prober saw: `status` its exit status, bit
 1 to 3 set when F_SETOWN, F_SETSIG and F_SETFL with O_ASYNC were refused with
-EPERM; and what ended the victim, SIGUSR1 from the socket or else the SIGKILL
-that cleans it up.
+EPERM; and whether the victim took the socket's SIGUSR1.
 */
 @(private = "file")
 Signal_Probe :: struct {
-	status:      int,
-	victim_died: posix.Signal,
+	status:    int,
+	signalled: bool,
 }
 
 /*
 The kernel signals a socket's owner when a datagram arrives on it, given an
 owner (F_SETOWN), a signal (F_SETSIG) and O_ASYNC: a kill the filter's `kill`
 rule never sees (#791). A victim of the same uid waits, a prober asks for that
-signal to it on a socket of its own, filtered or not, and sends itself a datagram,
-read back before it exits so that the signal, if any, is sent by then.
+signal to it on a socket of its own, filtered or not, and sends itself a datagram.
+The datagram read back is no sign the signal was sent: the kernel wakes a
+reader before it signals the owner, and under load the prober can exit in
+between. So the victim, with SIGUSR1 blocked from its fork on, waits for it
+itself and exits 0 when it comes, and the unfiltered probe waits for the
+victim. With all three fcntl calls refused the socket has no owner to signal,
+so the filtered probe ends the victim at once.
 */
 @(private = "file")
 probe_signal_through_socket :: proc(t: ^testing.T, filtered: bool, loc := #caller_location) -> (probe: Signal_Probe, ok: bool) {
+	ready: [2]linux.Fd
+	if err := linux.pipe2(&ready, {.CLOEXEC}); err != .NONE {
+		testing.expectf(t, false, "pipe2: %v", err, loc = loc)
+		return {}, false
+	}
+	defer linux.close(ready[0])
 	victim := posix.fork()
 	if victim < 0 {
+		linux.close(ready[1])
 		testing.expectf(t, false, "fork: %v", posix.errno(), loc = loc)
 		return {}, false
 	}
 	if victim == 0 {
-		for {
-			posix.pause()
+		usr1: linux.Sig_Set
+		usr1[0] = 1 << (uint(linux.Signal.SIGUSR1) - 1)
+		if linux.rt_sigprocmask(.SIG_BLOCK, &usr1, nil) != .NONE {
+			linux.exit_group(2)
 		}
+		if n, err := linux.write(ready[1], {1}); n != 1 || err != .NONE {
+			linux.exit_group(2)
+		}
+		wait := linux.Time_Spec {
+			time_sec = 10,
+		}
+		got, err := linux.rt_sigtimedwait(&usr1, nil, &wait)
+		linux.exit_group(0 if err == .NONE && got == .SIGUSR1 else 1)
 	}
 	reaped := false
 	defer if !reaped {
 		posix.kill(victim, .SIGKILL)
 		posix.waitpid(victim, nil, {})
+	}
+	// A byte, not the pipe's end, says SIGUSR1 is blocked: a fork elsewhere in
+	// the test run can hold the write end open.
+	linux.close(ready[1])
+	mark: [1]u8
+	if n, err := linux.read(ready[0], mark[:]); n != 1 || err != .NONE {
+		testing.expectf(t, false, "the victim did not block SIGUSR1: read %d, %v", n, err, loc = loc)
+		return {}, false
 	}
 	prober := posix.fork()
 	if prober < 0 {
@@ -747,13 +776,15 @@ probe_signal_through_socket :: proc(t: ^testing.T, filtered: bool, loc := #calle
 		return {}, false
 	}
 	probe.status = int(posix.WEXITSTATUS(status))
-	posix.kill(victim, .SIGKILL)
-	if posix.waitpid(victim, &status, {}) != victim || !posix.WIFSIGNALED(status) {
-		testing.expectf(t, false, "the victim was not reaped as killed: %v %x", posix.errno(), status, loc = loc)
+	if filtered {
+		posix.kill(victim, .SIGKILL)
+	}
+	if posix.waitpid(victim, &status, {}) != victim {
+		testing.expectf(t, false, "waitpid: %v", posix.errno(), loc = loc)
 		return {}, false
 	}
 	reaped = true
-	probe.victim_died = posix.WTERMSIG(status)
+	probe.signalled = posix.WIFEXITED(status) && posix.WEXITSTATUS(status) == 0
 	return probe, true
 }
 
@@ -784,7 +815,7 @@ signal_through_socket :: proc(victim: i32, filtered: bool) -> u8 {
 	calls := [3][2]uintptr {
 		{uintptr(linux.FCntl_Command.SETOWN), uintptr(victim)},
 		{uintptr(linux.FCntl_Command.SETSIG), uintptr(linux.Signal.SIGUSR1)},
-		{uintptr(linux.FCntl_Command.SETFL), uintptr(1 << uint(linux.Open_Flags_Bits.ASYNC))},
+		{uintptr(linux.FCntl_Command.SETFL), uintptr(O_ASYNC)},
 	}
 	for call, i in calls {
 		if errno_of(linux.syscall(linux.SYS_fcntl, fd, call[0], call[1])) == .EPERM {
@@ -805,10 +836,10 @@ signal_through_socket :: proc(victim: i32, filtered: bool) -> u8 {
 @(test)
 test_the_filter_refuses_a_signal_sent_through_a_socket :: proc(t: ^testing.T) {
 	if open, ok := probe_signal_through_socket(t, filtered = false); ok {
-		testing.expectf(t, open.status == 0 && open.victim_died == .SIGUSR1, "unfiltered: status %b, victim died of %v", open.status, open.victim_died)
+		testing.expectf(t, open.status == 0 && open.signalled, "unfiltered: status %b, SIGUSR1 sent: %v", open.status, open.signalled)
 	}
 	if shut, ok := probe_signal_through_socket(t, filtered = true); ok {
-		testing.expectf(t, shut.status == 0b1110 && shut.victim_died == .SIGKILL, "filtered: status %b, victim died of %v", shut.status, shut.victim_died)
+		testing.expectf(t, shut.status == 0b1110 && !shut.signalled, "filtered: status %b, SIGUSR1 sent: %v", shut.status, shut.signalled)
 	}
 }
 
@@ -958,6 +989,6 @@ test_confine_refuses_memory_written_then_run_unless_off :: proc(t: ^testing.T) {
 			fmt.eprintfln("sandbox: %v: no MDWE here, or memory cannot be made executable at all, so W^X is not tested", mode)
 			continue
 		}
-		testing.expectf(t, out.exited && out.status == 0, "%v: killed by %v, failed checks %b", mode, out.signal, out.status)
+		expect_passed(t, out, child = fmt.tprint(mode))
 	}
 }

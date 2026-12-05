@@ -143,7 +143,7 @@ CLONE_THREAD :: 0x00010000
 CLONE_NAMESPACES :: 0x00000080 | 0x00020000 | 0x02000000 | 0x04000000 | 0x08000000 | 0x10000000 | 0x20000000 | 0x40000000
 
 @(private)
-PROT_EXEC :: 0x4
+PROT_EXEC :: 1 << uint(linux.Mem_Protection_Bits.EXEC)
 
 // The type's bits in `socket`'s second argument; the flags are above them.
 @(private)
