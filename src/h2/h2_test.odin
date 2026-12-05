@@ -3256,9 +3256,16 @@ test_an_expected_continue_is_sent_before_the_body :: proc(t: ^testing.T) {
 			return
 		}
 
-		status, err := logged_field(&sent, ":status")
+		fields, err := logged_headers(&sent)
 		testing.expectf(t, err == .None, "%s: the HEADERS written did not decode: %v", row.what, err)
-		interim := count_frames(&h, .Headers) == 1 && count_frames(&h, .Headers, 1, flags = FLAG_END_STREAM) == 0 && status == "100"
+		// A 100 is one HEADERS on the stream, not ending it, that holds only `:status`.
+		interim :=
+			count_frames(&h, .Headers) == 1 &&
+			count_frames(&h, .Headers, 1) == 1 &&
+			count_frames(&h, .Headers, 1, flags = FLAG_END_STREAM) == 0 &&
+			len(fields) == 1 &&
+			fields[0].name == ":status" &&
+			fields[0].value == "100"
 		testing.expectf(t, interim == row.continue_, "%s: a 100 sent: %v, want %v", row.what, interim, row.continue_)
 	}
 }

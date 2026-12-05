@@ -116,7 +116,9 @@ skip_preface :: proc(buf: []u8) -> int {
 /*
 Logs each whole frame in `buf` from `pos^`, moving `pos` past it, and stops at
 the first frame whose body has not all arrived. At the head of `buf` a client's
-preface, which is not a frame, is stepped over.
+preface, which is not a frame, is stepped over. A GOAWAY too short to hold its
+last stream and code is not logged, so a test never counts one whose meaning is
+unknown.
 */
 @(private)
 log_frames :: proc(log: ^Frame_Log, buf: []u8, pos: ^int) {
@@ -124,6 +126,9 @@ log_frames :: proc(log: ^Frame_Log, buf: []u8, pos: ^int) {
 		pos^ = skip_preface(buf)
 	}
 	for h, body in next_frame(buf, pos) {
+		if h.type == .Goaway && len(body) < GOAWAY_FIXED_SIZE {
+			continue
+		}
 		append(&log.frames, h)
 		if h.type == .Headers {
 			sync.sema_post(&log.headers)
@@ -131,7 +136,7 @@ log_frames :: proc(log: ^Frame_Log, buf: []u8, pos: ^int) {
 		if h.type == .Window_Update && h.stream_id == 0 && len(body) == WINDOW_UPDATE_SIZE {
 			log.credit += int(read_u32(body))
 		}
-		if h.type == .Goaway && len(body) >= GOAWAY_FIXED_SIZE {
+		if h.type == .Goaway {
 			log.goaway_code = Error_Code(read_u32(body[GOAWAY_CODE_AT:]))
 			log.goaway_last = read_u32(body)
 		}
@@ -182,10 +187,10 @@ frame_index :: proc(log: ^Frame_Log, type: Frame_Type, stream_id: Maybe(u32) = n
 
 // Bytes of DATA written on `stream_id`, and whether the last of them ended it.
 @(private)
-data_written :: proc(log: ^Frame_Log, stream_id: u32) -> (bytes: int, ended: bool) {
+data_written :: proc(log: ^Frame_Log, stream_id: u32) -> (sent: int, ended: bool) {
 	for f in log.frames {
 		if f.type == .Data && f.stream_id == stream_id {
-			bytes += f.length
+			sent += f.length
 			ended = f.flags & FLAG_END_STREAM != 0
 		}
 	}
@@ -248,12 +253,18 @@ log_headers :: proc(user: rawptr, buf: []u8) -> bool {
 	return true
 }
 
+// The fields of the logged header block, decoded in the temp allocator.
+@(private)
+logged_headers :: proc(log: ^Header_Log) -> ([]Header_Field, Hpack_Error) {
+	table: Dynamic_Table
+	dynamic_table_init(&table, DEFAULT_HEADER_TABLE_SIZE, context.temp_allocator)
+	return decode(&table, log.block[:], context.temp_allocator)
+}
+
 // The value of `name` in the logged header block; "" when it is absent.
 @(private)
 logged_field :: proc(log: ^Header_Log, name: string) -> (value: string, err: Hpack_Error) {
-	table: Dynamic_Table
-	dynamic_table_init(&table, DEFAULT_HEADER_TABLE_SIZE, context.temp_allocator)
-	headers := decode(&table, log.block[:], context.temp_allocator) or_return
+	headers := logged_headers(log) or_return
 	for f in headers {
 		if f.name == name {
 			return f.value, .None
@@ -319,7 +330,8 @@ wire_read :: proc(user: rawptr, buf: []u8) -> (n: int, ok: bool) {
 	w := cast(^Wire)user
 	n = copy(buf, w.bytes[w.pos:])
 	w.pos += n
-	return n, n > 0
+	// An empty read is not the end of the script while bytes remain.
+	return n, n > 0 || (len(buf) == 0 && w.pos < len(w.bytes))
 }
 
 /*
