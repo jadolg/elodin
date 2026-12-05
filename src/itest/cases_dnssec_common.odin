@@ -17,8 +17,8 @@ start_signed_pair :: proc(r: ^Runner, mock: ^Mock, anchor, group: string, cache 
 	}
 	udp_port = next_port(r)
 	anchors := [1]string{anchor}
-	config := dnssec_config(udp_port, mock.port, anchors[:], log = "{ level: info }", cache = "{ enabled: true }" if cache else "{ enabled: false }")
-	if srv, ok = start_server(r, Server_Options{config = config, udp_port = udp_port}); !ok {
+	cfg := dnssec_config(udp_port, mock.port, anchors[:], log = "{ level: info }", cache = "{ enabled: true }" if cache else "{ enabled: false }")
+	if srv, ok = start_server(r, Server_Options{config = cfg, udp_port = udp_port}); !ok {
 		mock_stop(mock)
 	}
 	return

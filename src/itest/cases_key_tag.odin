@@ -129,12 +129,12 @@ run_client_key_tag_forwarding_case :: proc(r: ^Runner) {
 	}
 	defer mock_stop(mock)
 	udp_port := next_port(r)
-	config := base_config(
+	cfg := base_config(
 		udp_port,
 		upstreams_at({upstream_port}, "udp://"),
 		extra = "dnssec: { enabled: false }\nrewrites:\n  - { domain: alias.key-tag.test, answer: target.key-tag.test }\n",
 	)
-	srv, ok := start_server(r, Server_Options{config = config, udp_port = udp_port})
+	srv, ok := start_server(r, Server_Options{config = cfg, udp_port = udp_port})
 	if !ok {
 		return
 	}

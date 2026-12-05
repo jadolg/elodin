@@ -198,7 +198,10 @@ port_is_free :: proc(port: int) -> bool {
 
 start_case :: proc(r: ^Runner, name: string) {
 	report_setup_gave_up(r)
-	r.current = name
+	// A copy: a name is often on the temporary allocator, which `end_case`
+	// frees, and `fail` names the last case after it ends.
+	delete(r.current)
+	r.current = strings.clone(name)
 	r.current_failed = false
 	r.in_case = true
 	case_gave_up = false

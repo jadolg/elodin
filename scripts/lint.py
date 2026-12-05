@@ -508,21 +508,23 @@ ALIAS = re.compile(r'^import\s+(\w+)\s+"elodin:(\w+)"', re.M)
 
 
 def mock_stop_before_start(path, source, hits):
-    """A `defer mock_stop(m)` registered before `mock_start_or_skip(_, m` in its block."""
-    # `mock_start_or_skip` stops and frees a mock that will not start, so a stop
-    # deferred before it frees the mock twice and aborts the suite.
+    """A `defer mock_stop(m)` registered before a start that frees `m` on failure, in its block."""
+    # `mock_start_or_skip`, and `start_signed_pair` through it, stop and free a
+    # mock that will not start, so a stop deferred before them frees the mock
+    # twice and aborts the suite. The block ends at a closing brace less
+    # indented than the defer; a raw string's column-0 lines do not end it.
     lines = source.splitlines()
     for i, line in enumerate(lines):
         m = re.match(r"^(\t*)defer mock_stop\((\w+)\)", line)
         if not m or ALLOW.search(line):
             continue
-        depth, start = len(m.group(1)), re.compile(r"\bmock_start_or_skip\(\w+,\s*" + re.escape(m.group(2)) + r"\b")
+        depth, start = len(m.group(1)), re.compile(r"\b(?:mock_start_or_skip|start_signed_pair)\(\w+,\s*" + re.escape(m.group(2)) + r"\b")
         for later in lines[i + 1:]:
-            if later.strip() and len(later) - len(later.lstrip("\t")) < depth:
+            if later.lstrip("\t").startswith("}") and len(later) - len(later.lstrip("\t")) < depth:
                 break
             if start.search(later):
-                hits.append(f"{path}:{i + 1}: mock-stop-before-start: mock_start_or_skip frees a mock "
-                            f"that will not start; defer mock_stop after it says yes\n    {line.strip()}")
+                hits.append(f"{path}:{i + 1}: mock-stop-before-start: a start that fails frees the mock; "
+                            f"defer mock_stop after it says yes\n    {line.strip()}")
                 break
 
 

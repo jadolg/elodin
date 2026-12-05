@@ -198,6 +198,10 @@ STOPS = [
     # Another block's start of a mock of the same name is not this one's.
     ("\tif a {\n\t\tdefer mock_stop(m)\n\t}\n\tif mock_start_or_skip(r, m, NAME) {\n\t}\n", False),
     ("\tdefer mock_stop(m) // lint:allow started by mock_start above\n\tmock_start_or_skip(r, m, NAME)\n", False),
+    # `start_signed_pair` frees the mock it could not start too.
+    ("\tdefer mock_stop(m)\n\tsrv, port, ok := start_signed_pair(r, m, ANCHOR, NAME)\n", True),
+    # A raw string's column-0 line is inside the block.
+    ("\tdefer mock_stop(m)\n\tconfig := `a:\nb: 1\n`\n\tif !mock_start_or_skip(r, m, NAME) {\n\t}\n", True),
 ]
 for source, want in STOPS:
     hits = []
