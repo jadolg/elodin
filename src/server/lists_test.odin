@@ -763,13 +763,8 @@ start_one_list :: proc(
 	url: string,
 	ok: bool,
 ) {
-	listener, err := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
-	if !testing.expect_value(t, err, nil, loc = loc) {
-		return
-	}
-	bound, berr := net.bound_endpoint(listener)
-	if !testing.expect_value(t, berr, nil, loc = loc) {
-		net.close(listener)
+	listener, bound, listening := loopback_listener(t, loc = loc)
+	if !listening {
 		return
 	}
 	one^ = One_List{listener = listener, body = body, count = count}

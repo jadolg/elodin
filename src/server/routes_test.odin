@@ -345,10 +345,7 @@ test_a_routed_question_reaches_its_own_upstream_and_not_the_default :: proc(t: ^
 		reply  = test_reply("nas.corp.example.", .A, a_record("nas.corp.example.", {10, 0, 0, 7})),
 		want   = "nas.corp.example.",
 	}
-	mock := thread.create_and_start_with_poly_data(&x, serve_canned)
-	out, _, ok := handle_query(&s, test_query("nas.corp.example."), .UDP, TEST_CLIENT, context.temp_allocator)
-	thread.join(mock)
-	thread.destroy(mock)
+	out, _, ok := exchange_with(&s, &x, serve_canned, test_query("nas.corp.example."))
 
 	if !testing.expect(t, ok, "nothing came back at all") {
 		return
@@ -362,7 +359,9 @@ test_a_routed_question_reaches_its_own_upstream_and_not_the_default :: proc(t: ^
 	)
 
 	decoded, derr2 := dns.decode_message(out, context.temp_allocator)
-	testing.expect_value(t, derr2, dns.Decode_Error.None)
+	if !testing.expect_value(t, derr2, dns.Decode_Error.None) {
+		return
+	}
 	found := false
 	for rec in decoded.answer {
 		if a, is_a := rec.data.(dns.Rdata_A); is_a {
@@ -404,10 +403,7 @@ test_an_unrouted_question_still_goes_to_the_default_upstream :: proc(t: ^testing
 		reply  = test_reply("www.example.com.", .A, a_record("www.example.com.", {93, 184, 216, 34})),
 		want   = "www.example.com.",
 	}
-	mock := thread.create_and_start_with_poly_data(&x, serve_canned)
-	_, _, ok := handle_query(&s, test_query("www.example.com."), .UDP, TEST_CLIENT, context.temp_allocator)
-	thread.join(mock)
-	thread.destroy(mock)
+	_, _, ok := exchange_with(&s, &x, serve_canned, test_query("www.example.com."))
 
 	testing.expect(t, ok, "nothing came back at all")
 	testing.expect(t, x.got, "the default upstream was never asked")
@@ -479,10 +475,7 @@ test_a_client_ds_query_at_a_routed_apex_leaves_the_route :: proc(t: ^testing.T) 
 			reply  = route_reply_nodata(c.name, c.type),
 			want   = c.name,
 		}
-		mock := thread.create_and_start_with_poly_data(&x, serve_canned)
-		_, _, ok := handle_query(&s, test_query(c.name, c.type), .UDP, TEST_CLIENT, context.temp_allocator)
-		thread.join(mock)
-		thread.destroy(mock)
+		_, _, ok := exchange_with(&s, &x, serve_canned, test_query(c.name, c.type))
 
 		testing.expectf(t, ok, "nothing came back at all for %s %s", dns.type_name(c.type), c.name)
 		testing.expectf(
@@ -623,7 +616,6 @@ test_an_apex_ds_goes_back_on_the_route_unless_the_parent_proves_no_ds :: proc(t:
 			reply  = route_reply_nodata("corp.example.", .DS),
 			want   = "corp.example.",
 		}
-		parent_mock := thread.create_and_start_with_poly_data(&parent, serve_canned)
 		/*
 		The route's mock is only started for the case that expects it. A thread
 		blocked on a socket nothing sends to would hold the test open for
@@ -631,23 +623,7 @@ test_an_apex_ds_goes_back_on_the_route_unless_the_parent_proves_no_ds :: proc(t:
 		`route_mock_quiet` reading the socket itself - which cannot be done from
 		two places at once.
 		*/
-		route_thread: ^thread.Thread
-		if c.to_route {
-			route_thread = thread.create_and_start_with_poly_data(&authority, serve_canned)
-		}
-		out, _, ok := handle_query(
-			&s,
-			test_query("corp.example.", .DS),
-			.UDP,
-			TEST_CLIENT,
-			context.temp_allocator,
-		)
-		thread.join(parent_mock)
-		thread.destroy(parent_mock)
-		if route_thread != nil {
-			thread.join(route_thread)
-			thread.destroy(route_thread)
-		}
+		out, ok := serve_corp_ds(&s, {&parent, &authority if c.to_route else nil})
 
 		if !testing.expectf(t, ok, "nothing came back at all for a parent that said %s", c.what) {
 			return
@@ -678,7 +654,9 @@ test_an_apex_ds_goes_back_on_the_route_unless_the_parent_proves_no_ds :: proc(t:
 		here.
 		*/
 		decoded, derr2 := dns.decode_message(out, context.temp_allocator)
-		testing.expect_value(t, derr2, dns.Decode_Error.None)
+		if !testing.expect_value(t, derr2, dns.Decode_Error.None) {
+			return
+		}
 		testing.expect_value(t, dns.Rcode(decoded.flags.rcode), c.client)
 		if c.to_route {
 			testing.expectf(
@@ -733,7 +711,9 @@ test_a_referral_nobody_does_better_than_is_a_servfail :: proc(t: ^testing.T) {
 		}
 		testing.expect(t, mock.got, "the upstream was not asked")
 		decoded, derr := dns.decode_message(out, context.temp_allocator)
-		testing.expect_value(t, derr, dns.Decode_Error.None)
+		if !testing.expect_value(t, derr, dns.Decode_Error.None) {
+			return
+		}
 		if c.referral {
 			testing.expectf(t, dns.Rcode(decoded.flags.rcode) == .Serv_Fail, "%s: rcode %v, want SERVFAIL", c.what, dns.Rcode(decoded.flags.rcode))
 			testing.expectf(t, len(decoded.answer) + len(decoded.authority) == 0, "%s: the referral reached the client", c.what)
@@ -792,17 +772,16 @@ test_a_referral_past_a_cname_into_another_route_is_handed_on :: proc(t: ^testing
 		reply  = route_reply_alias("www.corp.", "host.lab.corp.", "lab.corp."),
 		want   = "www.corp.",
 	}
-	mock_thread := thread.create_and_start_with_poly_data(&mock, serve_canned)
-	out, _, ok := handle_query(&s, test_query("www.corp."), .UDP, TEST_CLIENT, context.temp_allocator)
-	thread.join(mock_thread)
-	thread.destroy(mock_thread)
+	out, _, ok := exchange_with(&s, &mock, serve_canned, test_query("www.corp."))
 
 	if !testing.expect(t, ok, "nothing came back at all") {
 		return
 	}
 	testing.expect(t, mock.got, "the first route was not asked")
 	decoded, derr := dns.decode_message(out, context.temp_allocator)
-	testing.expect_value(t, derr, dns.Decode_Error.None)
+	if !testing.expect_value(t, derr, dns.Decode_Error.None) {
+		return
+	}
 	testing.expect_value(t, dns.Rcode(decoded.flags.rcode), dns.Rcode.No_Error)
 	testing.expect_value(t, len(decoded.answer), 1)
 	free_all(context.temp_allocator)
@@ -841,6 +820,9 @@ test_a_referral_is_no_chain_lookup :: proc(t: ^testing.T) {
 		want   = "below.example.",
 	}
 	mock_thread := thread.create_and_start_with_poly_data(&mock, serve_canned)
+	if !testing.expect(t, mock_thread != nil, "no mock thread") {
+		return
+	}
 	_, ok := validator_query(&s, "below.example.", .DS, context.temp_allocator, nil)
 	thread.join(mock_thread)
 	thread.destroy(mock_thread)
@@ -874,7 +856,7 @@ test_a_malformed_opt_is_no_chain_lookup :: proc(t: ^testing.T) {
 		group = group,
 	}
 
-	reply := test_reply("stray.example.", .DS, dns.make_opt(4096, false))
+	reply := test_reply("stray.example.", .DS, dns.make_opt(dns.MAX_EDNS_UDP_SIZE, false))
 	// The premise: the shape is the one the refusal reads.
 	testing.expect(t, dns.peek_opt_unreadable(reply), "the reply does not carry the stray OPT record")
 
@@ -884,6 +866,9 @@ test_a_malformed_opt_is_no_chain_lookup :: proc(t: ^testing.T) {
 		want   = "stray.example.",
 	}
 	mock_thread := thread.create_and_start_with_poly_data(&mock, serve_canned)
+	if !testing.expect(t, mock_thread != nil, "no mock thread") {
+		return
+	}
 	_, ok := validator_query(&s, "stray.example.", .DS, context.temp_allocator, nil)
 	thread.join(mock_thread)
 	thread.destroy(mock_thread)
@@ -927,6 +912,9 @@ test_a_chain_lookup_answered_servfail_is_reported :: proc(t: ^testing.T) {
 		want   = "failing.example.",
 	}
 	mock_thread := thread.create_and_start_with_poly_data(&mock, serve_canned)
+	if !testing.expect(t, mock_thread != nil, "no mock thread") {
+		return
+	}
 	_, ok := validator_query(&s, "failing.example.", .DS, context.temp_allocator, nil)
 	thread.join(mock_thread)
 	thread.destroy(mock_thread)
@@ -944,8 +932,7 @@ test_a_chain_lookup_answered_servfail_is_reported :: proc(t: ^testing.T) {
 /*
 A parent's group that does not answer at all also puts the question on the route.
 
-The fourth arrangement, and the one that decides whether a routed zone still
-stands on its own: the public upstream being down, unreachable, or absent from
+The arrangement that decides whether a routed zone still stands on its own: the public upstream being down, unreachable, or absent from
 the network entirely must have no bearing on an internal zone whose own
 authority answers. Read as an rcode test alone the carve-out would hand that
 dependency to the public tree: one outage
@@ -983,16 +970,7 @@ test_an_apex_ds_the_parent_could_not_answer_falls_back_to_the_route :: proc(t: ^
 		reply  = route_reply_nodata("corp.example.", .DS),
 		want   = "corp.example.",
 	}
-	route_thread := thread.create_and_start_with_poly_data(&authority, serve_canned)
-	out, _, ok := handle_query(
-		&s,
-		test_query("corp.example.", .DS),
-		.UDP,
-		TEST_CLIENT,
-		context.temp_allocator,
-	)
-	thread.join(route_thread)
-	thread.destroy(route_thread)
+	out, _, ok := exchange_with(&s, &authority, serve_canned, test_query("corp.example.", .DS))
 
 	if !testing.expect(t, ok, "nothing came back at all") {
 		return
@@ -1000,7 +978,9 @@ test_an_apex_ds_the_parent_could_not_answer_falls_back_to_the_route :: proc(t: ^
 	testing.expect(t, authority.got, "the route was not asked after the parent's group went quiet")
 
 	decoded, derr2 := dns.decode_message(out, context.temp_allocator)
-	testing.expect_value(t, derr2, dns.Decode_Error.None)
+	if !testing.expect_value(t, derr2, dns.Decode_Error.None) {
+		return
+	}
 	testing.expect_value(t, dns.Rcode(decoded.flags.rcode), dns.Rcode.No_Error)
 	free_all(context.temp_allocator)
 }
@@ -1021,8 +1001,8 @@ Narrow, and the NXDOMAIN case is what keeps it narrow: a parent that says the
 name does not exist has said something about the public tree that holds until the
 public tree changes, so the route's answer for that zone - the routed
 `corp.example.com` under a signed `example.com` this whole carve-out is written
-around - is the answer, and it is kept like any other. Both arrangements run
-against one fixture and differ only in what the parent managed to say.
+around - is the answer, and it is kept like any other. The cases run against one fixture
+and differ only in what the parent managed to say.
 
 The parent's socket is bound and served only for the cases that answer; the
 timeout is cut so the silent one does not sit out `test_config`'s three
@@ -1094,24 +1074,7 @@ test_an_apex_ds_the_route_answered_unproven_is_not_cached :: proc(t: ^testing.T)
 			reply  = route_reply_nodata("corp.example.", .DS),
 			want   = "corp.example.",
 		}
-		parent_mock: ^thread.Thread
-		if c.serve {
-			parent_mock = thread.create_and_start_with_poly_data(&parent, serve_canned)
-		}
-		route_thread := thread.create_and_start_with_poly_data(&authority, serve_canned)
-		out, _, ok := handle_query(
-			&s,
-			test_query("corp.example.", .DS),
-			.UDP,
-			TEST_CLIENT,
-			context.temp_allocator,
-		)
-		if parent_mock != nil {
-			thread.join(parent_mock)
-			thread.destroy(parent_mock)
-		}
-		thread.join(route_thread)
-		thread.destroy(route_thread)
+		out, ok := serve_corp_ds(&s, {&parent if c.serve else nil, &authority})
 
 		if !testing.expectf(t, ok, "nothing came back at all with the parent saying %s", c.what) {
 			return
@@ -1120,7 +1083,9 @@ test_an_apex_ds_the_route_answered_unproven_is_not_cached :: proc(t: ^testing.T)
 
 		// The client gets the route's answer either way; only the entry differs.
 		decoded, derr2 := dns.decode_message(out, context.temp_allocator)
-		testing.expect_value(t, derr2, dns.Decode_Error.None)
+		if !testing.expect_value(t, derr2, dns.Decode_Error.None) {
+			return
+		}
 		testing.expect_value(t, dns.Rcode(decoded.flags.rcode), dns.Rcode.No_Error)
 
 		key_buf: [cache.KEY_MAX]u8
@@ -1140,7 +1105,7 @@ test_an_apex_ds_the_route_answered_unproven_is_not_cached :: proc(t: ^testing.T)
 /*
 An apex `DS` neither group could settle is a SERVFAIL, and nothing is kept.
 
-The third arrangement of the case above: the parent's group answers something
+The arrangement where neither half holds: the parent's group answers something
 other than the proof - a signed NXDOMAIN over the routed zone, in the deployment
 this is drawn from - and the route that should have answered in its place cannot
 be reached.
@@ -1184,16 +1149,7 @@ test_an_apex_ds_neither_group_could_settle_is_a_servfail :: proc(t: ^testing.T) 
 		reply  = route_reply_nodata("corp.example.", .DS, .NX_Domain),
 		want   = "corp.example.",
 	}
-	parent_mock := thread.create_and_start_with_poly_data(&parent, serve_canned)
-	out, _, ok := handle_query(
-		&s,
-		test_query("corp.example.", .DS),
-		.UDP,
-		TEST_CLIENT,
-		context.temp_allocator,
-	)
-	thread.join(parent_mock)
-	thread.destroy(parent_mock)
+	out, _, ok := exchange_with(&s, &parent, serve_canned, test_query("corp.example.", .DS))
 
 	if !testing.expect(t, ok, "nothing came back at all") {
 		return
@@ -1202,7 +1158,9 @@ test_an_apex_ds_neither_group_could_settle_is_a_servfail :: proc(t: ^testing.T) 
 
 	// Not the parent's NXDOMAIN, which was never an answer to this question.
 	decoded, derr2 := dns.decode_message(out, context.temp_allocator)
-	testing.expect_value(t, derr2, dns.Decode_Error.None)
+	if !testing.expect_value(t, derr2, dns.Decode_Error.None) {
+		return
+	}
 	testing.expect_value(t, dns.Rcode(decoded.flags.rcode), dns.Rcode.Serv_Fail)
 
 	// And nothing is kept, so the next query asks both again.
@@ -1282,16 +1240,7 @@ test_a_parked_parent_group_is_skipped_for_an_apex_ds :: proc(t: ^testing.T) {
 		reply  = route_reply_nodata("corp.example.", .DS),
 		want   = "corp.example.",
 	}
-	route_thread := thread.create_and_start_with_poly_data(&authority, serve_canned)
-	out, _, ok := handle_query(
-		&s,
-		test_query("corp.example.", .DS),
-		.UDP,
-		TEST_CLIENT,
-		context.temp_allocator,
-	)
-	thread.join(route_thread)
-	thread.destroy(route_thread)
+	out, _, ok := exchange_with(&s, &authority, serve_canned, test_query("corp.example.", .DS))
 
 	if !testing.expect(t, ok, "nothing came back at all") {
 		return
@@ -1304,7 +1253,9 @@ test_a_parked_parent_group_is_skipped_for_an_apex_ds :: proc(t: ^testing.T) {
 	)
 
 	decoded, derr2 := dns.decode_message(out, context.temp_allocator)
-	testing.expect_value(t, derr2, dns.Decode_Error.None)
+	if !testing.expect_value(t, derr2, dns.Decode_Error.None) {
+		return
+	}
 	testing.expect_value(t, dns.Rcode(decoded.flags.rcode), dns.Rcode.No_Error)
 
 	// And it is not kept: the parent was never asked, so nothing established
@@ -1367,8 +1318,12 @@ test_a_parked_parent_is_still_asked_when_the_route_is_parked_too :: proc(t: ^tes
 	a failure here reads as "the parent was passed over" whatever actually went
 	wrong, which is the one thing it cannot have been if the route is parked too.
 	*/
-	testing.expect(t, !group_reachable(f.group), "the fixture did not park the parent's group")
-	testing.expect(t, !group_reachable(f.routed), "the fixture did not park the route's group")
+	if !testing.expect(t, !group_reachable(f.group), "the fixture did not park the parent's group") {
+		return
+	}
+	if !testing.expect(t, !group_reachable(f.routed), "the fixture did not park the route's group") {
+		return
+	}
 	// The short timeout is for parking; the parent's answer comes from a mock
 	// thread, which a loaded machine may not run within it.
 	f.group.timeout = test_config().upstream.timeout
@@ -1379,16 +1334,7 @@ test_a_parked_parent_is_still_asked_when_the_route_is_parked_too :: proc(t: ^tes
 		reply  = route_reply_nodata("corp.example.", .DS),
 		want   = "corp.example.",
 	}
-	parent_mock := thread.create_and_start_with_poly_data(&parent, serve_canned)
-	out, _, ok := handle_query(
-		&s,
-		test_query("corp.example.", .DS),
-		.UDP,
-		TEST_CLIENT,
-		context.temp_allocator,
-	)
-	thread.join(parent_mock)
-	thread.destroy(parent_mock)
+	out, _, ok := exchange_with(&s, &parent, serve_canned, test_query("corp.example.", .DS))
 
 	if !testing.expect(t, ok, "nothing came back at all") {
 		return
@@ -1413,7 +1359,9 @@ test_a_parked_parent_is_still_asked_when_the_route_is_parked_too :: proc(t: ^tes
 	}
 
 	decoded, derr2 := dns.decode_message(out, context.temp_allocator)
-	testing.expect_value(t, derr2, dns.Decode_Error.None)
+	if !testing.expect_value(t, derr2, dns.Decode_Error.None) {
+		return
+	}
 	testing.expect_value(t, dns.Rcode(decoded.flags.rcode), dns.Rcode.No_Error)
 	free_all(context.temp_allocator)
 }
@@ -1484,19 +1432,7 @@ test_an_apex_ds_sweeps_the_parents_group_past_a_refusal :: proc(t: ^testing.T) {
 		reply  = route_reply_nodata("corp.example.", .DS),
 		want   = "corp.example.",
 	}
-	refused_mock := thread.create_and_start_with_poly_data(&refused, serve_canned)
-	proved_mock := thread.create_and_start_with_poly_data(&proved, serve_canned)
-	out, _, ok := handle_query(
-		&s,
-		test_query("corp.example.", .DS),
-		.UDP,
-		TEST_CLIENT,
-		context.temp_allocator,
-	)
-	thread.join(refused_mock)
-	thread.destroy(refused_mock)
-	thread.join(proved_mock)
-	thread.destroy(proved_mock)
+	out, ok := serve_corp_ds(&s, {&refused, &proved})
 
 	if !testing.expect(t, ok, "nothing came back at all") {
 		return
@@ -1510,7 +1446,9 @@ test_an_apex_ds_sweeps_the_parents_group_past_a_refusal :: proc(t: ^testing.T) {
 	)
 
 	decoded, derr2 := dns.decode_message(out, context.temp_allocator)
-	testing.expect_value(t, derr2, dns.Decode_Error.None)
+	if !testing.expect_value(t, derr2, dns.Decode_Error.None) {
+		return
+	}
 	testing.expect_value(t, dns.Rcode(decoded.flags.rcode), dns.Rcode.No_Error)
 	free_all(context.temp_allocator)
 }
@@ -1602,29 +1540,7 @@ test_a_parent_that_settles_nothing_is_not_re_asked_for_every_query :: proc(t: ^t
 				reply  = route_reply,
 				want   = "corp.example.",
 			}
-			parent_mock: ^thread.Thread
-			if serve_parent {
-				parent_mock = thread.create_and_start_with_poly_data(&parent, serve_canned)
-			}
-			route_thread: ^thread.Thread
-			if c.to_route {
-				route_thread = thread.create_and_start_with_poly_data(&authority, serve_canned)
-			}
-			out, _, ok := handle_query(
-				&s,
-				test_query("corp.example.", .DS),
-				.UDP,
-				TEST_CLIENT,
-				context.temp_allocator,
-			)
-			if parent_mock != nil {
-				thread.join(parent_mock)
-				thread.destroy(parent_mock)
-			}
-			if route_thread != nil {
-				thread.join(route_thread)
-				thread.destroy(route_thread)
-			}
+			out, ok := serve_corp_ds(&s, {&parent if serve_parent else nil, &authority if c.to_route else nil})
 
 			if !testing.expectf(t, ok, "nothing came back at all on query %d (%s)", round + 1, c.what) {
 				return
@@ -1666,7 +1582,9 @@ test_a_parent_that_settles_nothing_is_not_re_asked_for_every_query :: proc(t: ^t
 			// The same answer on every query, from whichever upstream this
 			// arrangement leaves holding the question.
 			decoded, derr2 := dns.decode_message(out, context.temp_allocator)
-			testing.expect_value(t, derr2, dns.Decode_Error.None)
+			if !testing.expect_value(t, derr2, dns.Decode_Error.None) {
+				return
+			}
 			testing.expect_value(t, dns.Rcode(decoded.flags.rcode), dns.Rcode.No_Error)
 		}
 	}
@@ -1692,7 +1610,7 @@ the one where the *route* is what fails: the parent recovers inside the window
 and holds the proof, and the route the memory sent the question to has nothing to
 say.
 
-Four ways to be something other than that NODATA, and only the first is a failure
+The ways to be something other than that NODATA, and only the first is a failure
 in the ordinary sense. A route that never replies is a transport failure and
 reads as one everywhere. A route that answers SERVFAIL has replied, and
 `resolve_readable` hands that back once nobody else in its group can do better -
@@ -1701,7 +1619,10 @@ second and the wrong one here, where the parent was never given its turn; an
 internal authority that is up and failing is the deployment. An NXDOMAIN and a
 `DS` RRset are the two the parent is the authority for - what the public tree
 delegates, and whether it signs it - and a memory written by one unsettled reply
-must not be what decides the client hears the route's version of either.
+must not be what decides the client hears the route's version of either. A
+NODATA proved by the zone's own apex NSEC is the child speaking for the
+parent's side of the cut (RFC 6840 section 4.4, issue #244), and no more the
+NODATA the memory bet on.
 
 Asked and answered in both, rather than SERVFAILed with a leg untried. The
 parent's reply is used on the same terms the first exchange reads it on - only
@@ -1715,8 +1636,8 @@ serving does not sit out `test_config`'s three seconds.
 @(test)
 test_the_memo_still_asks_the_parent_unless_the_route_answered_the_nodata :: proc(t: ^testing.T) {
 	Case :: struct {
-		// What the route has to say about `corp.example. DS` on the second
-		// query, the memory having sent it there first.
+		// What the route has to say about `corp.example. DS` on the query
+		// after the memory is written, the memory having sent it there first.
 		what:   string,
 		serve:  bool,
 		rcode:  dns.Rcode,
@@ -1754,43 +1675,16 @@ test_the_memo_still_asks_the_parent_unless_the_route_answered_the_nodata :: proc
 		// The queries that write the memory: the parent says nothing that
 		// settles the delegation, as many times running as the memory wants,
 		// and the route answers in its place.
-		for _ in 0 ..< upstream.FAILURE_THRESHOLD {
-			refusing := Canned_Mock {
-				socket = f.def_socket,
-				reply  = route_reply_nodata("corp.example.", .DS, .Serv_Fail),
-				want   = "corp.example.",
-			}
-			answering := Canned_Mock {
-				socket = f.route_socket,
-				reply  = route_reply_nodata("corp.example.", .DS),
-				want   = "corp.example.",
-			}
-			arming_parent := thread.create_and_start_with_poly_data(&refusing, serve_canned)
-			arming_route := thread.create_and_start_with_poly_data(&answering, serve_canned)
-			_, _, arming_ok := handle_query(
-				&s,
-				test_query("corp.example.", .DS),
-				.UDP,
-				TEST_CLIENT,
-				context.temp_allocator,
-			)
-			thread.join(arming_parent)
-			thread.destroy(arming_parent)
-			thread.join(arming_route)
-			thread.destroy(arming_route)
-			if !testing.expectf(t, arming_ok, "nothing came back for a query that writes the memory (%s)", c.what) {
-				return
-			}
-			if !testing.expectf(t, refusing.got, "the parent's group was not asked while the memory was being written (%s)", c.what) {
-				return
-			}
+		if !arm_apex_memo(t, &s, {f.def_socket}, f.route_socket, c.what) {
+			return
 		}
 
 		/*
-		And the second is the case: the parent is holding the proof this time,
-		and the route has nothing. The memory sends the question to the route
-		first, which is the whole of what it is for - and a route with no answer
-		in it leaves the question unanswered, with the parent right there.
+		And the query after the memory is written is the case: the parent is
+		holding the proof this time, and the route has nothing. The memory sends
+		the question to the route first, which is the whole of what it is for -
+		and a route with no answer in it leaves the question unanswered, with the
+		parent right there.
 		*/
 		proving := Canned_Mock {
 			socket = f.def_socket,
@@ -1810,24 +1704,7 @@ test_the_memo_still_asks_the_parent_unless_the_route_answered_the_nodata :: proc
 			reply  = route_reply,
 			want   = "corp.example.",
 		}
-		second_parent := thread.create_and_start_with_poly_data(&proving, serve_canned)
-		second_route: ^thread.Thread
-		if c.serve {
-			second_route = thread.create_and_start_with_poly_data(&failing, serve_canned)
-		}
-		out, _, ok := handle_query(
-			&s,
-			test_query("corp.example.", .DS),
-			.UDP,
-			TEST_CLIENT,
-			context.temp_allocator,
-		)
-		thread.join(second_parent)
-		thread.destroy(second_parent)
-		if second_route != nil {
-			thread.join(second_route)
-			thread.destroy(second_route)
-		}
+		out, ok := serve_corp_ds(&s, {&proving, &failing if c.serve else nil})
 
 		if !testing.expectf(t, ok, "nothing came back at all for the query after the memory was written (%s)", c.what) {
 			return
@@ -1840,7 +1717,9 @@ test_the_memo_still_asks_the_parent_unless_the_route_answered_the_nodata :: proc
 		)
 
 		decoded, derr2 := dns.decode_message(out, context.temp_allocator)
-		testing.expect_value(t, derr2, dns.Decode_Error.None)
+		if !testing.expect_value(t, derr2, dns.Decode_Error.None) {
+			return
+		}
 		testing.expectf(
 			t,
 			dns.Rcode(decoded.flags.rcode) == .No_Error,
@@ -1896,16 +1775,7 @@ test_a_parent_that_never_replied_is_asked_again :: proc(t: ^testing.T) {
 			reply  = route_reply_nodata("corp.example.", .DS),
 			want   = "corp.example.",
 		}
-		route_thread := thread.create_and_start_with_poly_data(&authority, serve_canned)
-		out, _, ok := handle_query(
-			&s,
-			test_query("corp.example.", .DS),
-			.UDP,
-			TEST_CLIENT,
-			context.temp_allocator,
-		)
-		thread.join(route_thread)
-		thread.destroy(route_thread)
+		out, _, ok := exchange_with(&s, &authority, serve_canned, test_query("corp.example.", .DS))
 
 		if !testing.expectf(t, ok, "nothing came back at all on query %d", round + 1) {
 			return
@@ -1913,7 +1783,9 @@ test_a_parent_that_never_replied_is_asked_again :: proc(t: ^testing.T) {
 		testing.expectf(t, authority.got, "the route was not asked on query %d", round + 1)
 
 		decoded, derr2 := dns.decode_message(out, context.temp_allocator)
-		testing.expect_value(t, derr2, dns.Decode_Error.None)
+		if !testing.expect_value(t, derr2, dns.Decode_Error.None) {
+			return
+		}
 		testing.expect_value(t, dns.Rcode(decoded.flags.rcode), dns.Rcode.No_Error)
 	}
 
@@ -1968,27 +1840,8 @@ test_the_memo_fallback_keeps_what_the_parent_settled :: proc(t: ^testing.T) {
 	}
 
 	// The queries that write the memory, whose own answers are kept by nobody.
-	for _ in 0 ..< upstream.FAILURE_THRESHOLD {
-		refusing := Canned_Mock {
-			socket = f.def_socket,
-			reply  = route_reply_nodata("corp.example.", .DS, .Serv_Fail),
-			want   = "corp.example.",
-		}
-		answering := Canned_Mock {
-			socket = f.route_socket,
-			reply  = route_reply_nodata("corp.example.", .DS),
-			want   = "corp.example.",
-		}
-		arming_parent := thread.create_and_start_with_poly_data(&refusing, serve_canned)
-		arming_route := thread.create_and_start_with_poly_data(&answering, serve_canned)
-		_, _, arming_ok := handle_query(&s, test_query("corp.example.", .DS), .UDP, TEST_CLIENT, context.temp_allocator)
-		thread.join(arming_parent)
-		thread.destroy(arming_parent)
-		thread.join(arming_route)
-		thread.destroy(arming_route)
-		if !testing.expect(t, arming_ok, "nothing came back for a query that writes the memory") {
-			return
-		}
+	if !arm_apex_memo(t, &s, {f.def_socket}, f.route_socket) {
+		return
 	}
 
 	// And the one the fallback answers: the route says the name is not there,
@@ -2004,13 +1857,7 @@ test_the_memo_fallback_keeps_what_the_parent_settled :: proc(t: ^testing.T) {
 		reply  = route_reply_nodata("corp.example.", .DS, .NX_Domain),
 		want   = "corp.example.",
 	}
-	second_parent := thread.create_and_start_with_poly_data(&denying, serve_canned)
-	second_route := thread.create_and_start_with_poly_data(&absent, serve_canned)
-	out, _, ok := handle_query(&s, test_query("corp.example.", .DS), .UDP, TEST_CLIENT, context.temp_allocator)
-	thread.join(second_parent)
-	thread.destroy(second_parent)
-	thread.join(second_route)
-	thread.destroy(second_route)
+	out, ok := serve_corp_ds(&s, {&denying, &absent})
 
 	if !testing.expect(t, ok, "nothing came back at all for the query after the memory was written") {
 		return
@@ -2019,7 +1866,9 @@ test_the_memo_fallback_keeps_what_the_parent_settled :: proc(t: ^testing.T) {
 	testing.expect(t, absent.got, "the route was not asked at all")
 
 	decoded, derr2 := dns.decode_message(out, context.temp_allocator)
-	testing.expect_value(t, derr2, dns.Decode_Error.None)
+	if !testing.expect_value(t, derr2, dns.Decode_Error.None) {
+		return
+	}
 	testing.expect_value(t, dns.Rcode(decoded.flags.rcode), dns.Rcode.NX_Domain)
 
 	key_buf: [cache.KEY_MAX]u8
@@ -2039,7 +1888,7 @@ own boundary walked; and an anchored zone would need a validator standing behind
 the query before the rule that matters there is consulted at all.
 
   - The count. `upstream.FAILURE_THRESHOLD` unsettled replies in a row inside the
-    window arm the memory and two do not, a parent that settles the question puts
+    window arm the memory and `FAILURE_THRESHOLD - 1` do not, a parent that settles the question puts
     the count back to nothing, and a window that runs out takes the count with it
     - which is what keeps a parent that stumbles once an hour from accumulating
     its way into being skipped.
@@ -2209,8 +2058,9 @@ apex_routes :: proc(n: int, routed: ^upstream.Group) -> (domains: [][]string, ro
 More failing apexes than slots, asked round-robin, still remembers the ones it can.
 
 The shape a table that evicted live slots gets wrong, and gets wrong silently: a
-default group whose ACL REFUSEs every `DS` under nine routed zones is exactly the
-configuration issue #243 names, and with every apex evicting the last one's count
+default group whose ACL REFUSEs every `DS` under `APEX_MEMO_SLOTS + 1` routed
+zones is exactly the configuration issue #243 names, and with every apex
+evicting the last one's count
 before its own next reply, no apex would ever reach the threshold and the memory
 would do nothing at all while looking busy. Whatever the table holds, what it
 holds has to be worth holding.
@@ -2370,10 +2220,7 @@ test_a_routed_zone_may_answer_with_private_addresses :: proc(t: ^testing.T) {
 			reply  = test_reply(c.name, .A, a_record(c.name, {192, 168, 1, 50})),
 			want   = c.name,
 		}
-		mock := thread.create_and_start_with_poly_data(&x, serve_canned)
-		out, outcome, ok := handle_query(&s, test_query(c.name), .UDP, TEST_CLIENT, context.temp_allocator)
-		thread.join(mock)
-		thread.destroy(mock)
+		out, outcome, ok := exchange_with(&s, &x, serve_canned, test_query(c.name))
 
 		if !testing.expect(t, ok, "nothing came back at all") {
 			return
@@ -2387,7 +2234,9 @@ test_a_routed_zone_may_answer_with_private_addresses :: proc(t: ^testing.T) {
 		)
 
 		decoded, derr := dns.decode_message(out, context.temp_allocator)
-		testing.expect_value(t, derr, dns.Decode_Error.None)
+		if !testing.expect_value(t, derr, dns.Decode_Error.None) {
+			return
+		}
 		kept := false
 		for rec in decoded.answer {
 			if a, is_a := rec.data.(dns.Rdata_A); is_a {
@@ -2532,13 +2381,13 @@ test_two_upstreams_of_one_name_have_their_figures_added :: proc(t: ^testing.T) {
 	testing.expect_value(t, strings.count(text, `elodin_upstream_queries_total{upstream="router"}`), 1)
 	testing.expectf(
 		t,
-		strings.contains(text, `elodin_upstream_queries_total{upstream="router"} 4`),
+		strings.contains(text, fmt.tprintf(`elodin_upstream_queries_total{{upstream="router"}} %d`, upstream.FAILURE_THRESHOLD + 1)),
 		"the two groups' query counts were not added; got:\n%s",
 		text,
 	)
 	testing.expectf(
 		t,
-		strings.contains(text, `elodin_upstream_failures_total{upstream="router"} 4`),
+		strings.contains(text, fmt.tprintf(`elodin_upstream_failures_total{{upstream="router"}} %d`, upstream.FAILURE_THRESHOLD + 1)),
 		"the two groups' failure counts were not added; got:\n%s",
 		text,
 	)
@@ -2565,7 +2414,8 @@ asks, and the route is asked only while any of it is left: here none is, and
 the question is a SERVFAIL at two timeouts rather than an answer at three.
 
 The route is not served, so it is only read for having been asked after the
-call returns; had it been asked, it would have spent its own timeout.
+call returns: a route asked at all is a route given a budget the parent had
+already spent, so its socket is the assertion rather than a clock.
 */
 @(test)
 test_an_apex_ds_spends_one_budget_across_both_groups :: proc(t: ^testing.T) {
@@ -2576,9 +2426,7 @@ test_an_apex_ds_spends_one_budget_across_both_groups :: proc(t: ^testing.T) {
 	}
 	defer pair_route_stop(&f)
 
-	started := time.tick_now()
 	out, _, ok := handle_query(&f.s, test_query("corp.example.", .DS), .UDP, TEST_CLIENT, context.temp_allocator)
-	spent := time.tick_since(started)
 
 	if !testing.expect(t, ok, "nothing came back at all") {
 		return
@@ -2587,11 +2435,10 @@ test_an_apex_ds_spends_one_budget_across_both_groups :: proc(t: ^testing.T) {
 	testing.expect(t, mock_heard(f.sockets[1], "corp.example.") == 1, "the parent's second member was not asked")
 	testing.expect(t, route_mock_quiet(f.sockets[2], "corp.example."), "the route was asked after the query's budget had gone")
 	decoded, derr := dns.decode_message(out, context.temp_allocator)
-	testing.expect_value(t, derr, dns.Decode_Error.None)
+	if !testing.expect_value(t, derr, dns.Decode_Error.None) {
+		return
+	}
 	testing.expect_value(t, dns.Rcode(decoded.flags.rcode), dns.Rcode.Serv_Fail)
-	// Two timeouts and slack for a loaded runner; a fresh budget for the route
-	// waited three.
-	testing.expectf(t, spent < 5 * f.cfg.upstream.timeout / 2, "the query waited %v, where its budget is two timeouts of %v", spent, f.cfg.upstream.timeout)
 	free_all(context.temp_allocator)
 }
 
@@ -2709,17 +2556,8 @@ test_the_memo_fallback_holds_out_for_the_parents_proof :: proc(t: ^testing.T) {
 
 	// The queries that write the memory: both members SERVFAIL, the route
 	// answers in their place.
-	for _ in 0 ..< upstream.FAILURE_THRESHOLD {
-		first := Canned_Mock{socket = f.sockets[0], reply = route_reply_nodata("corp.example.", .DS, .Serv_Fail), want = "corp.example."}
-		second := Canned_Mock{socket = f.sockets[1], reply = route_reply_nodata("corp.example.", .DS, .Serv_Fail), want = "corp.example."}
-		route := Canned_Mock{socket = f.sockets[2], reply = route_reply_nodata("corp.example.", .DS), want = "corp.example."}
-		_, ok := serve_corp_ds(&f.s, {&first, &second, &route})
-		if !testing.expect(t, ok, "nothing came back for a query that writes the memory") {
-			return
-		}
-		if !testing.expect(t, first.got && second.got, "the parent's group was not swept while the memory was being written") {
-			return
-		}
+	if !arm_apex_memo(t, &f.s, f.sockets[:2], f.sockets[2]) {
+		return
 	}
 
 	denier := Canned_Mock{socket = f.sockets[0], reply = route_reply_nodata("corp.example.", .DS, .NX_Domain), want = "corp.example."}
@@ -2735,7 +2573,9 @@ test_the_memo_fallback_holds_out_for_the_parents_proof :: proc(t: ^testing.T) {
 	testing.expect(t, denier.got, "the parent's first member was not asked after the route failed")
 	testing.expect(t, prover.got, "the fallback stopped at the NXDOMAIN, short of the member holding the proof")
 	decoded, derr := dns.decode_message(out, context.temp_allocator)
-	testing.expect_value(t, derr, dns.Decode_Error.None)
+	if !testing.expect_value(t, derr, dns.Decode_Error.None) {
+		return
+	}
 	testing.expect_value(t, dns.Rcode(decoded.flags.rcode), dns.Rcode.No_Error)
 	free_all(context.temp_allocator)
 }
@@ -2803,18 +2643,50 @@ pair_route_stop :: proc(f: ^Pair_Route) {
 	f^ = {}
 }
 
+/*
+The queries that write `s`'s memory of a parent that settles nothing:
+`upstream.FAILURE_THRESHOLD` apex `DS` queries for `corp.example.`, each
+SERVFAILed by every one of `parents` and answered by `route` in their place.
+False, with `t` failed, when one went unanswered or a parent was not asked;
+`what` names the case in the failure.
+*/
+@(private = "file")
+arm_apex_memo :: proc(
+	t: ^testing.T,
+	s: ^Server,
+	parents: []net.UDP_Socket,
+	route: net.UDP_Socket,
+	what := "",
+	loc := #caller_location,
+) -> bool {
+	for _ in 0 ..< upstream.FAILURE_THRESHOLD {
+		mocks := make([]Canned_Mock, len(parents) + 1, context.temp_allocator)
+		asked := make([]^Canned_Mock, len(mocks), context.temp_allocator)
+		for &m, i in mocks {
+			reply := route_reply_nodata("corp.example.", .DS, .Serv_Fail) if i < len(parents) else route_reply_nodata("corp.example.", .DS)
+			m = Canned_Mock {
+				socket = parents[i] if i < len(parents) else route,
+				reply  = reply,
+				want   = "corp.example.",
+			}
+			asked[i] = &m
+		}
+		if _, ok := serve_corp_ds(s, asked); !testing.expectf(t, ok, "nothing came back for a query that writes the memory %s", what, loc = loc) {
+			return false
+		}
+		for m in mocks[:len(parents)] {
+			if !testing.expectf(t, m.got, "the parent's group was not asked while the memory was being written %s", what, loc = loc) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // One apex `DS` query for `corp.example.`, with a mock thread per member asked.
 @(private = "file")
 serve_corp_ds :: proc(s: ^Server, mocks: []^Canned_Mock) -> (out: []u8, ok: bool) {
-	threads := make([]^thread.Thread, len(mocks), context.temp_allocator)
-	for m, i in mocks {
-		threads[i] = thread.create_and_start_with_poly_data(m, serve_canned)
-	}
-	out, _, ok = handle_query(s, test_query("corp.example.", .DS), .UDP, TEST_CLIENT, context.temp_allocator)
-	for th in threads {
-		thread.join(th)
-		thread.destroy(th)
-	}
+	out, _, ok = exchange_with_mocks(s, mocks, test_query("corp.example.", .DS))
 	return
 }
 

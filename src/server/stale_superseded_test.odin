@@ -42,17 +42,6 @@ Superseded_Case :: struct {
 	rebind: bool,
 }
 
-// `wire` with one additional record whose RDLENGTH runs past the end, so only
-// the sections up to the answer decode.
-@(private = "file")
-superseded_junk :: proc(wire: []u8) -> []u8 {
-	junk := make([dynamic]u8, 0, len(wire) + 11, context.temp_allocator)
-	append(&junk, ..wire)
-	junk[11] = 1 // ARCOUNT
-	append(&junk, 0, 0, 16, 0, 1, 0, 0, 0, 0, 0, 32) // root, TXT, IN, TTL 0, RDLENGTH 32
-	return junk[:]
-}
-
 // An RRSIG over the A record whose expiration passed an hour ago.
 @(private = "file")
 superseded_lapsed_rrsig :: proc() -> dns.Record {
@@ -274,18 +263,14 @@ test_a_truncated_reply_keeps_the_stale_copy :: proc(t: ^testing.T) {
 
 @(private = "file")
 run_truncated :: proc(t: ^testing.T, reply: []u8, rebind: bool) {
-	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
-	if !testing.expectf(t, lerr == nil, "cannot listen: %v", lerr) {
+	listener, bound, listening := loopback_listener(t)
+	if !listening {
 		return
 	}
 	defer net.close(listener)
 	// Bounds the accept, so a resolver that never connects fails the test
 	// rather than hanging the join.
 	if !set_wait(t, listener, .Receive_Timeout, MOCK_RECV_TIMEOUT) {
-		return
-	}
-	bound, berr := net.bound_endpoint(listener)
-	if !testing.expectf(t, berr == nil, "cannot read the listener's port: %v", berr) {
 		return
 	}
 
@@ -320,8 +305,8 @@ run_truncated :: proc(t: ^testing.T, reply: []u8, rebind: bool) {
 	// The premise: the TC reply reached the guard, or the client and so the store.
 	if rebind {
 		testing.expectf(t, outcome == .Blocked, "the truncated private address was not refused (%v)", outcome)
-	} else if testing.expect(t, ok && len(out) >= dns.HEADER_SIZE, "nothing came back") {
-		testing.expect(t, out[2] & 0x02 != 0, "the reply that came back was not truncated")
+	} else if testing.expect(t, ok, "nothing came back") {
+		testing.expect(t, flags_of(t, out).tc, "the reply that came back was not truncated")
 	}
 
 	_, hit, found := stale_get(answers)

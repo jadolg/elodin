@@ -2,7 +2,6 @@ package server
 
 import "core:net"
 import "core:testing"
-import "core:thread"
 import "elodin:cache"
 import "elodin:dns"
 import "elodin:upstream"
@@ -77,19 +76,7 @@ exchange_once :: proc(
 		socket = socket,
 		reply  = reply,
 	}
-	mock := thread.create_and_start_with_poly_data(&x, serve_canned)
-	if !testing.expect(t, mock != nil, "no mock thread") {
-		return nil, .Failed, false
-	}
-	response, got_outcome, done := handle_query(
-		&s,
-		test_query(HOSTILE_NAME, id = 0x2468),
-		.UDP,
-		TEST_CLIENT,
-		context.temp_allocator,
-	)
-	thread.join(mock)
-	thread.destroy(mock)
+	response, got_outcome, done := exchange_with(&s, &x, serve_canned, test_query(HOSTILE_NAME, id = 0x2468))
 
 	if !testing.expect(t, x.got, "the upstream was never asked") {
 		return nil, .Failed, false

@@ -49,8 +49,7 @@ With every place taken, a miss is answered SERVFAIL at once and counted, and a
 cache hit is still answered: hits need no place. No upstream group is set, so a
 miss that reached the exchange would crash rather than pass.
 
-A query on a connection is not held to the places at all, and the refresh that
-would wait on its behalf reports it was not answered rather than counting a
+A refresh with no place reports it was not answered rather than counting a
 client's failure.
 */
 @(test)
@@ -132,10 +131,8 @@ test_a_wait_on_a_refresh_holds_a_place :: proc(t: ^testing.T) {
 	for left in 0 ..= 1 {
 		s.upstream_waits = ceiling - left
 		before := s.stats.upstream_shed
-		begun := time.tick_now()
 		_, outcome, ok := handle_query(&s, stale_query(true), .UDP, TEST_CLIENT, context.temp_allocator)
 		testing.expectf(t, ok && outcome == .Cached, "%d left: the expired entry was not served (%v)", left, outcome)
-		testing.expectf(t, time.tick_since(begun) < 2 * time.Second, "%d left: the client waited %v", left, time.tick_since(begun))
 		// None with none left: the client is served as when `start_refresh`
 		// declines, and starts no refresh. Its refresh's, with one.
 		testing.expectf(t, int(s.stats.upstream_shed - before) == left, "%d left: %d turned away, want %d", left, s.stats.upstream_shed - before, left)

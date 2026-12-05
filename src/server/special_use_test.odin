@@ -631,7 +631,9 @@ test_private_reverse_name_above_a_route_is_nodata :: proc(t: ^testing.T) {
 	}
 	for c in cases {
 		zone, kind := special_use_zone(&s, c.name, .PTR)
-		testing.expectf(t, kind != .None, "%s was not answered here", c.name)
+		if !testing.expectf(t, kind != .None, "%s was not answered here", c.name) {
+			continue
+		}
 		testing.expect_value(t, zone, c.apex)
 		questions := make([]dns.Question, 1, context.temp_allocator)
 		questions[0] = dns.Question {
@@ -1113,8 +1115,9 @@ would lose silently, since an unvalidated answer looks like a working one.
 SERVFAIL is the pass condition, which reads oddly until you consider what the
 alternative means. The mock is a tor-like upstream with no chain at all, so a
 validator that is *consulted* can only fail; that it failed is the evidence it
-was asked. The test above is the same arrangement without the anchor, where
-NOERROR is the evidence it was not.
+was asked. `test_a_deferred_onion_answer_is_not_held_to_the_public_chain` is
+the same arrangement without the anchor, where NOERROR is the evidence it was
+not.
 */
 @(test)
 test_an_anchor_over_onion_beats_the_key_that_forwards_it :: proc(t: ^testing.T) {

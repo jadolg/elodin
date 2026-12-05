@@ -284,15 +284,91 @@ test_a_failed_write_ends_the_reads :: proc(t: ^testing.T) {
 Stall_Dispatch :: struct {
 	session: ^Stream_Session,
 	message: []u8,
+	count:   int,
 }
 
-// The connection's reader: `STREAM_MAX_IN_FLIGHT` queries, pipelined.
+// The connection's reader: `count` queries, pipelined.
 @(private = "file")
 stall_dispatch :: proc(data: rawptr) {
 	d := cast(^Stall_Dispatch)data
-	for _ in 0 ..< STREAM_MAX_IN_FLIGHT {
+	for _ in 0 ..< d.count {
 		stream_dispatch(d.session, d.message)
 	}
+}
+
+/*
+A TCP connection over `Stall_Pair.writer` whose answers wait on a client that
+does not read, and the server it is on: no cache and no blocklist, so a bare
+DNS header is answered FORMERR with nothing behind the resolver.
+*/
+@(private = "file")
+Stalled_Session :: struct {
+	cfg:      config.Config,
+	server:   Server,
+	session:  Stream_Session,
+	blocker:  [size_of(u16) + STALL_ANSWER]u8,
+	blocking: Write_Job,
+	header:   [dns.HEADER_SIZE]u8,
+	reader:   Stall_Dispatch,
+}
+
+/*
+Starts `st` on `tl`'s loop: an answer far past what the stalled buffers hold is
+written first, so every answer after it waits on the peer, and then `queries`
+queries are read. The server has `max_pending` places and `answer_pool` bytes
+of answer pool, and the connection `charged` bytes already waiting. On false
+`t` is failed and `pair`'s reader is closed, which ends whatever did start.
+*/
+@(private = "file")
+stalled_session :: proc(
+	t: ^testing.T,
+	st: ^Stalled_Session,
+	tl: ^Test_Loop,
+	pair: ^Stall_Pair,
+	queries: int,
+	max_pending: int,
+	answer_pool := 0,
+	charged := 0,
+	loc := #caller_location,
+) -> bool {
+	st.cfg = config.default_config()
+	st.cfg.cache.enabled = false
+	st.cfg.blocking.enabled = false
+	st.cfg.server.max_pending = max_pending
+	st.server = Server {
+		cfg         = &st.cfg,
+		loops       = tl.loops[:],
+		answer_pool = answer_pool,
+	}
+	st.session = Stream_Session {
+		server       = &st.server,
+		conn         = Conn{socket = pair.writer.socket, tls = pair.writer},
+		proto        = .TCP,
+		client       = "127.0.0.1",
+		answer_bytes = charged,
+	}
+	st.blocking = Write_Job{&st.session, st.blocker[:]}
+	st.reader = Stall_Dispatch{&st.session, st.header[:], queries}
+	// Spawned first, so on a loop that runs its fibers in order it holds the
+	// write lock, parked on the peer, before any query is read.
+	_, blocked := loop.spawn(tl.loops[0], write_job, &st.blocking)
+	_, reading := loop.spawn(tl.loops[0], stall_dispatch, &st.reader)
+	if !testing.expect(t, blocked && reading, "the writer or the reader did not start", loc = loc) {
+		tlsx.close(pair.reader)
+		pair.reader = nil
+		return false
+	}
+	return true
+}
+
+// How many of `st`'s queries are in flight, and how many of `max_pending`'s
+// places its server holds.
+@(private = "file")
+stalled_counts :: proc(st: ^Stalled_Session) -> (in_flight, pending: int) {
+	sync.mutex_lock(&st.session.mu)
+	in_flight = st.session.in_flight
+	sync.mutex_unlock(&st.session.mu)
+	return in_flight, queries_pending(&st.server)
 }
 
 /*
@@ -320,55 +396,24 @@ test_stream_a_stalled_reader_holds_no_place :: proc(t: ^testing.T) {
 		return
 	}
 	defer stop_test_loop(&tl)
-	cfg := config.default_config()
-	cfg.cache.enabled = false
-	cfg.blocking.enabled = false
 	// Room for the connection's whole burst, so nothing waits for work in progress.
-	cfg.server.max_pending = STREAM_MAX_IN_FLIGHT
-	s := Server {
-		cfg   = &cfg,
-		loops = tl.loops[:],
-	}
-	session := Stream_Session {
-		server = &s,
-		conn   = Conn{socket = pair.writer.socket, tls = pair.writer},
-		proto  = .TCP,
-		client = "127.0.0.1",
-	}
-	// Spawned first, so on a loop that runs its fibers in order it holds the
-	// write lock, parked on the peer, before any query is read.
-	blocker: [size_of(u16) + STALL_ANSWER]u8
-	blocking := Write_Job{&session, blocker[:]}
-	// A bare DNS header: answered FORMERR with nothing behind the resolver.
-	header: [12]u8
-	reader := Stall_Dispatch{&session, header[:]}
-	_, blocked := loop.spawn(tl.loops[0], write_job, &blocking)
-	_, reading := loop.spawn(tl.loops[0], stall_dispatch, &reader)
-	if !testing.expect(t, blocked && reading, "the writer or the reader did not start") {
-		tlsx.close(pair.reader)
-		pair.reader = nil
+	st: Stalled_Session
+	if !stalled_session(t, &st, &tl, &pair, queries = STREAM_MAX_IN_FLIGHT, max_pending = STREAM_MAX_IN_FLIGHT) {
 		return
 	}
+	session := &st.session
 
-	deadline := time.tick_add(time.tick_now(), STALL_TIMEOUT / 2)
-	in_flight, pending: int
-	for {
-		sync.mutex_lock(&session.mu)
-		in_flight = session.in_flight
-		sync.mutex_unlock(&session.mu)
-		pending = queries_pending(&s)
-		if in_flight == STREAM_MAX_IN_FLIGHT && pending == 0 {
-			break
-		}
-		if time.tick_diff(time.tick_now(), deadline) <= 0 {
-			break
-		}
-		time.sleep(time.Millisecond) // lint:allow a poll with a deadline: nothing signals a query taking its place
+	all_waiting :: proc(data: rawptr) -> bool {
+		in_flight, pending := stalled_counts((^Stalled_Session)(data))
+		return in_flight == STREAM_MAX_IN_FLIGHT && pending == 0
 	}
-	// The premise is in the first: a query is out of `in_flight` only once its
-	// answer is written, so all of them in it are all of them waiting.
-	testing.expectf(t, in_flight == STREAM_MAX_IN_FLIGHT, "%d of %d queries in flight, the reader waiting on a place", in_flight, STREAM_MAX_IN_FLIGHT)
-	testing.expectf(t, pending == 0, "%d of max_pending held by answers waiting on the client", pending)
+	// The premise is in the first count: a query is out of `in_flight` only
+	// once its answer is written, so all of them in it are all of them waiting.
+	if !wait_until(all_waiting, &st, STALL_TIMEOUT / 2) {
+		in_flight, pending := stalled_counts(&st)
+		testing.expectf(t, in_flight == STREAM_MAX_IN_FLIGHT, "%d of %d queries in flight, the reader waiting on a place", in_flight, STREAM_MAX_IN_FLIGHT)
+		testing.expectf(t, pending == 0, "%d of max_pending held by answers waiting on the client", pending)
+	}
 	// What waits is the answer framed for the wire, and all of it is charged:
 	// each query's FORMERR header behind its two-byte length, the one in the
 	// connection's own place included (#801).
@@ -378,20 +423,6 @@ test_stream_a_stalled_reader_holds_no_place :: proc(t: ^testing.T) {
 	// The peer goes, which fails the stalled write and every one behind it.
 	tlsx.close(pair.reader)
 	pair.reader = nil
-}
-
-@(private = "file")
-Two_Queries :: struct {
-	session: ^Stream_Session,
-	message: []u8,
-}
-
-// The connection's reader: two queries, the second beside the first's own place.
-@(private = "file")
-two_queries :: proc(data: rawptr) {
-	d := cast(^Two_Queries)data
-	stream_dispatch(d.session, d.message)
-	stream_dispatch(d.session, d.message)
 }
 
 // What became of a connection whose counted answer was refused, and what the
@@ -433,41 +464,18 @@ refused_stream_answer :: proc(t: ^testing.T, charged: int, refuse := 0) -> (e: E
 		return
 	}
 	defer stop_test_loop(&tl)
-	cfg := config.default_config()
-	cfg.cache.enabled = false
-	cfg.blocking.enabled = false
-	cfg.server.max_pending = 1
-	s := Server {
-		cfg         = &cfg,
-		loops       = tl.loops[:],
-		answer_pool = MAX_ANSWER_COPY,
-	}
-	session := Stream_Session {
-		server       = &s,
-		conn         = Conn{socket = pair.writer.socket, tls = pair.writer},
-		proto        = .TCP,
-		client       = "127.0.0.1",
-		answer_bytes = charged,
-	}
-	blocker: [size_of(u16) + STALL_ANSWER]u8
-	blocking := Write_Job{&session, blocker[:]}
-	header: [12]u8
-	reader := Two_Queries{&session, header[:]}
-	_, blocked := loop.spawn(tl.loops[0], write_job, &blocking)
-	_, reading := loop.spawn(tl.loops[0], two_queries, &reader)
-	if !testing.expect(t, blocked && reading, "the writer or the reader did not start") {
-		tlsx.close(pair.reader)
-		pair.reader = nil
+	// Two queries, the second beside the first's own place.
+	st: Stalled_Session
+	if !stalled_session(t, &st, &tl, &pair, queries = 2, max_pending = 1, answer_pool = MAX_ANSWER_COPY, charged = charged) {
 		return
 	}
 
-	deadline := time.tick_add(time.tick_now(), STALL_TIMEOUT / 2)
-	for !sync.atomic_load(&session.broken) && time.tick_diff(time.tick_now(), deadline) > 0 {
-		time.sleep(time.Millisecond) // lint:allow a poll with a deadline: nothing signals a connection marked broken
+	broken :: proc(data: rawptr) -> bool {
+		return sync.atomic_load(&(^Stream_Session)(data).broken)
 	}
-	e.broken = sync.atomic_load(&session.broken)
-	e.pending = queries_pending(&s)
-	e.charged = sync.atomic_load(&session.answer_bytes)
+	e.broken = wait_until(broken, &st.session, STALL_TIMEOUT / 2)
+	e.pending = queries_pending(&st.server)
+	e.charged = sync.atomic_load(&st.session.answer_bytes)
 	// Read once the server has had its say, which frees the write under way.
 	got := make([]u8, size_of(u16) + STALL_ANSWER, context.temp_allocator)
 	e.whole = tlsx.read_full(pair.reader, got) == .None

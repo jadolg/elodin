@@ -38,15 +38,16 @@ test_response_limit_takes_the_smaller_of_the_two :: proc(t: ^testing.T) {
 	}
 
 	// Asked for more than the ceiling: held to the ceiling.
-	testing.expect_value(t, response_limit(&s, query_advertising(4096), .UDP), config.DEFAULT_MAX_UDP_RESPONSE)
+	testing.expect_value(t, response_limit(&s, query_advertising(dns.MAX_EDNS_UDP_SIZE), .UDP), config.DEFAULT_MAX_UDP_RESPONSE)
 	// Asked for less: given what it asked for, not the ceiling.
 	testing.expect_value(t, response_limit(&s, query_advertising(dns.MAX_UDP_SIZE), .UDP), dns.MAX_UDP_SIZE)
 	// No OPT record at all is 512 by RFC 1035, and the ceiling does not raise it.
 	testing.expect_value(t, response_limit(&s, dns.Message{}, .UDP), dns.MAX_UDP_SIZE)
 
-	// Raised, and the client's larger number is the one that binds.
+	// Raised, and the client's number, between the two ceilings, is the one that
+	// binds.
 	cfg.server.max_udp_response = config.MAX_UDP_RESPONSE
-	testing.expect_value(t, response_limit(&s, query_advertising(4096), .UDP), config.MAX_UDP_RESPONSE)
+	testing.expect_value(t, response_limit(&s, query_advertising(2048), .UDP), 2048)
 	testing.expect_value(t, response_limit(&s, query_advertising(config.DEFAULT_MAX_UDP_RESPONSE), .UDP), config.DEFAULT_MAX_UDP_RESPONSE)
 	free_all(context.temp_allocator)
 }
@@ -69,7 +70,7 @@ test_response_limit_does_not_apply_to_streams :: proc(t: ^testing.T) {
 	for proto in streams {
 		testing.expectf(
 			t,
-			response_limit(&s, query_advertising(4096), proto) == dns.MAX_MESSAGE,
+			response_limit(&s, query_advertising(dns.MAX_EDNS_UDP_SIZE), proto) == dns.MAX_MESSAGE,
 			"%v is bounded by the UDP ceiling",
 			proto,
 		)
@@ -92,7 +93,7 @@ test_response_limit_floors_an_unset_ceiling :: proc(t: ^testing.T) {
 	s := Server {
 		cfg = &cfg,
 	}
-	testing.expect_value(t, response_limit(&s, query_advertising(4096), .UDP), config.MIN_UDP_RESPONSE)
+	testing.expect_value(t, response_limit(&s, query_advertising(dns.MAX_EDNS_UDP_SIZE), .UDP), config.MIN_UDP_RESPONSE)
 	testing.expect_value(t, response_limit(&s, dns.Message{}, .UDP), config.MIN_UDP_RESPONSE)
 	free_all(context.temp_allocator)
 }
@@ -127,9 +128,7 @@ test_fit_response_never_exceeds_the_limit :: proc(t: ^testing.T) {
 		len(out),
 		config.DEFAULT_MAX_UDP_RESPONSE,
 	)
-	if testing.expect(t, len(out) >= dns.HEADER_SIZE, "nothing came back that a client could read") {
-		testing.expect(t, out[2] & 0x02 != 0, "the client was not told to retry over TCP")
-	}
+	testing.expect(t, flags_of(t, out).tc, "the client was not told to retry over TCP")
 	free_all(context.temp_allocator)
 }
 
@@ -320,7 +319,9 @@ test_a_stale_answer_waits_for_the_upstream_to_fail :: proc(t: ^testing.T) {
 	testing.expect_value(t, outcome, Outcome.Cached)
 
 	served, serr := dns.decode_message(out, context.temp_allocator)
-	testing.expect_value(t, serr, dns.Decode_Error.None)
+	if !testing.expect_value(t, serr, dns.Decode_Error.None) {
+		return
+	}
 	testing.expect_value(t, served.id, u16(0x4321))
 	if testing.expect(t, len(served.answer) == 1, "the stale answer carried no record") {
 		testing.expect_value(t, served.answer[0].ttl, u32(cache.STALE_TTL))
@@ -366,7 +367,9 @@ test_a_stale_copy_is_not_served_past_its_rrsig_after_the_wait :: proc(t: ^testin
 	out, _, ok := handle_query(&f.srv, stale_query(true), .UDP, TEST_CLIENT, context.temp_allocator)
 	if testing.expect(t, ok, "nothing came back at all") {
 		served, derr := dns.decode_message(out, context.temp_allocator)
-		testing.expect_value(t, derr, dns.Decode_Error.None)
+		if !testing.expect_value(t, derr, dns.Decode_Error.None) {
+			return
+		}
 		testing.expect_value(t, dns.rcode_of(served), dns.Rcode.Serv_Fail)
 	}
 	free_all(context.temp_allocator)
@@ -396,16 +399,12 @@ test_a_lapsed_stale_copy_waits_for_the_refresh :: proc(t: ^testing.T) {
 		reply  = live_reply(),
 		delay  = 400 * time.Millisecond,
 	}
-	mock := thread.create_and_start_with_poly_data(&x, serve_canned)
-	defer {
-		thread.join(mock)
-		thread.destroy(mock)
-	}
-
-	out, _, ok := handle_query(&f.srv, stale_query(true), .UDP, TEST_CLIENT, context.temp_allocator)
+	out, _, ok := exchange_with(&f.srv, &x, serve_canned, stale_query(true))
 	if testing.expect(t, ok, "nothing came back at all") {
 		served, derr := dns.decode_message(out, context.temp_allocator)
-		testing.expect_value(t, derr, dns.Decode_Error.None)
+		if !testing.expect_value(t, derr, dns.Decode_Error.None) {
+			return
+		}
 		testing.expect_value(t, dns.rcode_of(served), dns.Rcode.No_Error)
 		if testing.expect(t, len(served.answer) == 1, "the answer carried no record") {
 			a, is_a := served.answer[0].data.(dns.Rdata_A)
@@ -443,10 +442,7 @@ test_a_live_upstream_beats_a_stale_entry :: proc(t: ^testing.T) {
 		socket = f.socket,
 		reply  = live_reply(),
 	}
-	mock := thread.create_and_start_with_poly_data(&x, serve_canned)
-	out, outcome, ok := handle_query(&f.srv, stale_query(true), .UDP, TEST_CLIENT, context.temp_allocator)
-	thread.join(mock)
-	thread.destroy(mock)
+	out, outcome, ok := exchange_with(&f.srv, &x, serve_canned, stale_query(true))
 
 	testing.expect(t, x.got, "the upstream was never asked, though it was up")
 	if !testing.expect(t, ok, "nothing came back at all") {
@@ -455,7 +451,9 @@ test_a_live_upstream_beats_a_stale_entry :: proc(t: ^testing.T) {
 	testing.expect_value(t, outcome, Outcome.Forwarded)
 
 	served, err := dns.decode_message(out, context.temp_allocator)
-	testing.expect_value(t, err, dns.Decode_Error.None)
+	if !testing.expect_value(t, err, dns.Decode_Error.None) {
+		return
+	}
 	if testing.expect(t, len(served.answer) == 1, "the answer carried no record") {
 		a, is_a := served.answer[0].data.(dns.Rdata_A)
 		testing.expect(t, is_a, "the answer did not carry an A record")
@@ -506,10 +504,7 @@ test_a_referral_falls_back_on_a_stale_entry :: proc(t: ^testing.T) {
 		socket = f.socket,
 		reply  = wire,
 	}
-	mock := thread.create_and_start_with_poly_data(&x, serve_canned)
-	out, outcome, ok := handle_query(&f.srv, stale_query(true), .UDP, TEST_CLIENT, context.temp_allocator)
-	thread.join(mock)
-	thread.destroy(mock)
+	out, outcome, ok := exchange_with(&f.srv, &x, serve_canned, stale_query(true))
 
 	testing.expect(t, x.got, "the upstream was never asked")
 	if !testing.expect(t, ok, "nothing came back at all") {
@@ -517,7 +512,9 @@ test_a_referral_falls_back_on_a_stale_entry :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, outcome, Outcome.Cached)
 	served, err := dns.decode_message(out, context.temp_allocator)
-	testing.expect_value(t, err, dns.Decode_Error.None)
+	if !testing.expect_value(t, err, dns.Decode_Error.None) {
+		return
+	}
 	testing.expect_value(t, dns.Rcode(served.flags.rcode), dns.Rcode.No_Error)
 	testing.expectf(t, len(served.answer) == 1, "the client got %d answer records, not the expired entry", len(served.answer))
 	testing.expect_value(t, stats_of(&f.srv).failed, u64(0))
@@ -552,7 +549,9 @@ test_a_fresh_hit_is_answered_without_the_upstream :: proc(t: ^testing.T) {
 	testing.expect_value(t, outcome, Outcome.Cached)
 
 	served, serr := dns.decode_message(out, context.temp_allocator)
-	testing.expect_value(t, serr, dns.Decode_Error.None)
+	if !testing.expect_value(t, serr, dns.Decode_Error.None) {
+		return
+	}
 	if testing.expect(t, len(served.answer) == 1, "the cached answer carried no record") {
 		// The stored TTL, counted down but not replaced: nothing about this
 		// answer is stale, so it does not go out with the stale TTL.
@@ -590,7 +589,9 @@ test_an_expired_entry_is_no_fallback_without_serve_stale :: proc(t: ^testing.T) 
 	testing.expect_value(t, outcome, Outcome.Failed)
 
 	served, serr := dns.decode_message(out, context.temp_allocator)
-	testing.expect_value(t, serr, dns.Decode_Error.None)
+	if !testing.expect_value(t, serr, dns.Decode_Error.None) {
+		return
+	}
 	testing.expect_value(t, dns.rcode_of(served), dns.Rcode.Serv_Fail)
 	free_all(context.temp_allocator)
 }
@@ -676,7 +677,9 @@ test_a_stale_answer_does_not_wait_out_the_upstream_budget :: proc(t: ^testing.T)
 	)
 
 	served, serr := dns.decode_message(out, context.temp_allocator)
-	testing.expect_value(t, serr, dns.Decode_Error.None)
+	if !testing.expect_value(t, serr, dns.Decode_Error.None) {
+		return
+	}
 	testing.expect_value(t, served.id, u16(0x4321))
 	if testing.expect(t, len(served.answer) == 1, "the stale answer carried no record") {
 		testing.expect_value(t, served.answer[0].ttl, u32(cache.STALE_TTL))
@@ -789,6 +792,9 @@ test_a_refresh_outlives_the_client_that_started_it :: proc(t: ^testing.T) {
 		hold   = &served_first,
 	}
 	mock := thread.create_and_start_with_poly_data(&x, serve_canned)
+	if !testing.expect(t, mock != nil, "no mock thread") {
+		return
+	}
 
 	out, outcome, ok := handle_query(&f.srv, stale_query(true), .UDP, TEST_CLIENT, context.temp_allocator)
 	sync.sema_post(&served_first)
@@ -799,7 +805,11 @@ test_a_refresh_outlives_the_client_that_started_it :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, outcome, Outcome.Cached)
 	served, derr := dns.decode_message(out, context.temp_allocator)
-	testing.expect_value(t, derr, dns.Decode_Error.None)
+	if !testing.expect_value(t, derr, dns.Decode_Error.None) {
+		thread.join(mock)
+		thread.destroy(mock)
+		return
+	}
 	if testing.expect(t, len(served.answer) == 1, "the stale answer carried no record") {
 		a, is_a := served.answer[0].data.(dns.Rdata_A)
 		testing.expect(t, is_a, "the stale answer did not carry an A record")
@@ -820,7 +830,9 @@ test_a_refresh_outlives_the_client_that_started_it :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, !hit.stale, "the entry is still the expired one; the refresh was dropped")
 	stored, cerr := dns.decode_message(wire, context.temp_allocator)
-	testing.expect_value(t, cerr, dns.Decode_Error.None)
+	if !testing.expect_value(t, cerr, dns.Decode_Error.None) {
+		return
+	}
 	if testing.expect(t, len(stored.answer) == 1, "the stored answer carried no record") {
 		a, is_a := stored.answer[0].data.(dns.Rdata_A)
 		testing.expect(t, is_a, "the stored answer did not carry an A record")
@@ -856,10 +868,7 @@ test_a_refresh_that_beats_the_timer_answers_the_client :: proc(t: ^testing.T) {
 		socket = f.socket,
 		reply  = live_reply(),
 	}
-	mock := thread.create_and_start_with_poly_data(&x, serve_canned)
-	out, outcome, ok := handle_query(&f.srv, stale_query(true), .UDP, TEST_CLIENT, context.temp_allocator)
-	thread.join(mock)
-	thread.destroy(mock)
+	out, outcome, ok := exchange_with(&f.srv, &x, serve_canned, stale_query(true))
 
 	testing.expect(t, x.got, "the upstream was never asked, though it was up")
 	if !testing.expect(t, ok, "nothing came back at all") {
@@ -868,7 +877,9 @@ test_a_refresh_that_beats_the_timer_answers_the_client :: proc(t: ^testing.T) {
 	testing.expect_value(t, outcome, Outcome.Forwarded)
 
 	served, derr := dns.decode_message(out, context.temp_allocator)
-	testing.expect_value(t, derr, dns.Decode_Error.None)
+	if !testing.expect_value(t, derr, dns.Decode_Error.None) {
+		return
+	}
 	// The client's own transaction ID, off a response the refresh built from a
 	// copy of the client's own query.
 	testing.expect_value(t, served.id, u16(0x4321))
@@ -892,8 +903,9 @@ which is the half an operator actually relies on when they decide they would
 rather wait than be handed data known to be out of date.
 
 Asserted as where the attempt ran rather than as how long it took. The upstream
-is the same blackholed socket the case above uses, so only its timeout ends an
-attempt. Nothing is detached - `queries_pending` is zero as the client is
+is the same blackholed socket
+`test_a_stale_answer_does_not_wait_out_the_upstream_budget` uses, so only its
+timeout ends an attempt. Nothing is detached - `queries_pending` is zero as the client is
 answered, where the timer path leaves its refresh still out - so the one query
 the upstream was sent is this thread's own, and the stale answer could only come
 after that attempt had timed out. The datagram count says the upstream was
@@ -931,7 +943,9 @@ test_a_zero_timer_waits_the_upstream_out :: proc(t: ^testing.T) {
 	)
 
 	served, serr := dns.decode_message(out, context.temp_allocator)
-	testing.expect_value(t, serr, dns.Decode_Error.None)
+	if !testing.expect_value(t, serr, dns.Decode_Error.None) {
+		return
+	}
 	testing.expect_value(t, served.id, u16(0x4321))
 	if testing.expect(t, len(served.answer) == 1, "the stale answer carried no record") {
 		testing.expect_value(t, served.answer[0].ttl, u32(cache.STALE_TTL))
@@ -1062,7 +1076,9 @@ test_mixed_case_query_is_answered_by_a_wildcard_rewrite :: proc(t: ^testing.T) {
 	testing.expect_value(t, outcome, Outcome.Rewritten)
 
 	resp, derr := dns.decode_message(out, context.temp_allocator)
-	testing.expect_value(t, derr, dns.Decode_Error.None)
+	if !testing.expect_value(t, derr, dns.Decode_Error.None) {
+		return
+	}
 	if !testing.expect(t, len(resp.answer) == 1, "the rewrite produced no answer record") {
 		return
 	}

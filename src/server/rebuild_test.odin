@@ -24,8 +24,8 @@ test_a_rebuild_does_not_take_the_signals_main_acts_on :: proc(t: ^testing.T) {
 	a handler for the test, without SA_RESTART as `main` installs it, so a
 	signal the thread took would interrupt the read rather than end the process.
 	*/
-	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
-	if !testing.expectf(t, lerr == nil, "cannot listen on loopback: %v", lerr) {
+	listener, bound, listening := loopback_listener(t)
+	if !listening {
 		return
 	}
 	// Closed before the rebuild is waited for, rather than deferred: a connection
@@ -33,10 +33,6 @@ test_a_rebuild_does_not_take_the_signals_main_acts_on :: proc(t: ^testing.T) {
 	listener_open := true
 	defer if listener_open {
 		net.close(listener)
-	}
-	bound, berr := net.bound_endpoint(listener)
-	if !testing.expectf(t, berr == nil, "cannot read the listener's port: %v", berr) {
-		return
 	}
 	if !set_wait(t, listener, .Receive_Timeout, 5 * time.Second) {
 		return

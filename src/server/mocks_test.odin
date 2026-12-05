@@ -397,8 +397,20 @@ harness_exchange :: proc(
 	return exchange_with(&h.srv, x, serve_canned, query, proto, client)
 }
 
+// `wire` with one additional record whose RDLENGTH runs past the end, so only
+// the sections up to the answer decode.
+@(private)
+superseded_junk :: proc(wire: []u8) -> []u8 {
+	junk := make([dynamic]u8, 0, len(wire) + 11, context.temp_allocator)
+	append(&junk, ..wire)
+	junk[11] = 1 // ARCOUNT
+	append(&junk, 0, 0, 16, 0, 1, 0, 0, 0, 0, 0, 32) // root, TXT, IN, TTL 0, RDLENGTH 32
+	return junk[:]
+}
+
 // One query through `s`, with `serve` answering it from `x` on a thread of its
-// own, joined before this returns.
+// own, joined before this returns. Nothing is asked, and `served` is false, when
+// the thread cannot start.
 @(private)
 exchange_with :: proc(
 	s: ^Server,
@@ -413,10 +425,46 @@ exchange_with :: proc(
 	served: bool,
 ) {
 	mock := thread.create_and_start_with_poly_data(x, serve)
+	if mock == nil {
+		return
+	}
 	out, outcome, served = handle_query(s, query, proto, client, context.temp_allocator)
 	thread.join(mock)
 	thread.destroy(mock)
 	return
+}
+
+// `exchange_with` over several canned mocks, one thread each; a nil mock is a
+// member this query does not serve. Nothing is asked, and `served` is false,
+// when a thread cannot start.
+@(private)
+exchange_with_mocks :: proc(
+	s: ^Server,
+	mocks: []^Canned_Mock,
+	query: []u8,
+	proto := Protocol.UDP,
+	client := TEST_CLIENT,
+) -> (
+	out: []u8,
+	outcome: Outcome,
+	served: bool,
+) {
+	threads := make([dynamic]^thread.Thread, 0, len(mocks), context.temp_allocator)
+	defer for th in threads {
+		thread.join(th)
+		thread.destroy(th)
+	}
+	for m in mocks {
+		if m == nil {
+			continue
+		}
+		th := thread.create_and_start_with_poly_data(m, serve_canned)
+		if th == nil {
+			return
+		}
+		append(&threads, th)
+	}
+	return handle_query(s, query, proto, client, context.temp_allocator)
 }
 
 /*

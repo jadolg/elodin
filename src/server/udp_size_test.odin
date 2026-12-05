@@ -33,9 +33,9 @@ QNAME :: "www.example.com."
 CLIENT_ADVERTISED :: u16(2048)
 
 // What the mock upstream advertises in its own OPT record: neither the client's
-// figure nor a ceiling of this server's.
+// figure nor a ceiling of this server's, shipped or raised.
 @(private = "file")
-UPSTREAM_ADVERTISED :: u16(4096)
+UPSTREAM_ADVERTISED :: u16(3000)
 
 // The client's query, with an OPT record advertising `advertised` (carrying a
 // client cookie with `cookie`) unless `edns` is off.
@@ -85,7 +85,9 @@ test_a_local_answer_advertises_the_ceiling :: proc(t: ^testing.T) {
 
 	query := client_query(CLIENT_ADVERTISED, "version.bind.", .TXT, .CH)
 	out, outcome, ok := handle_query(&s, query, .UDP, TEST_CLIENT, context.temp_allocator)
-	testing.expect(t, ok, "the chaos query went unanswered")
+	if !testing.expect(t, ok, "the chaos query went unanswered") {
+		return
+	}
 	testing.expect_value(t, outcome, Outcome.Local)
 	testing.expect_value(t, int(dns.peek_udp_size(out)), config.DEFAULT_MAX_UDP_RESPONSE)
 
@@ -198,14 +200,18 @@ test_a_cached_answer_advertises_the_ceiling_of_the_request :: proc(t: ^testing.T
 	}
 
 	hit, outcome, ok := handle_query(&h.srv, client_query(CLIENT_ADVERTISED), .UDP, TEST_CLIENT, context.temp_allocator)
-	testing.expect(t, ok, "the cached query went unanswered")
+	if !testing.expect(t, ok, "the cached query went unanswered") {
+		return
+	}
 	testing.expect_value(t, outcome, Outcome.Cached)
 	testing.expect_value(t, int(dns.peek_udp_size(hit)), config.DEFAULT_MAX_UDP_RESPONSE)
 
 	// The same entry served to a client that asked for less reports the same
 	// number: the field is this server's, and it did not change between the two.
 	small, small_outcome, small_ok := handle_query(&h.srv, client_query(dns.MAX_UDP_SIZE), .UDP, TEST_CLIENT, context.temp_allocator)
-	testing.expect(t, small_ok, "the second cached query went unanswered")
+	if !testing.expect(t, small_ok, "the second cached query went unanswered") {
+		return
+	}
 	testing.expect_value(t, small_outcome, Outcome.Cached)
 	testing.expect_value(t, int(dns.peek_udp_size(small)), config.DEFAULT_MAX_UDP_RESPONSE)
 
@@ -260,7 +266,9 @@ test_a_stream_answer_leaves_a_local_opt_alone :: proc(t: ^testing.T) {
 	query := client_query(CLIENT_ADVERTISED, "version.bind.", .TXT, .CH)
 	for proto in ([]Protocol{.TCP, .DoT, .DoH}) {
 		out, _, ok := handle_query(&s, query, proto, TEST_CLIENT, context.temp_allocator)
-		testing.expectf(t, ok, "%v: the chaos query went unanswered", proto)
+		if !testing.expectf(t, ok, "%v: the chaos query went unanswered", proto) {
+			continue
+		}
 		testing.expectf(
 			t,
 			int(dns.peek_udp_size(out)) == int(CLIENT_ADVERTISED),
@@ -304,8 +312,8 @@ test_a_forwarded_stream_answer_keeps_the_upstream_opt :: proc(t: ^testing.T) {
 An error built before the query was understood goes out under the same rule.
 
 `error_response` echoes the client's OPT for anything it could decode a header
-from, so a FORMERR or a REFUSED advertised the client's figure just as an answer
-did.
+from, so a FORMERR or a REFUSED would advertise the client's figure just as an
+answer would.
 */
 @(test)
 test_an_error_response_advertises_the_ceiling :: proc(t: ^testing.T) {
