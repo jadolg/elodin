@@ -116,6 +116,10 @@ Dial_Caller :: struct {
 	// When it began, and the waits it made, read off its own thread.
 	start:   time.Tick,
 	waits:   Stream_Waits,
+	// Set by the test as it ends the dial by hand; `outlived` is whether this
+	// caller returned after that.
+	released: ^bool,
+	outlived: bool,
 }
 
 @(private = "file")
@@ -126,6 +130,7 @@ dial_caller :: proc(c: ^Dial_Caller) {
 	c.err = queue_once(c.u, c.budget)
 	c.took = time.tick_since(c.start)
 	c.waits = stream_waits_taken()
+	c.outlived = sync.atomic_load(c.released)
 	sync.wait_group_done(c.done)
 }
 
@@ -137,9 +142,10 @@ of its own.
 The dial in front of them is `u.connecting` set by hand rather than a real one,
 and it ends only once every caller has returned: whenever each of them started,
 a bounded caller has nothing left to dial with by then. The cap is what ends it
-for callers that are not bounded, so that they fail rather than hang. It counts
-from the moment the last caller started, so a caller the scheduler started late
-still finds the dial in flight.
+for callers that are not bounded, so that they fail rather than hang, and a
+caller still there when it ends waited the dial out. It counts from the moment
+the last caller started, so a caller the scheduler started late still finds the
+dial in flight.
 */
 @(test)
 test_callers_queued_behind_a_dial_keep_their_own_budget :: proc(t: ^testing.T) {
@@ -150,7 +156,7 @@ test_callers_queued_behind_a_dial_keep_their_own_budget :: proc(t: ^testing.T) {
 
 @(private = "file")
 callers_queued_behind_a_dial_keep_their_own_budget :: proc(t: ^testing.T, kind: config.Upstream_Kind) {
-	DIAL :: time.Second
+	DIAL :: 30 * time.Second
 	WAIT :: 200 * time.Millisecond
 	WAITERS :: 3
 
@@ -166,14 +172,16 @@ callers_queued_behind_a_dial_keep_their_own_budget :: proc(t: ^testing.T, kind: 
 	sync.mutex_unlock(&u.mu)
 
 	done: sync.Wait_Group
+	released: bool
 	sync.wait_group_add(&done, WAITERS)
 	waiters: [WAITERS]Dial_Caller
 	threads: [WAITERS]^thread.Thread
 	for i in 0 ..< WAITERS {
 		waiters[i] = Dial_Caller {
 			u      = u,
-			budget = WAIT,
-			done   = &done,
+			budget   = WAIT,
+			done     = &done,
+			released = &released,
 		}
 		threads[i] = must_start(t, thread.create_and_start_with_poly_data(&waiters[i], dial_caller))
 	}
@@ -183,6 +191,7 @@ callers_queued_behind_a_dial_keep_their_own_budget :: proc(t: ^testing.T, kind: 
 		}
 	}
 	_ = sync.wait_group_wait_with_timeout(&done, DIAL)
+	sync.atomic_store(&released, true)
 	sync.mutex_lock(&u.mu)
 	u.connecting = false
 	loop.cond_broadcast(&u.conn_cond)
@@ -195,8 +204,10 @@ callers_queued_behind_a_dial_keep_their_own_budget :: proc(t: ^testing.T, kind: 
 	for &w, i in waiters {
 		testing.expectf(t, w.err == .Timeout, "%v: waiter %d ended as %v, expected a timeout", kind, i, w.err)
 		testing.expectf(t, w.took >= WAIT, "%v: waiter %d with a budget of %v gave up after %v; it never waited", kind, i, WAIT, w.took)
-		// Its wait for the dial, on its own deadline rather than the dial's.
-		expect_waits_share(t, w.waits.kept[:], w.waits.count, "stream", w.start, WAIT, 1, MIN_SOCKET_WAIT, #location())
+		testing.expectf(t, !w.outlived, "%v: waiter %d with a budget of %v waited the dial out", kind, i, WAIT)
+		// Its wait for the dial, on its own deadline rather than the dial's;
+		// none for a caller held up past that deadline before it got to wait.
+		expect_waits_share(t, w.waits.kept[:], w.waits.count, "stream", w.start, WAIT, 0, MIN_SOCKET_WAIT, #location())
 	}
 	dials := drain_dials(t, listener)
 	testing.expectf(t, dials == 0, "%v: %d callers queued behind a dial made %d of their own", kind, WAITERS, dials)

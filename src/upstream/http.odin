@@ -916,9 +916,9 @@ which is retried on the same terms.
 `deadline` is the caller's, over all of it - both dials, both handshakes - so
 each step waits to it, and a peer slow to accept, slow to shake hands, or
 resetting the first attempt just short of the deadline costs the caller its
-budget once rather than once per step (#346). A zero `deadline` is none. The
-socket leaves carrying whatever was left; every caller sets its own timeouts on
-the stream before using it.
+budget once rather than once per step (#346). A zero `deadline` is none. A TLS
+stream leaves carrying whatever was left of it, and a plain one no timeout at
+all; every caller sets its own timeouts on the stream before using it.
 */
 open_stream :: proc(
 	endpoint: net.Endpoint,
@@ -944,17 +944,16 @@ open_stream :: proc(
 			}
 			continue
 		}
+		_ = net.set_option(socket, .TCP_Nodelay, true)
+		if tls_ctx == nil {
+			return Stream{socket = socket, epoch = epoch}, .None
+		}
 		// The handshake's deadline is the socket's receive timeout - see
 		// `tlsx.handshake_loop` - so this is what bounds it. A dial that used the
 		// last of the budget still gets one bounded attempt: `dial_wait` floors
 		// what is left at `MIN_SOCKET_WAIT`.
 		wait, _ := dial_wait(deadline)
 		set_socket_timeouts(socket, wait) // lint:allow the handshake's bound, noted by `dial_wait`
-		_ = net.set_option(socket, .TCP_Nodelay, true)
-
-		if tls_ctx == nil {
-			return Stream{socket = socket, epoch = epoch}, .None
-		}
 		conn, terr := tlsx.client_connect(tls_ctx, socket, hostname)
 		if terr == .None {
 			return Stream{socket = socket, tls = conn, epoch = epoch}, .None

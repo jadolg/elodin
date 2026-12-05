@@ -130,8 +130,10 @@ caller's exchange, and held to the same deadline as the rest of it.
 */
 @(private)
 wait_for_dial_locked :: proc(u: ^Upstream, deadline: time.Tick) {
-	note_stream_wait(loop.tick_now(), deadline)
-	_ = loop.cond_wait_until_sync(&u.conn_cond, &u.mu, deadline) // lint:allow the wait the rule sends every other one through
+	when ODIN_TEST {
+		note_stream_wait(loop.tick_now(), deadline)
+	}
+	_ = loop.cond_wait_until(&u.conn_cond, &u.mu, deadline) // lint:allow the wait the rule sends every other one through
 }
 
 // Apply read and write deadlines to a connected socket. A non-zero timeout is

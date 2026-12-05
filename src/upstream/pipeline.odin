@@ -686,8 +686,8 @@ dial_pipe :: proc(u: ^Upstream, timeout: time.Duration, deadline: time.Tick) -> 
 	// `tls_ctx` is nil for `tcp` and for a `udp` upstream's retry, which then
 	// dial plain, with the same retry of a reset dial as `tls`.
 	stream := open_stream(endpoint, u.tls_ctx, u.spec.hostname, deadline, u, epoch = epoch) or_return
-	// `open_stream` left the stream on the dial's budget; what it carries from
-	// here is the connection's.
+	// `open_stream` left a TLS stream on the dial's budget and a plain one on
+	// none; what it carries from here is the connection's.
 	if stream.tls != nil {
 		tlsx.set_timeouts(stream.tls, timeout, timeout) // lint:allow the connection's own figure, which per-wait deadlines override
 	} else {
@@ -1228,7 +1228,7 @@ pipe_wait :: proc(c: ^Pipe_Conn, w: ^Pipe_Waiter, id: u16) -> Error {
 		}
 		if c.reading {
 			w.parked = true
-			_ = loop.cond_wait_until_sync(&w.cond, &c.mu, w.deadline)
+			_ = loop.cond_wait_until(&w.cond, &c.mu, w.deadline)
 			w.parked = false
 			continue
 		}

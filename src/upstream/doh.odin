@@ -358,8 +358,9 @@ doh_h1_settle :: proc(
 	/*
 	A timeout is the deadline spent - `http_exchange` holds every read and
 	write to it - so it is not retried. Said here rather than left to the
-	`remaining <= 0` check in `exchange_doh_h1`, which a socket timeout firing a hair early
-	would slip past, dialling the upstream with a sliver it cannot use.
+	deadline check at the top of each attempt in `exchange_doh_h1`, which a socket
+	timeout firing a hair early would slip past, dialling the upstream with a
+	sliver it cannot use.
 
 	Nor is a reply past the size of a DNS message: that is what the server
 	sent, not a stale connection.

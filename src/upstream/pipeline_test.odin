@@ -1076,6 +1076,10 @@ Mute_Mock :: struct {
 	mu:       sync.Mutex,
 	// Posted once per connection accepted.
 	accepted: sync.Sema,
+	// Connections past this many are reset rather than held; zero holds all.
+	hold:     int,
+	// How many were reset. Under `mu`.
+	resets:   int,
 }
 
 @(private = "file")
@@ -1086,7 +1090,12 @@ mute_mock_loop :: proc(m: ^Mute_Mock) {
 			break
 		}
 		sync.mutex_lock(&m.mu)
-		append(&m.held, client)
+		if m.hold > 0 && len(m.held) >= m.hold {
+			_ = reset_close(client) // lint:allow a refused SO_LINGER is a FIN, which fails the handshake as well
+			m.resets += 1
+		} else {
+			append(&m.held, client)
+		}
 		sync.mutex_unlock(&m.mu)
 		sync.sema_post(&m.accepted)
 	}
@@ -1111,13 +1120,15 @@ would be holding an upstream worker for four times the budget it was given.
 What this holds is the budget: every stage a caller passes through - the wait
 for somebody else's dial, a dial of its own after it - runs to that caller's one
 deadline, whatever the caller in front of it did. The callers queued behind the
-first have twice its budget, so they come out of the queue with time left and
-one of them dials on it.
+first have a budget far past its own, and the mock resets every connection after
+the first, so they come out of the queue with time left whatever the scheduler
+did, and one of them dials on it and fails at once.
 */
 @(test)
 test_waiting_for_a_dial_is_bounded_by_the_callers_own_timeout :: proc(t: ^testing.T) {
 	LEGS :: 4
 	BUDGET :: 400 * time.Millisecond
+	QUEUED :: 30 * time.Second
 
 	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
 	if lerr != nil {
@@ -1135,6 +1146,7 @@ test_waiting_for_a_dial_is_bounded_by_the_callers_own_timeout :: proc(t: ^testin
 	m := Mute_Mock {
 		listener = listener,
 		held     = make([dynamic]net.TCP_Socket, 0, LEGS),
+		hold     = 1,
 	}
 	acceptor := must_start(t, thread.create_and_start_with_poly_data(&m, mute_mock_loop))
 	defer {
@@ -1166,7 +1178,7 @@ test_waiting_for_a_dial_is_bounded_by_the_callers_own_timeout :: proc(t: ^testin
 			u       = u,
 			name    = "mute.invalid.",
 			id      = 0x8888,
-			timeout = BUDGET if i == 0 else 2 * BUDGET,
+			timeout = BUDGET if i == 0 else QUEUED,
 		}
 		threads[i] = must_start(t, thread.create_and_start_with_poly_data(&legs[i], pipe_leg))
 		// The first caller in its handshake, so the rest queue behind its dial.
@@ -1181,9 +1193,9 @@ test_waiting_for_a_dial_is_bounded_by_the_callers_own_timeout :: proc(t: ^testin
 
 	// The premise: a caller that came out of the queue dialled.
 	sync.mutex_lock(&m.mu)
-	dials := len(m.held)
+	resets := m.resets
 	sync.mutex_unlock(&m.mu)
-	testing.expectf(t, dials >= 2, "%d dials; no queued caller dialled after the first failed", dials)
+	testing.expectf(t, resets >= 1, "%d dials after the first; no queued caller dialled once it failed", resets)
 	// A caller left with less than `MIN_SOCKET_WAIT` dials on that floor, which
 	// the check lets through.
 	for &leg, i in legs {

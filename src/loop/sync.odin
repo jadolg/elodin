@@ -243,6 +243,11 @@ cond_wait_with_timeout :: proc {
 	cond_wait_with_timeout_loop,
 }
 
+cond_wait_until :: proc {
+	cond_wait_until_sync,
+	cond_wait_until_loop,
+}
+
 cond_wait_sync :: proc(c: ^Cond, m: ^sync.Mutex) {
 	_ = cond_block(c, m, nil, {})
 }
@@ -267,13 +272,18 @@ cond_wait_with_timeout_loop :: proc(c: ^Cond, m: ^Mutex, d: time.Duration) -> bo
 }
 
 /*
-`cond_wait_with_timeout_sync` to a deadline rather than for a duration, so a
-caller holding one deadline over several waits hands each of them that deadline
-and not one minted again from what was left of it. False when `deadline` passed
-before a signal arrived; a zero `deadline` is none.
+`cond_wait_with_timeout` to a deadline rather than for a duration, so a caller
+holding one deadline over several waits hands each of them that deadline and not
+one minted again from what was left of it. False when `deadline` passed before a
+signal arrived; a zero `deadline` is none.
 */
 cond_wait_until_sync :: proc(c: ^Cond, m: ^sync.Mutex, deadline: Tick) -> bool {
 	return cond_block(c, m, nil, deadline)
+}
+
+// `cond_wait_until_sync` under a loop `Mutex`.
+cond_wait_until_loop :: proc(c: ^Cond, m: ^Mutex, deadline: Tick) -> bool {
+	return cond_block(c, nil, m, deadline)
 }
 
 /*

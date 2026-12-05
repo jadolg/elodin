@@ -1143,11 +1143,10 @@ wait_for_slot :: proc(c: ^Client, deadline: time.Tick) -> Client_Error {
 			loop.cond_broadcast(&c.slot_cond)
 			break
 		}
-		remaining := time.tick_diff(loop.tick_now(), deadline)
-		if remaining <= 0 {
+		if time.tick_diff(loop.tick_now(), deadline) <= 0 {
 			return .Timeout
 		}
-		loop.cond_wait_with_timeout(&c.slot_cond, &c.mu, remaining)
+		_ = loop.cond_wait_until(&c.slot_cond, &c.mu, deadline)
 	}
 	// RFC 9113 6.8: no new stream after the peer's GOAWAY.
 	if c.closed || c.going_away {
@@ -1202,15 +1201,14 @@ send_failure :: proc(c: ^Client, s: ^Client_Stream) -> (Client_Response, Client_
 await_response :: proc(c: ^Client, s: ^Client_Stream, deadline: time.Tick, allocator: mem.Allocator) -> (Client_Response, Client_Error) {
 	loop.lock(&c.mu)
 	for !s.done && !s.reset && !c.closed {
-		remaining := time.tick_diff(loop.tick_now(), deadline)
-		if remaining <= 0 {
+		if time.tick_diff(loop.tick_now(), deadline) <= 0 {
 			// A final response's head may have come without its body.
 			head := stream_head(s)
 			loop.unlock(&c.mu)
 			client_rst_stream(c, s.id, .Cancel)
 			return head, .Timeout
 		}
-		loop.cond_wait_with_timeout(&c.cond, &c.mu, remaining)
+		_ = loop.cond_wait_until(&c.cond, &c.mu, deadline)
 	}
 
 	switch {
@@ -1345,8 +1343,7 @@ client_take_body_credit :: proc(c: ^Client, s: ^Client_Stream, remaining: int, d
 		if chunk > 0 {
 			break
 		}
-		left := time.tick_diff(loop.tick_now(), deadline)
-		if left <= 0 {
+		if time.tick_diff(loop.tick_now(), deadline) <= 0 {
 			// Marked before the write, same as the s.done branch above: DATA
 			// the peer already had in flight must find this stream already
 			// reset from our side, not take the ordinary append path.
@@ -1359,7 +1356,7 @@ client_take_body_credit :: proc(c: ^Client, s: ^Client_Stream, remaining: int, d
 			client_rst_stream(c, s.id, .Cancel)
 			return 0, false
 		}
-		loop.cond_wait_with_timeout(&c.cond, &c.mu, left)
+		_ = loop.cond_wait_until(&c.cond, &c.mu, deadline)
 	}
 	loop.unlock(&c.mu)
 	return chunk, true
