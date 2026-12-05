@@ -385,7 +385,8 @@ conn_wait_idle :: proc(c: ^Conn) {
 }
 
 /*
-Run the connection until the peer goes away or the protocol is violated.
+Run the connection until the peer goes away, the protocol is violated or a
+write is refused.
 
 Returns once no more frames will be read. In-flight handlers may still be
 running; they hold their own references.
@@ -438,20 +439,28 @@ serve :: proc(c: ^Conn) {
 			return
 		}
 		/*
-		Nothing is acted on past a GOAWAY this end has sent (RFC 9113 6.8), asked
-		on both sides of the frame: before it, for one sent from a handler's own
-		fiber while this read was waiting, and after it, for one this frame drew.
+		Nothing is acted on past a GOAWAY this end has sent (RFC 9113 6.8), nor
+		once a refused write has closed the connection, when nothing could be
+		answered. Asked on both sides of the frame: before it, for an end on a
+		handler's own fiber while this read was waiting, and after it, for one
+		this frame drew.
 		*/
-		if sync.atomic_load(&c.goaway_sent) || !handle_frame(c, h, payload) || sync.atomic_load(&c.goaway_sent) {
+		if reading_ended(c) || !handle_frame(c, h, payload) || reading_ended(c) {
 			return
 		}
 		// Only these two grant credit (RFC 9113 6.9); any frame may come after a
 		// deadline. The last left body written can end a drain, as a frame can.
-		if !send_deferred(c, credit = h.type == .Window_Update || h.type == .Settings) || sync.atomic_load(&c.goaway_sent) {
+		if !send_deferred(c, credit = h.type == .Window_Update || h.type == .Settings) || reading_ended(c) {
 			return
 		}
 		free_all(context.temp_allocator)
 	}
+}
+
+// Whether `serve` reads no more: a GOAWAY went out, or a write was refused.
+@(private = "file")
+reading_ended :: proc(c: ^Conn) -> bool {
+	return sync.atomic_load(&c.goaway_sent) || sync.atomic_load(&c.closed)
 }
 
 @(private)

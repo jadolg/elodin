@@ -667,10 +667,10 @@ Data_Write :: enum u8 {
 }
 
 /*
-Write `chunk` as a DATA frame on `stream_id` through `io_write_locked`. The frame is built on the heap and freed once written: a body goes out a
-frame at a time, and frames left on the caller's scratch would keep it, and the
-pages the answer was built in, while a peer that stops reading holds the write
-(#801).
+Write `chunk` as a DATA frame on `stream_id` through `io_write_locked`. The
+frame is built on the heap and freed once written: a body goes out a frame at a
+time, and frames left on the caller's scratch would keep it, and the pages the
+answer was built in, while a peer that stops reading holds the write (#801).
 */
 @(private)
 io_write_data_locked :: proc(c: ^$C, stream_id: u32, chunk: []u8, end_stream: bool) -> Data_Write {

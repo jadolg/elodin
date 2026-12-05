@@ -86,6 +86,21 @@ test_a_frame_of_the_wrong_shape_draws_the_error_its_section_names :: proc(t: ^te
 	}
 }
 
+/*
+RFC 9113 6.1, 6.2: DATA and HEADERS are never sent on stream 0. Asked of
+`frame_shape_error` alone, since each end's idle-stream rule refuses stream 0
+too and would answer the table's rows without it.
+*/
+@(test)
+test_data_and_headers_on_stream_zero_are_a_shape_error :: proc(t: ^testing.T) {
+	for type in ([?]Frame_Type{.Data, .Headers}) {
+		code, bad := frame_shape_error(Frame_Header{length = 1, type = type})
+		testing.expectf(t, bad && code == .Protocol_Error, "%v on stream 0: bad %v, code %v", type, bad, code)
+		code, bad = frame_shape_error(Frame_Header{length = 1, type = type, stream_id = 1})
+		testing.expectf(t, !bad, "%v on stream 1 drew %v", type, code)
+	}
+}
+
 @(private = "file")
 pings_written :: proc(written: []u8) -> (n: int) {
 	pos := 0

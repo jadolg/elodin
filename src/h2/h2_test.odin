@@ -2,6 +2,7 @@ package h2
 
 import "core:fmt"
 import "core:mem"
+import "core:slice"
 import "core:strings"
 import "core:sync"
 import "core:testing"
@@ -3328,4 +3329,81 @@ test_a_refused_write_closes_the_server_connection :: proc(t: ^testing.T) {
 	testing.expect(t, !respond(c, 3, Response{status = 404}), "a response went out after a refused write")
 	testing.expect_value(t, w.refused, 1)
 	conn_done(t, c, &track, "refused write")
+}
+
+// Refuses every write that carries a HEADERS frame, so the connection's own
+// SETTINGS and acknowledgements go out and its first response does not.
+@(private = "file")
+refuse_responses :: proc(user: rawptr, buf: []u8) -> bool {
+	pos := 0
+	for fh in next_frame(buf, &pos) {
+		if fh.type == .Headers {
+			sync.atomic_add(cast(^int)user, 1)
+			return false
+		}
+	}
+	return true
+}
+
+@(private = "file")
+Refused_Serve :: struct {
+	harness: Serve_Harness,
+	refused: int,
+}
+
+@(private = "file")
+refused_serve_read :: proc(user: rawptr, buf: []u8) -> (n: int, ok: bool) {
+	return serve_harness_read(&(cast(^Refused_Serve)user).harness, buf)
+}
+
+@(private = "file")
+refused_serve_write :: proc(user: rawptr, buf: []u8) -> bool {
+	return refuse_responses(&(cast(^Refused_Serve)user).refused, buf)
+}
+
+// Answers each request at once, and counts it.
+@(private = "file")
+answer_at_once :: proc(c: ^Conn, req: ^Request) {
+	(cast(^int)c.user)^ += 1
+	id := req.stream_id
+	request_destroy(c, req)
+	respond(c, id, Response{status = 404})
+}
+
+/*
+Once a response is refused, `serve` reads no further: the connection is closed,
+so a request behind it would be handed to a handler whose answer could never go
+out.
+*/
+@(test)
+test_a_refused_write_ends_the_server_read :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	allocator := track_allocations(&track)
+	// Off the temp allocator, which `serve` resets between frames.
+	input, err := slice.concatenate(
+		[][]u8 {
+			transmute([]u8)string(PREFACE),
+			frame_bytes(.Settings, 0, 0, nil),
+			frame_bytes(.Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 1, request_block()),
+			frame_bytes(.Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 3, request_block()),
+		},
+		context.allocator,
+	)
+	if !testing.expectf(t, err == nil, "no room for the input: %v", err) {
+		return
+	}
+	defer delete(input)
+	io := Refused_Serve {
+		harness = {in_data = input},
+	}
+	answered := 0
+	c := make_conn(IO{user = &io, read = refused_serve_read, write = refused_serve_write}, answer_at_once, &answered, allocator)
+
+	serve(c)
+
+	// The premise: the first response was the write refused.
+	testing.expect_value(t, io.refused, 1)
+	testing.expectf(t, answered == 1, "%d requests handed to a handler on a connection a refused write closed", answered)
+	delete(io.harness.written)
+	conn_done(t, c, &track, "refused response")
 }
