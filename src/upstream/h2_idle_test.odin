@@ -4,7 +4,6 @@ import "core:net"
 import "core:sync"
 import "core:testing"
 import "core:time"
-import "elodin:config"
 import "elodin:h2"
 import "elodin:loop"
 
@@ -32,31 +31,20 @@ h2_idle_setup :: proc(t: ^testing.T, f: ^H2_Idle_Fixture) -> bool {
 		return false
 	}
 	f.listener = listener
-	bound, _ := net.bound_endpoint(listener)
-	u, uerr := make_upstream(
-		config.Upstream_Spec{name = "h2idle", kind = .TCP, address = "127.0.0.1", port = bound.port, hostname = "doh.invalid", path = "/dns-query"},
-		8,
-		30 * time.Second,
-	)
-	if !testing.expectf(t, uerr == .None, "cannot make the upstream: %v", uerr) {
+	bound, berr := net.bound_endpoint(listener)
+	if !testing.expectf(t, berr == nil, "cannot read the listener's port: %v", berr) {
+		net.close(listener)
+		return false
+	}
+	u, made := doh_test_upstream(t, bound.port, "h2idle")
+	if !made {
 		net.close(listener)
 		return false
 	}
 	f.u = u
-	socket, derr := dial_tcp_timeout(bound, time.Second)
-	if !testing.expectf(t, derr == .None, "cannot dial the listener: %v", derr) {
-		h2_idle_teardown(f)
-		return false
-	}
-	f.socket = socket
-	_ = net.set_option(socket, .Receive_Timeout, H2_POLL_INTERVAL)
-	sync.mutex_lock(&u.mu)
-	u.proto = .H2
-	f.hc = start_h2_conn(u, Stream{socket = socket})
-	u.h2 = f.hc
-	started := u.h2_readers > 0
-	sync.mutex_unlock(&u.mu)
-	if !testing.expect(t, started, "no reader for the connection") {
+	connected: bool
+	f.hc, f.socket, connected = h2_test_conn(t, u, bound.port, H2_POLL_INTERVAL)
+	if !connected {
 		h2_idle_teardown(f)
 		return false
 	}
@@ -86,11 +74,7 @@ h2_idle_kept :: proc(f: ^H2_Idle_Fixture) -> bool {
 
 @(private = "file")
 h2_idle_reader_left :: proc(t: ^testing.T, u: ^Upstream) -> bool {
-	start := time.tick_now()
-	for h2_readers_running(u) > 0 && time.tick_since(start) < 3 * time.Second {
-		time.sleep(time.Millisecond)
-	}
-	return testing.expect(t, h2_readers_running(u) == 0, "the connection's reader is still polling")
+	return testing.expect(t, readers_gone(u), "the connection's reader is still polling")
 }
 
 @(test)
@@ -145,7 +129,7 @@ test_close_idle_retires_an_h2_conn_idle_past_the_timeout :: proc(t: ^testing.T) 
 		return
 	}
 	defer net.close(peer)
-	_ = net.set_option(peer, .Receive_Timeout, 3 * time.Second)
+	set_or_fail(t, peer, .Receive_Timeout, 3 * time.Second)
 	seen: [dynamic]u8
 	defer delete(seen)
 	buf: [4096]u8
@@ -196,10 +180,14 @@ test_close_idle_keeps_only_fresh_pooled_conns :: proc(t: ^testing.T) {
 		return
 	}
 	defer h2_idle_teardown(&f)
-	bound, _ := net.bound_endpoint(f.listener)
+	bound := endpoint_or_fail(t, f.listener)
 	fresh, ferr := dial_tcp_timeout(bound, time.Second)
+	if !testing.expectf(t, ferr == .None, "cannot dial the listener: %v", ferr) {
+		return
+	}
 	stale, serr := dial_tcp_timeout(bound, time.Second)
-	if !testing.expect(t, ferr == .None && serr == .None, "cannot dial the listener") {
+	if !testing.expectf(t, serr == .None, "cannot dial the listener: %v", serr) {
+		net.close(fresh)
 		return
 	}
 	put_idle(f.u, Stream{socket = stale})

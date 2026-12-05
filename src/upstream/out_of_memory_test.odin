@@ -101,21 +101,6 @@ test_a_reply_that_cannot_be_copied_is_not_an_empty_answer :: proc(t: ^testing.T)
 	}
 }
 
-// A query with an OPT record, so a cookie and padding have somewhere to go, on
-// the heap: the tests run with the temp allocator refusing. The caller frees it.
-@(private = "file")
-oom_query :: proc(t: ^testing.T) -> (wire: []u8, ok: bool) {
-	msg := dns.Message {
-		id         = 0x0636,
-		question   = []dns.Question{{name = "example.com.", type = .A, class = .IN}},
-		additional = []dns.Record{dns.make_opt(1232, false)},
-	}
-	msg.flags.rd = true
-	err: dns.Encode_Error
-	wire, _, err = dns.encode_message(msg, context.allocator)
-	return wire, testing.expect_value(t, err, dns.Encode_Error.None)
-}
-
 // Whether a datagram is waiting on `socket`, read without blocking: a query
 // sent to it over loopback is there by the time the send returns.
 @(private = "file")
@@ -136,10 +121,7 @@ its cookie, it would go out with the protection RFC 7873 gives it taken off.
 */
 @(test)
 test_a_udp_query_without_room_is_not_sent :: proc(t: ^testing.T) {
-	query, built := oom_query(t)
-	if !built {
-		return
-	}
+	query := example_query(0x0636, allocator = context.allocator)
 	defer delete(query)
 	for cookies in ([]bool{false, true}) {
 		socket, bound, bound_ok := bind_loopback_udp(t)
@@ -182,10 +164,7 @@ test_a_udp_query_without_room_is_not_sent :: proc(t: ^testing.T) {
 // one, which reads as a NOERROR the client is sent.
 @(test)
 test_a_udp_answer_that_cannot_be_copied_is_not_an_empty_answer :: proc(t: ^testing.T) {
-	query, built := oom_query(t)
-	if !built {
-		return
-	}
+	query := example_query(0x0636, allocator = context.allocator)
 	defer delete(query)
 	m: Echo_Mock
 	u, worker, ok := start_udp_mock(t, &m, echo_mock_loop, "echo")
@@ -215,10 +194,7 @@ dial fails there instead.
 */
 @(test)
 test_an_encrypted_query_without_room_is_not_sent :: proc(t: ^testing.T) {
-	query, built := oom_query(t)
-	if !built {
-		return
-	}
+	query := example_query(0x0636, allocator = context.allocator)
 	defer delete(query)
 	closed, held := closed_port(t)
 	if !held {
@@ -261,10 +237,7 @@ test_an_encrypted_query_without_room_is_not_sent :: proc(t: ^testing.T) {
 // query would fail at the member and be charged to it.
 @(test)
 test_a_sweep_query_without_room_is_not_built :: proc(t: ^testing.T) {
-	query, built := oom_query(t)
-	if !built {
-		return
-	}
+	query := example_query(0x0636, allocator = context.allocator)
 	defer delete(query)
 	temp := context.temp_allocator
 	context.temp_allocator = mem.nil_allocator()
@@ -285,10 +258,7 @@ says it was this server's memory, rather than trapping on an empty slice.
 */
 @(test)
 test_a_group_without_room_asks_nobody :: proc(t: ^testing.T) {
-	query, built := oom_query(t)
-	if !built {
-		return
-	}
+	query := example_query(0x0636, allocator = context.allocator)
 	defer delete(query)
 	a, a_socket, a_ok := silent_upstream(t, "a")
 	if !a_ok {
@@ -398,10 +368,7 @@ is `Not_Resolved` and is.
 */
 @(test)
 test_a_bootstrap_lookup_without_memory_is_not_charged :: proc(t: ^testing.T) {
-	query, built := oom_query(t)
-	if !built {
-		return
-	}
+	query := example_query(0x0636, allocator = context.allocator)
 	defer delete(query)
 	socket, bound, bound_ok := bind_loopback_udp(t)
 	if !bound_ok {
@@ -449,7 +416,7 @@ test_a_cookie_strip_without_memory_is_not_the_upstreams :: proc(t: ^testing.T) {
 		id         = 0x0636,
 		flags      = {qr = true},
 		question   = []dns.Question{{name = "example.com.", type = .A, class = .IN}},
-		additional = []dns.Record{dns.make_opt(1232, false)},
+		additional = []dns.Record{dns.make_opt(dns.EDNS_UDP_SIZE, false)},
 	}
 	plain, _, perr := dns.encode_message(msg, context.allocator)
 	if !testing.expect_value(t, perr, dns.Encode_Error.None) {

@@ -1,10 +1,8 @@
 package upstream
 
 import "core:mem"
-import "core:net"
 import "core:sync"
 import "core:testing"
-import "core:thread"
 import "core:time"
 import "elodin:config"
 import "elodin:dns"
@@ -90,7 +88,7 @@ crafted_opt :: proc(rdlength: Maybe(u16), options: ..[]u8) -> []u8 {
 	b := make([dynamic]u8, 0, 48, context.temp_allocator)
 	append(&b, 0)                      // root owner name
 	append(&b, 0x00, 0x29)             // OPT
-	append(&b, 0x04, 0xd0)             // 1232
+	append(&b, u8(dns.EDNS_UDP_SIZE >> 8), u8(dns.EDNS_UDP_SIZE & 0xff)) // UDP payload size
 	append(&b, 0x00, 0x00, 0x00, 0x00) // extended rcode, version, flags
 	n := 0
 	for part in options {
@@ -123,36 +121,21 @@ crafted_cookie_option :: proc(parts: ..[]u8) -> []u8 {
 // record, which is what a cookie needs somewhere to live.
 @(private = "file")
 probe_query :: proc(with_cookie := true) -> []u8 {
-	questions := make([]dns.Question, 1, context.temp_allocator)
-	questions[0] = dns.Question {
-		name  = "example.com.",
-		type  = .A,
-		class = .IN,
+	wire := example_query(0x2A2A)
+	if !with_cookie {
+		return wire
 	}
-	additional := make([]dns.Record, 1, context.temp_allocator)
-	additional[0] = dns.make_opt(1232, false)
-	if with_cookie {
-		// What this resolver sends to an upstream it holds a server cookie for.
-		// The checks below are about a reply to such a query, so the query has
-		// to be one: a cookie is only owed back when one went out.
-		sent := make([dynamic]u8, 0, 16, context.temp_allocator)
-		append(&sent, ..CLIENT_COOKIE)
-		append(&sent, ..SERVER_COOKIE)
-		options := make([]dns.EDNS_Option, 1, context.temp_allocator)
-		options[0] = dns.EDNS_Option {
-			code = u16(dns.EDNS_Option_Code.Cookie),
-			data = sent[:],
-		}
-		additional[0].data = dns.Rdata_OPT{options = options}
+	// What this resolver sends to an upstream it holds a server cookie for.
+	// The checks below are about a reply to such a query, so the query has
+	// to be one: a cookie is only owed back when one went out.
+	sent: [dns.COOKIE_CLIENT_LEN + dns.COOKIE_SERVER_MIN]u8
+	copy(sent[:dns.COOKIE_CLIENT_LEN], CLIENT_COOKIE)
+	copy(sent[dns.COOKIE_CLIENT_LEN:], SERVER_COOKIE)
+	out, ok := dns.set_edns_option(wire, .Cookie, sent[:], context.temp_allocator)
+	if !ok {
+		panic("cannot attach the probe query's cookie")
 	}
-	q := dns.Message {
-		id         = 0x2A2A,
-		question   = questions,
-		additional = additional,
-	}
-	q.flags.rd = true
-	wire, _, _ := dns.encode_message(q, context.temp_allocator)
-	return wire
+	return out
 }
 
 // An upstream that has already been issued a server cookie, so every reply after
@@ -203,8 +186,8 @@ undecodable_shapes :: proc() -> []Shape {
 /*
 The reported issue, over every shape of it.
 
-A reply the matcher accepts and a decode refuses used to be one the cookie check
-declined to judge - and declining meant accepting. That put the whole mechanism
+A reply the matcher accepts and a decode refuses is still judged on its cookie.
+Declining to judge it would mean accepting it, and put the whole mechanism
 behind a property the sender chooses: truncate the body after the question, and
 64 bits that were never on the attacker's path stop being asked for.
 */
@@ -254,7 +237,7 @@ test_upstream_cookie_check_still_reads_a_reply_that_decodes :: proc(t: ^testing.
 A reply that does not decode is judged on its cookie, not turned away for not
 decoding.
 
-The two are easy to confuse and only one of them is the fix. A server whose
+The two are easy to confuse, and only the first is the rule. A server whose
 reply this resolver cannot parse - a record type it models badly, a name it
 refuses - still authenticated itself with the 64 bits it was asked for, and
 discarding its answer would be the check inventing a second reason to fail.
@@ -404,93 +387,8 @@ test_upstream_reply_cookie_reads_a_reply_that_does_not_decode :: proc(t: ^testin
 	free_all(context.temp_allocator)
 }
 
-/*
-A responder that answers properly for a while and then sends bytes of its own
-choosing.
-
-The unit tests above judge `cookie_matches` in isolation; this one plays the
-attack out over a socket, because the property that matters is what
-`exchange_udp` does with the datagram - it stops waiting and hands the forged
-bytes back, discarding the genuine reply still in flight, or it passes the
-datagram over and keeps waiting.
-*/
 @(private = "file")
-Probe_Mock :: struct {
-	socket:      net.UDP_Socket,
-	stop:        bool,
-	// Put a COOKIE option in the replies, which is what teaches the upstream
-	// this server does cookies and makes one owed on everything after.
-	issue:       bool,
-	// From this query on, send `wire` in place of a reply of its own.
-	forge_at:    int,
-	wire:        [512]u8,
-	wire_len:    int,
-	mu:          sync.Mutex,
-	queries:     int,
-}
-
-@(private = "file")
-probe_mock_loop :: proc(m: ^Probe_Mock) {
-	buf: [1500]u8
-	for !sync.atomic_load(&m.stop) {
-		n, client, err := net.recv_udp(m.socket, buf[:])
-		if err != nil || n < dns.HEADER_SIZE {
-			continue
-		}
-
-		sync.mutex_lock(&m.mu)
-		m.queries += 1
-		count := m.queries
-		sync.mutex_unlock(&m.mu)
-
-		if m.wire_len > 0 && count >= m.forge_at {
-			out := make([]u8, m.wire_len, context.temp_allocator)
-			copy(out, m.wire[:m.wire_len])
-			// Echo the transaction ID the query carried, so the forgery is
-			// turned away by the cookie check and not by the matcher.
-			out[0] = buf[0]
-			out[1] = buf[1]
-			_, _ = net.send_udp(m.socket, out, client)
-		} else if reply, ok := probe_mock_reply(m, buf[:n]); ok {
-			_, _ = net.send_udp(m.socket, reply, client)
-		}
-		free_all(context.temp_allocator)
-	}
-}
-
-@(private = "file")
-probe_mock_reply :: proc(m: ^Probe_Mock, query: []u8) -> (reply: []u8, ok: bool) {
-	msg, derr := dns.decode_message(query, context.temp_allocator)
-	if derr != .None {
-		return nil, false
-	}
-	resp := dns.make_response(msg, .No_Error, context.temp_allocator)
-	wire, _, eerr := dns.encode_message(resp, context.temp_allocator)
-	if eerr != .None {
-		return nil, false
-	}
-
-	sent, has_cookie := dns.find_edns_option(msg, .Cookie)
-	if !m.issue || !has_cookie {
-		return wire, true
-	}
-	option := make([]u8, dns.COOKIE_CLIENT_LEN + len(SERVER_COOKIE), context.temp_allocator)
-	copy(option[:dns.COOKIE_CLIENT_LEN], sent[:min(dns.COOKIE_CLIENT_LEN, len(sent))])
-	copy(option[dns.COOKIE_CLIENT_LEN:], SERVER_COOKIE)
-	out, set_ok := dns.set_edns_option(wire, .Cookie, option[:], context.temp_allocator)
-	if !set_ok {
-		return wire, true
-	}
-	return out, true
-}
-
-@(private = "file")
-start_probe_mock :: proc(t: ^testing.T, m: ^Probe_Mock) -> (u: ^Upstream, worker: ^thread.Thread, ok: bool) {
-	return start_udp_mock(t, m, probe_mock_loop, cookies = true)
-}
-
-@(private = "file")
-mock_queries :: proc(m: ^Probe_Mock) -> int {
+mock_queries :: proc(m: ^Cookie_Mock) -> int {
 	sync.mutex_lock(&m.mu)
 	defer sync.mutex_unlock(&m.mu)
 	return m.queries
@@ -501,24 +399,25 @@ The attack, end to end.
 
 The first exchange teaches the upstream a server cookie, so from then on a reply
 without one is a forgery. The second is answered by a datagram that carries no
-cookie and stops making sense after the question - the shape that used to walk
-straight through the check. `exchange_udp` has to pass it over and keep waiting
+cookie and stops making sense after the question, a shape the cookie check has
+to judge rather than skip. `exchange_udp` has to pass it over and keep waiting
 for the genuine reply, which never comes here, so the exchange times out. What it
 must not do is hand those bytes back as the answer.
 */
 @(test)
 test_upstream_cookie_undecodable_forgery_is_not_taken_as_an_answer :: proc(t: ^testing.T) {
-	m := Probe_Mock {
-		issue    = true,
+	m := Cookie_Mock {
+		forged   = crafted(1, 1, 0, crafted_a(0xffff)),
 		forge_at = 2,
 	}
-	forged := crafted(1, 1, 0, crafted_a(0xffff))
-	m.wire_len = copy(m.wire[:], forged)
+	copy(m.server[:], SERVER_COOKIE)
 
-	u, worker, ok := start_probe_mock(t, &m)
+	u, worker, ok := start_cookie_mock(t, &m)
 	if !ok {
 		return
 	}
+	// `forged` is on the temporary allocator: freed only once the mock is stopped.
+	defer free_all(context.temp_allocator)
 	defer stop_udp_mock(&m, worker, u)
 
 	_, err := exchange(u, probe_query(), time.Second, context.temp_allocator)
@@ -534,7 +433,6 @@ test_upstream_cookie_undecodable_forgery_is_not_taken_as_an_answer :: proc(t: ^t
 
 	// It really did answer; the datagram was passed over rather than never sent.
 	testing.expect(t, mock_queries(&m) > 1, "the responder never saw the second query")
-	free_all(context.temp_allocator)
 }
 
 /*
@@ -546,16 +444,19 @@ a plausible reply at all.
 */
 @(test)
 test_upstream_cookie_undecodable_reply_is_accepted_when_none_is_owed :: proc(t: ^testing.T) {
-	m := Probe_Mock {
-		forge_at = 1,
-	}
 	forged := crafted(1, 1, 0, crafted_a(0xffff))
-	m.wire_len = copy(m.wire[:], forged)
+	m := Cookie_Mock {
+		drop_after = 0,
+		forged     = forged,
+		forge_at   = 1,
+	}
 
-	u, worker, ok := start_probe_mock(t, &m)
+	u, worker, ok := start_cookie_mock(t, &m)
 	if !ok {
 		return
 	}
+	// `forged` is on the temporary allocator: freed only once the mock is stopped.
+	defer free_all(context.temp_allocator)
 	defer stop_udp_mock(&m, worker, u)
 
 	response, err := exchange(u, probe_query(), time.Second, context.temp_allocator)
@@ -564,7 +465,6 @@ test_upstream_cookie_undecodable_reply_is_accepted_when_none_is_owed :: proc(t: 
 	if response != nil {
 		testing.expect(t, mem.compare(response[2:], forged[2:]) == 0, "the bytes that came back are not the ones sent")
 	}
-	free_all(context.temp_allocator)
 }
 
 /*

@@ -4,11 +4,13 @@ import "core:fmt"
 import "core:net"
 import "core:sync"
 import "core:sys/linux"
+import "core:sys/posix"
 import "core:testing"
 import "core:thread"
 import "core:time"
 import "elodin:config"
 import "elodin:dns"
+import "elodin:loop"
 import "elodin:netx"
 import "elodin:testkit"
 
@@ -206,9 +208,10 @@ hold_until_stop :: proc(stop: ^bool) {
 
 /*
 The next connection on `listener`, or false once `stop` is set or `accept`
-fails other than by the listener's receive timeout. That timeout bounds each
-`accept` only so that `stop` is seen: a connect slower than it, which a loaded
-machine makes, is waited for rather than taken for no connection at all.
+fails other than by the listener's receive timeout, a signal, or a connection
+reset while it queued. That timeout bounds each `accept` only so that `stop` is
+seen: a connect slower than it, which a loaded machine makes, is waited for
+rather than taken for no connection at all.
 */
 @(private)
 accept_until_stop :: proc(listener: net.TCP_Socket, stop: ^bool) -> (net.TCP_Socket, bool) {
@@ -217,11 +220,81 @@ accept_until_stop :: proc(listener: net.TCP_Socket, stop: ^bool) -> (net.TCP_Soc
 		if err == nil {
 			return client, true
 		}
-		if !netx.timed_out(err) {
+		if !netx.timed_out(err) && err != .Aborted && err != .Interrupted {
 			return {}, false
 		}
 	}
 	return {}, false
+}
+
+/*
+Fills `buf` from `socket`, or false once `stop` is set or a read fails other
+than by the socket's receive timeout. That timeout bounds each read only so that
+`stop` is seen.
+*/
+@(private)
+read_full_until_stop :: proc(socket: net.TCP_Socket, buf: []u8, stop: ^bool) -> bool {
+	got := 0
+	for got < len(buf) {
+		if sync.atomic_load(stop) {
+			return false
+		}
+		n, err := net.recv_tcp(socket, buf[got:])
+		if netx.timed_out(err) {
+			continue
+		}
+		if err != nil || n <= 0 {
+			return false
+		}
+		got += n
+	}
+	return true
+}
+
+/*
+A query read off `socket` behind its two-byte length prefix (RFC 1035 section
+4.2.2), in `allocator`: false once `stop` is set, when a read fails, or for a
+length no DNS message has. Read as `read_full_until_stop` reads.
+*/
+@(private)
+read_query_until_stop :: proc(socket: net.TCP_Socket, stop: ^bool, allocator := context.allocator) -> (query: []u8, ok: bool) {
+	length_buf: [2]u8
+	if !read_full_until_stop(socket, length_buf[:], stop) {
+		return nil, false
+	}
+	length := tcp_length(length_buf[:])
+	if length < dns.HEADER_SIZE || length > dns.MAX_MESSAGE {
+		return nil, false
+	}
+	query = make([]u8, length, allocator)
+	if !read_full_until_stop(socket, query, stop) {
+		delete(query, allocator)
+		return nil, false
+	}
+	return query, true
+}
+
+/*
+A message read off `socket` behind its two-byte length prefix, into `buf`.
+`Too_Large` for a message longer than `buf`; whatever `read_full_tcp` says when a
+read fails.
+*/
+@(private)
+read_framed_tcp :: proc(socket: net.TCP_Socket, buf: []u8) -> (msg: []u8, err: Error) {
+	length_buf: [2]u8
+	read_full_tcp(socket, length_buf[:]) or_return
+	length := tcp_length(length_buf[:])
+	if length > len(buf) {
+		return nil, .Too_Large
+	}
+	read_full_tcp(socket, buf[:length]) or_return
+	return buf[:length], .None
+}
+
+// The length a TCP message's two-byte prefix gives (RFC 1035 section 4.2.2).
+@(private)
+tcp_length :: proc(prefix: []u8) -> int {
+	return int(prefix[0]) << 8 | int(prefix[1])
 }
 
 /*
@@ -387,4 +460,187 @@ closed_port :: proc(t: ^testing.T) -> (c: Closed_Port, ok: bool) {
 release_port :: proc(c: Closed_Port) {
 	linux.close(c.tcp)
 	linux.close(c.udp)
+}
+
+// A DoH upstream named `name` that speaks plain HTTP over TCP to
+// 127.0.0.1:`port`, so a mock can answer it without TLS.
+@(private)
+doh_test_upstream :: proc(t: ^testing.T, port: int, name: string) -> (u: ^Upstream, ok: bool) {
+	err: Error
+	u, err = make_upstream(
+		config.Upstream_Spec{name = name, kind = .TCP, address = "127.0.0.1", port = port, hostname = "doh.invalid", path = "/dns-query"},
+		8,
+		30 * time.Second,
+	)
+	return u, testing.expectf(t, err == .None, "cannot make the upstream: %v", err)
+}
+
+// `wire` with its ID zeroed, the body DoH sends (RFC 8484 section 4.1).
+@(private)
+doh_body :: proc(wire: []u8) -> []u8 {
+	body := make([]u8, len(wire), context.temp_allocator)
+	copy(body, wire)
+	dns.set_id_in_place(body, 0)
+	return body
+}
+
+/*
+Dial 127.0.0.1:`port` and make the connection `u`'s HTTP/2 one with its reader
+started, as `get_h2_conn` does once ALPN says h2, minus the TLS. The reader's
+reads wait at most `poll`. On failure the socket is closed, unless `u` already
+owns it.
+*/
+@(private)
+h2_test_conn :: proc(t: ^testing.T, u: ^Upstream, port: int, poll: time.Duration) -> (hc: ^H2_Conn, socket: net.TCP_Socket, ok: bool) {
+	derr: Error
+	socket, derr = dial_tcp_timeout(net.Endpoint{address = net.IP4_Loopback, port = port}, time.Second)
+	if !testing.expectf(t, derr == .None, "cannot dial the peer: %v", derr) {
+		return
+	}
+	if serr := net.set_option(socket, .Receive_Timeout, poll); !testing.expectf(t, serr == nil, "cannot bound the reader: %v", serr) {
+		net.close(socket)
+		return
+	}
+	sync.mutex_lock(&u.mu)
+	u.proto = .H2
+	hc = start_h2_conn(u, Stream{socket = socket})
+	u.h2 = hc
+	started := u.h2_readers > 0
+	sync.mutex_unlock(&u.mu)
+	if hc == nil {
+		net.close(socket)
+	}
+	return hc, socket, testing.expect(t, hc != nil && started, "cannot start the h2 connection")
+}
+
+/*
+Stop loop `l`, run on thread `th`, the way the server does (`loop.stop`, then
+`loop.cancel_all`), and destroy both. True when `th` ended within `within`.
+When it did not, it gets `STOP_GRACE` more before the loop is freed, so a
+failing run reports rather than hangs. Past that the test fails and ends there
+(`testing.fail_now`): a fiber may still be using the loop, the thread and the
+caller's fixtures, and the runner keeps a stopped test's memory for it.
+*/
+@(private)
+stop_loop_within :: proc(t: ^testing.T, l: ^loop.Loop, th: ^thread.Thread, within: time.Duration, loc := #caller_location) -> (stopped: bool) {
+	STOP_GRACE :: 15 * time.Second
+	Stopper :: struct {
+		l:    ^loop.Loop,
+		th:   ^thread.Thread,
+		done: sync.Sema,
+	}
+	// On the heap: a waiter still blocked on `th` keeps using it after a return.
+	s := new(Stopper)
+	if s == nil {
+		testing.fail_now(t, "no room to stop the loop", loc)
+	}
+	s.l, s.th = l, th
+	waiter := thread.create_and_start_with_poly_data(s, proc(s: ^Stopper) {
+		loop.stop(s.l)
+		loop.cancel_all(s.l)
+		thread.join(s.th)
+		sync.sema_post(&s.done)
+	})
+	if waiter == nil {
+		testing.fail_now(t, "cannot start the thread that stops the loop", loc)
+	}
+	stopped = sync.sema_wait_with_timeout(&s.done, within)
+	if !stopped && !sync.sema_wait_with_timeout(&s.done, STOP_GRACE) {
+		testing.fail_now(t, "the loop never stopped: a fiber is still running on it", loc)
+	}
+	thread.join(waiter)
+	thread.destroy(waiter)
+	thread.destroy(th)
+	loop.destroy(l)
+	free(s)
+	return
+}
+
+// "example.com. A IN" under ID 0x1234, with RD set and no OPT record.
+@(private)
+EXAMPLE_QUERY :: []u8{0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'c', 'o', 'm', 0, 0, 1, 0, 1}
+
+/*
+"`name` A IN" under `id`, with RD set and, when `edns`, an OPT record offering
+`dns.EDNS_UDP_SIZE`. A fixture that does not encode is a broken
+test, so it panics.
+*/
+@(private)
+example_query :: proc(id: u16, name := "example.com.", edns := true, allocator := context.temp_allocator) -> []u8 {
+	q := dns.Message {
+		id       = id,
+		question = []dns.Question{{name = name, type = .A, class = .IN}},
+	}
+	q.flags.rd = true
+	opt := [1]dns.Record{dns.make_opt(dns.EDNS_UDP_SIZE, false)}
+	if edns {
+		q.additional = opt[:]
+	}
+	wire, _, err := dns.encode_message(q, allocator)
+	if err != .None {
+		panic("cannot encode the example query")
+	}
+	return wire
+}
+
+/*
+Close `socket` with SO_LINGER 0, so the peer gets a reset rather than an
+orderly end of stream. False where the option is refused; the socket is closed
+either way.
+*/
+@(private)
+reset_close :: proc(socket: net.TCP_Socket) -> bool {
+	lg := posix.linger {
+		l_onoff  = 1,
+		l_linger = 0,
+	}
+	set := posix.setsockopt(posix.FD(socket), posix.SOL_SOCKET, .LINGER, &lg, posix.socklen_t(size_of(lg))) == .OK
+	net.close(socket)
+	return set
+}
+
+/*
+Set `option` on fixture socket `socket` to `value`, or fail the test and end it
+there: a fixture that cannot bound its waits would hang the suite rather than
+fail.
+*/
+@(private)
+set_or_fail :: proc(t: ^testing.T, socket: net.Any_Socket, option: net.Socket_Option, value: time.Duration, loc := #caller_location) {
+	if err := net.set_option(socket, option, value); err != nil {
+		testing.fail_now(t, fmt.tprintf("cannot set %v on a fixture socket: %v", option, err), loc)
+	}
+}
+
+/*
+Bound a mock's reads on `client` to `d`, and its writes too when `send`. False
+where the kernel refuses: the mock then drops the connection rather than wait
+unbounded, which fails the query under test instead of hanging the suite.
+*/
+@(private)
+mock_bound :: proc(client: net.TCP_Socket, d: time.Duration, send := false) -> bool {
+	if net.set_option(client, .Receive_Timeout, d) != nil {
+		return false
+	}
+	return !send || net.set_option(client, .Send_Timeout, d) == nil
+}
+
+// The endpoint fixture socket `socket` is bound to, or the test fails and ends
+// there.
+@(private)
+endpoint_or_fail :: proc(t: ^testing.T, socket: net.Any_Socket, loc := #caller_location) -> net.Endpoint {
+	bound, err := net.bound_endpoint(socket)
+	if err != nil {
+		testing.fail_now(t, fmt.tprintf("cannot read a fixture socket's port: %v", err), loc)
+	}
+	return bound
+}
+
+// `th`, a fixture thread just started, or the test fails and ends there: one
+// that did not start would be joined as nil.
+@(private)
+must_start :: proc(t: ^testing.T, th: ^thread.Thread, loc := #caller_location) -> ^thread.Thread {
+	if th == nil {
+		testing.fail_now(t, "cannot start a fixture thread", loc)
+	}
+	return th
 }

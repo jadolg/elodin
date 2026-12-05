@@ -53,7 +53,7 @@ TC_DELAY :: 5 * time.Millisecond
 
 @(private = "file")
 truncating_udp_loop :: proc(m: ^Truncating_Mock) {
-	buf: [512]u8
+	buf: [dns.MAX_UDP_SIZE]u8
 	for !sync.atomic_load(&m.stop) {
 		n, client, err := net.recv_udp(m.udp, buf[:])
 		if err != nil || n < dns.HEADER_SIZE {
@@ -64,7 +64,7 @@ truncating_udp_loop :: proc(m: ^Truncating_Mock) {
 		}
 		time.sleep(TC_DELAY)
 		buf[2] |= 0x80 | 0x02 // QR, TC
-		_, _ = net.send_udp(m.udp, buf[:n], client)
+		_, _ = net.send_udp(m.udp, buf[:n], client) // lint:allow a reply lost here fails the exchange under test
 	}
 }
 
@@ -75,13 +75,8 @@ truncating_tcp_once :: proc(m: ^Truncating_Mock) {
 		return
 	}
 	defer net.close(client)
-	length: [2]u8
-	if read_full_tcp(client, length[:]) != .None {
-		return
-	}
-	n := int(length[0]) << 8 | int(length[1])
-	query: [512]u8
-	if n < dns.HEADER_SIZE || n > len(query) || read_full_tcp(client, query[:n]) != .None {
+	buf: [dns.MAX_UDP_SIZE]u8
+	if query, rerr := read_framed_tcp(client, buf[:]); rerr != .None || len(query) < dns.HEADER_SIZE {
 		return
 	}
 	// The waiter is registered before its query is written and leaves only
@@ -107,7 +102,13 @@ test_a_truncated_replys_tcp_retry_shares_the_exchange_timeout :: proc(t: ^testin
 	if !bound {
 		return
 	}
-	_ = net.set_option(listener, .Receive_Timeout, 10 * X_TIMEOUT)
+	// Bounds the mock's accept, so it ends if the retry never comes: closing
+	// the listener does not wake an accept on Linux.
+	if lerr := net.set_option(listener, .Receive_Timeout, 10 * X_TIMEOUT); !testing.expectf(t, lerr == nil, "cannot bound the mock's accept: %v", lerr) {
+		net.close(listener)
+		net.close(udp)
+		return
+	}
 	set_socket_timeouts(udp, 50 * time.Millisecond)
 	m := Truncating_Mock {
 		udp      = udp,
@@ -125,11 +126,10 @@ test_a_truncated_replys_tcp_retry_shares_the_exchange_timeout :: proc(t: ^testin
 		return
 	}
 	m.u = u
-	udp_thread := thread.create_and_start_with_poly_data(&m, truncating_udp_loop)
-	tcp_thread := thread.create_and_start_with_poly_data(&m, truncating_tcp_once)
+	udp_thread := must_start(t, thread.create_and_start_with_poly_data(&m, truncating_udp_loop))
+	tcp_thread := must_start(t, thread.create_and_start_with_poly_data(&m, truncating_tcp_once))
 	defer {
 		sync.atomic_store(&m.stop, true)
-		// Wakes the accept if the retry never came.
 		net.close(listener)
 		thread.join(udp_thread)
 		thread.destroy(udp_thread)
@@ -139,13 +139,7 @@ test_a_truncated_replys_tcp_retry_shares_the_exchange_timeout :: proc(t: ^testin
 		net.close(udp)
 	}
 
-	query := dns.Message {
-		id         = 0x4490,
-		question   = []dns.Question{{name = "example.com.", type = .A, class = .IN}},
-		additional = []dns.Record{dns.make_opt(1232, false)},
-	}
-	query.flags.rd = true
-	wire, _, _ := dns.encode_message(query, context.temp_allocator)
+	wire := example_query(0x4490)
 	before := time.tick_now()
 	resp, xerr := exchange(u, wire, X_TIMEOUT, context.temp_allocator)
 
@@ -203,8 +197,7 @@ test_bootstrap_resolution_shares_the_exchange_timeout :: proc(t: ^testing.T) {
 	bootstrap := []string{net.endpoint_to_string(bound, context.temp_allocator)}
 	u.spec.bootstrap = bootstrap
 
-	query := dns.Message{id = 0x4491, question = []dns.Question{{name = "example.com.", type = .A, class = .IN}}}
-	wire, _, _ := dns.encode_message(query, context.temp_allocator)
+	wire := example_query(0x4491, edns = false)
 	udp_waits_reset()
 	started := time.tick_now()
 	_, xerr := exchange(u, wire, X_TIMEOUT, context.temp_allocator)
@@ -276,9 +269,9 @@ test_a_dead_bootstrap_server_leaves_time_for_the_next :: proc(t: ^testing.T) {
 	testing.expect_value(t, err, Error.Not_Resolved)
 
 	set_socket_timeouts(second, 10 * time.Millisecond)
-	buf: [512]u8
-	n, _, _ := net.recv_udp(second, buf[:])
-	testing.expect(t, n > 0, "the second bootstrap server was never asked")
+	buf: [dns.MAX_UDP_SIZE]u8
+	n, _, rerr := net.recv_udp(second, buf[:])
+	testing.expectf(t, rerr == nil && n > 0, "the second bootstrap server was never asked (%v)", rerr)
 	free_all(context.temp_allocator)
 }
 
@@ -302,7 +295,7 @@ test_a_bootstrap_servers_a_query_has_its_whole_share :: proc(t: ^testing.T) {
 	testing.expect_value(t, err, Error.Not_Resolved)
 
 	set_socket_timeouts(socket, 10 * time.Millisecond)
-	buf: [512]u8
+	buf: [dns.MAX_UDP_SIZE]u8
 	asked := 0
 	for {
 		n, _, err := net.recv_udp(socket, buf[:])
@@ -335,8 +328,7 @@ test_the_exchange_that_resolved_a_member_does_not_charge_it_a_timeout :: proc(t:
 	defer destroy(u)
 	u.resolved = false
 
-	query := dns.Message{id = 0x4492, question = []dns.Question{{name = "example.com.", type = .A, class = .IN}}}
-	wire, _, _ := dns.encode_message(query, context.temp_allocator)
+	wire := example_query(0x4492, edns = false)
 	_, first := exchange(u, wire, X_TIMEOUT, context.temp_allocator)
 	testing.expect_value(t, first, Error.Timeout)
 	testing.expect_value(t, u.failures, 0)

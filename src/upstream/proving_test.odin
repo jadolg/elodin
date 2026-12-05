@@ -180,7 +180,7 @@ test_a_member_not_known_to_be_answering_is_not_held_out_for :: proc(t: ^testing.
 	delete(resp, context.allocator)
 
 	// Answered once, then failed: the member is still `healthy`, short of the
-	// three failures that park it, and still not held out for.
+	// `FAILURE_THRESHOLD` failures that park it, and still not held out for.
 	warm(t, &fg)
 	record_failure(fg.servers[1], .Timeout)
 	testing.expect(t, healthy(fg.servers[1]), "one failure parked the member")

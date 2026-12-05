@@ -16,7 +16,7 @@ The claim is about bytes on a wire, so the wire is where it is read: a real DoT
 server, holding a real certificate, reporting the length of what actually
 arrived. A test that asked `pad_query` the same question would only be checking
 that the padding procedure pads - it would not notice `exchange` never calling
-it, which is the whole of what was missing.
+it.
 
 The mock answers with a padded reply of its own, which is what a padding-aware
 upstream does with a padded query, so the same exchange also pins the other half:
@@ -39,8 +39,10 @@ dot_padding_serve :: proc(m: ^Dot_Padding_Mock) {
 	if aerr != nil {
 		return
 	}
-	_ = net.set_option(sock, .Receive_Timeout, 3 * time.Second)
-	_ = net.set_option(sock, .Send_Timeout, 3 * time.Second)
+	if !mock_bound(sock, 3 * time.Second, send = true) {
+		net.close(sock)
+		return
+	}
 	conn, terr := tlsx.server_accept(m.ctx, sock)
 	if terr != .None {
 		net.close(sock)
@@ -52,11 +54,12 @@ dot_padding_serve :: proc(m: ^Dot_Padding_Mock) {
 	if tlsx.read_full(conn, length[:]) != .None {
 		return
 	}
-	n := int(length[0]) << 8 | int(length[1])
-	if n < dns.HEADER_SIZE || n > 4096 {
+	// A prefix cannot count past `dns.MAX_MESSAGE`.
+	n := tcp_length(length[:])
+	if n < dns.HEADER_SIZE {
 		return
 	}
-	buf: [4096]u8
+	buf: [dns.MAX_MESSAGE]u8
 	if tlsx.read_full(conn, buf[:n]) != .None {
 		return
 	}
@@ -75,7 +78,7 @@ dot_padding_serve :: proc(m: ^Dot_Padding_Mock) {
 		buf[:n],
 		dns.PAD_RESPONSE_BLOCK,
 		dns.MAX_MESSAGE,
-		1232,
+		dns.EDNS_UDP_SIZE,
 		context.temp_allocator,
 	)
 	if !padded {
@@ -98,31 +101,6 @@ dot_padding_serve :: proc(m: ^Dot_Padding_Mock) {
 	free_all(context.temp_allocator)
 }
 
-@(private = "file")
-padding_query :: proc(opt: bool) -> []u8 {
-	questions := make([]dns.Question, 1, context.temp_allocator)
-	questions[0] = dns.Question {
-		name  = "example.com.",
-		type  = .A,
-		class = .IN,
-	}
-	msg := dns.Message {
-		id       = 0x5151,
-		question = questions,
-	}
-	msg.flags.rd = true
-	if opt {
-		additional := make([]dns.Record, 1, context.temp_allocator)
-		additional[0] = dns.make_opt(1232, false)
-		msg.additional = additional
-	}
-	wire, _, err := dns.encode_message(msg, context.temp_allocator)
-	if err != .None {
-		return nil
-	}
-	return wire
-}
-
 @(test)
 test_a_dot_query_goes_out_padded_and_its_reply_comes_back_stripped :: proc(t: ^testing.T) {
 	f, fixture_ok := dot_fixture(t)
@@ -132,13 +110,13 @@ test_a_dot_query_goes_out_padded_and_its_reply_comes_back_stripped :: proc(t: ^t
 	defer dot_fixture_destroy(&f)
 	listener, bound, sctx := f.listener, f.bound, f.sctx
 	// So a query that never arrives ends the accept rather than hanging the suite.
-	_ = net.set_option(listener, .Receive_Timeout, 3 * time.Second)
+	set_or_fail(t, listener, .Receive_Timeout, 3 * time.Second)
 
 	m := Dot_Padding_Mock {
 		listener = listener,
 		ctx      = sctx,
 	}
-	mock_thread := thread.create_and_start_with_poly_data(&m, dot_padding_serve)
+	mock_thread := must_start(t, thread.create_and_start_with_poly_data(&m, dot_padding_serve))
 	defer {
 		thread.join(mock_thread)
 		thread.destroy(mock_thread)
@@ -158,10 +136,7 @@ test_a_dot_query_goes_out_padded_and_its_reply_comes_back_stripped :: proc(t: ^t
 	}
 	defer destroy(u)
 
-	wire := padding_query(true)
-	if !testing.expect(t, wire != nil, "could not build the query") {
-		return
-	}
+	wire := example_query(0x5151)
 
 	resp, xerr := exchange(u, wire, 2 * time.Second, context.temp_allocator)
 	if !testing.expectf(t, xerr == .None, "the exchange failed: %v", xerr) {
@@ -199,27 +174,44 @@ test_a_dot_query_goes_out_padded_and_its_reply_comes_back_stripped :: proc(t: ^t
 	free_all(context.temp_allocator)
 }
 
-@(test)
-test_only_the_encrypted_transports_pad :: proc(t: ^testing.T) {
-	/*
-	RFC 8467 section 5. On UDP the padding would be added to the datagrams an
-	amplifier reflects, buying nothing back: anyone able to measure a cleartext
-	query can read it.
+/*
+DoT and DoH pad (RFC 8467 section 5) and send no cookies; UDP and TCP do the
+reverse. On UDP the padding would be added to the datagrams an amplifier
+reflects, buying nothing back: anyone able to measure a cleartext query can read
+it. DoT and DoH authenticate the server with a certificate, which settles more
+than a cookie would.
 
-	Read through `padding_wanted` rather than by exchanging over each transport,
-	because what it pins is the rule and not one query's length - and the same
-	disjointness is what lets `exchange` treat cookies and padding as a choice
-	between two.
-	*/
-	for kind in ([]config.Upstream_Kind{.UDP, .TCP, .TLS, .HTTPS}) {
+Read through `padding_wanted` and `cookies_wanted` rather than by exchanging
+over each transport, because what it pins is the rule and not one query's
+length - and the same disjointness is what lets `exchange` treat cookies and
+padding as a choice between two.
+*/
+@(test)
+test_a_transport_pads_or_sends_cookies_and_never_both :: proc(t: ^testing.T) {
+	Case :: struct {
+		kind:    config.Upstream_Kind,
+		pads:    bool,
+		cookies: bool,
+	}
+	cases := []Case {
+		{kind = .UDP, pads = false, cookies = true},
+		{kind = .TCP, pads = false, cookies = true},
+		{kind = .TLS, pads = true, cookies = false},
+		{kind = .HTTPS, pads = true, cookies = false},
+	}
+	for c in cases {
 		u := Upstream {
-			spec = config.Upstream_Spec{name = "mock", kind = kind},
+			spec    = config.Upstream_Spec{name = "mock", kind = c.kind},
 			// Cookies are configured on, so a kind that wanted both would show
 			// up here rather than in whichever branch `exchange` reached first.
 			cookies = true,
 		}
-		encrypted := kind == .TLS || kind == .HTTPS
-		testing.expectf(t, padding_wanted(&u) == encrypted, "%v: padding_wanted is not %v", kind, encrypted)
-		testing.expectf(t, cookies_wanted(&u) == !encrypted, "%v: cookies_wanted is not %v", kind, !encrypted)
+		testing.expectf(t, padding_wanted(&u) == c.pads, "%v: padding_wanted is not %v", c.kind, c.pads)
+		testing.expectf(t, cookies_wanted(&u) == c.cookies, "%v: cookies_wanted is not %v", c.kind, c.cookies)
+
+		off := Upstream {
+			spec = config.Upstream_Spec{name = "mock", kind = c.kind},
+		}
+		testing.expectf(t, !cookies_wanted(&off), "%v: cookies sent with the setting off", c.kind)
 	}
 }

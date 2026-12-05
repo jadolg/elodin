@@ -60,18 +60,16 @@ test_a_failover_query_waits_out_two_timeouts_and_no_more :: proc(t: ^testing.T) 
 	mocks, ups := &set.mocks, &set.servers
 
 	g := failover_group(ups[:], DEADLINE_TIMEOUT, attempts = 2)
-	started := time.tick_now()
+	udp_waits_reset()
 	resp, _, err := resolve(&g, deadline_query(), context.allocator)
-	spent := time.tick_since(started)
 	delete(resp, context.allocator)
 
 	testing.expect(t, err != .None, "a group of silent members produced an answer")
 	testing.expect(t, await_hits(&mocks[0], 1) && await_hits(&mocks[1], 1), "the first two members were not both asked")
 	testing.expect(t, sync.atomic_load(&mocks[0].hits) == 1 && sync.atomic_load(&mocks[1].hits) == 1, "the first two members were not each asked once")
 	testing.expectf(t, sync.atomic_load(&mocks[2].hits) == 0, "a third member was asked after two timeouts had gone")
-	// Under three timeouts, the design's worst case, so a loaded runner has a
-	// whole timeout of slack; the unbounded loop waited six.
-	testing.expectf(t, spent < 3 * DEADLINE_TIMEOUT, "the query waited %v, where the budget is two timeouts of %v", spent, DEADLINE_TIMEOUT)
+	// Two exchanges of one timeout each: the first two members'.
+	testing.expect_value(t, udp_exchanges_within(t, DEADLINE_TIMEOUT), 2)
 	free_all(context.temp_allocator)
 }
 
@@ -234,18 +232,18 @@ test_a_member_parked_by_this_query_is_not_asked_again_first :: proc(t: ^testing.
 // with no answer after `delay`, so every exchange on it fails `Not_Resolved`
 // having waited two lookups (A and AAAA) for nothing.
 @(private = "file")
-slow_unresolvable :: proc(t: ^testing.T, bu: ^Upstream) -> ^Upstream {
+slow_unresolvable :: proc(t: ^testing.T, bu: ^Upstream) -> (u: ^Upstream, ok: bool) {
 	// Kept by the upstream, so not a literal on this frame.
 	bootstrap := make([]string, 1, context.temp_allocator)
 	bootstrap[0] = fmt.tprintf("127.0.0.1:%d", bu.endpoint.port)
-	u, uerr := make_upstream(
+	uerr: Error
+	u, uerr = make_upstream(
 		config.Upstream_Spec{name = "unresolvable", kind = .UDP, address = "slow-bootstrap.example.test", port = 53, bootstrap = bootstrap},
 		0,
 		DEADLINE_TIMEOUT,
 		context.allocator,
 	)
-	testing.expectf(t, uerr == .None, "cannot build the unresolvable upstream: %v", uerr)
-	return u
+	return u, testing.expectf(t, uerr == .None, "cannot build the unresolvable upstream: %v", uerr)
 }
 
 /*
@@ -280,7 +278,10 @@ test_a_slow_unresolvable_member_is_charged_and_parks :: proc(t: ^testing.T) {
 		return
 	}
 	defer stop_udp_mock(&live, lw, lu)
-	stuck := slow_unresolvable(t, bu)
+	stuck, made := slow_unresolvable(t, bu)
+	if !made {
+		return
+	}
 	defer destroy(stuck)
 
 	servers := []^Upstream{stuck, du, lu}
@@ -324,7 +325,10 @@ test_the_sweep_charges_a_slow_unresolvable_member_until_it_parks :: proc(t: ^tes
 		return
 	}
 	defer stop_udp_mock(&live, lw, lu)
-	stuck := slow_unresolvable(t, bu)
+	stuck, made := slow_unresolvable(t, bu)
+	if !made {
+		return
+	}
 	defer destroy(stuck)
 
 	servers := []^Upstream{ru, stuck, lu}
@@ -332,8 +336,9 @@ test_the_sweep_charges_a_slow_unresolvable_member_until_it_parks :: proc(t: ^tes
 	// `resolve` asks only the refusing member; the sweep then meets the slow
 	// one, whose 1.2 timeouts are past the sweep's one.
 	for i in 0 ..< FAILURE_THRESHOLD {
-		resp, winner, _ := resolve_readable(&g, deadline_query(), context.allocator)
+		resp, winner, rerr := resolve_readable(&g, deadline_query(), context.allocator)
 		delete(resp, context.allocator)
+		testing.expectf(t, rerr == .None && resp != nil, "sweep %d came back with no reply: %v", i + 1, rerr)
 		testing.expectf(t, winner != lu, "sweep %d reached the live member past the slow one's wait", i + 1)
 	}
 	testing.expect(t, !healthy(stuck), "the unresolvable member did not park")
@@ -376,18 +381,19 @@ test_the_sweep_spends_what_is_left_of_the_query_budget :: proc(t: ^testing.T) {
 	// chain lookup. Each call gets a budget of its own.
 	for insisting, i in ([]proc(_: ^Group, _: []u8, _: mem.Allocator, _: ^time.Tick) -> ([]u8, ^Upstream, Error){resolve_readable, resolve_answerable}) {
 		before := sync.atomic_load(&mocks[3].hits)
-		started := time.tick_now()
+		udp_waits_reset()
 		resp, winner, err := insisting(&g, deadline_query(), context.allocator, nil)
-		spent := time.tick_since(started)
 		delete(resp, context.allocator)
 
 		testing.expect_value(t, err, Error.None)
 		testing.expectf(t, winner == ups[1], "call %d: the first SERVFAIL did not stand", i)
 		testing.expectf(t, sync.atomic_load(&mocks[2].hits) == i + 1, "call %d: the sweep did not ask the member under the line", i)
 		testing.expectf(t, sync.atomic_load(&mocks[3].hits) == before, "call %d: a fourth member was asked after the query's budget had gone", i)
-		// Under three timeouts, the design's worst case: two, and the exchange
-		// that crosses the line. A fresh budget for the sweep waited 3.2.
-		testing.expectf(t, spent < 3 * DEADLINE_TIMEOUT, "call %d: the query waited %v, where the budget is two timeouts of %v", i, spent, DEADLINE_TIMEOUT)
+		// Three exchanges of at most a timeout each, the design's worst case:
+		// the silent member's, the first SERVFAIL's, and the one that crosses
+		// the line.
+		exchanges := udp_exchanges_within(t, DEADLINE_TIMEOUT)
+		testing.expectf(t, exchanges == 3, "call %d: %d exchanges, where three were expected", i, exchanges)
 	}
 	free_all(context.temp_allocator)
 }
@@ -414,7 +420,9 @@ test_the_calls_of_one_question_share_its_deadline :: proc(t: ^testing.T) {
 	g := failover_group(ups[:], DEADLINE_TIMEOUT)
 
 	deadline := time.tick_add(time.tick_now(), 2 * DEADLINE_TIMEOUT)
-	first, _, _ := resolve_answerable(&g, deadline_query(), context.allocator, &deadline)
+	// Whether the slow SERVFAIL lands inside the deadline or just past it, the
+	// call spends the deadline, which is all it is here for.
+	first, _, _ := resolve_answerable(&g, deadline_query(), context.allocator, &deadline) // lint:allow either outcome spends the deadline
 	delete(first, context.allocator)
 
 	// Past it now: the first member's timeout and the second's slow SERVFAIL.
@@ -423,14 +431,13 @@ test_the_calls_of_one_question_share_its_deadline :: proc(t: ^testing.T) {
 	}
 	hits := [2]int{sync.atomic_load(&mocks[0].hits), sync.atomic_load(&mocks[1].hits)}
 	failures := ups[0].failures
-	started := time.tick_now()
+	udp_waits_reset()
 	resp, winner, err := resolve_readable(&g, deadline_query(), context.allocator, &deadline)
-	spent := time.tick_since(started)
 	delete(resp, context.allocator)
 
 	testing.expect_value(t, err, Error.Deadline)
 	testing.expect(t, winner == nil, "a call past the deadline named a winner")
-	testing.expectf(t, spent < DEADLINE_TIMEOUT / 4, "a call past the deadline waited %v", spent)
+	testing.expectf(t, udp_wait_count == 0, "a call past the deadline waited on the wire %d times", udp_wait_count)
 	testing.expect(t, sync.atomic_load(&mocks[0].hits) == hits[0] && sync.atomic_load(&mocks[1].hits) == hits[1], "a call past the deadline asked a member")
 	testing.expect_value(t, ups[0].failures, failures)
 	free_all(context.temp_allocator)
@@ -455,14 +462,14 @@ Stray_Mock :: struct {
 
 @(private = "file")
 stray_mock_serve :: proc(m: ^Stray_Mock) {
-	buf: [512]u8
+	buf: [dns.MAX_UDP_SIZE]u8
 	n, client, err := net.recv_udp(m.socket, buf[:])
 	if err != nil || n < dns.HEADER_SIZE {
 		return
 	}
-	_, _ = net.send_udp(m.socket, buf[:n], client)
+	_, _ = net.send_udp(m.socket, buf[:n], client) // lint:allow a reply lost here fails the exchange under test
 	time.sleep(m.at)
-	_, _ = net.send_udp(m.socket, buf[:n], client)
+	_, _ = net.send_udp(m.socket, buf[:n], client) // lint:allow a reply lost here fails the exchange under test
 }
 
 // Binds the mock, the late stray landing at nine tenths of the timeout. The
@@ -471,16 +478,16 @@ stray_mock_serve :: proc(m: ^Stray_Mock) {
 stray_mock_bind :: proc(t: ^testing.T) -> (m: Stray_Mock, bound: net.Endpoint, ok: bool) {
 	m.at = DEADLINE_TIMEOUT * 9 / 10
 	m.socket, bound = bind_loopback_udp(t) or_return
-	_ = net.set_option(m.socket, .Receive_Timeout, 10 * DEADLINE_TIMEOUT)
+	set_or_fail(t, m.socket, .Receive_Timeout, 10 * DEADLINE_TIMEOUT)
 	return m, bound, true
 }
 
 /*
 One UDP exchange waits its timeout, however many datagrams arrive that it
-throws away. Each receive used to be armed with the whole timeout and the
-deadline read only between them, so a stray landing just before the timeout
-bought another whole one: an off-path sender could double every exchange, and
-with it the one a question's deadline lets cross the line (issues #446, #376).
+throws away. Each receive is armed with what is left of the timeout, not the
+whole of it: otherwise a stray landing just before the timeout buys another
+whole one, and an off-path sender could double every exchange, and with it the
+one a question's deadline lets cross the line (issues #446, #376).
 */
 @(test)
 test_a_stray_datagram_does_not_extend_a_udp_exchange :: proc(t: ^testing.T) {
@@ -499,7 +506,7 @@ test_a_stray_datagram_does_not_extend_a_udp_exchange :: proc(t: ^testing.T) {
 		return
 	}
 	defer destroy(u)
-	worker := thread.create_and_start_with_poly_data(&m, stray_mock_serve)
+	worker := must_start(t, thread.create_and_start_with_poly_data(&m, stray_mock_serve))
 
 	udp_waits_reset()
 	started := time.tick_now()
@@ -524,7 +531,7 @@ test_a_stray_datagram_does_not_extend_a_bootstrap_query :: proc(t: ^testing.T) {
 		return
 	}
 	defer net.close(m.socket)
-	worker := thread.create_and_start_with_poly_data(&m, stray_mock_serve)
+	worker := must_start(t, thread.create_and_start_with_poly_data(&m, stray_mock_serve))
 
 	udp_waits_reset()
 	started := time.tick_now()

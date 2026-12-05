@@ -8,6 +8,7 @@ import "core:time"
 import "elodin:config"
 import "elodin:dns"
 import "elodin:loop"
+import "elodin:testkit"
 import "elodin:netx"
 
 /*
@@ -44,26 +45,19 @@ pipe_mock_loop :: proc(m: ^Pipe_Mock) {
 	}
 	sync.atomic_add(&m.conns, 1)
 	defer net.close(client)
-	_ = net.set_option(client, .Receive_Timeout, 200 * time.Millisecond)
+	if !mock_bound(client, 200 * time.Millisecond) {
+		return
+	}
 
 	// Read both queries before answering either.
 	queries: [2][]u8
 	for i in 0 ..< 2 {
-		length_buf: [2]u8
-		if !pipe_mock_read(m, client, length_buf[:]) {
-			return
-		}
-		length := int(length_buf[0]) << 8 | int(length_buf[1])
-		if length < dns.HEADER_SIZE || length > dns.MAX_MESSAGE {
-			return
-		}
-		q := make([]u8, length, context.allocator)
-		if !pipe_mock_read(m, client, q) {
-			delete(q)
+		q, read := read_query_until_stop(client, &m.stop)
+		if !read {
 			return
 		}
 		queries[i] = q
-		m.ids[i] = u16(q[0]) << 8 | u16(q[1])
+		m.ids[i], _ = dns.peek_id(q) // lint:allow the query holds a header
 		sync.atomic_add(&m.got, 1)
 	}
 	defer {
@@ -86,25 +80,6 @@ pipe_mock_loop :: proc(m: ^Pipe_Mock) {
 
 	// Hold the connection open until the test is done with it.
 	hold_until_stop(&m.stop)
-}
-
-@(private = "file")
-pipe_mock_read :: proc(m: ^Pipe_Mock, socket: net.TCP_Socket, buf: []u8) -> bool {
-	got := 0
-	for got < len(buf) {
-		if sync.atomic_load(&m.stop) {
-			return false
-		}
-		n, err := net.recv_tcp(socket, buf[got:])
-		if netx.timed_out(err) {
-			continue
-		}
-		if err != nil || n <= 0 {
-			return false
-		}
-		got += n
-	}
-	return true
 }
 
 @(private = "file")
@@ -146,7 +121,7 @@ pipe_leg :: proc(leg: ^Pipe_Leg) {
 	// Read off and released here rather than handed back: this runs on a
 	// thread of its own, and the test's allocator is not this one's.
 	defer delete(resp)
-	leg.reply_id = u16(resp[0]) << 8 | u16(resp[1])
+	leg.reply_id, _ = dns.peek_id(resp) // lint:allow a reply the exchange took holds a header
 	if q, ok := dns.peek_question(resp, context.temp_allocator); ok {
 		leg.own_question = dns.name_equal_fold(q.name, leg.name)
 	}
@@ -185,8 +160,8 @@ test_tcp_pipelines_onto_one_connection :: proc(t: ^testing.T) {
 	m := Pipe_Mock {
 		listener = listener,
 	}
-	_ = net.set_option(listener, .Receive_Timeout, 200 * time.Millisecond)
-	responder := thread.create_and_start_with_poly_data(&m, pipe_mock_loop)
+	set_or_fail(t, listener, .Receive_Timeout, 200 * time.Millisecond)
+	responder := must_start(t, thread.create_and_start_with_poly_data(&m, pipe_mock_loop))
 	defer {
 		sync.atomic_store(&m.stop, true)
 		thread.join(responder)
@@ -218,7 +193,7 @@ test_tcp_pipelines_onto_one_connection :: proc(t: ^testing.T) {
 	}
 	threads: [2]^thread.Thread
 	for i in 0 ..< 2 {
-		threads[i] = thread.create_and_start_with_poly_data(&legs[i], pipe_leg)
+		threads[i] = must_start(t, thread.create_and_start_with_poly_data(&legs[i], pipe_leg))
 	}
 	for th in threads {
 		thread.join(th)
@@ -265,19 +240,28 @@ Silent_Mock :: struct {
 
 @(private = "file")
 silent_mock_loop :: proc(m: ^Silent_Mock) {
-	for !sync.atomic_load(&m.stop) {
-		client, _, aerr := net.accept_tcp(m.listener)
-		if aerr != nil {
-			continue
+	for {
+		client, accepted := accept_until_stop(m.listener, &m.stop)
+		if !accepted {
+			break
 		}
 		sync.atomic_add(&m.conns, 1)
-		_ = net.set_option(client, .Receive_Timeout, 50 * time.Millisecond)
+		if !mock_bound(client, 50 * time.Millisecond) {
+			net.close(client)
+			continue
+		}
 		conn := new(Silent_Conn)
 		conn.mock = m
 		conn.socket = client
-		t := thread.create_and_start_with_poly_data(conn, silent_conn_loop)
+		th := thread.create_and_start_with_poly_data(conn, silent_conn_loop)
+		if th == nil {
+			// Dropped, so the query on it fails rather than nobody reading it.
+			net.close(client)
+			free(conn)
+			continue
+		}
 		sync.mutex_lock(&m.mu)
-		append(&m.threads, t)
+		append(&m.threads, th)
 		sync.mutex_unlock(&m.mu)
 	}
 }
@@ -338,13 +322,13 @@ test_a_full_connection_does_not_shut_callers_out :: proc(t: ^testing.T) {
 		testing.expectf(t, false, "cannot read the listener's port: %v", berr)
 		return
 	}
-	_ = net.set_option(listener, .Receive_Timeout, 50 * time.Millisecond)
+	set_or_fail(t, listener, .Receive_Timeout, 50 * time.Millisecond)
 
 	m := Silent_Mock {
 		listener = listener,
 		threads  = make([dynamic]^thread.Thread, 0, LEGS),
 	}
-	acceptor := thread.create_and_start_with_poly_data(&m, silent_mock_loop)
+	acceptor := must_start(t, thread.create_and_start_with_poly_data(&m, silent_mock_loop))
 	defer {
 		sync.atomic_store(&m.stop, true)
 		thread.join(acceptor)
@@ -392,7 +376,7 @@ test_a_full_connection_does_not_shut_callers_out :: proc(t: ^testing.T) {
 			id      = 0x4242,
 			timeout = 700 * time.Millisecond,
 		}
-		threads[i] = thread.create_and_start_with_poly_data(&legs[i], pipe_leg)
+		threads[i] = must_start(t, thread.create_and_start_with_poly_data(&legs[i], pipe_leg))
 		if i == BOUND - 1 {
 			full := handoff_await(u, proc(c: ^Pipe_Conn) -> bool {
 				return len(c.waiters) == BOUND
@@ -442,102 +426,98 @@ handoff_mock_loop :: proc(m: ^Handoff_Mock) {
 		return
 	}
 	defer net.close(client)
-	_ = net.set_option(client, .Receive_Timeout, 200 * time.Millisecond)
+	if !mock_bound(client, 200 * time.Millisecond) {
+		return
+	}
 
 	queries: [2][]u8
 	defer for q in queries {
 		delete(q)
 	}
 	for i in 0 ..< 2 {
-		length_buf: [2]u8
-		got := 0
-		for got < 2 {
-			n, err := net.recv_tcp(client, length_buf[got:])
-			if netx.timed_out(err) {
-				if sync.atomic_load(&m.stop) {
-					return
-				}
-				continue
-			}
-			if err != nil || n <= 0 {
-				return
-			}
-			got += n
-		}
-		length := int(length_buf[0]) << 8 | int(length_buf[1])
-		if length < dns.HEADER_SIZE || length > dns.MAX_MESSAGE {
+		read: bool
+		if queries[i], read = read_query_until_stop(client, &m.stop); !read {
 			return
-		}
-		queries[i] = make([]u8, length)
-		got = 0
-		for got < length {
-			n, err := net.recv_tcp(client, queries[i][got:])
-			if netx.timed_out(err) {
-				continue
-			}
-			if err != nil || n <= 0 {
-				return
-			}
-			got += n
 		}
 	}
 	sync.atomic_store(&m.got_both, true)
-	for !sync.atomic_load(&m.go) {
-		if sync.atomic_load(&m.stop) {
-			return
-		}
-		time.sleep(time.Millisecond)
+	go_or_stop :: proc(m: ^Handoff_Mock) -> bool {return sync.atomic_load(&m.go) || sync.atomic_load(&m.stop)}
+	if !testkit.wait_until(m, go_or_stop, HANDOFF_WAIT) || sync.atomic_load(&m.stop) {
+		return
 	}
 
 	second := queries[1]
-	framed := make([]u8, 2 * (2 + len(second)))
-	defer delete(framed)
-	for half in 0 ..< 2 {
-		f := framed[half * (2 + len(second)):][:2 + len(second)]
-		f[0] = u8(len(second) >> 8)
-		f[1] = u8(len(second))
-		copy(f[2:], second)
-		f[4] |= 0x80
-	}
+	one := frame_tcp(second)
+	one[4] |= 0x80
+	framed := make([]u8, 2 * len(one), context.temp_allocator)
+	copy(framed, one)
+	copy(framed[len(one):], one)
 	// The first copy goes out on an ID neither query is on.
-	ids := [2]u16{u16(queries[0][0]) << 8 | u16(queries[0][1]), u16(second[0]) << 8 | u16(second[1])}
+	// Read off whole messages, each at least a header.
+	ids: [2]u16
+	ids[0], _ = dns.peek_id(queries[0]) // lint:allow at least a header
+	ids[1], _ = dns.peek_id(second) // lint:allow at least a header
 	stray := ids[1] + 1
 	for stray == ids[0] || stray == ids[1] {
 		stray += 1
 	}
 	framed[2] = u8(stray >> 8)
 	framed[3] = u8(stray)
-	_ = write_all_tcp(client, framed)
+	_ = write_all_tcp(client, framed) // lint:allow a reply lost here fails the exchange under test
 
 	hold_until_stop(&m.stop)
 }
 
+// How long a handoff test waits for any one step, the mock's for the go-ahead included.
+@(private = "file")
+HANDOFF_WAIT :: 10 * time.Second
+
 /*
 The upstream's connection, once `ready` says its waiters are what the test
-needs and `also`, when given, is set - or nil if that never happens. Polled rather than timed, so a loaded box
-changes how long the test takes and not what it proves.
+needs and `also`, when given, is set - or nil if that does not happen within
+`HANDOFF_WAIT`. Polled rather than timed, so a loaded box changes how long the
+test takes and not what it proves.
 */
 @(private = "file")
 handoff_await :: proc(u: ^Upstream, ready: proc(c: ^Pipe_Conn) -> bool, also: ^bool = nil) -> ^Pipe_Conn {
-	for _ in 0 ..< 10_000 {
-		if also != nil && !sync.atomic_load(also) {
-			time.sleep(time.Millisecond)
-			continue
-		}
-		sync.mutex_lock(&u.mu)
-		c := u.pipe
-		sync.mutex_unlock(&u.mu)
-		if c != nil {
-			sync.mutex_lock(&c.mu)
-			ok := ready(c)
-			sync.mutex_unlock(&c.mu)
-			if ok {
-				return c
-			}
-		}
-		time.sleep(time.Millisecond)
+	Await :: struct {
+		u:     ^Upstream,
+		ready: proc(c: ^Pipe_Conn) -> bool,
+		also:  ^bool,
+		found: ^Pipe_Conn,
 	}
-	return nil
+	// Kept once found: `testkit.wait_until` asks again after it holds, and the
+	// state it saw may have moved on by then.
+	found :: proc(a: ^Await) -> bool {
+		if a.found != nil {
+			return true
+		}
+		if a.also != nil && !sync.atomic_load(a.also) {
+			return false
+		}
+		sync.mutex_lock(&a.u.mu)
+		c := a.u.pipe
+		sync.mutex_unlock(&a.u.mu)
+		if c == nil {
+			return false
+		}
+		sync.mutex_lock(&c.mu)
+		ok := a.ready(c)
+		sync.mutex_unlock(&c.mu)
+		if ok {
+			a.found = c
+		}
+		return ok
+	}
+	a := Await {
+		u     = u,
+		ready = ready,
+		also  = also,
+	}
+	if !testkit.wait_until(&a, found, HANDOFF_WAIT) {
+		return nil
+	}
+	return a.found
 }
 
 /*
@@ -554,7 +534,7 @@ Every step waits on the one before it rather than on a clock: the quitter is
 reading before the patient asks, the patient is parked before the quitter's
 deadline passes, and the deadline passes because the test moves it. Left to the
 wall clock, a quitter that ran out of time before its query was even written
-left the mock waiting for a second query and the patient timing out.
+would leave the mock waiting for a second query and the patient timing out.
 */
 @(test)
 test_a_caller_that_gives_up_hands_on_the_reading :: proc(t: ^testing.T) {
@@ -572,12 +552,12 @@ test_a_caller_that_gives_up_hands_on_the_reading :: proc(t: ^testing.T) {
 		testing.expectf(t, false, "cannot read the listener's port: %v", berr)
 		return
 	}
-	_ = net.set_option(listener, .Receive_Timeout, 200 * time.Millisecond)
+	set_or_fail(t, listener, .Receive_Timeout, 200 * time.Millisecond)
 
 	m := Handoff_Mock {
 		listener = listener,
 	}
-	responder := thread.create_and_start_with_poly_data(&m, handoff_mock_loop)
+	responder := must_start(t, thread.create_and_start_with_poly_data(&m, handoff_mock_loop))
 	defer {
 		sync.atomic_store(&m.stop, true)
 		thread.join(responder)
@@ -608,12 +588,12 @@ test_a_caller_that_gives_up_hands_on_the_reading :: proc(t: ^testing.T) {
 		id      = 0x2222,
 		timeout = PATIENT,
 	}
-	first := thread.create_and_start_with_poly_data(&quitter, pipe_leg)
+	first := must_start(t, thread.create_and_start_with_poly_data(&quitter, pipe_leg))
 	reading := handoff_await(u, proc(c: ^Pipe_Conn) -> bool {return c.reading && len(c.waiters) == 1})
 	second: ^thread.Thread
 	c: ^Pipe_Conn
 	if testing.expect(t, reading != nil, "the first caller never took the reading") {
-		second = thread.create_and_start_with_poly_data(&patient, pipe_leg)
+		second = must_start(t, thread.create_and_start_with_poly_data(&patient, pipe_leg))
 		c = handoff_await(u, proc(c: ^Pipe_Conn) -> bool {
 			parked := 0
 			for _, w in c.waiters {
@@ -681,20 +661,29 @@ Wedge_Conn :: struct {
 
 @(private = "file")
 wedge_mock_loop :: proc(m: ^Wedge_Mock) {
-	for !sync.atomic_load(&m.stop) {
-		client, _, aerr := net.accept_tcp(m.listener)
-		if aerr != nil {
-			continue
+	for {
+		client, accepted := accept_until_stop(m.listener, &m.stop)
+		if !accepted {
+			break
 		}
 		n := sync.atomic_add(&m.conns, 1) + 1
-		_ = net.set_option(client, .Receive_Timeout, 50 * time.Millisecond)
+		if !mock_bound(client, 50 * time.Millisecond) {
+			net.close(client)
+			continue
+		}
 		conn := new(Wedge_Conn)
 		conn.mock = m
 		conn.socket = client
 		conn.answer = n >= m.answer_from
-		t := thread.create_and_start_with_poly_data(conn, wedge_conn_loop)
+		th := thread.create_and_start_with_poly_data(conn, wedge_conn_loop)
+		if th == nil {
+			// Dropped, so the query on it fails rather than nobody reading it.
+			net.close(client)
+			free(conn)
+			continue
+		}
 		sync.mutex_lock(&m.mu)
-		append(&m.threads, t)
+		append(&m.threads, th)
 		sync.mutex_unlock(&m.mu)
 	}
 }
@@ -704,28 +693,17 @@ wedge_conn_loop :: proc(conn: ^Wedge_Conn) {
 	defer free(conn)
 	defer net.close(conn.socket)
 	for !sync.atomic_load(&conn.mock.stop) {
-		length_buf: [2]u8
-		if !wedge_read(conn, length_buf[:]) {
+		q, read := read_query_until_stop(conn.socket, &conn.mock.stop)
+		if !read {
 			return
 		}
-		length := int(length_buf[0]) << 8 | int(length_buf[1])
-		if length < dns.HEADER_SIZE || length > dns.MAX_MESSAGE {
-			return
-		}
-		q := make([]u8, length, context.allocator)
 		defer delete(q)
-		if !wedge_read(conn, q) {
-			return
-		}
 		if !conn.answer || !wedge_may_answer(conn.mock) {
 			// Read and dropped, with the connection left open.
 			continue
 		}
-		framed := make([]u8, 2 + len(q), context.allocator)
+		framed := frame_tcp(q, context.allocator)
 		defer delete(framed)
-		framed[0] = length_buf[0]
-		framed[1] = length_buf[1]
-		copy(framed[2:], q)
 		framed[4] |= 0x80
 		if write_all_tcp(conn.socket, framed) != .None {
 			return
@@ -748,32 +726,11 @@ wedge_may_answer :: proc(m: ^Wedge_Mock) -> bool {
 	return true
 }
 
-@(private = "file")
-wedge_read :: proc(conn: ^Wedge_Conn, buf: []u8) -> bool {
-	got := 0
-	for got < len(buf) {
-		if sync.atomic_load(&conn.mock.stop) {
-			return false
-		}
-		n, err := net.recv_tcp(conn.socket, buf[got:])
-		if netx.timed_out(err) {
-			continue
-		}
-		if err != nil || n <= 0 {
-			return false
-		}
-		got += n
-	}
-	return true
-}
-
 /*
 A connection that has stopped answering is dropped, not kept and reused.
 
-The pooled path this replaced recovered from it on the very next query: any
-failed round trip closed the socket, so the query after a silent upstream
-dialled a fresh connection and got an answer. A shared connection must not be
-torn down over one slow query - that would take every other query in flight
+The query after a silent upstream dials a fresh connection and gets an answer.
+A shared connection must not be torn down over one slow query - that would take every other query in flight
 with it - but it must still be torn down when it is the *connection* that has
 stopped, and the two are told apart by whether anything at all came back on it
 while this caller was waiting.
@@ -797,7 +754,7 @@ test_a_connection_that_stopped_answering_is_dropped :: proc(t: ^testing.T) {
 		testing.expectf(t, false, "cannot read the listener's port: %v", berr)
 		return
 	}
-	_ = net.set_option(listener, .Receive_Timeout, 50 * time.Millisecond)
+	set_or_fail(t, listener, .Receive_Timeout, 50 * time.Millisecond)
 
 	m := Wedge_Mock {
 		listener    = listener,
@@ -805,7 +762,7 @@ test_a_connection_that_stopped_answering_is_dropped :: proc(t: ^testing.T) {
 		budget      = -1,
 		threads     = make([dynamic]^thread.Thread, 0, 4),
 	}
-	acceptor := thread.create_and_start_with_poly_data(&m, wedge_mock_loop)
+	acceptor := must_start(t, thread.create_and_start_with_poly_data(&m, wedge_mock_loop))
 	defer {
 		sync.atomic_store(&m.stop, true)
 		thread.join(acceptor)
@@ -846,7 +803,7 @@ test_a_connection_that_stopped_answering_is_dropped :: proc(t: ^testing.T) {
 			id      = 0x3333,
 			timeout = 400 * time.Millisecond,
 		}
-		th := thread.create_and_start_with_poly_data(&wedged[i], pipe_leg)
+		th := must_start(t, thread.create_and_start_with_poly_data(&wedged[i], pipe_leg))
 		thread.join(th)
 		thread.destroy(th)
 	}
@@ -857,7 +814,7 @@ test_a_connection_that_stopped_answering_is_dropped :: proc(t: ^testing.T) {
 		id      = 0x4444,
 		timeout = 2 * time.Second,
 	}
-	second := thread.create_and_start_with_poly_data(&after, pipe_leg)
+	second := must_start(t, thread.create_and_start_with_poly_data(&after, pipe_leg))
 	thread.join(second)
 	thread.destroy(second)
 
@@ -908,27 +865,29 @@ split_mock_loop :: proc(m: ^Split_Mock) {
 		return
 	}
 	defer net.close(client)
-	_ = net.set_option(client, .Receive_Timeout, 50 * time.Millisecond)
+	if !mock_bound(client, 50 * time.Millisecond) {
+		return
+	}
 
 	// The warm-up query, answered at once: it is what establishes the shared
 	// connection, so the connection is the one a later caller finds rather than
 	// one that caller dialled itself.
-	warm, warm_ok := split_read_query(m, client)
+	warm, warm_ok := read_query_until_stop(client, &m.stop)
 	if !warm_ok {
 		return
 	}
 	defer delete(warm)
-	if !split_write(client, warm, whole = true, m = m) {
+	if !split_write(client, warm) {
 		return
 	}
 
 	// Then the two pipelined queries. The second is the one answered.
-	first, first_ok := split_read_query(m, client)
+	first, first_ok := read_query_until_stop(client, &m.stop)
 	if !first_ok {
 		return
 	}
 	defer delete(first)
-	second, second_ok := split_read_query(m, client)
+	second, second_ok := read_query_until_stop(client, &m.stop)
 	if !second_ok {
 		return
 	}
@@ -953,50 +912,13 @@ split_mock_loop :: proc(m: ^Split_Mock) {
 	defer delete(body)
 	copy(body, second)
 	body[2] |= 0x80
-	_ = write_all_tcp(client, body)
+	_ = write_all_tcp(client, body) // lint:allow a reply lost here fails the exchange under test
 
 	hold_until_stop(&m.stop)
 }
 
 @(private = "file")
-split_read_query :: proc(m: ^Split_Mock, client: net.TCP_Socket) -> (query: []u8, ok: bool) {
-	length_buf: [2]u8
-	if !split_read(m, client, length_buf[:]) {
-		return nil, false
-	}
-	length := int(length_buf[0]) << 8 | int(length_buf[1])
-	if length < dns.HEADER_SIZE || length > dns.MAX_MESSAGE {
-		return nil, false
-	}
-	query = make([]u8, length, context.allocator)
-	if !split_read(m, client, query) {
-		delete(query)
-		return nil, false
-	}
-	return query, true
-}
-
-@(private = "file")
-split_read :: proc(m: ^Split_Mock, client: net.TCP_Socket, buf: []u8) -> bool {
-	got := 0
-	for got < len(buf) {
-		if sync.atomic_load(&m.stop) {
-			return false
-		}
-		n, err := net.recv_tcp(client, buf[got:])
-		if netx.timed_out(err) {
-			continue
-		}
-		if err != nil || n <= 0 {
-			return false
-		}
-		got += n
-	}
-	return true
-}
-
-@(private = "file")
-split_write :: proc(client: net.TCP_Socket, query: []u8, whole: bool, m: ^Split_Mock) -> bool {
+split_write :: proc(client: net.TCP_Socket, query: []u8) -> bool {
 	framed := frame_tcp(query, context.allocator)
 	defer delete(framed)
 	framed[4] |= 0x80
@@ -1062,7 +984,7 @@ half_read_case :: proc(t: ^testing.T, split_prefix: bool) {
 		testing.expectf(t, false, "cannot read the listener's port: %v", berr)
 		return
 	}
-	_ = net.set_option(listener, .Receive_Timeout, 50 * time.Millisecond)
+	set_or_fail(t, listener, .Receive_Timeout, 50 * time.Millisecond)
 
 	m := Split_Mock {
 		listener     = listener,
@@ -1070,7 +992,7 @@ half_read_case :: proc(t: ^testing.T, split_prefix: bool) {
 		body_at      = BODY_AT,
 		split_prefix = split_prefix,
 	}
-	responder := thread.create_and_start_with_poly_data(&m, split_mock_loop)
+	responder := must_start(t, thread.create_and_start_with_poly_data(&m, split_mock_loop))
 	defer {
 		sync.atomic_store(&m.stop, true)
 		thread.join(responder)
@@ -1095,7 +1017,7 @@ half_read_case :: proc(t: ^testing.T, split_prefix: bool) {
 		id      = 0x5555,
 		timeout = PATIENT,
 	}
-	warmup := thread.create_and_start_with_poly_data(&warm, pipe_leg)
+	warmup := must_start(t, thread.create_and_start_with_poly_data(&warm, pipe_leg))
 	thread.join(warmup)
 	thread.destroy(warmup)
 	if warm.err != .None {
@@ -1115,13 +1037,13 @@ half_read_case :: proc(t: ^testing.T, split_prefix: bool) {
 		id      = 0x7777,
 		timeout = PATIENT,
 	}
-	first := thread.create_and_start_with_poly_data(&quitter, pipe_leg)
+	first := must_start(t, thread.create_and_start_with_poly_data(&quitter, pipe_leg))
 	// The quitter is the one reading when the patient leg arrives.
 	reading := handoff_await(u, proc(c: ^Pipe_Conn) -> bool {
 		return len(c.waiters) == 1 && c.reading
 	})
 	testing.expect(t, reading != nil, "the impatient caller never took the reading")
-	second := thread.create_and_start_with_poly_data(&patient, pipe_leg)
+	second := must_start(t, thread.create_and_start_with_poly_data(&patient, pipe_leg))
 	for th in ([]^thread.Thread{first, second}) {
 		thread.join(th)
 		thread.destroy(th)
@@ -1150,10 +1072,10 @@ Mute_Mock :: struct {
 
 @(private = "file")
 mute_mock_loop :: proc(m: ^Mute_Mock) {
-	for !sync.atomic_load(&m.stop) {
-		client, _, aerr := net.accept_tcp(m.listener)
-		if aerr != nil {
-			continue
+	for {
+		client, accepted := accept_until_stop(m.listener, &m.stop)
+		if !accepted {
+			break
 		}
 		sync.mutex_lock(&m.mu)
 		append(&m.held, client)
@@ -1192,7 +1114,7 @@ test_waiting_for_a_dial_is_bounded_by_the_callers_own_timeout :: proc(t: ^testin
 
 	The window this sits in is worth naming, since a limit that catches
 	nothing is worse than no limit. Four callers dialling one after another,
-	which is what the queue used to cost, is four budgets. A single caller
+	each on a budget of its own, is four budgets. A single caller
 	coming out of the queue and dialling on the full timeout rather than on
 	what it had left - the narrower regression - is two. Measured, this lands
 	a little over one.
@@ -1210,13 +1132,13 @@ test_waiting_for_a_dial_is_bounded_by_the_callers_own_timeout :: proc(t: ^testin
 		testing.expectf(t, false, "cannot read the listener's port: %v", berr)
 		return
 	}
-	_ = net.set_option(listener, .Receive_Timeout, 50 * time.Millisecond)
+	set_or_fail(t, listener, .Receive_Timeout, 50 * time.Millisecond)
 
 	m := Mute_Mock {
 		listener = listener,
 		held     = make([dynamic]net.TCP_Socket, 0, LEGS),
 	}
-	acceptor := thread.create_and_start_with_poly_data(&m, mute_mock_loop)
+	acceptor := must_start(t, thread.create_and_start_with_poly_data(&m, mute_mock_loop))
 	defer {
 		sync.atomic_store(&m.stop, true)
 		thread.join(acceptor)
@@ -1249,7 +1171,7 @@ test_waiting_for_a_dial_is_bounded_by_the_callers_own_timeout :: proc(t: ^testin
 			id      = 0x8888,
 			timeout = BUDGET,
 		}
-		threads[i] = thread.create_and_start_with_poly_data(&legs[i], pipe_leg)
+		threads[i] = must_start(t, thread.create_and_start_with_poly_data(&legs[i], pipe_leg))
 	}
 	for th in threads {
 		thread.join(th)
@@ -1270,19 +1192,18 @@ test_waiting_for_a_dial_is_bounded_by_the_callers_own_timeout :: proc(t: ^testin
 	)
 }
 
-
 /*
 One `send` costs one timeout, not one per stage it happens to pass through.
 
 Waiting for somebody else's dial, dialling, asking, and then the retry of a
-connection found dead are four stages, and each one used to start its own clock
-from whatever it was handed. An upstream that answers once and then goes quiet
-walks a query through the worst of them: the query on the established
-connection runs out its timeout, that marks the connection dead - which is what
-makes a server that vanished recoverable at all - and the retry then dialled
-and asked again on a fresh budget. Twice the timeout for a query whose caller
-stopped waiting after one, with an upstream worker held for all of it and
-`attempts` above this ready to multiply it.
+connection found dead are four stages, all on the one clock the query started
+with. An upstream that answers once and then goes quiet walks a query through
+the worst of them: the query on the established connection runs out its
+timeout, that marks the connection dead - which is what makes a server that
+vanished recoverable at all - and a retry that dialled and asked again on a
+fresh budget would cost twice the timeout for a query whose caller stopped
+waiting after one, with an upstream worker held for all of it and `attempts`
+above this ready to multiply it.
 
 The recovery does not depend on that retry and this does not remove it: what
 the retry is for is a connection found dead *before* any time was spent on it,
@@ -1314,7 +1235,7 @@ test_one_send_costs_one_timeout :: proc(t: ^testing.T) {
 		testing.expectf(t, false, "cannot read the listener's port: %v", berr)
 		return
 	}
-	_ = net.set_option(listener, .Receive_Timeout, 50 * time.Millisecond)
+	set_or_fail(t, listener, .Receive_Timeout, 50 * time.Millisecond)
 
 	// Answers on any connection, but only once: the first query establishes the
 	// shared connection and every query after it is met with silence, on that
@@ -1325,7 +1246,7 @@ test_one_send_costs_one_timeout :: proc(t: ^testing.T) {
 		budget      = 1,
 		threads     = make([dynamic]^thread.Thread, 0, 4),
 	}
-	acceptor := thread.create_and_start_with_poly_data(&m, wedge_mock_loop)
+	acceptor := must_start(t, thread.create_and_start_with_poly_data(&m, wedge_mock_loop))
 	defer {
 		sync.atomic_store(&m.stop, true)
 		thread.join(acceptor)
@@ -1355,7 +1276,7 @@ test_one_send_costs_one_timeout :: proc(t: ^testing.T) {
 		id      = 0x9999,
 		timeout = BUDGET,
 	}
-	warmup := thread.create_and_start_with_poly_data(&warm, pipe_leg)
+	warmup := must_start(t, thread.create_and_start_with_poly_data(&warm, pipe_leg))
 	thread.join(warmup)
 	thread.destroy(warmup)
 	if warm.err != .None {
@@ -1364,7 +1285,7 @@ test_one_send_costs_one_timeout :: proc(t: ^testing.T) {
 	}
 
 	/*
-	On the established connection, which is now silent. All but the last of
+	On the established connection, which has gone silent. All but the last of
 	these only count towards `PIPE_SILENT_TIMEOUTS`; the last is the one that
 	marks the connection dead, and so the only one that could go on to retry.
 	It is the one worth a clock.
@@ -1376,7 +1297,7 @@ test_one_send_costs_one_timeout :: proc(t: ^testing.T) {
 			id      = 0xaaaa,
 			timeout = BUDGET,
 		}
-		th := thread.create_and_start_with_poly_data(&warming, pipe_leg)
+		th := must_start(t, thread.create_and_start_with_poly_data(&warming, pipe_leg))
 		thread.join(th)
 		thread.destroy(th)
 	}
@@ -1388,7 +1309,7 @@ test_one_send_costs_one_timeout :: proc(t: ^testing.T) {
 		timeout = BUDGET,
 	}
 	start := time.tick_now()
-	second := thread.create_and_start_with_poly_data(&quiet, pipe_leg)
+	second := must_start(t, thread.create_and_start_with_poly_data(&quiet, pipe_leg))
 	thread.join(second)
 	thread.destroy(second)
 	took := time.tick_since(start)
@@ -1432,11 +1353,13 @@ stall_mock_loop :: proc(m: ^Stall_Mock) {
 		return
 	}
 	defer net.close(client)
-	_ = net.set_option(client, .Receive_Timeout, 50 * time.Millisecond)
+	if !mock_bound(client, 50 * time.Millisecond) {
+		return
+	}
 
 	// The warm-up, answered whole: it is what establishes the shared
 	// connection and fixes the budget a half-read message is finished on.
-	warm, warm_ok := stall_read_query(m, client)
+	warm, warm_ok := read_query_until_stop(client, &m.stop)
 	if !warm_ok {
 		return
 	}
@@ -1449,7 +1372,7 @@ stall_mock_loop :: proc(m: ^Stall_Mock) {
 	}
 
 	// Then one length, in two pieces, with nothing behind it.
-	next, next_ok := stall_read_query(m, client)
+	next, next_ok := read_query_until_stop(client, &m.stop)
 	if !next_ok {
 		return
 	}
@@ -1461,47 +1384,10 @@ stall_mock_loop :: proc(m: ^Stall_Mock) {
 	}
 	if m.second_at > 0 {
 		time.sleep(m.second_at)
-		_ = write_all_tcp(client, prefix[1:])
+		_ = write_all_tcp(client, prefix[1:]) // lint:allow a reply lost here fails the exchange under test
 	}
 
 	hold_until_stop(&m.stop)
-}
-
-@(private = "file")
-stall_read_query :: proc(m: ^Stall_Mock, client: net.TCP_Socket) -> (query: []u8, ok: bool) {
-	length_buf: [2]u8
-	if !stall_read(m, client, length_buf[:]) {
-		return nil, false
-	}
-	length := int(length_buf[0]) << 8 | int(length_buf[1])
-	if length < dns.HEADER_SIZE || length > dns.MAX_MESSAGE {
-		return nil, false
-	}
-	query = make([]u8, length, context.allocator)
-	if !stall_read(m, client, query) {
-		delete(query)
-		return nil, false
-	}
-	return query, true
-}
-
-@(private = "file")
-stall_read :: proc(m: ^Stall_Mock, client: net.TCP_Socket, buf: []u8) -> bool {
-	got := 0
-	for got < len(buf) {
-		if sync.atomic_load(&m.stop) {
-			return false
-		}
-		n, err := net.recv_tcp(client, buf[got:])
-		if netx.timed_out(err) {
-			continue
-		}
-		if err != nil || n <= 0 {
-			return false
-		}
-		got += n
-	}
-	return true
 }
 
 /*
@@ -1524,9 +1410,10 @@ test_a_half_read_message_gets_one_budget :: proc(t: ^testing.T) {
 	// Most of a budget, so the second byte lands well inside the first clock
 	// and leaves little of it for what follows.
 	SECOND_AT :: 400 * time.Millisecond
-	// One budget and a margin. Two clocks is SECOND_AT + BUDGET, a full
-	// quarter-second above this.
+	// One budget and a margin. Two clocks is SECOND_AT + BUDGET, a fifth of a
+	// second above this.
 	LIMIT :: 8 * BUDGET / 6
+	#assert(SECOND_AT + BUDGET - LIMIT == 200 * time.Millisecond)
 
 	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
 	if lerr != nil {
@@ -1539,13 +1426,13 @@ test_a_half_read_message_gets_one_budget :: proc(t: ^testing.T) {
 		testing.expectf(t, false, "cannot read the listener's port: %v", berr)
 		return
 	}
-	_ = net.set_option(listener, .Receive_Timeout, 50 * time.Millisecond)
+	set_or_fail(t, listener, .Receive_Timeout, 50 * time.Millisecond)
 
 	m := Stall_Mock {
 		listener  = listener,
 		second_at = SECOND_AT,
 	}
-	responder := thread.create_and_start_with_poly_data(&m, stall_mock_loop)
+	responder := must_start(t, thread.create_and_start_with_poly_data(&m, stall_mock_loop))
 	defer {
 		sync.atomic_store(&m.stop, true)
 		thread.join(responder)
@@ -1570,7 +1457,7 @@ test_a_half_read_message_gets_one_budget :: proc(t: ^testing.T) {
 		id      = 0xbbbb,
 		timeout = BUDGET,
 	}
-	warmup := thread.create_and_start_with_poly_data(&warm, pipe_leg)
+	warmup := must_start(t, thread.create_and_start_with_poly_data(&warm, pipe_leg))
 	thread.join(warmup)
 	thread.destroy(warmup)
 	if warm.err != .None {
@@ -1585,7 +1472,7 @@ test_a_half_read_message_gets_one_budget :: proc(t: ^testing.T) {
 		timeout = BUDGET,
 	}
 	start := time.tick_now()
-	th := thread.create_and_start_with_poly_data(&stalled, pipe_leg)
+	th := must_start(t, thread.create_and_start_with_poly_data(&stalled, pipe_leg))
 	thread.join(th)
 	thread.destroy(th)
 	took := time.tick_since(start)
@@ -1599,7 +1486,6 @@ test_a_half_read_message_gets_one_budget :: proc(t: ^testing.T) {
 		BUDGET,
 	)
 }
-
 
 /*
 A reader that took the socket on late is still back inside a bounded overrun.
@@ -1645,14 +1531,14 @@ test_a_late_reader_overruns_by_the_grace_not_the_timeout :: proc(t: ^testing.T) 
 		testing.expectf(t, false, "cannot read the listener's port: %v", berr)
 		return
 	}
-	_ = net.set_option(listener, .Receive_Timeout, 50 * time.Millisecond)
+	set_or_fail(t, listener, .Receive_Timeout, 50 * time.Millisecond)
 
 	// One byte of a length, late, and nothing behind it ever.
 	m := Stall_Mock {
 		listener = listener,
 		first_at = FIRST_AT,
 	}
-	responder := thread.create_and_start_with_poly_data(&m, stall_mock_loop)
+	responder := must_start(t, thread.create_and_start_with_poly_data(&m, stall_mock_loop))
 	defer {
 		sync.atomic_store(&m.stop, true)
 		thread.join(responder)
@@ -1677,7 +1563,7 @@ test_a_late_reader_overruns_by_the_grace_not_the_timeout :: proc(t: ^testing.T) 
 		id      = 0xdddd,
 		timeout = BUDGET,
 	}
-	warmup := thread.create_and_start_with_poly_data(&warm, pipe_leg)
+	warmup := must_start(t, thread.create_and_start_with_poly_data(&warm, pipe_leg))
 	thread.join(warmup)
 	thread.destroy(warmup)
 	if warm.err != .None {
@@ -1692,7 +1578,7 @@ test_a_late_reader_overruns_by_the_grace_not_the_timeout :: proc(t: ^testing.T) 
 		timeout = BUDGET,
 	}
 	start := time.tick_now()
-	th := thread.create_and_start_with_poly_data(&late, pipe_leg)
+	th := must_start(t, thread.create_and_start_with_poly_data(&late, pipe_leg))
 	thread.join(th)
 	thread.destroy(th)
 	took := time.tick_since(start)
@@ -1711,15 +1597,14 @@ test_a_late_reader_overruns_by_the_grace_not_the_timeout :: proc(t: ^testing.T) 
 /*
 A write that put nothing on the wire leaves the connection where it found it.
 
-The read path has said this from the start: a read that only ran out of time
-consumed nothing, so the stream is still in frame and what happened is one
+As on the read path, a read that only ran out of time consumed nothing, so the stream is still in frame and what happened is one
 caller's timeout rather than everybody's failure. The write has to say the
 same, and for a sharper reason - the caller this bites is one that arrived with
 its deadline already gone, and the connection it would take down is one every
 other query in flight is using. A burst coming out of the dial queue is exactly
 that: `get_pipe` lets a caller through on a nanosecond, and the first of them
-to reach the write would destroy the connection that was just dialled for the
-rest of them, which is the churn this whole change exists to remove.
+to reach the write would otherwise destroy the connection that was just dialled
+for the rest of them.
 
 Driven through the internals rather than through `exchange`, because what has
 to be observed is the connection's state and not the query's answer.
@@ -1737,7 +1622,7 @@ test_a_write_that_sent_nothing_leaves_the_connection_alone :: proc(t: ^testing.T
 		testing.expectf(t, false, "cannot read the listener's port: %v", berr)
 		return
 	}
-	_ = net.set_option(listener, .Receive_Timeout, 50 * time.Millisecond)
+	set_or_fail(t, listener, .Receive_Timeout, 50 * time.Millisecond)
 
 	// Nothing has to answer: the write is what is under test, and it never
 	// gets as far as needing a reply.
@@ -1745,7 +1630,7 @@ test_a_write_that_sent_nothing_leaves_the_connection_alone :: proc(t: ^testing.T
 		listener = listener,
 		held     = make([dynamic]net.TCP_Socket, 0, 2),
 	}
-	acceptor := thread.create_and_start_with_poly_data(&m, mute_mock_loop)
+	acceptor := must_start(t, thread.create_and_start_with_poly_data(&m, mute_mock_loop))
 	defer {
 		sync.atomic_store(&m.stop, true)
 		thread.join(acceptor)
@@ -1798,12 +1683,11 @@ A server that recycles its connection costs nobody an answer.
 Every DNS-over-TCP server hangs up on a connection eventually - the two public
 resolvers this was written for do it inside fifteen seconds of idleness - so a
 query landing on one that has just been recycled is ordinary operation. The
-retry in `exchange_pipelined` is what makes it invisible, and it used to have a
-hole in it: a connection this query had dialled itself was the one case not
-retried, on the reading that a brand new connection failing means the server is
-broken. A peer that limits how often a source may connect refuses a new
-connection just as readily, and then the query that paid for the dial was the
-only one with no second chance.
+retry in `exchange_pipelined` is what makes it invisible, and it covers a
+connection this query dialled itself too. A brand new connection failing does
+not mean the server is broken: a peer that limits how often a source may
+connect refuses a new connection just as readily, and the query that paid for
+the dial gets its second chance like any other.
 
 The mock answers one query, hangs up, and answers everything after that on the
 next connection. What is asserted is that nothing about this reached the
@@ -1821,16 +1705,16 @@ Recycle_Mock :: struct {
 
 @(private = "file")
 recycle_mock_loop :: proc(m: ^Recycle_Mock) {
-	for !sync.atomic_load(&m.stop) {
-		client, _, aerr := net.accept_tcp(m.listener)
-		if aerr != nil {
-			if netx.timed_out(aerr) {
-				continue
-			}
-			return
+	for {
+		client, accepted := accept_until_stop(m.listener, &m.stop)
+		if !accepted {
+			break
 		}
 		n := sync.atomic_add(&m.conns, 1)
-		_ = net.set_option(client, .Receive_Timeout, 200 * time.Millisecond)
+		if !mock_bound(client, 200 * time.Millisecond) {
+			net.close(client)
+			continue
+		}
 		// The first connection answers `before` queries and hangs up; later
 		// ones stay put, which is what the retry has to find.
 		budget := m.before if n == 0 else max(int)
@@ -1839,24 +1723,11 @@ recycle_mock_loop :: proc(m: ^Recycle_Mock) {
 		// `IO_Error` where a FIN is `Peer_Closed`. The connection being
 		// recycled is the orderly one, and it is the one under test.
 		for i := 0; ; i += 1 {
-			length_buf: [2]u8
-			if !recycle_read(m, client, length_buf[:]) {
+			q, read := read_query_until_stop(client, &m.stop, context.temp_allocator)
+			if !read || i >= budget {
 				break
 			}
-			ln := int(length_buf[0]) << 8 | int(length_buf[1])
-			if ln < dns.HEADER_SIZE || ln > 4096 {
-				break
-			}
-			q := make([]u8, ln, context.temp_allocator)
-			if !recycle_read(m, client, q) {
-				break
-			}
-			if i >= budget {
-				break
-			}
-			out := make([]u8, 2 + ln, context.temp_allocator)
-			out[0], out[1] = length_buf[0], length_buf[1]
-			copy(out[2:], q)
+			out := frame_tcp(q)
 			out[4] |= 0x80
 			if _, werr := net.send_tcp(client, out); werr != nil {
 				break
@@ -1866,25 +1737,6 @@ recycle_mock_loop :: proc(m: ^Recycle_Mock) {
 		net.close(client)
 		free_all(context.temp_allocator)
 	}
-}
-
-@(private = "file")
-recycle_read :: proc(m: ^Recycle_Mock, socket: net.TCP_Socket, buf: []u8) -> bool {
-	got := 0
-	for got < len(buf) {
-		if sync.atomic_load(&m.stop) {
-			return false
-		}
-		n, err := net.recv_tcp(socket, buf[got:])
-		if netx.timed_out(err) {
-			continue
-		}
-		if err != nil || n <= 0 {
-			return false
-		}
-		got += n
-	}
-	return true
 }
 
 @(test)
@@ -1898,16 +1750,15 @@ test_a_recycled_connection_costs_no_answer_and_no_health :: proc(t: ^testing.T) 
 		net.close(listener)
 		return
 	}
-	_ = net.set_option(listener, .Receive_Timeout, 200 * time.Millisecond)
+	set_or_fail(t, listener, .Receive_Timeout, 200 * time.Millisecond)
 
 	m := Recycle_Mock {
 		listener = listener,
 		// Nothing at all on the first connection: accepted, then dropped. So
-		// the query that dialled it is the one that has to survive, which is
-		// the case the retry used to skip.
+		// the query that dialled it is the one that has to survive.
 		before   = 0,
 	}
-	responder := thread.create_and_start_with_poly_data(&m, recycle_mock_loop)
+	responder := must_start(t, thread.create_and_start_with_poly_data(&m, recycle_mock_loop))
 	defer {
 		sync.atomic_store(&m.stop, true)
 		thread.join(responder)
@@ -1956,11 +1807,11 @@ test_a_recycled_connection_costs_no_answer_and_no_health :: proc(t: ^testing.T) 
 /*
 A peer hanging up does not bench the server.
 
-`FAILURE_THRESHOLD` of these in a row used to park an upstream for `COOLDOWN`
-and send every query in that window somewhere else - an outage far larger than
-the one query that failed, on a server that was answering everything else. The
-count still reaches the endpoint, because a server that really does close every
-connection has to be nameable; what it no longer reaches is health.
+Parking an upstream for `COOLDOWN` over `FAILURE_THRESHOLD` of these in a row
+would send every query in that window somewhere else - an outage far larger
+than the one query that failed, on a server that was answering everything else.
+The count reaches the endpoint, because a server that really does close every
+connection has to be nameable; it does not reach health.
 */
 @(test)
 test_a_hang_up_is_counted_but_does_not_park_the_upstream :: proc(t: ^testing.T) {
@@ -2033,13 +1884,6 @@ test_a_server_that_closes_everything_is_parked_eventually :: proc(t: ^testing.T)
 }
 
 /*
-The idle ceiling comes down to what the peer will actually hold.
-
-Neither public resolver advertises edns-tcp-keepalive, so being hung up on is
-the only way to learn the figure, and the shipped thirty seconds is longer than
-either of them keeps a connection.
-*/
-/*
 The locked accessor, under the lock, as `close_pipe` and `get_pipe` take it.
 
 Here rather than beside `pipe_idle_ceiling_locked` because production has no
@@ -2054,6 +1898,13 @@ idle_ceiling :: proc(u: ^Upstream) -> time.Duration {
 	return pipe_idle_ceiling_locked(u)
 }
 
+/*
+The idle ceiling comes down to what the peer will actually hold.
+
+Neither public resolver advertises edns-tcp-keepalive, so being hung up on is
+the only way to learn the figure, and the shipped thirty seconds is longer than
+either of them keeps a connection.
+*/
 @(test)
 test_the_idle_ceiling_is_learned_from_being_hung_up_on :: proc(t: ^testing.T) {
 	u, uerr := make_upstream(
@@ -2123,7 +1974,7 @@ test_grooming_a_live_connection_returns :: proc(t: ^testing.T) {
 		net.close(listener)
 		return
 	}
-	_ = net.set_option(listener, .Receive_Timeout, 200 * time.Millisecond)
+	set_or_fail(t, listener, .Receive_Timeout, 200 * time.Millisecond)
 
 	// Answers everything, so the sweep below finds a connection rather than
 	// the nil the deadlock hides behind.
@@ -2131,7 +1982,7 @@ test_grooming_a_live_connection_returns :: proc(t: ^testing.T) {
 		listener = listener,
 		before   = max(int),
 	}
-	responder := thread.create_and_start_with_poly_data(&m, recycle_mock_loop)
+	responder := must_start(t, thread.create_and_start_with_poly_data(&m, recycle_mock_loop))
 	defer {
 		sync.atomic_store(&m.stop, true)
 		thread.join(responder)
@@ -2192,13 +2043,13 @@ test_a_timeout_does_not_teach_an_idle_ceiling :: proc(t: ^testing.T) {
 		net.close(listener)
 		return
 	}
-	_ = net.set_option(listener, .Receive_Timeout, 50 * time.Millisecond)
+	set_or_fail(t, listener, .Receive_Timeout, 50 * time.Millisecond)
 
 	m := Silent_Mock {
 		listener = listener,
 		threads  = make([dynamic]^thread.Thread, 0, 2),
 	}
-	acceptor := thread.create_and_start_with_poly_data(&m, silent_mock_loop)
+	acceptor := must_start(t, thread.create_and_start_with_poly_data(&m, silent_mock_loop))
 	defer {
 		sync.atomic_store(&m.stop, true)
 		thread.join(acceptor)
@@ -2325,16 +2176,16 @@ Truncate_Mock :: struct {
 
 @(private = "file")
 truncate_mock_loop :: proc(m: ^Truncate_Mock) {
-	for !sync.atomic_load(&m.stop) {
-		client, _, aerr := net.accept_tcp(m.listener)
-		if aerr != nil {
-			if netx.timed_out(aerr) {
-				continue
-			}
-			return
+	for {
+		client, accepted := accept_until_stop(m.listener, &m.stop)
+		if !accepted {
+			break
 		}
 		sync.atomic_add(&m.conns, 1)
-		_ = net.set_option(client, .Receive_Timeout, 200 * time.Millisecond)
+		if !mock_bound(client, 200 * time.Millisecond) {
+			net.close(client)
+			continue
+		}
 		truncate_serve(m, client)
 		net.close(client)
 		free_all(context.temp_allocator)
@@ -2343,45 +2194,16 @@ truncate_mock_loop :: proc(m: ^Truncate_Mock) {
 
 @(private = "file")
 truncate_serve :: proc(m: ^Truncate_Mock, client: net.TCP_Socket) {
-	length_buf: [2]u8
-	if !truncate_read(m, client, length_buf[:]) {
-		return
-	}
-	ln := int(length_buf[0]) << 8 | int(length_buf[1])
-	if ln < dns.HEADER_SIZE || ln > 4096 {
-		return
-	}
-	q := make([]u8, ln, context.temp_allocator)
-	if !truncate_read(m, client, q) {
+	q, read := read_query_until_stop(client, &m.stop, context.temp_allocator)
+	if !read {
 		return
 	}
 	// The length prefix of a whole reply, and half of the reply. Half rather
 	// than none, because none is the hang-up this is meant not to be.
-	half := min(max(ln / 2, dns.HEADER_SIZE), ln - 1)
-	out := make([]u8, 2 + half, context.temp_allocator)
-	out[0], out[1] = length_buf[0], length_buf[1]
-	copy(out[2:], q[:half])
+	half := min(max(len(q) / 2, dns.HEADER_SIZE), len(q) - 1)
+	out := frame_tcp(q)[:2 + half]
 	out[4] |= 0x80
-	_, _ = net.send_tcp(client, out)
-}
-
-@(private = "file")
-truncate_read :: proc(m: ^Truncate_Mock, socket: net.TCP_Socket, buf: []u8) -> bool {
-	got := 0
-	for got < len(buf) {
-		if sync.atomic_load(&m.stop) {
-			return false
-		}
-		n, err := net.recv_tcp(socket, buf[got:])
-		if netx.timed_out(err) {
-			continue
-		}
-		if err != nil || n <= 0 {
-			return false
-		}
-		got += n
-	}
-	return true
+	_, _ = net.send_tcp(client, out) // lint:allow a reply lost here fails the exchange under test
 }
 
 @(test)
@@ -2395,12 +2217,12 @@ test_a_truncated_pipelined_reply_is_not_a_hang_up :: proc(t: ^testing.T) {
 		net.close(listener)
 		return
 	}
-	_ = net.set_option(listener, .Receive_Timeout, 200 * time.Millisecond)
+	set_or_fail(t, listener, .Receive_Timeout, 200 * time.Millisecond)
 
 	m := Truncate_Mock {
 		listener = listener,
 	}
-	responder := thread.create_and_start_with_poly_data(&m, truncate_mock_loop)
+	responder := must_start(t, thread.create_and_start_with_poly_data(&m, truncate_mock_loop))
 	defer {
 		sync.atomic_store(&m.stop, true)
 		thread.join(responder)
@@ -2465,13 +2287,13 @@ test_a_cancelled_reader_does_not_spin_on_its_loop :: proc(t: ^testing.T) {
 	if !testing.expectf(t, lerr == nil, "cannot listen on loopback: %v", lerr) {
 		return
 	}
-	bound, _ := net.bound_endpoint(listener)
-	_ = net.set_option(listener, .Receive_Timeout, 50 * time.Millisecond)
+	bound := endpoint_or_fail(t, listener)
+	set_or_fail(t, listener, .Receive_Timeout, 50 * time.Millisecond)
 	m := Silent_Mock {
 		listener = listener,
 		threads  = make([dynamic]^thread.Thread, 0, 1),
 	}
-	acceptor := thread.create_and_start_with_poly_data(&m, silent_mock_loop)
+	acceptor := must_start(t, thread.create_and_start_with_poly_data(&m, silent_mock_loop))
 	defer {
 		sync.atomic_store(&m.stop, true)
 		thread.join(acceptor)
@@ -2508,36 +2330,11 @@ test_a_cancelled_reader_does_not_spin_on_its_loop :: proc(t: ^testing.T) {
 	_, _ = loop.spawn(l, proc(data: rawptr) {pipe_leg((^Pipe_Leg)(data))}, &leg)
 	// The premise: the query is on the wire, so the caller is past its dial and
 	// waiting on the reply.
-	for start := time.tick_now(); sync.atomic_load(&m.got) == 0 && time.tick_since(start) < 5 * time.Second; {
-		time.sleep(time.Millisecond)
-	}
-	testing.expect(t, sync.atomic_load(&m.got) > 0, "the query never reached the upstream")
+	got_one :: proc(m: ^$M) -> bool {return sync.atomic_load(&m.got) > 0}
+	testing.expect(t, testkit.wait_until(&m, got_one, 5 * time.Second), "the query never reached the upstream")
 
-	Stopper :: struct {
-		l:    ^loop.Loop,
-		th:   ^thread.Thread,
-		done: sync.Sema,
-	}
-	stopper := Stopper {
-		l  = l,
-		th = th,
-	}
-	waiter := thread.create_and_start_with_poly_data(&stopper, proc(s: ^Stopper) {
-		loop.stop(s.l)
-		loop.cancel_all(s.l)
-		thread.join(s.th)
-		sync.sema_post(&s.done)
-	})
 	// Well short of the caller's ten seconds, and well past what a loop with
 	// nothing to spin on takes to stop.
-	stopped := sync.sema_wait_with_timeout(&stopper.done, 3 * time.Second)
-	testing.expect(t, stopped, "the loop did not stop: the cancelled caller is still reading")
-	if !stopped {
-		_ = sync.sema_wait_with_timeout(&stopper.done, 15 * time.Second)
-	}
-	thread.join(waiter)
-	thread.destroy(waiter)
-	thread.destroy(th)
-	loop.destroy(l)
+	testing.expect(t, stop_loop_within(t, l, th, 3 * time.Second), "the loop did not stop: the cancelled caller is still reading")
 	testing.expectf(t, leg.err == .Timeout, "the cancelled caller ended as %v, expected a timeout", leg.err)
 }

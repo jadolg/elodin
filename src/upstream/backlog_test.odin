@@ -141,10 +141,11 @@ test_the_gauge_decides_whether_slow_replies_are_a_queue :: proc(t: ^testing.T) {
 	defer free_conn(b.c)
 	g := &b.c.backlog
 	testing.expect(t, backlogged(b.c, left), "a window and a gauge both slow did not shut the gate")
-	testing.expect(t, pipe_window_slow(b.c, left), "the window of slow replies was not seen as one")
 
 	g.gauge_waited = floor + left / 2 - time.Millisecond
 	testing.expect(t, !backlogged(b.c, left), "slow names shut the gate with the gauge back quickly")
+	// The window is as slow as it was: the gauge is what opened the gate.
+	testing.expect(t, pipe_window_slow(b.c, left), "the window of slow replies was not seen as one")
 
 	// A gauge still out decides on what it has waited so far, ahead of the
 	// last one back.
@@ -345,8 +346,9 @@ as long as any of them was on the connection.
 @(test)
 test_a_shut_gate_lets_one_probe_through :: proc(t: ^testing.T) {
 	left := time.Second
+	// Replies, and the last gauge, a gauge interval old: the next gauge is due.
 	b: Backlogged
-	make_backlogged(&b, time.Second)
+	make_backlogged(&b, PIPE_GAUGE_EVERY)
 	defer free_conn(b.c)
 	c := b.c
 
@@ -389,8 +391,9 @@ would hold the gate shut behind a query nobody let through to open it.
 @(test)
 test_a_query_in_a_gone_probe_s_place_is_no_probe :: proc(t: ^testing.T) {
 	left := time.Second
+	// Replies, and the last gauge, a gauge interval old: the next gauge is due.
 	b: Backlogged
-	make_backlogged(&b, time.Second)
+	make_backlogged(&b, PIPE_GAUGE_EVERY)
 	defer free_conn(b.c)
 	c := b.c
 
@@ -766,10 +769,8 @@ test_a_gauge_goes_out_in_its_querys_write :: proc(t: ^testing.T) {
 	}
 
 	want: [2 + dns.HEADER_SIZE + 2 + len(PIPE_GAUGE)]u8
-	want[1] = dns.HEADER_SIZE
-	copy(want[2:], query[:])
-	want[2 + dns.HEADER_SIZE + 1] = len(PIPE_GAUGE)
-	copy(want[2 + dns.HEADER_SIZE + 2:], gauge[:])
+	copy(want[:], frame_tcp(query[:]))
+	copy(want[2 + dns.HEADER_SIZE:], frame_tcp(gauge[:]))
 	got: [len(want)]u8
 	n := 0
 	for n < len(got) {

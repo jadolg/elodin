@@ -102,13 +102,15 @@ echo_tcp_serve :: proc(listener: net.TCP_Socket) {
 		return
 	}
 	defer net.close(client)
-	_ = net.set_option(client, .Receive_Timeout, 5 * R_TIMEOUT)
+	if !mock_bound(client, 5 * R_TIMEOUT) {
+		return
+	}
 	for {
 		frame: [2 + 512]u8
 		if read_full_tcp(client, frame[:2]) != .None {
 			return
 		}
-		n := int(frame[0]) << 8 | int(frame[1])
+		n := tcp_length(frame[:2])
 		if n < dns.HEADER_SIZE || n > len(frame) - 2 || read_full_tcp(client, frame[2:][:n]) != .None {
 			return
 		}
@@ -136,20 +138,20 @@ start_echo :: proc(t: ^testing.T) -> (f: Echo_Fixture, ok: bool) {
 		if !testing.expectf(t, lerr == nil, "cannot listen on loopback: %v", lerr) {
 			return
 		}
-		bound, _ := net.bound_endpoint(listener)
+		bound := endpoint_or_fail(t, listener)
 		udp, held := refusing_udp(t, bound.port)
 		if !held {
 			net.close(listener)
 			continue
 		}
-		_ = net.set_option(listener, .Receive_Timeout, R_TIMEOUT)
+		set_or_fail(t, listener, .Receive_Timeout, R_TIMEOUT)
 		u, built := udp_upstream(t, bound.port)
 		if !built {
 			net.close(listener)
 			linux.close(udp)
 			return
 		}
-		answerer := thread.create_and_start_with_poly_data(listener, echo_tcp_serve)
+		answerer := must_start(t, thread.create_and_start_with_poly_data(listener, echo_tcp_serve))
 		return Echo_Fixture{listener = listener, udp = udp, u = u, answerer = answerer}, true
 	}
 	testing.expect(t, false, "no loopback port is free on both TCP and UDP")
@@ -224,7 +226,7 @@ test_a_udp_refusal_waits_on_udp_past_a_full_connection :: proc(t: ^testing.T) {
 
 	// A connection of its own would be waiting in the backlog by now, since the
 	// answerer is busy with the shared one.
-	_ = net.set_option(f.listener, .Receive_Timeout, 10 * time.Millisecond)
+	set_or_fail(t, f.listener, .Receive_Timeout, 10 * time.Millisecond)
 	if extra, _, aerr := net.accept_tcp(f.listener); aerr == nil {
 		net.close(extra)
 		testing.expect(t, false, "the check dialled a connection of its own past the full one")

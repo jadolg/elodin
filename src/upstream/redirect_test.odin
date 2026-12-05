@@ -33,7 +33,10 @@ hop_mock_run :: proc(m: ^Hop_Mock) {
 		if err != nil {
 			return
 		}
-		_ = net.set_option(client, .Receive_Timeout, 2 * time.Second)
+		if !mock_bound(client, 2 * time.Second) {
+			net.close(client)
+			return
+		}
 		request: [dynamic]u8
 		buf: [1024]u8
 		for !strings.contains(string(request[:]), "\r\n\r\n") {
@@ -71,7 +74,7 @@ fetch_through :: proc(t: ^testing.T, path: string, replies: []string) -> (body: 
 	m := new(Hop_Mock, context.temp_allocator)
 	m.listener = listener
 	m.replies = replies
-	server := thread.create_and_start_with_poly_data(m, hop_mock_run)
+	server := must_start(t, thread.create_and_start_with_poly_data(m, hop_mock_run))
 	b, ferr := fetch_url(fmt.tprintf("http://127.0.0.1:%d%s", bound.port, path), nil, 2 * time.Second, 5 * time.Second, context.temp_allocator)
 	// A fetch that stopped early leaves the mock in accept: dial it out.
 	for i := sync.atomic_load(&m.served); i < len(replies); i += 1 {
@@ -133,11 +136,11 @@ test_fetch_url_follows_a_network_path_location :: proc(t: ^testing.T) {
 		return
 	}
 	defer net.close(dest)
-	dest_bound, _ := net.bound_endpoint(dest)
+	dest_bound := endpoint_or_fail(t, dest)
 	m := new(Hop_Mock, context.temp_allocator)
 	m.listener = dest
 	m.replies = {OK_REPLY}
-	server := thread.create_and_start_with_poly_data(m, hop_mock_run)
+	server := must_start(t, thread.create_and_start_with_poly_data(m, hop_mock_run))
 	body, err, lines, ok := fetch_through(t, "/a", {found(fmt.tprintf("//127.0.0.1:%d/b?x", dest_bound.port))})
 	if sync.atomic_load(&m.served) == 0 {
 		if s, e := net.dial_tcp(dest_bound); e == nil {

@@ -41,7 +41,9 @@ reset_then_stall :: proc(m: ^Stall_Mock) {
 	}
 	defer net.close(second)
 	sync.atomic_add(&m.stalled, 1)
-	_ = net.set_option(second, .Receive_Timeout, 3 * time.Second)
+	if !mock_bound(second, 3 * time.Second) {
+		return
+	}
 	buf: [512]u8
 	for {
 		n, rerr := net.recv_tcp(second, buf[:])
@@ -73,7 +75,7 @@ test_open_stream_spends_one_deadline_across_the_retry :: proc(t: ^testing.T) {
 	if !testing.expectf(t, berr == nil, "cannot read the listener's port: %v", berr) {
 		return
 	}
-	_ = net.set_option(listener, .Receive_Timeout, 3 * time.Second)
+	set_or_fail(t, listener, .Receive_Timeout, 3 * time.Second)
 
 	cctx, cerr := tlsx.client_context(false)
 	if !testing.expectf(t, cerr == .None, "client_context: %v", cerr) {
@@ -86,7 +88,7 @@ test_open_stream_spends_one_deadline_across_the_retry :: proc(t: ^testing.T) {
 		listener = listener,
 		reset_at = 700 * time.Millisecond,
 	}
-	mock_thread := thread.create_and_start_with_poly_data(&m, reset_then_stall)
+	mock_thread := must_start(t, thread.create_and_start_with_poly_data(&m, reset_then_stall))
 
 	start := time.tick_now()
 	stream, oerr := open_stream(bound, cctx, "", BUDGET)
