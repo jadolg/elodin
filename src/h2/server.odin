@@ -186,10 +186,8 @@ Stream :: struct {
 	// DATA payload taken on this stream, padding included: what it has spent of
 	// its flow-control window. See RECV_WINDOW.
 	received:     int,
-	// The request's `content-length`, which its DATA has to add up to (RFC
-	// 9113 8.1.1), saturated at MAX_BODY + 1; `has_length` false for none.
-	declared:     int,
-	has_length:   bool,
+	// The request's `content-length`.
+	length:       Content_Length,
 }
 
 Conn :: struct {
@@ -886,7 +884,8 @@ handle_continuation :: proc(c: ^Conn, h: Frame_Header, payload: []u8) -> bool {
 }
 
 /*
-Whether a decoded request header list is malformed under RFC 9113 8.2 and 8.3.
+Whether a decoded request header list is malformed under RFC 9113 8.2 and 8.3,
+and its `content-length` where it is not.
 
 One pass over the list, no allocation. `finish_headers` keeps six fields and
 drops the rest, so without this the checks the specification asks for would be
@@ -902,24 +901,24 @@ codebase already refuses the same shapes, and the two should not disagree about
 what a request is.
 */
 @(private)
-request_is_malformed :: proc(headers: []Header_Field) -> bool {
+request_is_malformed :: proc(headers: []Header_Field) -> (malformed: bool, length: Content_Length) {
 	shape: Request_Shape
 	for f in headers {
 		if len(f.name) == 0 {
-			return true
+			return true, {}
 		}
 		if f.name[0] == ':' {
 			if take_pseudo(&shape, f) {
-				return true
+				return true, {}
 			}
 			continue
 		}
 		shape.seen_regular = true
 		if take_field(&shape, f) {
-			return true
+			return true, {}
 		}
 	}
-	return shape_is_malformed(shape)
+	return shape_is_malformed(shape), shape.length
 }
 
 // What `request_is_malformed` gathers of a request's header section on its way
@@ -931,7 +930,7 @@ Request_Shape :: struct {
 	// Set by the first ordinary field, which is where the pseudo-headers end.
 	seen_regular: bool,
 	have_content_type: bool,
-	have_content_length: bool,
+	length: Content_Length,
 	host: string,
 	have_host: bool,
 }
@@ -1020,11 +1019,7 @@ take_field :: proc(r: ^Request_Shape, f: Header_Field) -> bool {
 		one, or a value that is not a length is malformed, as on HTTP/1.1:
 		a hop in front may have framed the body by whichever it read.
 		*/
-		if r.have_content_length {
-			return true
-		}
-		r.have_content_length = true
-		if _, ok := parse_content_length(f.value, MAX_BODY); !ok {
+		if content_length_take(&r.length, f.value) {
 			return true
 		}
 	}
@@ -1209,11 +1204,13 @@ finish_headers :: proc(c: ^Conn, s: ^Stream, block: []u8) -> bool {
 	over, and the field that would break the promise is dropped by the loop
 	below before anyone above could see it.
 	*/
-	if request_is_malformed(headers) {
+	malformed, length := request_is_malformed(headers)
+	if malformed {
 		sent := stream_error(c, s.id, .Protocol_Error)
 		close_stream(c, s.id, peer_sending = !s.end_stream)
 		return sent
 	}
+	s.length = length
 
 	req := new(Request, c.allocator)
 	if req == nil {
@@ -1253,9 +1250,6 @@ finish_headers :: proc(c: ^Conn, s: ^Stream, block: []u8) -> bool {
 			take(&req.content_type, f.value, c.allocator, &dry)
 		case "accept":
 			take(&req.accept, f.value, c.allocator, &dry)
-		case "content-length":
-			// One, and a length: `request_is_malformed` has seen to both.
-			s.declared, s.has_length = parse_content_length(f.value, MAX_BODY)
 		}
 	}
 	if dry {
@@ -1484,7 +1478,7 @@ store_data :: proc(c: ^Conn, s: ^Stream, data: []u8, frame_len: int) -> (code: E
 	oversized := need > MAX_BODY || s.received > RECV_WINDOW / 2
 	// Past its own `content-length`: malformed already (RFC 9113 8.1.1),
 	// so refused now rather than buffered to its end.
-	past := s.has_length && need > s.declared
+	past := content_length_exceeds(s.length, need)
 	grow := 0
 	if need > cap(s.body) {
 		grow = min(max(need, 2 * cap(s.body)), MAX_BODY) - cap(s.body)
@@ -1575,7 +1569,7 @@ dispatch :: proc(c: ^Conn, s: ^Stream, req: ^Request) -> bool {
 	one place every request's content is complete - HEADERS ending the stream,
 	the DATA that ends it, or trailers - and before a handler is given it.
 	*/
-	if s.has_length && s.declared != len(s.body) {
+	if content_length_differs(s.length, len(s.body)) {
 		request_destroy(c, req)
 		sent := stream_error(c, s.id, .Protocol_Error)
 		close_stream(c, s.id)

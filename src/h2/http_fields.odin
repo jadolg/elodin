@@ -127,6 +127,39 @@ parse_content_length :: proc(value: string, limit: int) -> (length: int, ok: boo
 }
 
 /*
+A message's `content-length`, which its DATA has to add up to (RFC 9113
+8.1.1): `declared` saturated at MAX_BODY + 1, `has` false for none. Request and
+response alike.
+*/
+@(private)
+Content_Length :: struct {
+	declared: int,
+	has:      bool,
+}
+
+// Take a `content-length` field value into `cl`: malformed where it is not a
+// length (RFC 9110 8.6) or the message already has one.
+@(private)
+content_length_take :: proc(cl: ^Content_Length, value: string) -> (malformed: bool) {
+	n, ok := parse_content_length(value, MAX_BODY)
+	malformed = !ok || cl.has
+	cl.declared, cl.has = n, true
+	return
+}
+
+// Whether `n` bytes of content run past the declared length.
+@(private)
+content_length_exceeds :: proc(cl: Content_Length, n: int) -> bool {
+	return cl.has && n > cl.declared
+}
+
+// Whether a message's whole content, `n` bytes, is not the declared length.
+@(private)
+content_length_differs :: proc(cl: Content_Length, n: int) -> bool {
+	return cl.has && n != cl.declared
+}
+
+/*
 An HTTP/1 `HTTP-version`: `HTTP/` `DIGIT` `.` `DIGIT`, case-sensitively, and
 nothing on either side of it (RFC 9112 2.3) - the request line's third token, or
 the first eight bytes of a status line.

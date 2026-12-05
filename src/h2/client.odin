@@ -129,10 +129,8 @@ Client_Stream :: struct {
 	// This end failed the response's head as malformed (RFC 9113 8.1.1), so it
 	// has no status a caller may act on; see client_finish_headers.
 	malformed:   bool,
-	// The final head's `content-length`, which its DATA has to add up to (RFC
-	// 9113 8.1.1), saturated at MAX_BODY + 1; `has_length` false for none.
-	declared:    int,
-	has_length:  bool,
+	// The final head's `content-length`.
+	length:      Content_Length,
 	// The request was a HEAD, whose response has no content whatever its
 	// `content-length` says (RFC 9110 9.3.2).
 	head:        bool,
@@ -660,7 +658,7 @@ client_finish_headers :: proc(c: ^Client, stream_id: u32) -> bool {
 			ordinary fields are held to 8.2 as the trailers are.
 			*/
 			s.status = 0
-			s.has_length = false
+			s.length = {}
 			seen_status, seen_regular := false, false
 			for f in headers {
 				if len(f.name) > 0 && f.name[0] == ':' {
@@ -677,9 +675,7 @@ client_finish_headers :: proc(c: ^Client, stream_id: u32) -> bool {
 					}
 					// One, and a length (RFC 9110 8.6), as a request's is.
 					if f.name == "content-length" {
-						n, ok := parse_content_length(f.value, MAX_BODY)
-						malformed ||= !ok || s.has_length
-						s.declared, s.has_length = n, true
+						malformed ||= content_length_take(&s.length, f.value)
 					}
 				}
 			}
@@ -834,7 +830,7 @@ client_store_data :: proc(c: ^Client, s: ^Client_Stream, data: []u8, frame_len: 
 	early = !s.final
 	// Past the response's own `content-length`: malformed already (RFC 9113
 	// 8.1.1), so failed now rather than buffered to its end.
-	early ||= s.has_length && client_content_defined(s) && len(s.body) + len(data) > s.declared
+	early ||= client_content_defined(s) && content_length_exceeds(s.length, len(s.body) + len(data))
 	if early {
 		s.reset = true
 		loop.cond_broadcast(&c.cond)
@@ -908,10 +904,7 @@ Whether a response's DATA adds up to its `content-length`, at its end (RFC 9113
 */
 @(private)
 client_content_matches :: proc(s: ^Client_Stream) -> bool {
-	if !s.has_length || !client_content_defined(s) {
-		return true
-	}
-	return s.declared == len(s.body)
+	return !client_content_defined(s) || !content_length_differs(s.length, len(s.body))
 }
 
 // Whether a response has content to be held to its `content-length`: not one
