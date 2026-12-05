@@ -15,7 +15,8 @@ rewrites:
 - Rewrites are matched before everything else, the block lists included.
 - Wildcards match subdomains only: `*.lan` covers `host.lan`, not `lan`.
   Quote them: unquoted, `*` starts a YAML alias and the file is refused.
-  A wildcard on the root (`*.`) would match every name and is refused.
+  A wildcard on the root (`*.`, or `*` alone) would match every name and is
+  refused.
 - Names are compared ignoring ASCII case only. Ordinary spaces around a name
   are trimmed.
 - A domain or answer name holding a character outside ASCII is refused, and

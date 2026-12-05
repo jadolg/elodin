@@ -294,7 +294,10 @@ test_a_pinned_log_is_named_by_the_file_it_is :: proc(t: ^testing.T) {
 	if !testing.expect(t, os.write_entire_file(target, nil) == nil, "cannot make the log") {
 		return
 	}
-	defer os.remove(target)
+	defer {
+		err := os.remove(target)
+		testing.expectf(t, err == nil, "cannot remove %s: %v", target, err)
+	}
 	link := strings.concatenate({tree.dir, "/elodin.log"}, context.temp_allocator)
 	if !testing.expect(t, os.symlink(target, link) == nil, "cannot link the log") {
 		return

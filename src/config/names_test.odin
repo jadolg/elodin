@@ -94,10 +94,8 @@ test_a_default_name_names_one_thing :: proc(t: ^testing.T) {
 			expect_loads(t, c.src)
 			continue
 		}
-		expect_refused(t, c.src, c.want)
-		_, err := load_string(c.src, context.temp_allocator)
-		if e, has := err.?; has {
-			for m in e.messages {
+		if messages, ok := expect_refused(t, c.src, c.want); ok {
+			for m in messages {
 				testing.expectf(t, !strings.contains(m, "a=") && !strings.contains(m, "k="), "the refusal shows the query: %s", m)
 			}
 		}

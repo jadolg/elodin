@@ -771,8 +771,9 @@ Server_Config :: struct {
 	// `dns.MAX_CHARACTER_STRING` bytes.
 	identity_text:              string,
 	rate_limit:                 Rate_Limit_Config,
-	// What the derived sizes were derived from, when they were. Not a setting:
-	// filled in at load so startup and `--check` can report it.
+	// The machine the load measured, and which sizes were derived from it. Not
+	// a setting: filled in at load so startup and `--check` can report it. A
+	// reload keeps the startup one, which sized what it cannot resize.
 	sizing:                     Sizing,
 }
 
@@ -1103,8 +1104,7 @@ Metrics_Config :: struct {
 
 /*
 The names the RFCs reserve on the forward side, answered here instead of being
-forwarded. `localzones.odin` in the server package holds the table and argues
-which names are in it.
+forwarded. `special_use_zones` holds the table these keys switch.
 
 `enabled` is the whole table. `localhost.` and `invalid.` have no key of their
 own under it and are not meant to grow one; the four that do - `onion.`,
@@ -1241,68 +1241,8 @@ default_config :: proc() -> Config {
 		level   = .Info,
 		queries = false,
 	}
-	c.server = Server_Config {
-		client_timeout             = 10 * time.Second,
-		sandbox                    = .Basic,
-		max_connections            = DEFAULT_MAX_CONNECTIONS,
-		// Zero, and worked out from `max_connections` at load: an operator who
-		// raises the table expects one client's share to move with it, and a
-		// figure written here would stay at half of the default table for ever.
-		max_connections_per_prefix = 0,
-		// Zero, worked out at load from the memory this machine actually has.
-		max_pending                = 0,
-		// The local networks, and nothing else: a resolver that has not been
-		// configured must not be an open one. See `DEFAULT_ALLOW_FROM`.
-		allow_from                 = DEFAULT_ALLOW_FROM,
-		// The DNS Flag Day 2020 figure. See the field, and the measurement in
-		// bench/results/2026-08-06-edns-response-sizes.md.
-		max_udp_response           = DEFAULT_MAX_UDP_RESPONSE,
-		/*
-		On by default, and generous.
-
-		A resolver that answers anything from anywhere is an amplifier, and the
-		default has to be a bound rather than an invitation to configure one.
-		Five hundred responses a second to one /24 is far past what a household
-		or an office behind one NAT asks for - the busiest of those is a few
-		dozen - and far under what makes reflection worth an attacker's
-		bandwidth. Every second query past it comes back truncated rather than
-		dropped - up to the 62 a second those answers have a budget of their
-		own for - so a client that really is that busy keeps resolving, over
-		TCP.
-		*/
-		rate_limit                 = Rate_Limit_Config{enabled = true, responses_per_second = 500, slip = 2},
-	}
-	c.listeners.udp = Listener {
-		enabled        = true,
-		address        = "0.0.0.0",
-		port           = 53,
-		// Zero, and worked out from the machine at load, for the reason
-		// `max_pending` is: one reader per usable CPU is a property of the
-		// box rather than a number anybody wants to maintain, and a figure
-		// written here would be one on every machine that installs this.
-		readers        = 0,
-		receive_buffer = DEFAULT_UDP_RECEIVE_BUFFER,
-	}
-	c.listeners.tcp = Listener {
-		enabled = true,
-		address = "0.0.0.0",
-		port    = 53,
-	}
-	c.listeners.dot = Listener {
-		enabled = false,
-		address = "0.0.0.0",
-		port    = 853,
-	}
-	c.listeners.doh = Listener {
-		enabled           = false,
-		address           = "0.0.0.0",
-		port              = 443,
-		path              = "/dns-query",
-		// On by default once DoH itself is: an iOS or macOS device points at this
-		// resolver by installing the profile served here, and the file gives away
-		// nothing the DoH URL does not already. Set it to "" to withhold it.
-		mobileconfig_path = "/apple-doh.mobileconfig",
-	}
+	c.server = default_server()
+	c.listeners = default_listeners()
 	c.upstream = Upstream_Config {
 		strategy     = .Failover,
 		timeout      = 5 * time.Second,
@@ -1310,21 +1250,7 @@ default_config :: proc() -> Config {
 		max_idle     = 8,
 		idle_timeout = 30 * time.Second,
 	}
-	c.cache = Cache_Config {
-		enabled       = true,
-		max_entries   = 10000,
-		max_bytes     = cache.DEFAULT_MAX_BYTES,
-		min_ttl       = 0,
-		max_ttl       = cache.DEFAULT_MAX_TTL,
-		negative_ttl  = 300,
-		serve_stale   = false,
-		// RFC 8767 section 5's recommended client response timer. It costs
-		// nothing while `serve_stale` is off, which is the default.
-		stale_timeout = 1800 * time.Millisecond,
-		prefetch      = true,
-		// BIND's eligibility figure (`prefetch 2 9`).
-		prefetch_min_ttl = 9,
-	}
+	c.cache = default_cache()
 	c.blocking = Blocking_Config {
 		enabled     = true,
 		response    = .NX_Domain,
@@ -1357,22 +1283,7 @@ default_config :: proc() -> Config {
 		enabled        = false,
 		allow_loopback = false,
 	}
-	c.special_use = Special_Use_Config {
-		enabled   = true,
-		// On: an upstream that can answer a `.onion` name is a Tor-aware
-		// resolver somebody stood up deliberately, and turning this off is how
-		// they say so.
-		onion     = true,
-		// Off. See the field comments: these are reserved names that working
-		// networks serve today, and answering them here would take a site's own
-		// hostnames away on an upgrade.
-		local     = false,
-		test      = false,
-		home_arpa = false,
-		// On. See the field comment: a router that answers these has a route,
-		// which wins, and everything else was fetching AS112's NXDOMAIN.
-		private_reverse = true,
-	}
+	c.special_use = default_special_use()
 	c.metrics = Metrics_Config {
 		enabled = false,
 		address = "127.0.0.1",
@@ -1380,4 +1291,118 @@ default_config :: proc() -> Config {
 		path    = "/metrics",
 	}
 	return c
+}
+
+// The `server` section's defaults.
+@(private)
+default_server :: proc() -> Server_Config {
+	return Server_Config {
+		client_timeout             = 10 * time.Second,
+		sandbox                    = .Basic,
+		max_connections            = DEFAULT_MAX_CONNECTIONS,
+		// Zero, and worked out from `max_connections` at load: an operator who
+		// raises the table expects one client's share to move with it, and a
+		// figure written here would stay at half of the default table for ever.
+		max_connections_per_prefix = 0,
+		// Zero, worked out at load from the memory this machine actually has.
+		max_pending                = 0,
+		// The local networks, and nothing else: a resolver that has not been
+		// configured must not be an open one. See `DEFAULT_ALLOW_FROM`.
+		allow_from                 = DEFAULT_ALLOW_FROM,
+		// The DNS Flag Day 2020 figure. See the field, and the measurement in
+		// bench/results/2026-08-06-edns-response-sizes.md.
+		max_udp_response           = DEFAULT_MAX_UDP_RESPONSE,
+		/*
+		On by default, and generous.
+
+		A resolver that answers anything from anywhere is an amplifier, and the
+		default has to be a bound rather than an invitation to configure one.
+		Five hundred responses a second to one /24 is far past what a household
+		or an office behind one NAT asks for - the busiest of those is a few
+		dozen - and far under what makes reflection worth an attacker's
+		bandwidth. Every second query past it comes back truncated rather than
+		dropped - up to the 62 a second those answers have a budget of their
+		own for - so a client that really is that busy keeps resolving, over
+		TCP.
+		*/
+		rate_limit                 = Rate_Limit_Config{enabled = true, responses_per_second = 500, slip = 2},
+	}
+}
+
+// The `listeners` section's defaults.
+@(private)
+default_listeners :: proc() -> (l: Listeners) {
+	l.udp = Listener {
+		enabled        = true,
+		address        = "0.0.0.0",
+		port           = dns.DEFAULT_PORT,
+		// Zero, and worked out from the machine at load, for the reason
+		// `max_pending` is: one reader per usable CPU is a property of the
+		// box rather than a number anybody wants to maintain, and a figure
+		// written here would be one on every machine that installs this.
+		readers        = 0,
+		receive_buffer = DEFAULT_UDP_RECEIVE_BUFFER,
+	}
+	l.tcp = Listener {
+		enabled = true,
+		address = "0.0.0.0",
+		port    = dns.DEFAULT_PORT,
+	}
+	l.dot = Listener {
+		enabled = false,
+		address = "0.0.0.0",
+		port    = dns.DOT_DEFAULT_PORT,
+	}
+	l.doh = Listener {
+		enabled           = false,
+		address           = "0.0.0.0",
+		port              = dns.DOH_DEFAULT_PORT,
+		path              = "/dns-query",
+		// On by default once DoH itself is: an iOS or macOS device points at this
+		// resolver by installing the profile served here, and the file gives away
+		// nothing the DoH URL does not already. Set it to "" to withhold it.
+		mobileconfig_path = "/apple-doh.mobileconfig",
+	}
+	return l
+}
+
+// The `cache` section's defaults.
+@(private)
+default_cache :: proc() -> Cache_Config {
+	return Cache_Config {
+		enabled       = true,
+		max_entries   = 10000,
+		max_bytes     = cache.DEFAULT_MAX_BYTES,
+		min_ttl       = 0,
+		max_ttl       = cache.DEFAULT_MAX_TTL,
+		negative_ttl  = 300,
+		serve_stale   = false,
+		// RFC 8767 section 5's recommended client response timer. It costs
+		// nothing while `serve_stale` is off, which is the default.
+		stale_timeout = 1800 * time.Millisecond,
+		prefetch      = true,
+		// BIND's eligibility figure (`prefetch 2 9`).
+		prefetch_min_ttl = 9,
+	}
+}
+
+// The `special_use` section's defaults.
+@(private)
+default_special_use :: proc() -> Special_Use_Config {
+	return Special_Use_Config {
+		enabled   = true,
+		// On: an upstream that can answer a `.onion` name is a Tor-aware
+		// resolver somebody stood up deliberately, and turning this off is how
+		// they say so.
+		onion     = true,
+		// Off. See `Special_Use_Config`: these are reserved names that working
+		// networks serve today, and answering them here would take a site's own
+		// hostnames away on an upgrade.
+		local     = false,
+		test      = false,
+		home_arpa = false,
+		// On. See `Special_Use_Config`: a router that answers these has a route,
+		// which wins, and everything else would fetch AS112's NXDOMAIN.
+		private_reverse = true,
+	}
 }
