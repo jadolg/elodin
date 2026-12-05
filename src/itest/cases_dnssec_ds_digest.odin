@@ -1,8 +1,5 @@
 package itest
 
-import "core:fmt"
-import "elodin:dns"
-
 /*
 Issue #686: RFC 4509 section 3 has a validator ignore a SHA-1 DS when the DS
 set holds a SHA-256 one. Served by the binary over UDP, each zone's DS set holds
@@ -199,7 +196,7 @@ DD_FIXTURES := []Fixture{
 }
 
 run_dnssec_ds_digest_cases :: proc(r: ^Runner) {
-	mock := signed_mock(r, "dnssec-ds-digest", DD_FIXTURES)
+	mock := fixture_mock(r, "dnssec-ds-digest", DD_FIXTURES)
 	srv, udp_port, ok := start_signed_pair(r, mock, DD_ANCHOR, "dnssec: a SHA-1 DS beside a stronger one")
 	if !ok {
 		return
@@ -207,31 +204,16 @@ run_dnssec_ds_digest_cases :: proc(r: ^Runner) {
 	defer mock_stop(mock)
 	defer stop_server(&srv)
 
-	verdicts := [?]struct {
-		qname: string,
-		rcode: dns.Rcode,
-	} {
+	verdicts := [?]Verdict_Row {
 		// The premise: this host follows a SHA-1 DS at all, or the bogus
 		// cases below would be bogus for that alone.
-		{"www.ddsha1.", .No_Error},
-		{"www.ddboth.", .No_Error},
-		{"www.ddwrong.", .Serv_Fail},
-		{"www.ddwrong384.", .Serv_Fail},
+		{qname = "www.ddsha1.", rcode = .No_Error},
+		{qname = "www.ddboth.", rcode = .No_Error},
+		{qname = "www.ddwrong.", rcode = .Serv_Fail},
+		{qname = "www.ddwrong384.", rcode = .Serv_Fail},
 		// A SHA-256 DS one byte short is no SHA-256 DS, so the SHA-1 one is
 		// followed.
-		{"www.ddshort.", .No_Error},
+		{qname = "www.ddshort.", rcode = .No_Error},
 	}
-	cases: [len(verdicts)]Signed_Verdict
-	for v, i in verdicts {
-		cases[i] = Signed_Verdict {
-			name  = fmt.aprintf("dnssec: %s, a SHA-1 DS beside a stronger one, is %s", v.qname, "secure" if v.rcode == .No_Error else "bogus"),
-			qname = v.qname,
-			rcode = v.rcode,
-		}
-	}
-	// On the heap: `end_case` frees the temporary allocator after every case.
-	defer for c in cases {
-		delete(c.name)
-	}
-	check_signed_verdicts(r, udp_port, cases[:])
+	check_verdict_rows(r, udp_port, verdicts[:], suffix = ", a SHA-1 DS beside a stronger one,")
 }

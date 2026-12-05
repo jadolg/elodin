@@ -176,7 +176,6 @@ answer out of order (RFC 7766 section 7). A slow newest one is worth gauging
 (`PIPE_GAUGE`). All of them slow is not yet a queue: a client choosing names
 an upstream is slow on fills the window as well.
 */
-@(private)
 PIPE_BACKLOG_SAMPLES :: 8
 
 /*

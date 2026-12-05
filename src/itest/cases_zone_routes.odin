@@ -2,6 +2,7 @@ package itest
 
 import "core:fmt"
 import "core:strings"
+import "elodin:config"
 import "elodin:dns"
 import "elodin:testkit"
 
@@ -654,7 +655,7 @@ run_zone_route_cases :: proc(r: ^Runner) {
 			defer stop_server(&anchored)
 			res := query_udp(
 				anchored_port,
-				build_query("vault.corp.example.", u16(dns.Type.A), edns_size = 1232, dnssec_ok = true),
+				build_query("vault.corp.example.", u16(dns.Type.A), edns_size = config.DEFAULT_MAX_UDP_RESPONSE, dnssec_ok = true),
 			)
 			if check(r, res.ok, "no response for the signed routed name") {
 				h := parse_header(r, res.wire)

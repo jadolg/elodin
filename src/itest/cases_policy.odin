@@ -4,6 +4,7 @@ import "core:fmt"
 import "core:slice"
 import "core:strings"
 import "core:time"
+import "elodin:config"
 import "elodin:dns"
 import "elodin:testkit"
 
@@ -834,7 +835,7 @@ run_cache_cases :: proc(r: ^Runner) {
 	defer mock_stop(mock)
 
 	udp_port := next_port(r)
-	config := base_config(
+	cfg := base_config(
 		udp_port,
 		upstream_at(upstream_port),
 		timeout = "3s",
@@ -842,7 +843,7 @@ run_cache_cases :: proc(r: ^Runner) {
 		cache = "{ enabled: true, max_entries: 100, min_ttl: 30, negative_ttl: 60 }",
 	)
 
-	srv, ok := start_server(r, Server_Options{config = config, udp_port = udp_port, tcp_port = udp_port})
+	srv, ok := start_server(r, Server_Options{config = cfg, udp_port = udp_port, tcp_port = udp_port})
 	if !ok {
 		return
 	}
@@ -1056,10 +1057,10 @@ run_cache_cases :: proc(r: ^Runner) {
 	start_case(r, "cache: an OPT record does not cross from an EDNS client to one without")
 	{
 		mock_reset_counts(mock)
-		filled := query_udp(udp_port, build_query(MIXED_EDNS_FIRST, u16(dns.Type.A), id = 12, edns_size = 1232))
+		filled := query_udp(udp_port, build_query(MIXED_EDNS_FIRST, u16(dns.Type.A), id = 12, edns_size = config.DEFAULT_MAX_UDP_RESPONSE))
 		if check(r, filled.ok, "no response to the EDNS client") {
 			check_eq_int(r, mock_total(mock), 1, "upstream queries after the EDNS client")
-			check_eq_int(r, int(dns.peek_udp_size(filled.wire)), 1232, "the payload size the EDNS client is told")
+			check_eq_int(r, int(dns.peek_udp_size(filled.wire)), config.DEFAULT_MAX_UDP_RESPONSE, "the payload size the EDNS client is told")
 
 			bare := query_udp(udp_port, build_query(MIXED_EDNS_FIRST, u16(dns.Type.A), id = 13))
 			if check(r, bare.ok, "no response to the client without EDNS") {
@@ -1098,14 +1099,14 @@ run_cache_cases :: proc(r: ^Runner) {
 			// no OPT record in it.
 			check(r, !has_opt_record(r, filled.wire), "the client without EDNS was given an OPT record")
 
-			edns := query_udp(udp_port, build_query(MIXED_BARE_FIRST, u16(dns.Type.A), id = 15, edns_size = 1232))
+			edns := query_udp(udp_port, build_query(MIXED_BARE_FIRST, u16(dns.Type.A), id = 15, edns_size = config.DEFAULT_MAX_UDP_RESPONSE))
 			if check(r, edns.ok, "no response to the EDNS client") {
 				check_eq_int(r, mock_total(mock), 1, "upstream queries after the cache hit")
 				if check(r, has_opt_record(r, edns.wire), "an EDNS client got a cached answer with no OPT record") {
 					check_eq_int(
 						r,
 						int(dns.peek_udp_size(edns.wire)),
-						1232,
+						config.DEFAULT_MAX_UDP_RESPONSE,
 						"the payload size the EDNS client is told",
 					)
 				}

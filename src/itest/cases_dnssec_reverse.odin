@@ -1,5 +1,6 @@
 package itest
 
+import "elodin:config"
 import "elodin:dns"
 
 /*
@@ -223,7 +224,7 @@ R6_FIXTURES := []Fixture{
 }
 
 run_dnssec_reverse_cases :: proc(r: ^Runner) {
-	mock := signed_mock(r, "dnssec-reverse", R6_FIXTURES)
+	mock := fixture_mock(r, "dnssec-reverse", R6_FIXTURES)
 	srv, udp_port, ok := start_signed_pair(r, mock, R6_ANCHOR, "dnssec: ipv6 reverse")
 	if !ok {
 		return
@@ -233,7 +234,7 @@ run_dnssec_reverse_cases :: proc(r: ^Runner) {
 
 	start_case(r, "dnssec: a full-length ipv6 reverse name is validated, not refused")
 	{
-		res := query_udp(udp_port, build_query(R6_QNAME, u16(dns.Type.PTR), edns_size = 1232, dnssec_ok = true))
+		res := query_udp(udp_port, build_query(R6_QNAME, u16(dns.Type.PTR), edns_size = config.DEFAULT_MAX_UDP_RESPONSE, dnssec_ok = true))
 		if check(r, res.ok, "no response") {
 			h := parse_header(r, res.wire)
 			check_eq_int(r, h.rcode, int(dns.Rcode.NX_Domain), "rcode for a signed ipv6 reverse name error")
@@ -252,7 +253,7 @@ run_dnssec_reverse_cases :: proc(r: ^Runner) {
 		// in-addr.arpa. says nothing about one. Nothing signs this one here, so it fails closed - what
 		// matters is that both names reach a verdict of their own rather than
 		// one being decided by its length.
-		res := query_udp(udp_port, build_query("8.8.8.8.in-addr.arpa.", u16(dns.Type.PTR), edns_size = 1232))
+		res := query_udp(udp_port, build_query("8.8.8.8.in-addr.arpa.", u16(dns.Type.PTR), edns_size = config.DEFAULT_MAX_UDP_RESPONSE))
 		if check(r, res.ok, "no response") {
 			h := parse_header(r, res.wire)
 			check_eq_int(r, h.rcode, int(dns.Rcode.Serv_Fail), "rcode for an unsigned ipv4 reverse name")

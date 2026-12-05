@@ -135,16 +135,7 @@ run_metrics_cases :: proc(r: ^Runner) {
 					send; this gauge alone is not.
 					*/
 					// Until it settles, with no deadline of its own, as for `wait_started`.
-					inflight := -1
-					hang := wait_on(&srv)
-					for !stop_waiting(hang) {
-						runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
-						scrape := http_request(metrics_port, "GET", "/metrics", context.temp_allocator)
-						if inflight = metric_value(string(scrape.body), "elodin_queries_inflight"); inflight == 0 {
-							break
-						}
-						time.sleep(10 * time.Millisecond) // lint:allow a poll of a gauge, which raises no event
-					}
+					_, inflight := wait_metric_at_most(&srv, metrics_port, "elodin_queries_inflight", 0)
 					check_eq_int(r, inflight, 0, "elodin_queries_inflight once the four were answered")
 					check(r, metric_value(page, "elodin_queries_inflight_max") >= config.MIN_DERIVED_PENDING, "elodin_queries_inflight_max is missing or below the derived floor")
 				}
@@ -268,6 +259,8 @@ wait_metric_at_least :: proc(
 Wait until the metric `name` is `want` or less, for no longer than `within`, or
 until `stop_waiting` says to stop. `last` is the reading it stopped on, -1 for
 none. `within` is checked between reads, each of which `metrics_page` bounds.
+With `sum`, the reading is `metric_sum` of every label set's sample, and a sum of
+0 is no reading.
 */
 wait_metric_at_most :: proc(
 	srv: ^Server,
@@ -275,11 +268,12 @@ wait_metric_at_most :: proc(
 	name: string,
 	want: int,
 	within := WAIT_HANG,
+	sum := false,
 ) -> (
 	reached: bool,
 	last: int,
 ) {
-	return wait_metric(srv, metrics_port, name, "", want, at_most = true, within = within)
+	return wait_metric(srv, metrics_port, name, "", want, at_most = true, within = within, sum = sum)
 }
 
 // `wait_metric_at_least` and `wait_metric_at_most`, `at_most` choosing which.
@@ -291,6 +285,7 @@ wait_metric :: proc(
 	want: int,
 	at_most: bool,
 	within: time.Duration,
+	sum := false,
 ) -> (
 	reached: bool,
 	last: int,
@@ -304,6 +299,12 @@ wait_metric :: proc(
 		runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
 		page := metrics_page(srv, metrics_port)
 		last = metric_value(page, name)
+		if sum {
+			last = metric_sum(page, name)
+			if last == 0 {
+				last = -1
+			}
+		}
 		if extra := metric_value(page, plus) if plus != "" else 0; last >= 0 && extra >= 0 {
 			last += extra
 		} else {

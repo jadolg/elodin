@@ -1,5 +1,6 @@
 package itest
 
+import "core:encoding/endian"
 import "core:fmt"
 import "core:net"
 import "core:slice"
@@ -7,7 +8,6 @@ import "core:time"
 import "elodin:config"
 import "elodin:dns"
 import "elodin:server"
-import "elodin:testkit"
 import "elodin:upstream"
 
 /*
@@ -87,15 +87,14 @@ check_primed :: proc(r: ^Runner, res: Query_Result, rcode: dns.Rcode) -> (issued
 	if !check(r, found, "the priming answer carries no COOKIE option") || !check_eq_int(r, len(got), server.COOKIE_REPLY_LEN, "cookie length") {
 		return nil
 	}
-	check(r, slice.equal(got[:8], CLIENT_COOKIE), "the client cookie was not echoed")
+	check(r, slice.equal(got[:server.COOKIE_CLIENT_LEN], CLIENT_COOKIE), "the client cookie was not echoed")
 	return got
 }
 
 run_cookie_cases :: proc(r: ^Runner) {
-	upstream_port := next_port(r)
-	mock := mock_make("cookie", upstream_port)
 	f := fixture("a")
-	mock_reply(mock, f.qname, f.qtype, testkit.unhex(f.response, context.allocator))
+	mock := fixture_mock(r, "cookie", {f})
+	upstream_port := mock.port
 	if !mock_start_or_skip(r, mock, "cookies") {
 		return
 	}
@@ -110,13 +109,13 @@ run_cookie_cases :: proc(r: ^Runner) {
 
 	start_case(r, "cookies: a client cookie comes back with a server cookie behind it")
 	{
-		query := build_query(f.qname, f.qtype, edns_size = 1232, cookie = CLIENT_COOKIE)
+		query := build_query(f.qname, f.qtype, edns_size = config.DEFAULT_MAX_UDP_RESPONSE, cookie = CLIENT_COOKIE)
 		res := query_udp(udp_port, query)
 		if check(r, res.ok, "no response") {
 			got, found := find_cookie(r, res.wire)
 			if check(r, found, "the answer carries no COOKIE option") {
 				check_eq_int(r, len(got), server.COOKIE_REPLY_LEN, "cookie length")
-				check(r, slice.equal(got[:8], CLIENT_COOKIE), "the client cookie was not echoed")
+				check(r, slice.equal(got[:server.COOKIE_CLIENT_LEN], CLIENT_COOKIE), "the client cookie was not echoed")
 			}
 		}
 	}
@@ -124,12 +123,12 @@ run_cookie_cases :: proc(r: ^Runner) {
 
 	start_case(r, "cookies: the same client gets a cookie it can use again")
 	{
-		first := build_query(f.qname, f.qtype, edns_size = 1232, cookie = CLIENT_COOKIE)
+		first := build_query(f.qname, f.qtype, edns_size = config.DEFAULT_MAX_UDP_RESPONSE, cookie = CLIENT_COOKIE)
 		res := query_udp(udp_port, first)
 		if check(r, res.ok, "no response") {
 			issued, found := find_cookie(r, res.wire)
 			if check(r, found, "the answer carries no COOKIE option") {
-				second := build_query(f.qname, f.qtype, id = 0x4243, edns_size = 1232, cookie = issued)
+				second := build_query(f.qname, f.qtype, id = 0x4243, edns_size = config.DEFAULT_MAX_UDP_RESPONSE, cookie = issued)
 				again := query_udp(udp_port, second)
 				if check(r, again.ok, "no response to the second query") {
 					h := parse_header(r, again.wire)
@@ -149,7 +148,7 @@ run_cookie_cases :: proc(r: ^Runner) {
 		// forgery and answer BADCOOKIE instead of the question. What the
 		// upstream sees is elodin's own cookie for it, which is a different
 		// value entirely.
-		query := build_query(f.qname, f.qtype, edns_size = 1232, cookie = CLIENT_COOKIE)
+		query := build_query(f.qname, f.qtype, edns_size = config.DEFAULT_MAX_UDP_RESPONSE, cookie = CLIENT_COOKIE)
 		res := query_udp(udp_port, query)
 		if check(r, res.ok, "no response") {
 			seen := mock_last_query(mock)
@@ -167,7 +166,7 @@ run_cookie_cases :: proc(r: ^Runner) {
 					// Only the cookie goes; the rest of EDNS is still negotiated
 					// end to end.
 					check(r, dns.edns_present(msg), "the OPT record went with it")
-					check_eq_int(r, int(dns.edns_udp_size(msg)), 1232, "advertised buffer size")
+					check_eq_int(r, int(dns.edns_udp_size(msg)), config.DEFAULT_MAX_UDP_RESPONSE, "advertised buffer size")
 				}
 			}
 		}
@@ -176,7 +175,7 @@ run_cookie_cases :: proc(r: ^Runner) {
 
 	start_case(r, "cookies: a client that sends none gets none back")
 	{
-		query := build_query(f.qname, f.qtype, edns_size = 1232)
+		query := build_query(f.qname, f.qtype, edns_size = config.DEFAULT_MAX_UDP_RESPONSE)
 		res := query_udp(udp_port, query)
 		if check(r, res.ok, "no response") {
 			_, found := find_cookie(r, res.wire)
@@ -189,7 +188,7 @@ run_cookie_cases :: proc(r: ^Runner) {
 	{
 		// Nine bytes is neither a client cookie nor a client cookie with a
 		// server cookie behind it (RFC 7873 section 5.2.2).
-		query := build_query(f.qname, f.qtype, edns_size = 1232, cookie = make([]u8, 9, context.temp_allocator))
+		query := build_query(f.qname, f.qtype, edns_size = config.DEFAULT_MAX_UDP_RESPONSE, cookie = make([]u8, 9, context.temp_allocator))
 		res := query_udp(udp_port, query)
 		if check(r, res.ok, "no response") {
 			h := parse_header(r, res.wire)
@@ -245,14 +244,14 @@ run_cookie_rate_limit_cases :: proc(r: ^Runner, upstream_port: int) {
 		// Over TCP, so the cookie costs no datagram token: at a capacity of two,
 		// readiness probes the harness had to retry could already have spent
 		// both, and a dropped first query would fail the case for nothing.
-		first := query_tcp(udp_port, build_query(f.qname, f.qtype, edns_size = 1232, cookie = CLIENT_COOKIE))
+		first := query_tcp(udp_port, build_query(f.qname, f.qtype, edns_size = config.DEFAULT_MAX_UDP_RESPONSE, cookie = CLIENT_COOKIE))
 		issued: []u8
 		found: bool
 		if check(r, first.ok, "no response to the first query") {
 			issued, found = find_cookie(r, first.wire)
 		}
 		if check(r, found, "the first answer carries no cookie") {
-			udp_flood(udp_port, build_query(f.qname, f.qtype, edns_size = 1232), 20, drain = 50 * time.Millisecond)
+			udp_flood(udp_port, build_query(f.qname, f.qtype, edns_size = config.DEFAULT_MAX_UDP_RESPONSE), 20, drain = 50 * time.Millisecond)
 
 			/*
 			Both straight after the flood, the plain one first, so the datagram
@@ -297,7 +296,7 @@ run_cookie_rate_limit_cases :: proc(r: ^Runner, upstream_port: int) {
 				if n < dns.HEADER_SIZE {
 					continue
 				}
-				switch u16(buf[0]) << 8 | u16(buf[1]) {
+				switch endian.unchecked_get_u16be(buf[:n]) {
 				case 0x4245:
 					plain_answered = true
 				case 0x4246:
@@ -318,7 +317,7 @@ run_cookie_rate_limit_cases :: proc(r: ^Runner, upstream_port: int) {
 // Whether a forwarded cookie starts with the client's own.
 @(private = "file")
 forwarded_client_cookie :: proc(forwarded: []u8) -> bool {
-	return slice.equal(forwarded[:min(8, len(forwarded))], CLIENT_COOKIE)
+	return slice.equal(forwarded[:min(upstream.COOKIE_CLIENT_LEN, len(forwarded))], CLIENT_COOKIE)
 }
 
 /*
@@ -341,10 +340,9 @@ start_cookie_pair :: proc(
 	ok: bool,
 ) {
 	f := fixture("a")
-	upstream_port := next_port(r)
-	mock = mock_make(name, upstream_port)
+	mock = fixture_mock(r, name, {f})
+	upstream_port := mock.port
 	mock.cookies = mode
-	mock_reply(mock, f.qname, f.qtype, testkit.unhex(f.response, context.allocator))
 	if !mock_start_or_skip(r, mock, group) {
 		return nil, {}, 0, false
 	}
@@ -391,7 +389,7 @@ run_upstream_cookie_cases :: proc(r: ^Runner) {
 
 		start_case(r, "cookies: the upstream is asked with a cookie, and the answer teaches us one")
 		{
-			res := query_udp(udp_port, build_query(f.qname, f.qtype, edns_size = 1232))
+			res := query_udp(udp_port, build_query(f.qname, f.qtype, edns_size = config.DEFAULT_MAX_UDP_RESPONSE))
 			if check(r, res.ok, "no response") {
 				sent, found := find_cookie(r, mock_last_query(mock))
 				if check(r, found, "the upstream saw no cookie") {
@@ -400,13 +398,13 @@ run_upstream_cookie_cases :: proc(r: ^Runner) {
 				}
 
 				// The second query should carry what the first one learned.
-				second := query_udp(udp_port, build_query("second.example.", u16(dns.Type.A), id = 0x4245, edns_size = 1232))
+				second := query_udp(udp_port, build_query("second.example.", u16(dns.Type.A), id = 0x4245, edns_size = config.DEFAULT_MAX_UDP_RESPONSE))
 				if check(r, second.ok, "no response to the second query") {
 					again, had := find_cookie(r, mock_last_query(mock))
 					if check(r, had, "the second query carried no cookie") {
-						// The client's own and the mock's eight-byte server cookie.
-						check_eq_int(r, len(again), upstream.COOKIE_CLIENT_LEN + 8, "cookie length on the second query")
-						check(r, slice.equal(again[:8], sent), "the client cookie changed between queries")
+						// The client's own and the mock's server cookie.
+						check_eq_int(r, len(again), upstream.COOKIE_CLIENT_LEN + len(MOCK_SERVER_COOKIE), "cookie length on the second query")
+						check(r, slice.equal(again[:upstream.COOKIE_CLIENT_LEN], sent), "the client cookie changed between queries")
 					}
 				}
 			}
@@ -417,7 +415,7 @@ run_upstream_cookie_cases :: proc(r: ^Runner) {
 		{
 			// The client asked for no cookie, so it must get none - least of all
 			// one belonging to the conversation between us and the upstream.
-			res := query_udp(udp_port, build_query(f.qname, f.qtype, id = 0x4246, edns_size = 1232))
+			res := query_udp(udp_port, build_query(f.qname, f.qtype, id = 0x4246, edns_size = config.DEFAULT_MAX_UDP_RESPONSE))
 			if check(r, res.ok, "no response") {
 				_, leaked := find_cookie(r, res.wire)
 				check(r, !leaked, "the upstream's cookie reached the client")
@@ -491,7 +489,7 @@ run_upstream_cookie_cases :: proc(r: ^Runner) {
 
 		start_case(r, "cookies: BADCOOKIE from the upstream is retried, and the client never sees it")
 		{
-			res := query_udp(udp_port, build_query(f.qname, f.qtype, edns_size = 1232))
+			res := query_udp(udp_port, build_query(f.qname, f.qtype, edns_size = config.DEFAULT_MAX_UDP_RESPONSE))
 			if check(r, res.ok, "no response") {
 				h := parse_header(r, res.wire)
 				check_eq_int(r, h.rcode, int(dns.Rcode.No_Error), "rcode")
@@ -514,7 +512,7 @@ run_upstream_cookie_cases :: proc(r: ^Runner) {
 		{
 			// RFC 7873 section 5.3: the retry with a fresh server cookie refused
 			// too, the client SHOULD retry using TCP.
-			res := query_udp(udp_port, build_query(f.qname, f.qtype, edns_size = 1232))
+			res := query_udp(udp_port, build_query(f.qname, f.qtype, edns_size = config.DEFAULT_MAX_UDP_RESPONSE))
 			if check(r, res.ok, "no response") {
 				h := parse_header(r, res.wire)
 				check_eq_int(r, h.rcode, int(dns.Rcode.No_Error), "rcode")
@@ -541,7 +539,7 @@ run_upstream_cookie_cases :: proc(r: ^Runner) {
 
 		start_case(r, "cookies: a client's cookie is replaced even with the client-facing side off")
 		{
-			res := query_udp(udp_port, build_query(f.qname, f.qtype, edns_size = 1232, cookie = CLIENT_COOKIE))
+			res := query_udp(udp_port, build_query(f.qname, f.qtype, edns_size = config.DEFAULT_MAX_UDP_RESPONSE, cookie = CLIENT_COOKIE))
 			if check(r, res.ok, "no response") {
 				forwarded, has_cookie := find_cookie(r, mock_last_query(mock))
 				if check(r, has_cookie, "elodin's own cookie did not go upstream") {
@@ -569,7 +567,7 @@ run_upstream_cookie_cases :: proc(r: ^Runner) {
 
 		start_case(r, "cookies: upstream cookies can be turned off")
 		{
-			res := query_udp(udp_port, build_query(f.qname, f.qtype, edns_size = 1232))
+			res := query_udp(udp_port, build_query(f.qname, f.qtype, edns_size = config.DEFAULT_MAX_UDP_RESPONSE))
 			if check(r, res.ok, "no response") {
 				_, found := find_cookie(r, mock_last_query(mock))
 				check(r, !found, "a cookie went upstream with the setting off")
@@ -592,7 +590,7 @@ run_upstream_cookie_cases :: proc(r: ^Runner) {
 
 		start_case(r, "cookies: a client's cookie is dropped even with both sides off")
 		{
-			res := query_udp(udp_port, build_query(f.qname, f.qtype, edns_size = 1232, cookie = CLIENT_COOKIE))
+			res := query_udp(udp_port, build_query(f.qname, f.qtype, edns_size = config.DEFAULT_MAX_UDP_RESPONSE, cookie = CLIENT_COOKIE))
 			if check(r, res.ok, "no response") {
 				forwarded, found := find_cookie(r, mock_last_query(mock))
 				check(r, !found, "the client's cookie reached the upstream with both sides off")
@@ -622,7 +620,7 @@ run_cookie_require_cases :: proc(r: ^Runner, upstream_port: int) {
 
 	start_case(r, "cookies: require turns an unproven UDP client away with BADCOOKIE")
 	{
-		query := build_query(f.qname, f.qtype, edns_size = 1232, cookie = CLIENT_COOKIE)
+		query := build_query(f.qname, f.qtype, edns_size = config.DEFAULT_MAX_UDP_RESPONSE, cookie = CLIENT_COOKIE)
 		res := query_udp(udp_port, query)
 		if check(r, res.ok, "no response") {
 			msg, decoded := decode_reply(r, res.wire)
@@ -635,7 +633,7 @@ run_cookie_require_cases :: proc(r: ^Runner, upstream_port: int) {
 			// client has no way past it.
 			issued, found := find_cookie(r, res.wire)
 			if check(r, found, "BADCOOKIE without a cookie leaves the client stuck") {
-				retry := build_query(f.qname, f.qtype, id = 0x4244, edns_size = 1232, cookie = issued)
+				retry := build_query(f.qname, f.qtype, id = 0x4244, edns_size = config.DEFAULT_MAX_UDP_RESPONSE, cookie = issued)
 				again := query_udp(udp_port, retry)
 				if check(r, again.ok, "no response to the retry") {
 					h := parse_header(r, again.wire)
@@ -649,7 +647,7 @@ run_cookie_require_cases :: proc(r: ^Runner, upstream_port: int) {
 
 	start_case(r, "cookies: require leaves clients that send no cookie alone")
 	{
-		query := build_query(f.qname, f.qtype, edns_size = 1232)
+		query := build_query(f.qname, f.qtype, edns_size = config.DEFAULT_MAX_UDP_RESPONSE)
 		res := query_udp(udp_port, query)
 		if check(r, res.ok, "no response") {
 			h := parse_header(r, res.wire)
@@ -671,7 +669,7 @@ run_cookie_require_cases :: proc(r: ^Runner, upstream_port: int) {
 	{
 		// The connection already proved the client can receive at the address
 		// it is claiming, which is all the cookie was there to establish.
-		query := build_query(f.qname, f.qtype, edns_size = 1232, cookie = CLIENT_COOKIE)
+		query := build_query(f.qname, f.qtype, edns_size = config.DEFAULT_MAX_UDP_RESPONSE, cookie = CLIENT_COOKIE)
 		res := query_tcp(udp_port, query)
 		if check(r, res.ok, "no response") {
 			h := parse_header(r, res.wire)
@@ -688,7 +686,7 @@ run_cookie_require_cases :: proc(r: ^Runner, upstream_port: int) {
 		issued := check_primed(r, query_udp(udp_port, priming_query(CLIENT_COOKIE)), .No_Error)
 		changed := config_cookies(udp_port, upstream_port, true, secret = "f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff")
 		if issued != nil && check(r, reload_to(r, &srv, changed, "msg=reloaded"), "the reload was not applied") {
-			query := build_query(f.qname, f.qtype, id = 0x4245, edns_size = 1232, cookie = issued)
+			query := build_query(f.qname, f.qtype, id = 0x4245, edns_size = config.DEFAULT_MAX_UDP_RESPONSE, cookie = issued)
 			res := query_udp(udp_port, query)
 			if check(r, res.ok, "no response") {
 				msg, decoded := decode_reply(r, res.wire)

@@ -4,9 +4,9 @@ import "core:fmt"
 import "core:slice"
 import "core:strings"
 import "core:time"
+import "elodin:config"
 import "elodin:dns"
 import "elodin:server"
-import "elodin:testkit"
 
 /*
 DNSSEC validation, end to end.
@@ -42,7 +42,7 @@ dnssec_config :: proc(
 	strings.write_string(&block, extra)
 	return base_config(
 		udp_port,
-		fmt.tprintf("[udp://127.0.0.1:%d]", upstream_port),
+		upstreams_at({upstream_port}, "udp://"),
 		log = log,
 		timeout = "",
 		cache = cache,
@@ -55,12 +55,9 @@ dnssec_config :: proc(
 ROOT_DS :: ". IN DS 20326 8 2 E06D44B80B8F1D39A95C0B0D7C65D08458E880409BBC683457104237C7F8EC8D"
 
 run_dnssec_cases :: proc(r: ^Runner) {
-	upstream_port := next_port(r)
-	mock := mock_make("dnssec", upstream_port)
+	mock := fixture_mock(r, "dnssec", ANCHORED_REVERSE_FIXTURES[:])
+	upstream_port := mock.port
 	mock_synth_all(mock, {203, 0, 113, 55})
-	for f in ANCHORED_REVERSE_FIXTURES {
-		mock_reply(mock, f.qname, f.qtype, testkit.unhex(f.response, context.allocator))
-	}
 	if !mock_start_or_skip(r, mock, "dnssec") {
 		return
 	}
@@ -290,14 +287,14 @@ run_dnssec_cases :: proc(r: ^Runner) {
 				{"168.192.in-addr.arpa. IN DS 18109 15 2 0000000000000000000000000000000000000000000000000000000000000000", .Serv_Fail, false, server.EDE_DNSSEC_BOGUS},
 			}) {
 			anchored_port := next_port(r)
-			config := dnssec_config(
+			cfg := dnssec_config(
 				anchored_port,
 				upstream_port,
 				[]string{ROOT_DS, c.anchor},
 				log = "{ level: info }",
 				extra = "special_use: {private_reverse: false}\n",
 			)
-			anchored, started := start_server(r, Server_Options{config = config, udp_port = anchored_port})
+			anchored, started := start_server(r, Server_Options{config = cfg, udp_port = anchored_port})
 			if !started {
 				continue
 			}
@@ -305,7 +302,7 @@ run_dnssec_cases :: proc(r: ^Runner) {
 
 			covered := query_udp(
 				anchored_port,
-				build_query("1.1.168.192.in-addr.arpa.", u16(dns.Type.PTR), edns_size = 1232, dnssec_ok = true),
+				build_query("1.1.168.192.in-addr.arpa.", u16(dns.Type.PTR), edns_size = config.DEFAULT_MAX_UDP_RESPONSE, dnssec_ok = true),
 			)
 			if check(r, covered.ok, "no response for the anchored name") {
 				h := parse_header(r, covered.wire)
@@ -331,11 +328,8 @@ run_dnssec_cases :: proc(r: ^Runner) {
 		those is still DNSSEC Bogus.
 		*/
 		name :: "dnssec: the walk passes a name owning a CNAME its parent signed"
-		cut_port := next_port(r)
-		cut_mock := mock_make("dnssec-cname-cut", cut_port)
-		for f in CNAME_CUT_FIXTURES {
-			mock_reply(cut_mock, f.qname, f.qtype, testkit.unhex(f.response, context.allocator))
-		}
+		cut_mock := fixture_mock(r, "dnssec-cname-cut", CNAME_CUT_FIXTURES[:])
+		cut_port := cut_mock.port
 		for qname in ([]string{"seed.alias.cntest.", "x.bare.cntest.", "x.wild.cntest.", "x.stray.cntest."}) {
 			mock_synth(cut_mock, qname, u16(dns.Type.A), {192, 0, 2, 1})
 		}
@@ -343,8 +337,8 @@ run_dnssec_cases :: proc(r: ^Runner) {
 			defer mock_stop(cut_mock)
 			start_case(r, name)
 			cut_udp := next_port(r)
-			config := dnssec_config(cut_udp, cut_port, []string{CNAME_CUT_ANCHOR})
-			cut, started := start_server(r, Server_Options{config = config, udp_port = cut_udp})
+			cfg := dnssec_config(cut_udp, cut_port, []string{CNAME_CUT_ANCHOR})
+			cut, started := start_server(r, Server_Options{config = cfg, udp_port = cut_udp})
 			if started {
 				defer stop_server(&cut)
 				for c in ([]struct {
@@ -357,7 +351,7 @@ run_dnssec_cases :: proc(r: ^Runner) {
 						{"x.wild.cntest.", .Serv_Fail, server.EDE_DNSSEC_BOGUS},
 						{"x.stray.cntest.", .Serv_Fail, server.EDE_DNSSEC_BOGUS},
 					}) {
-					res := query_udp(cut_udp, build_query(c.name, u16(dns.Type.A), edns_size = 1232, dnssec_ok = true))
+					res := query_udp(cut_udp, build_query(c.name, u16(dns.Type.A), edns_size = config.DEFAULT_MAX_UDP_RESPONSE, dnssec_ok = true))
 					if check(r, res.ok, "no response for %s", c.name) {
 						h := parse_header(r, res.wire)
 						check_eq_int(r, h.rcode, int(c.rcode), fmt.tprintf("rcode for %s", c.name))
@@ -372,7 +366,7 @@ run_dnssec_cases :: proc(r: ^Runner) {
 
 	start_case(r, "dnssec: a refused answer carries an extended DNS error")
 	{
-		res := query_udp(udp_port, build_query("ede.test.", u16(dns.Type.A), edns_size = 1232))
+		res := query_udp(udp_port, build_query("ede.test.", u16(dns.Type.A), edns_size = config.DEFAULT_MAX_UDP_RESPONSE))
 		if check(r, res.ok, "no response") {
 			if msg, ok := decode_reply(r, res.wire); ok {
 				_, found := dns.find_opt(msg)
@@ -392,14 +386,14 @@ run_dnssec_cases :: proc(r: ^Runner) {
 		// the alternative for those deployments is a resolver that answers
 		// nothing.
 		plain_port := next_port(r)
-		config := base_config(
+		cfg := base_config(
 			plain_port,
-			fmt.tprintf("[udp://127.0.0.1:%d]", upstream_port),
+			upstreams_at({upstream_port}, "udp://"),
 			log = "{ level: info }",
 			timeout = "",
 			extra = "dnssec: { enabled: false }",
 		)
-		plain, started := start_server(r, Server_Options{config = config, udp_port = plain_port})
+		plain, started := start_server(r, Server_Options{config = cfg, udp_port = plain_port})
 		if started {
 			defer stop_server(&plain)
 			if _, h, answered := ask(r, plain_port, "unsigned.test.", u16(dns.Type.A)); answered {
@@ -416,8 +410,8 @@ run_dnssec_cases :: proc(r: ^Runner) {
 		// at all: the server should come up validating, and this mock cannot
 		// satisfy a validator, so the answer has to be refused.
 		default_port := next_port(r)
-		config := base_config(default_port, fmt.tprintf("[udp://127.0.0.1:%d]", upstream_port), log = "{ level: info }", timeout = "")
-		defaulted, started := start_server(r, Server_Options{config = config, udp_port = default_port, verbatim = true})
+		cfg := base_config(default_port, upstreams_at({upstream_port}, "udp://"), log = "{ level: info }", timeout = "")
+		defaulted, started := start_server(r, Server_Options{config = cfg, udp_port = default_port, verbatim = true})
 		if started {
 			defer stop_server(&defaulted)
 			check(r, log_contains(&defaulted, "dnssec: validating"), "the server did not start a validator")
@@ -487,29 +481,26 @@ has its DNSKEY lookup carry no edns-key-tag option, and no Key Tag query follows
 run_key_tag_off_case :: proc(r: ^Runner) {
 	start_case(r, "dnssec: trust_anchor_signaling off sends neither RFC 8145 signal (#715)")
 	defer end_case(r)
-	upstream_port := next_port(r)
-	mock := mock_make("dnssec-quiet", upstream_port)
+	mock := fixture_mock(r, "dnssec-quiet", ANCHORED_REVERSE_FIXTURES[:])
+	upstream_port := mock.port
 	mock_synth_all(mock, {203, 0, 113, 56})
-	for f in ANCHORED_REVERSE_FIXTURES {
-		mock_reply(mock, f.qname, f.qtype, testkit.unhex(f.response, context.allocator))
-	}
 	if !mock_start_or_skip(r, mock, "dnssec-quiet") {
 		return
 	}
 	defer mock_stop(mock)
 	udp_port := next_port(r)
-	config := dnssec_config(
+	cfg := dnssec_config(
 		udp_port,
 		upstream_port,
 		[]string{ROOT_DS, ANCHORED_REVERSE_ANCHOR},
 		extra = "  trust_anchor_signaling: false\nspecial_use: {private_reverse: false}\n",
 	)
-	srv, ok := start_server(r, Server_Options{config = config, udp_port = udp_port})
+	srv, ok := start_server(r, Server_Options{config = cfg, udp_port = udp_port})
 	if !ok {
 		return
 	}
 	defer stop_server(&srv)
-	res := query_udp(udp_port, build_query("1.1.168.192.in-addr.arpa.", u16(dns.Type.PTR), edns_size = 1232, dnssec_ok = true))
+	res := query_udp(udp_port, build_query("1.1.168.192.in-addr.arpa.", u16(dns.Type.PTR), edns_size = config.DEFAULT_MAX_UDP_RESPONSE, dnssec_ok = true))
 	if !check(r, res.ok, "no answer for the anchored name") {
 		return
 	}
@@ -531,24 +522,21 @@ Key Tag query for `_ta-46bd.168.192.in-addr.arpa.` follow it.
 run_key_tag_anchored_case :: proc(r: ^Runner) {
 	start_case(r, "dnssec: an anchor whose keys validate is followed by its Key Tag query (RFC 8145, #715)")
 	defer end_case(r)
-	upstream_port := next_port(r)
-	mock := mock_make("dnssec-anchored", upstream_port)
+	mock := fixture_mock(r, "dnssec-anchored", ANCHORED_REVERSE_FIXTURES[:])
+	upstream_port := mock.port
 	mock_synth_all(mock, {203, 0, 113, 58})
-	for f in ANCHORED_REVERSE_FIXTURES {
-		mock_reply(mock, f.qname, f.qtype, testkit.unhex(f.response, context.allocator))
-	}
 	if !mock_start_or_skip(r, mock, "dnssec-anchored") {
 		return
 	}
 	defer mock_stop(mock)
 	udp_port := next_port(r)
-	config := dnssec_config(udp_port, upstream_port, []string{ROOT_DS, ANCHORED_REVERSE_ANCHOR}, extra = "special_use: {private_reverse: false}\n")
-	srv, ok := start_server(r, Server_Options{config = config, udp_port = udp_port})
+	cfg := dnssec_config(udp_port, upstream_port, []string{ROOT_DS, ANCHORED_REVERSE_ANCHOR}, extra = "special_use: {private_reverse: false}\n")
+	srv, ok := start_server(r, Server_Options{config = cfg, udp_port = udp_port})
 	if !ok {
 		return
 	}
 	defer stop_server(&srv)
-	res := query_udp(udp_port, build_query("1.1.168.192.in-addr.arpa.", u16(dns.Type.PTR), edns_size = 1232, dnssec_ok = true))
+	res := query_udp(udp_port, build_query("1.1.168.192.in-addr.arpa.", u16(dns.Type.PTR), edns_size = config.DEFAULT_MAX_UDP_RESPONSE, dnssec_ok = true))
 	if !check(r, res.ok, "no answer for the anchored name") {
 		return
 	}

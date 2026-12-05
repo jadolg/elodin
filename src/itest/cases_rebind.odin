@@ -1,5 +1,6 @@
 package itest
 
+import "elodin:config"
 import "elodin:dns"
 import "elodin:server"
 
@@ -111,7 +112,7 @@ run_rebind_refusal_cases :: proc(r: ^Runner) {
 					// EDNS advertised so the server carries the extended error
 					// back - it attaches an OPT to the response only when the
 					// client sent one, as an EDNS-less stub cannot read it anyway.
-					res := query_udp(udp_port, build_query("rebind.attacker.test.", u16(dns.Type.A), edns_size = 1232))
+					res := query_udp(udp_port, build_query("rebind.attacker.test.", u16(dns.Type.A), edns_size = config.DEFAULT_MAX_UDP_RESPONSE))
 					if check(r, res.ok, "no response") {
 						h := parse_header(r, res.wire)
 						check(r, h.rcode == int(dns.Rcode.No_Error), "rcode %d, want NOERROR", h.rcode)

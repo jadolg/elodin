@@ -2,8 +2,8 @@ package itest
 
 import "core:fmt"
 import "core:slice"
+import "elodin:config"
 import "elodin:dns"
-import "elodin:testkit"
 
 /*
 RFC 8145 section 4.2.2: a client's own `edns-key-tag` option on its DNSKEY
@@ -47,7 +47,7 @@ key_tag_lists :: proc(r: ^Runner, wire: []u8, what: string) -> (lists: [dynamic]
 reply_with_key_tag :: proc(name: string) -> (wire: []u8, ok: bool) {
 	question := []dns.Question{{name = name, type = .DNSKEY, class = .IN}}
 	options := []dns.EDNS_Option{{code = u16(dns.EDNS_Option_Code.Key_Tag), data = []u8{0x99, 0x99}}}
-	opt := dns.make_opt(1232, false)
+	opt := dns.make_opt(config.DEFAULT_MAX_UDP_RESPONSE, false)
 	opt.data = dns.Rdata_OPT{options = options}
 	additional := []dns.Record{opt}
 	m := dns.Message {
@@ -81,24 +81,21 @@ query the upstream sees.
 run_client_key_tag_validating_case :: proc(r: ^Runner) {
 	start_case(r, "dnssec: a client's edns-key-tag goes upstream beside the anchors' and not back (RFC 8145 section 4.2.2.1, #753)")
 	defer end_case(r)
-	upstream_port := next_port(r)
-	mock := mock_make("key-tag-validating", upstream_port)
-	for f in ANCHORED_REVERSE_FIXTURES {
-		mock_reply(mock, f.qname, f.qtype, testkit.unhex(f.response, context.allocator))
-	}
+	mock := fixture_mock(r, "key-tag-validating", ANCHORED_REVERSE_FIXTURES[:])
+	upstream_port := mock.port
 	if !mock_start_or_skip(r, mock, "key-tag-validating") {
 		return
 	}
 	defer mock_stop(mock)
 	udp_port := next_port(r)
-	config := dnssec_config(udp_port, upstream_port, []string{ROOT_DS, ANCHORED_REVERSE_ANCHOR}, extra = "special_use: {private_reverse: false}\n")
-	srv, ok := start_server(r, Server_Options{config = config, udp_port = udp_port})
+	cfg := dnssec_config(udp_port, upstream_port, []string{ROOT_DS, ANCHORED_REVERSE_ANCHOR}, extra = "special_use: {private_reverse: false}\n")
+	srv, ok := start_server(r, Server_Options{config = cfg, udp_port = udp_port})
 	if !ok {
 		return
 	}
 	defer stop_server(&srv)
 	client := [][]u8{{0x12, 0x34, 0x46, 0xbd}}
-	query := build_query("168.192.in-addr.arpa.", u16(dns.Type.DNSKEY), edns_size = 1232, dnssec_ok = true, checking_disabled = true, key_tags = client)
+	query := build_query("168.192.in-addr.arpa.", u16(dns.Type.DNSKEY), edns_size = config.DEFAULT_MAX_UDP_RESPONSE, dnssec_ok = true, checking_disabled = true, key_tags = client)
 	res := query_udp(udp_port, query, context.temp_allocator)
 	if !check(r, res.ok, "no answer to the DNSKEY question") {
 		return
@@ -132,12 +129,12 @@ run_client_key_tag_forwarding_case :: proc(r: ^Runner) {
 	}
 	defer mock_stop(mock)
 	udp_port := next_port(r)
-	config := base_config(
+	cfg := base_config(
 		udp_port,
-		fmt.tprintf("[udp://127.0.0.1:%d]", upstream_port),
+		upstreams_at({upstream_port}, "udp://"),
 		extra = "dnssec: { enabled: false }\nrewrites:\n  - { domain: alias.key-tag.test, answer: target.key-tag.test }\n",
 	)
-	srv, ok := start_server(r, Server_Options{config = config, udp_port = udp_port})
+	srv, ok := start_server(r, Server_Options{config = cfg, udp_port = udp_port})
 	if !ok {
 		return
 	}
@@ -145,7 +142,7 @@ run_client_key_tag_forwarding_case :: proc(r: ^Runner) {
 	client := [][]u8{{0x12, 0x34}, {0xab, 0xcd, 0x46, 0xbd}}
 
 	ask_with_tags :: proc(r: ^Runner, udp_port: int, name: string, type: dns.Type, client: [][]u8) -> []u8 {
-		res := query_udp(udp_port, build_query(name, u16(type), edns_size = 1232, key_tags = client), context.temp_allocator)
+		res := query_udp(udp_port, build_query(name, u16(type), edns_size = config.DEFAULT_MAX_UDP_RESPONSE, key_tags = client), context.temp_allocator)
 		if !check(r, res.ok, "no answer to %s %v", name, type) {
 			return nil
 		}
@@ -177,21 +174,19 @@ upstream too: the switch is for an upstream that answers the option FORMERR.
 run_client_key_tag_off_case :: proc(r: ^Runner) {
 	start_case(r, "upstream: trust_anchor_signaling off forwards no client's edns-key-tag (#753)")
 	defer end_case(r)
-	upstream_port := next_port(r)
-	mock := mock_make("key-tag-off", upstream_port)
-	mock_synth_all(mock, {203, 0, 113, 60})
-	if !mock_start_or_skip(r, mock, "key-tag-off") {
+	mock, upstream_port, started := synth_mock(r, "key-tag-off", "key-tag-off", {203, 0, 113, 60})
+	if !started {
 		return
 	}
 	defer mock_stop(mock)
 	udp_port := next_port(r)
-	config := base_config(udp_port, fmt.tprintf("[udp://127.0.0.1:%d]", upstream_port), extra = "dnssec: { enabled: false, trust_anchor_signaling: false }\n")
-	srv, ok := start_server(r, Server_Options{config = config, udp_port = udp_port})
+	cfg := base_config(udp_port, upstreams_at({upstream_port}, "udp://"), extra = "dnssec: { enabled: false, trust_anchor_signaling: false }\n")
+	srv, ok := start_server(r, Server_Options{config = cfg, udp_port = udp_port})
 	if !ok {
 		return
 	}
 	defer stop_server(&srv)
-	res := query_udp(udp_port, build_query("off.key-tag.test.", u16(dns.Type.DNSKEY), edns_size = 1232, key_tags = {{0x12, 0x34}}), context.temp_allocator)
+	res := query_udp(udp_port, build_query("off.key-tag.test.", u16(dns.Type.DNSKEY), edns_size = config.DEFAULT_MAX_UDP_RESPONSE, key_tags = {{0x12, 0x34}}), context.temp_allocator)
 	if !check(r, res.ok, "no answer to the DNSKEY question") {
 		return
 	}

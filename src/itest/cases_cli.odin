@@ -459,9 +459,8 @@ config_for_shutdown :: proc(udp_port, upstream_port: int) -> string {
 
 run_shutdown_cases :: proc(r: ^Runner) {
 	f := fixture("a")
-	upstream_port := next_port(r)
-	mock := mock_make("shutdown", upstream_port)
-	mock_reply(mock, f.qname, f.qtype, testkit.unhex(f.response, context.allocator))
+	mock := fixture_mock(r, "shutdown", {f})
+	upstream_port := mock.port
 	if !mock_start_or_skip(r, mock, "shutdown") {
 		return
 	}

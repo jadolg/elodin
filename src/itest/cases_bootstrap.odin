@@ -3,7 +3,6 @@ package itest
 import "core:fmt"
 import "core:time"
 import "elodin:dns"
-import "elodin:testkit"
 import "elodin:upstream"
 
 /*
@@ -19,18 +18,17 @@ run_bootstrap_cases :: proc(r: ^Runner) {
 
 	boot_port := next_port(r)
 	boot := mock_make("bootstrap", boot_port)
-	defer mock_stop(boot)
 	mock_synth_all(boot, {127, 0, 0, 1}, ttl = 1)
 	if !mock_start_or_skip(r, boot, GROUP) {
 		return
 	}
-	up_port := next_port(r)
-	up := mock_make("named-upstream", up_port)
-	defer mock_stop(up)
-	mock_reply(up, f.qname, f.qtype, testkit.unhex(f.response, context.allocator))
+	defer mock_stop(boot)
+	up := fixture_mock(r, "named-upstream", {f})
+	up_port := up.port
 	if !mock_start_or_skip(r, up, GROUP) {
 		return
 	}
+	defer mock_stop(up)
 	udp_port := next_port(r)
 	// Before the server starts, which is where its first lookup is.
 	started := time.tick_now()
@@ -93,11 +91,11 @@ thread they run on, like every other, leaves the signal to the main thread
 run_bootstrap_stop_case :: proc(r: ^Runner) {
 	NAME :: "bootstrap: SIGTERM is not held by the startup lookups"
 	boot := mock_make("silent-bootstrap", next_port(r))
-	defer mock_stop(boot)
 	mock_silent(boot)
 	if !mock_start_or_skip(r, boot, NAME) {
 		return
 	}
+	defer mock_stop(boot)
 	start_case(r, NAME)
 	defer end_case(r)
 	udp_port := next_port(r)

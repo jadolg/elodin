@@ -83,47 +83,18 @@ run_idle_stack_cases :: proc(r: ^Runner) {
 	start_case(r, NAME)
 	defer end_case(r)
 
-	udp_port := next_port(r)
-	tcp_port := next_port(r)
-	dot_port := next_port(r)
-	doh_port := next_port(r)
-	config := base_config(
-		udp_port,
-		upstream_at(1),
-		log = "{ level: info }",
-		timeout = "",
-		tcp = tcp_at(tcp_port),
-		listeners_extra = fmt.tprintf("%s\n%s", dot_listener(r, dot_port), doh_listener(r, doh_port)),
-		extra = fmt.tprintf(
-			"server:\n  client_timeout: 60s\n  max_connections: %d\n  max_connections_per_prefix: %d\n  rate_limit: {{ enabled: false }}",
-			IDLE_HELD * 2,
-			IDLE_HELD * 2,
-		),
-		readers = 1,
-	)
-	srv, started := start_server(
-		r,
-		Server_Options {
-			config = config,
-			udp_port = udp_port,
-			tcp_port = tcp_port,
-			dot_port = dot_port,
-			doh_port = doh_port,
-		},
-	)
+	s, started := start_idle_server(r, upstream_at(1), client_timeout = "60s", log = "{ level: info }", timeout = "")
 	if !started {
 		return
 	}
-	defer stop_server(&srv)
-	pid := srv.process.pid
-	bound_kib := max(IDLE_STACK_KIB, 2 * int(posix.sysconf(._PAGESIZE)) / 1024)
+	defer stop_server(&s.srv)
 
 	// Answered locally, so the query runs the whole answer path with no upstream.
 	query := build_query("version.bind.", u16(dns.Type.TXT), class = u16(dns.Class.CH))
 	for transport in Idle_Transport {
 		// The memory outside the stacks is bounded for TCP only: a TLS connection
 		// holds OpenSSL's objects, tens of kilobytes of them.
-		_, _, rest_before, before_ok := fiber_stacks(pid, bound_kib)
+		_, _, rest_before, before_ok := fiber_stacks(s.pid, s.bound_kib)
 		if !check(r, before_ok, "cannot read the server's smaps") {
 			return
 		}
@@ -133,33 +104,21 @@ run_idle_stack_cases :: proc(r: ^Runner) {
 			net.close(c.socket)
 		}
 		for _ in 0 ..< IDLE_HELD {
-			c, answered := idle_hold_one(transport, tcp_port, dot_port, doh_port, query)
+			c, answered := idle_hold_one(transport, s.tcp_port, s.dot_port, s.doh_port, query)
 			// A dial that failed has no socket, and closing its zero one closes fd 0.
 			if c.socket != 0 {
 				append(&conns, c)
 			}
 			// The log is read only on a failure: an argument is read on every call.
 			if !answered {
-				fail(r, "%v connection %d was not answered; log:\n%s", transport, len(conns), read_log(&srv))
+				fail(r, "%v connection %d was not answered; log:\n%s", transport, len(conns), read_log(&s.srv))
 				return
 			}
 		}
-		/*
-		Read until the figures are inside their bounds, since the stacks and the
-		scratches go back `loop.IDLE_TRIM_AFTER` into the wait; `stop_waiting` only
-		ends a failing run, which then reports the last reading. `client_timeout`
-		is set far past the time the connections take to open, which on a loaded
-		host is seconds, so none of the connections being measured is closed for
-		idling.
-		*/
-		held, over, rest, hok := fiber_stacks(pid, bound_kib)
-		per := (rest - rest_before) * 1024 / IDLE_HELD
-		hang := wait_on(&srv)
-		for hok && (over > IDLE_WARM || transport == .TCP && per > IDLE_REST_BYTES) && !stop_waiting(hang) {
-			time.sleep(100 * time.Millisecond)
-			held, over, rest, hok = fiber_stacks(pid, bound_kib)
-			per = (rest - rest_before) * 1024 / IDLE_HELD
-		}
+		// `client_timeout` is set far past the time the connections take to open,
+		// which on a loaded host is seconds, so none of the connections being
+		// measured is closed for idling.
+		held, over, rest, per, hok := read_stacks_until(&s, rest_before, high = IDLE_REST_BYTES if transport == .TCP else max(int))
 		if !check(r, hok, "cannot read the server's smaps") {
 			return
 		}
@@ -176,7 +135,7 @@ run_idle_stack_cases :: proc(r: ^Runner) {
 			transport,
 			over,
 			held,
-			bound_kib,
+			s.bound_kib,
 			IDLE_HELD,
 		)
 		if transport == .TCP {
@@ -267,94 +226,61 @@ run_stuck_write_cases :: proc(r: ^Runner) {
 // `run_stuck_write_cases` on one transport; false where the case cannot go on.
 @(private = "file")
 stuck_write_holds_the_answer :: proc(r: ^Runner, transport: Idle_Transport, upstream_port: int, query: []u8) -> bool {
-	udp_port := next_port(r)
-	tcp_port := next_port(r)
-	dot_port := next_port(r)
-	doh_port := next_port(r)
 	metrics_port := next_port(r)
-	config := base_config(
-		udp_port,
+	s, started := start_idle_server(
+		r,
 		upstream_at(upstream_port),
+		client_timeout = STUCK_CLIENT_TIMEOUT,
 		log = "{ level: warn }",
 		timeout = "5s",
-		tcp = tcp_at(tcp_port),
 		cache = "{ enabled: true }",
-		listeners_extra = fmt.tprintf("%s\n%s", dot_listener(r, dot_port), doh_listener(r, doh_port)),
-		extra = fmt.tprintf(
-			"server:\n  client_timeout: %s\n  max_connections: %d\n  max_connections_per_prefix: %d\n  rate_limit: {{ enabled: false }}\nmetrics: {{ enabled: true, address: \"127.0.0.1\", port: %d }}",
-			STUCK_CLIENT_TIMEOUT,
-			IDLE_HELD * 2,
-			IDLE_HELD * 2,
-			metrics_port,
-		),
-		readers = 1,
-	)
-	srv, started := start_server(
-		r,
-		Server_Options {
-			config = config,
-			udp_port = udp_port,
-			tcp_port = tcp_port,
-			dot_port = dot_port,
-			doh_port = doh_port,
-		},
+		extra = fmt.tprintf("metrics: {{ enabled: true, address: \"127.0.0.1\", port: %d }}", metrics_port),
 	)
 	if !started {
 		return false
 	}
-	defer stop_server(&srv)
-	pid := srv.process.pid
-	bound_kib := max(IDLE_STACK_KIB, 2 * int(posix.sysconf(._PAGESIZE)) / 1024)
+	defer stop_server(&s.srv)
+	srv := &s.srv
 
-	warm := query_tcp(tcp_port, query, context.temp_allocator)
+	warm := query_tcp(s.tcp_port, query, context.temp_allocator)
 	answer := len(warm.wire)
 	if !check(r, warm.ok && dns.peek_rcode(warm.wire) == .No_Error, "the large answer was not cached over tcp") ||
 	   !check(r, answer > 4 * testkit.STALL_MSS, "the large answer is %d bytes, too small to stall a write", answer) {
 		return false
 	}
-	_, _, rest_before, before_ok := fiber_stacks(pid, bound_kib)
+	_, _, rest_before, before_ok := fiber_stacks(s.pid, s.bound_kib)
 	if !check(r, before_ok, "cannot read the server's smaps") {
 		return false
 	}
-	asked_before := metric_value(metrics_page(&srv, metrics_port), "elodin_queries_total")
+	asked_before := metric_value(metrics_page(srv, metrics_port), "elodin_queries_total")
 	if !check(r, asked_before >= 0, "elodin_queries_total is not in the scrape") {
 		return false
 	}
 	conns := make([dynamic]Stuck_Conn, 0, IDLE_HELD, context.temp_allocator)
-	defer for &s in conns {
-		close_tls(&s.c)
-		net.close(s.c.socket)
+	defer for &held in conns {
+		close_tls(&held.c)
+		net.close(held.c.socket)
 	}
 	for _ in 0 ..< IDLE_HELD {
-		s, asked := stuck_hold_one(transport, tcp_port, dot_port, doh_port, query)
+		stuck, asked := stuck_hold_one(transport, s.tcp_port, s.dot_port, s.doh_port, query)
 		// A dial that failed has no socket, and closing its zero one closes fd 0.
-		if s.c.socket != 0 {
-			append(&conns, s)
+		if stuck.c.socket != 0 {
+			append(&conns, stuck)
 		}
 		if !check(r, asked, "%v connection %d could not ask", transport, len(conns)) {
 			return false
 		}
 	}
 	// Every answer built, so no reading below is of a server still building some.
-	took, total := wait_metric_at_least(&srv, metrics_port, "elodin_queries_total", asked_before + IDLE_HELD)
+	took, total := wait_metric_at_least(srv, metrics_port, "elodin_queries_total", asked_before + IDLE_HELD)
 	if !check(r, took, "%v: elodin_queries_total read %d, short of %d queries on top of %d", transport, total, IDLE_HELD, asked_before) {
 		return false
 	}
 	allowed := STUCK_REST_BYTES if transport == .TCP else STUCK_TLS_REST_BYTES
-	/*
-	As the idle case reads: until the answers are built and held, and the
-	stacks and the scratches have gone back `loop.IDLE_TRIM_AFTER` into the
-	wait. `STUCK_CLIENT_TIMEOUT` outlasts the wait, so a reading that never
-	comes inside the bounds is reported as it was, not after the writes gave up.
-	*/
-	held, over, rest, hok := fiber_stacks(pid, bound_kib)
-	per := (rest - rest_before) * 1024 / IDLE_HELD
-	hang := wait_on(&srv)
-	for hok && (per < answer / 2 || over > IDLE_WARM || per > answer + allowed) && !stop_waiting(hang) {
-		time.sleep(100 * time.Millisecond) // lint:allow a poll `stop_waiting` bounds: nothing signals a stack or a scratch handed back
-		held, over, rest, hok = fiber_stacks(pid, bound_kib)
-		per = (rest - rest_before) * 1024 / IDLE_HELD
-	}
+	// Until the answers are built and held as well. `STUCK_CLIENT_TIMEOUT`
+	// outlasts the wait, so a reading that never comes inside the bounds is
+	// reported as it was, not after the writes gave up.
+	held, over, rest, per, hok := read_stacks_until(&s, rest_before, low = answer / 2, high = answer + allowed)
 	if !check(r, hok, "cannot read the server's smaps") {
 		return false
 	}
@@ -364,7 +290,7 @@ stuck_write_holds_the_answer :: proc(r: ^Runner, transport: Idle_Transport, upst
 		return true
 	}
 	check(r, held >= IDLE_HELD, "%v: %d fiber stacks holding %d connections", transport, held, IDLE_HELD)
-	check(r, over <= IDLE_WARM, "%v: %d of %d fiber stacks hold more than %d KiB with %d connections stuck writing", transport, over, held, bound_kib, IDLE_HELD)
+	check(r, over <= IDLE_WARM, "%v: %d of %d fiber stacks hold more than %d KiB with %d connections stuck writing", transport, over, held, s.bound_kib, IDLE_HELD)
 	check(
 		r,
 		per <= answer + allowed,
@@ -378,8 +304,8 @@ stuck_write_holds_the_answer :: proc(r: ^Runner, transport: Idle_Transport, upst
 	)
 	// And every answer still arrives whole once its client reads.
 	whole := 0
-	for &s in conns {
-		whole += 1 if stuck_read_answer(&s, transport) == answer else 0
+	for &stuck in conns {
+		whole += 1 if stuck_read_answer(&stuck, transport) == answer else 0
 	}
 	check(r, whole == IDLE_HELD, "%v: %d of %d answers arrived whole once read", transport, whole, IDLE_HELD)
 	return true
@@ -483,6 +409,93 @@ idle_hold_one :: proc(transport: Idle_Transport, tcp_port, dot_port, doh_port: i
 kib_of :: proc(field: string) -> (kib: int, ok: bool) {
 	n := netx.parse_decimal(field, u64(max(i32))) or_return
 	return int(n), true
+}
+
+// A server on one loop (`readers: 1`) with the four stream listeners and room
+// for twice `IDLE_HELD` connections; `bound_kib` is what one idle stack may keep.
+@(private = "file")
+Idle_Server :: struct {
+	srv:                          Server,
+	tcp_port, dot_port, doh_port: int,
+	pid:                          int,
+	bound_kib:                    int,
+}
+
+/*
+Starts an `Idle_Server` asking `servers`, whose connections are closed after
+`client_timeout` idle; `extra` is config after the `server:` block. False where
+it did not start, which `start_server` reports.
+*/
+@(private = "file")
+start_idle_server :: proc(
+	r: ^Runner,
+	servers: string,
+	client_timeout: string,
+	log: string,
+	timeout: string,
+	cache := "{ enabled: false }",
+	extra := "",
+) -> (
+	s: Idle_Server,
+	ok: bool,
+) {
+	udp_port := next_port(r)
+	s.tcp_port = next_port(r)
+	s.dot_port = next_port(r)
+	s.doh_port = next_port(r)
+	config := base_config(
+		udp_port,
+		servers,
+		log = log,
+		timeout = timeout,
+		tcp = tcp_at(s.tcp_port),
+		cache = cache,
+		listeners_extra = fmt.tprintf("%s\n%s", dot_listener(r, s.dot_port), doh_listener(r, s.doh_port)),
+		extra = fmt.tprintf(
+			"server:\n  client_timeout: %s\n  max_connections: %d\n  max_connections_per_prefix: %d\n  rate_limit: {{ enabled: false }}\n%s",
+			client_timeout,
+			IDLE_HELD * 2,
+			IDLE_HELD * 2,
+			extra,
+		),
+		readers = 1,
+	)
+	s.srv, ok = start_server(
+		r,
+		Server_Options {
+			config = config,
+			udp_port = udp_port,
+			tcp_port = s.tcp_port,
+			dot_port = s.dot_port,
+			doh_port = s.doh_port,
+		},
+	)
+	if !ok {
+		return
+	}
+	s.pid = s.srv.process.pid
+	s.bound_kib = max(IDLE_STACK_KIB, 2 * int(posix.sysconf(._PAGESIZE)) / 1024)
+	return
+}
+
+/*
+Reads `s`'s fiber stacks until no more than `IDLE_WARM` are over `s.bound_kib`
+and what each of `IDLE_HELD` connections adds outside them, against
+`rest_before`, is from `low` to `high` bytes; returns the last reading, which is
+outside the bounds only when `stop_waiting` ended a failing run. The stacks and
+the scratches go back `loop.IDLE_TRIM_AFTER` into the wait.
+*/
+@(private = "file")
+read_stacks_until :: proc(s: ^Idle_Server, rest_before: int, low := min(int), high := max(int)) -> (held, over, rest, per: int, ok: bool) {
+	hang := wait_on(&s.srv)
+	for {
+		held, over, rest, ok = fiber_stacks(s.pid, s.bound_kib)
+		per = (rest - rest_before) * 1024 / IDLE_HELD
+		if !ok || over <= IDLE_WARM && low <= per && per <= high || stop_waiting(hang) {
+			return
+		}
+		time.sleep(100 * time.Millisecond) // lint:allow a poll `stop_waiting` bounds: nothing signals a stack or a scratch handed back
+	}
 }
 
 /*

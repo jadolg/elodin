@@ -13,6 +13,7 @@ import "elodin:dns"
 import "elodin:metrics"
 import "elodin:tlsx"
 import "elodin:netx"
+import "elodin:testkit"
 
 /*
 Test harness.
@@ -197,7 +198,10 @@ port_is_free :: proc(port: int) -> bool {
 
 start_case :: proc(r: ^Runner, name: string) {
 	report_setup_gave_up(r)
-	r.current = name
+	// A copy: a name is often on the temporary allocator, which `end_case`
+	// frees, and `fail` names the last case after it ends.
+	delete(r.current)
+	r.current = strings.clone(name)
 	r.current_failed = false
 	r.in_case = true
 	case_gave_up = false
@@ -1617,6 +1621,16 @@ mock_start_or_skip :: proc(r: ^Runner, m: ^Mock, group: string, cert_file := "",
 	skip_case(r, group, fmt.tprintf("cannot start the mock %q on port %d", m.name, m.port))
 	mock_stop(m)
 	return false
+}
+
+// A mock named `name` on a port of its own, not yet started, answering each of
+// `fixtures` with its captured response.
+fixture_mock :: proc(r: ^Runner, name: string, fixtures: []Fixture) -> ^Mock {
+	mock := mock_make(name, next_port(r))
+	for f in fixtures {
+		mock_reply(mock, f.qname, f.qtype, testkit.unhex(f.response, context.allocator))
+	}
+	return mock
 }
 
 // A started mock on a port of its own that answers every name with `addr`, or

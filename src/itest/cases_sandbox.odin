@@ -508,12 +508,12 @@ run_startup_fetch_order_case :: proc(r: ^Runner) {
 	NAME :: "startup: no bootstrap lookup or list download before the privilege drop and the sandbox (#755)"
 	HOST :: "up.order.test"
 	boot := mock_make("order-bootstrap", next_port(r))
-	defer mock_stop(boot)
 	mock_rcode(boot, HOST + ".", u16(dns.Type.A), .NX_Domain)
 	mock_rcode(boot, HOST + ".", u16(dns.Type.AAAA), .NX_Domain)
 	if !mock_start_or_skip(r, boot, NAME) {
 		return
 	}
+	defer mock_stop(boot)
 	http_port := next_port(r)
 	http := http_mock_make(http_port)
 	http_mock_serve(http, "/order.txt", "0.0.0.0 order.test\n")

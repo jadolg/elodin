@@ -1,5 +1,6 @@
 package itest
 
+import "elodin:config"
 import "elodin:dns"
 import "elodin:testkit"
 
@@ -328,7 +329,7 @@ run_dnssec_cname_denial_cases :: proc(r: ^Runner) {
 	for c in cases {
 		start_case(r, c.name)
 		asked := mock_total(mock)
-		res := query_udp(udp_port, build_query(c.qname, u16(c.qtype), edns_size = 1232, dnssec_ok = true))
+		res := query_udp(udp_port, build_query(c.qname, u16(c.qtype), edns_size = config.DEFAULT_MAX_UDP_RESPONSE, dnssec_ok = true))
 		if c.cached {
 			check(r, mock_total(mock) == asked, "the repeated question went upstream rather than to the cache")
 		}

@@ -205,7 +205,7 @@ EX_FIXTURES := []Fixture{
 }
 
 run_dnssec_ent_denial_cases :: proc(r: ^Runner) {
-	mock := signed_mock(r, "dnssec-ent-denial", EX_FIXTURES)
+	mock := fixture_mock(r, "dnssec-ent-denial", EX_FIXTURES)
 	srv, udp_port, ok := start_signed_pair(r, mock, EX_ANCHOR, "dnssec: empty non-terminal denials")
 	if !ok {
 		return

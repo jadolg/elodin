@@ -1,6 +1,7 @@
 package itest
 
 import "core:fmt"
+import "elodin:config"
 import "elodin:dns"
 
 /*
@@ -358,7 +359,7 @@ run_special_use_key_cases :: proc(r: ^Runner) {
 							build_query(
 								"home.arpa.",
 								u16(dns.Type.DS),
-								edns_size = 1232,
+								edns_size = config.DEFAULT_MAX_UDP_RESPONSE,
 								dnssec_ok = dnssec_ok,
 							),
 						)

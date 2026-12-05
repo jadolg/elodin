@@ -1,6 +1,7 @@
 package itest
 
 import "core:time"
+import "elodin:config"
 import "elodin:dns"
 
 /*
@@ -35,7 +36,7 @@ rx_answer :: proc(expiration: u32) -> []u8 {
 run_rrsig_expiry_cases :: proc(r: ^Runner) {
 	upstream_port := next_port(r)
 	udp_port := next_port(r)
-	config := base_config(
+	cfg := base_config(
 		udp_port,
 		upstream_at(upstream_port),
 		timeout = "1s",
@@ -43,7 +44,7 @@ run_rrsig_expiry_cases :: proc(r: ^Runner) {
 		cache = "{ enabled: true, max_entries: 100, serve_stale: true, stale_timeout: 300ms }",
 		extra = "dnssec: { enabled: false }",
 	)
-	srv, ok := start_server(r, Server_Options{config = config, udp_port = udp_port})
+	srv, ok := start_server(r, Server_Options{config = cfg, udp_port = udp_port})
 	if !ok {
 		return
 	}
@@ -67,7 +68,7 @@ run_rrsig_expiry_cases :: proc(r: ^Runner) {
 	start_case(r, "cache: a signed answer is told no more ttl than its rrsig has left")
 	{
 		before := u32(time.time_to_unix(time.now()))
-		res := query_udp(udp_port, build_query(RX_QNAME, u16(dns.Type.A), id = 1, edns_size = 1232, dnssec_ok = true))
+		res := query_udp(udp_port, build_query(RX_QNAME, u16(dns.Type.A), id = 1, edns_size = config.DEFAULT_MAX_UDP_RESPONSE, dnssec_ok = true))
 		after := u32(time.time_to_unix(time.now()))
 		if check(r, res.ok, "no response to the query that filled the cache") {
 			ttl, has := min_answer_ttl(r, res.wire)
@@ -100,7 +101,7 @@ run_rrsig_expiry_cases :: proc(r: ^Runner) {
 			return
 		}
 		mock_go_silent(mock)
-		res := query_udp(udp_port, build_query(RX_QNAME, u16(dns.Type.A), id = 2, edns_size = 1232, dnssec_ok = true))
+		res := query_udp(udp_port, build_query(RX_QNAME, u16(dns.Type.A), id = 2, edns_size = config.DEFAULT_MAX_UDP_RESPONSE, dnssec_ok = true))
 		if check(r, res.ok, "no response once the upstream went silent") {
 			h := parse_header(r, res.wire)
 			check_eq_int(r, h.rcode, int(dns.Rcode.Serv_Fail), "rcode once the only copy's rrsig has expired")

@@ -7,7 +7,6 @@ import "core:sys/posix"
 import "core:time"
 import "elodin:dns"
 import "elodin:h2"
-import "elodin:testkit"
 import "elodin:tlsx"
 
 /*
@@ -22,7 +21,7 @@ splitting, RST_STREAM, PING) and the error paths.
 config_h2 :: proc(r: ^Runner, udp_port, doh_port, upstream_port: int, upstream_scheme := "") -> string {
 	return base_config(
 		udp_port,
-		fmt.tprintf(`["%s127.0.0.1:%d"]`, upstream_scheme, upstream_port),
+		upstreams_at({upstream_port}, upstream_scheme),
 		log = "{ level: debug, queries: true }",
 		timeout = "5s",
 		listeners_extra = doh_listener(r, doh_port),
@@ -37,9 +36,8 @@ GOAWAY_DELAY :: 300 * time.Millisecond
 
 run_h2_cases :: proc(r: ^Runner) {
 	fix := fixture("a")
-	upstream_port := next_port(r)
-	mock := mock_make("h2", upstream_port)
-	mock_reply(mock, fix.qname, fix.qtype, testkit.unhex(fix.response, context.allocator))
+	mock := fixture_mock(r, "h2", {fix})
+	upstream_port := mock.port
 	mock_synth_all(mock, {203, 0, 113, 5})
 	// Answered late enough that the client's GOAWAY behind it is read first.
 	mock_delay(mock, GOAWAY_QNAME, u16(dns.Type.A), GOAWAY_DELAY, nil)
@@ -126,9 +124,7 @@ run_h2_cases :: proc(r: ^Runner) {
 			defer h2_close(c)
 			check(r, h2_send_get(c, 1, "/dns-query", response), "cannot send the request")
 			if check(r, h2_collect(c, []u32{1}), "stream 1 never completed") {
-				if res, found := h2_stream(c, 1); check(r, found, "stream 1 has no result") {
-					check_eq_int(r, res.status, 400, "status")
-				}
+				check_eq_int(r, stream_result(r, c, 1).status, 400, "status")
 			}
 		}
 	}
@@ -671,14 +667,11 @@ run_h2_cases :: proc(r: ^Runner) {
 			check(r, h2_send_request(c, 1, "POST", "/dns-query", query, extra = []H2_Field{{"content-length", long}}), "cannot send")
 			check(r, h2_send_request(c, 3, "POST", "/dns-query", query, extra = []H2_Field{{"content-length", fmt.tprint(len(query))}}), "cannot send")
 			if check(r, h2_collect(c, []u32{1, 3}), "the streams never ended") {
-				bad, bfound := h2_stream(c, 1)
-				if check(r, bfound && bad.reset, "a mismatched content-length was answered") {
+				bad := stream_result(r, c, 1)
+				if check(r, bad.reset, "a mismatched content-length was answered") {
 					check_eq_int(r, int(bad.reset_code), int(h2.Error_Code.Protocol_Error), "reset code")
 				}
-				good, gfound := h2_stream(c, 3)
-				if check(r, gfound, "no result for stream 3") {
-					check_eq_int(r, good.status, 200, "status for a matching content-length")
-				}
+				check_eq_int(r, stream_result(r, c, 3).status, 200, "status for a matching content-length")
 			}
 			check(r, !c.goaway, "a malformed request took the connection down")
 		}
@@ -748,9 +741,7 @@ run_h2_cases :: proc(r: ^Runner) {
 			defer h2_close(c)
 			check(r, h2_send_request(c, 1, "GET", "/dns-query", nil), "cannot send")
 			if check(r, h2_collect(c, []u32{1}), "stream 1 never completed") {
-				if res, found := h2_stream(c, 1); check(r, found, "stream 1 has no result") {
-					check_eq_int(r, res.status, 400, "status")
-				}
+				check_eq_int(r, stream_result(r, c, 1).status, 400, "status")
 			}
 		}
 	}
