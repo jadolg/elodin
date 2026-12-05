@@ -7,7 +7,6 @@ import "core:strings"
 import "core:time"
 import "elodin:cache"
 import "elodin:dns"
-import "elodin:server"
 
 /*
 Hold elodin's answer against the upstream's and say where they differ.
@@ -102,9 +101,16 @@ Parity_Policy :: struct {
 	cache_age: u32,
 }
 
-// What a server cookie costs an answer: four bytes of option header and the
-// cookie this server sends back, client half and server half.
-PC_COOKIE_OPTION :: 4 + server.COOKIE_REPLY_LEN
+// RFC 7873 section 4: a client cookie is 8 bytes, and a whole cookie, client
+// half and server half, is 16 to 40. Written out rather than taken from
+// `elodin:server`, so the comparator does not judge the server by its own numbers.
+PC_COOKIE_CLIENT_LEN :: 8
+PC_COOKIE_MIN_LEN :: 16
+PC_COOKIE_MAX_LEN :: 40
+
+// What a server cookie costs an answer: four bytes of option header, the client
+// half, and the 16-byte server half of RFC 9018 section 4.
+PC_COOKIE_OPTION :: 4 + PC_COOKIE_CLIENT_LEN + 16
 
 // The shipped `cache.max_ttl`, which no scenario moves.
 PARITY_CACHE_MAX_TTL :: cache.DEFAULT_MAX_TTL
@@ -1683,13 +1689,13 @@ pc_client_cookie :: proc(c: ^Parity_Compare, q: Parity_Query, el: Pw_Msg, policy
 					policy.client_udp_limit,
 					allocator = c.allocator,
 				),
-				parity_hex(sent[:server.COOKIE_CLIENT_LEN], c.allocator),
+				parity_hex(sent[:PC_COOKIE_CLIENT_LEN], c.allocator),
 				"-",
 				"the cookie did not fit the client's datagram behind what was written, so it was left off rather than records dropped for it",
 			)
 			return
 		}
-		pc_add(c, .Edns, "no cookie for a client that sent one", parity_hex(sent[:server.COOKIE_CLIENT_LEN], c.allocator), "-", "")
+		pc_add(c, .Edns, "no cookie for a client that sent one", parity_hex(sent[:PC_COOKIE_CLIENT_LEN], c.allocator), "-", "")
 		return
 	}
 	if !pc_cookie_echoes(got, sent) {
@@ -1697,7 +1703,7 @@ pc_client_cookie :: proc(c: ^Parity_Compare, q: Parity_Query, el: Pw_Msg, policy
 			c,
 			.Edns,
 			"the cookie does not carry the client's own eight bytes at its front",
-			parity_hex(sent[:server.COOKIE_CLIENT_LEN], c.allocator),
+			parity_hex(sent[:PC_COOKIE_CLIENT_LEN], c.allocator),
 			parity_hex(got, c.allocator),
 			"",
 		)
@@ -1963,17 +1969,16 @@ pc_same_but_for_id :: proc(a, b: []u8) -> bool {
 	return header_same && pw_names_equal_fold(a[12:name_end], b[12:name_end]) && slice.equal(a[name_end:], b[name_end:])
 }
 
-
 /*
 Whether `got` is a whole cookie, client half and server half (RFC 7873 section
 4), that starts with the client half `sent` does.
 */
 @(private)
 pc_cookie_echoes :: proc(got, sent: []u8) -> bool {
-	if len(got) < server.COOKIE_MIN_LEN || len(got) > server.COOKIE_MAX_LEN || len(sent) < server.COOKIE_CLIENT_LEN {
+	if len(got) < PC_COOKIE_MIN_LEN || len(got) > PC_COOKIE_MAX_LEN || len(sent) < PC_COOKIE_CLIENT_LEN {
 		return false
 	}
-	return slice.equal(got[:server.COOKIE_CLIENT_LEN], sent[:server.COOKIE_CLIENT_LEN])
+	return slice.equal(got[:PC_COOKIE_CLIENT_LEN], sent[:PC_COOKIE_CLIENT_LEN])
 }
 
 // `dns.rcode_name` in lower case, or "rcode<n>" for a number it does not name.

@@ -1131,7 +1131,6 @@ act - ask an upstream, answer - before `loop.spawn_thread` returns and restores
 the mask. So the masks are read again until the main thread takes them or
 `stop_waiting` says to stop, and the last reading is returned.
 */
-
 threads_taking_signals :: proc(srv: ^Server) -> (main_takes: bool, others, taking: int, ok: bool) {
 	hang := wait_on(srv)
 	for {
@@ -1710,8 +1709,8 @@ open_descriptor_count :: proc(pid: int = 0) -> (n: int, ok: bool) {
 A self-signed pair naming `name` in both CN and SAN, so a verifying client
 dialling `name` accepts one and refuses the other; `san` replaces the SAN where
 given. P-256 unless `rsa`, which is RSA-2048: the key static-RSA key exchange
-needs. OpenSSL's output goes beside `cert_path`, and its run is bounded as
-`run_command`'s are.
+needs. OpenSSL's output goes beside `cert_path`, and to stderr when it fails;
+its run is bounded as `run_command`'s are.
 */
 generate_named_cert :: proc(cert_path, key_path, name: string, rsa := false, san := "") -> bool {
 	key_args := []string{"-newkey", "rsa:2048"} if rsa else []string{"-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1"}
@@ -1733,6 +1732,9 @@ generate_named_cert :: proc(cert_path, key_path, name: string, rsa := false, san
 		fmt.tprintf("subjectAltName=%s", san if san != "" else fmt.tprintf("DNS:%s", name)),
 	)
 	run := run_command(command[:], nil, fmt.tprintf("%s.openssl.log", cert_path))
+	if run.ok && run.exit_code != 0 {
+		fmt.eprintf("openssl exited %d:\n%s", run.exit_code, run.output)
+	}
 	return run.ok && run.exit_code == 0
 }
 
