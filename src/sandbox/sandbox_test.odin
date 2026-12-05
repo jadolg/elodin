@@ -106,7 +106,7 @@ test_confine_sets_no_new_privs_unless_off :: proc(t: ^testing.T) {
 	}
 	for body, mode in bodies {
 		if out, ok := run_child(t, body); ok {
-			testing.expectf(t, out.exited && out.status == 0, "%v: killed by %v, failed checks %b", mode, out.signal, out.status)
+			expect_passed(t, out, child = fmt.tprint(mode))
 		}
 	}
 }
@@ -129,9 +129,9 @@ CLONE_NEWUSER :: 0x10000000
 @(private = "file")
 IPPROTO_UDPLITE :: 136
 @(private = "file")
-SOCK_NONBLOCK :: 0o4000
+SOCK_NONBLOCK :: uintptr(1 << uint(linux.Socket_FD_Flags_Bits.NONBLOCK))
 @(private = "file")
-SOCK_CLOEXEC :: 0o2000000
+SOCK_CLOEXEC :: uintptr(1 << uint(linux.Socket_FD_Flags_Bits.CLOEXEC))
 
 // What the filter lets through, and how it refuses what it refuses with an
 // error rather than the kill.
@@ -363,7 +363,7 @@ test_a_foreign_architecture_kills_the_process :: proc(t: ^testing.T) {
 @(private = "file")
 i386_getpid_page :: proc() -> (call: proc "c" (), ok: bool) {
 	code := [?]u8{0xB8, I386_GETPID, 0, 0, 0, 0xCD, 0x80, 0xC3}
-	page, err := linux.mmap(0, 4096, {.READ, .WRITE, .EXEC}, {.PRIVATE, .ANONYMOUS})
+	page, err := linux.mmap(0, PAGE, {.READ, .WRITE, .EXEC}, {.PRIVATE, .ANONYMOUS})
 	if err != .NONE {
 		return nil, false
 	}
@@ -665,7 +665,7 @@ test_the_filter_lets_fcntl_set_flags_and_never_name_an_owner :: proc(t: ^testing
 		failed: u8
 		NONBLOCK :: uintptr(1 << uint(linux.Open_Flags_Bits.NONBLOCK))
 		APPEND :: uintptr(1 << uint(linux.Open_Flags_Bits.APPEND))
-		ASYNC :: uintptr(1 << uint(linux.Open_Flags_Bits.ASYNC))
+		ASYNC :: uintptr(O_ASYNC)
 		flags := fcntl(fd, .GETFL)
 		if flags < 0 || fcntl(fd, .SETFL, uintptr(flags) | NONBLOCK | APPEND) != 0 || fcntl(fd, .GETFL) & int(NONBLOCK) == 0 {
 			failed |= 1 << 2
@@ -784,7 +784,7 @@ signal_through_socket :: proc(victim: i32, filtered: bool) -> u8 {
 	calls := [3][2]uintptr {
 		{uintptr(linux.FCntl_Command.SETOWN), uintptr(victim)},
 		{uintptr(linux.FCntl_Command.SETSIG), uintptr(linux.Signal.SIGUSR1)},
-		{uintptr(linux.FCntl_Command.SETFL), uintptr(1 << uint(linux.Open_Flags_Bits.ASYNC))},
+		{uintptr(linux.FCntl_Command.SETFL), uintptr(O_ASYNC)},
 	}
 	for call, i in calls {
 		if errno_of(linux.syscall(linux.SYS_fcntl, fd, call[0], call[1])) == .EPERM {
@@ -958,6 +958,6 @@ test_confine_refuses_memory_written_then_run_unless_off :: proc(t: ^testing.T) {
 			fmt.eprintfln("sandbox: %v: no MDWE here, or memory cannot be made executable at all, so W^X is not tested", mode)
 			continue
 		}
-		testing.expectf(t, out.exited && out.status == 0, "%v: killed by %v, failed checks %b", mode, out.signal, out.status)
+		expect_passed(t, out, child = fmt.tprint(mode))
 	}
 }
