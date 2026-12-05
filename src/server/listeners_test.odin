@@ -859,9 +859,10 @@ STEPPED_WAIT :: 700 * time.Millisecond
 STEPPED_START :: i64(time.Hour)
 
 /*
-A clock `STEPPED_WAIT` further on at each of its first two readings - the wait
-for the first byte, then the wait for the next segment - and still from then on,
-so that a read the kernel hands back in pieces spends nothing more.
+A clock at `STEPPED_START` on its first reading, one `STEPPED_WAIT` on at its
+second - the wait for the first byte - and two on from its third - the wait for
+the next segment - so that a read the kernel hands back in pieces spends nothing
+more.
 */
 @(private = "file")
 stepped_clock :: proc "contextless" () -> time.Tick {

@@ -2429,7 +2429,7 @@ test_a_move_whose_fingerprint_cannot_be_written_drops_the_key :: proc(t: ^testin
 
 // `n` hosts lines, `0.0.0.0 <prefix>-<i>.example`, written to a file of this
 // process's named for `tag`; the path is on the temp allocator. False, with the
-// failure reported, when it could not be written, and nothing to remove.
+// failure reported and whatever was written removed, when it could not be written.
 @(private = "file")
 write_hosts_list :: proc(t: ^testing.T, tag, prefix: string, n: int, loc := #caller_location) -> (path: string, ok: bool) {
 	path = fmt.tprintf("/tmp/elodin-server-lists-test-%s-%d.txt", tag, os.get_pid())
@@ -2438,6 +2438,9 @@ write_hosts_list :: proc(t: ^testing.T, tag, prefix: string, n: int, loc := #cal
 		fmt.sbprintf(&b, "0.0.0.0 %s-%d.example\n", prefix, i)
 	}
 	ok = testing.expectf(t, os.write_entire_file(path, strings.to_string(b)) == nil, "cannot write %s", path, loc = loc)
+	if !ok {
+		os.remove(path)
+	}
 	return
 }
 
