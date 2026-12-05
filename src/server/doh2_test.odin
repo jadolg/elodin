@@ -39,8 +39,9 @@ Script :: struct {
 	spent_data: rawptr,
 }
 
-// How long a scripted peer waits for its `await`: far past any answer's writing,
-// so that running out means it never came.
+// How long a scripted peer waits for its `await`, or a probe for the responses
+// it counts: far past any answer's writing, so that running out means it never
+// came.
 @(private = "file")
 SCRIPT_AWAIT :: 10 * time.Second
 
@@ -286,6 +287,7 @@ serve_one :: proc(
 	context.allocator = runtime.heap_allocator()
 	r.input = one_get_request(path, requests)
 	hc := serve_script(&r.script, &r.ctx, &r.s, r.input[:], await, peer)
+	testing.expectf(t, !r.script.gave_up, "the reply never wrote %q", await, loc = loc)
 
 	// Read before the gate opens: until then the gate's place is counted in it,
 	// and is taken back off below.
@@ -374,6 +376,7 @@ into it, and owns `script.output`.
 */
 @(private = "file")
 H2_Run :: struct {
+	t:      ^testing.T,
 	tl:     Test_Loop,
 	s:      Server,
 	script: Script,
@@ -393,6 +396,7 @@ h2_run_start :: proc(
 ) -> bool {
 	// The loop takes its fibers' context from here.
 	context.allocator = fibers.? or_else runtime.heap_allocator()
+	r.t = t
 	if !testing.expect(t, start_test_loop(&r.tl), "no loop", loc = loc) {
 		return false
 	}
@@ -405,8 +409,9 @@ h2_run_start :: proc(
 
 /*
 `requests` requests for `path` over one connection to `r.s` from `H2_PEER`,
-read until `await`, the connection waited idle and let go. `r.script`'s hook and
-`r.ctx`'s waiting answer bytes and busy writers are the caller's, set before.
+read until `await`, which the test fails without, the connection waited idle
+and let go. `r.script`'s hook and `r.ctx`'s waiting answer bytes and busy
+writers are the caller's, set before.
 */
 @(private = "file")
 h2_run_serve :: proc(
@@ -422,6 +427,7 @@ h2_run_serve :: proc(
 	hc := serve_script(&r.script, &r.ctx, &r.s, r.input[:], await, H2_PEER)
 	h2.conn_wait_idle(hc)
 	h2.conn_unref(hc)
+	testing.expectf(r.t, !r.script.gave_up, "the reply never wrote %q", await)
 }
 
 @(private = "file")
@@ -871,7 +877,7 @@ statuses_of :: proc(out: []u8, status: string) -> (count: int) {
 @(private = "file")
 stall_probe :: proc(script: ^Script, data: rawptr) -> []u8 {
 	p := cast(^Stall_Probe)data
-	deadline := time.tick_add(time.tick_now(), 2 * time.Second)
+	deadline := time.tick_add(time.tick_now(), SCRIPT_AWAIT)
 	sync.mutex_lock(&script.mu)
 	defer sync.mutex_unlock(&script.mu)
 	wait_for_headers(script, p, deadline)
@@ -982,7 +988,7 @@ all_answered_probe :: proc(script: ^Script, data: rawptr) -> []u8 {
 	assert(p.want_headers > 0, "a probe waiting for no headers is met before anything is written")
 	sync.mutex_lock(&script.mu)
 	defer sync.mutex_unlock(&script.mu)
-	wait_for_headers(script, p, time.tick_add(time.tick_now(), 2 * time.Second))
+	wait_for_headers(script, p, time.tick_add(time.tick_now(), SCRIPT_AWAIT))
 	return nil
 }
 
@@ -1136,7 +1142,6 @@ refused_answer :: proc(t: ^testing.T, charged: int, pool_full := false, refuse :
 	// A 404 is a table index on the wire, but every reply's `date` ends in GMT.
 	h2_run_serve(&run, "/not-the-endpoint", await = await)
 	defer delete(run.script.output)
-	testing.expectf(t, !run.script.gave_up, "the reply never wrote %q", await)
 	return Refused {
 		status = strings.clone(first_status(run.script.output[:]), context.temp_allocator),
 		body = wrote_a_body(run.script.output[:]),
