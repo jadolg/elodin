@@ -545,7 +545,7 @@ doh_authority :: proc(hostname, url: string, allocator := context.temp_allocator
 	_, is6 := netx.parse_ip6_address(hostname)
 	_, url_host, _, split := netx.split_url(url)
 	_, port, ported := netx.split_port(url_host)
-	bare := !split || !ported || port == 443 || port == 0
+	bare := !split || !ported || port == dns.DOH_DEFAULT_PORT || port == 0
 	// Formatted into scratch sized once for the longest - the brackets and a
 	// port `split_port` keeps within 65535 - and then copied whole: a builder
 	// that grows could be refused partway and hand back a prefix.
