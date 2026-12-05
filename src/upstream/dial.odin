@@ -110,6 +110,11 @@ waits to, from one clock read and noted for the tests (`note_stream_wait`):
 a step begun with its caller's deadline gone or going still makes one bounded
 attempt rather than handing the socket a zero, which is no timeout at all
 (#499). A zero `deadline` is none: both results are zero.
+
+A connect waits to `until` itself. A TLS handshake is handed `wait` as the
+socket's receive timeout, from which `tlsx.handshake_loop` takes a deadline of
+its own, so it may end after `until` by the time between the two clock reads;
+the note is the bound the caller meant.
 */
 @(private)
 dial_wait :: proc(deadline: time.Tick) -> (wait: time.Duration, until: time.Tick) {
