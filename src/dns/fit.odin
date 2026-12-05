@@ -34,8 +34,9 @@ it could not have written or that are additional data:
 `kept` is how many leading bytes of `msg` the result holds as they were, so a
 caller patching fields at offsets into `msg` patches those below it. `msg`
 itself comes back, and `kept` is its length, where it holds no more records than
-a cut does, and where it cannot be walked or a name it reads cannot be; the
-decode that follows meets the same fault. Allocates the result from
+a cut does, where it cannot be walked or a name it reads cannot be (the decode
+that follows meets the same fault), and where `allocator` runs dry. Allocates
+the result from
 `allocator`, and the authority section of a referral cut in its additional
 section, against `spent` (see `REQUEST_DECODE_BUDGET`).
 */
@@ -55,18 +56,9 @@ cut_to_fit :: proc(
 		return msg, len(msg)
 	}
 	ahead := sections.answer + sections.authority
-	end, additional_at := start, start
-	opt_kept := false
-	for i in 0 ..< keep {
-		if i == ahead {
-			additional_at = end
-		}
-		type, _, next, ok := skip_record(msg, end)
-		if !ok {
-			return msg, len(msg)
-		}
-		opt_kept |= i >= ahead && type == .OPT
-		end = next
+	end, additional_at, opt_kept, kept_walked := walk_kept(msg, start, ahead, keep)
+	if !kept_walked {
+		return msg, len(msg)
 	}
 
 	owners: Owners
@@ -79,83 +71,162 @@ cut_to_fit :: proc(
 		end, n = cut_at, cut_n
 	}
 
+	left := Left_Out {
+		opt_at   = -1,
+		opt_kept = opt_kept,
+	}
 	// Only a cut in the additional section leaves the authority whole to judge.
-	glue: map[string]struct{}
 	if sections.answer == 0 && keep > ahead {
-		r := Reader{msg = msg, pos = start, spent = spent}
-		authority, err := decode_records(&r, sections.authority, allocator)
-		if err != .None {
-			return msg, len(msg)
-		}
 		listed: bool
-		glue, listed = glue_targets(authority, allocator)
+		left.glue, listed = referral_glue(msg, start, sections.authority, allocator, spent)
 		if !listed {
 			return msg, len(msg)
 		}
 	}
-
-	opt_at, opt_fixed, opt_end := -1, 0, 0
-	glue_unread := false
-	// Addresses left out of a referral read for glue, up to as many as are kept.
-	read := 0
-	pos := end
-	for i in n ..< total {
-		type, fixed, next, ok := skip_record(msg, pos)
-		if !ok {
-			return msg, len(msg)
-		}
-		if len(glue) > 0 && !glue_unread && (type == .A || type == .AAAA) {
-			if read == keep {
-				glue_unread = true
-			} else {
-				name, named := owners_read(&owners, msg, pos, allocator)
-				folded, err := name_fold(name, mem.arena_allocator(&owners.arena))
-				if !named || err != nil {
-					return msg, len(msg)
-				}
-				glue_unread = folded in glue
-				read += 1
-			}
-		}
-		if i >= ahead && type == .OPT && !opt_kept && opt_at < 0 {
-			opt_at, opt_fixed, opt_end = pos, fixed, next
-		}
-		pos = next
+	if !walk_left_out(&left, msg, end, n, ahead, total, keep, &owners, allocator) {
+		return msg, len(msg)
 	}
-
-	owner: [MAX_NAME_WIRE]u8
-	owner_len := 0
-	if opt_at >= 0 {
-		name, _, err := decode_name(msg, opt_at, allocator)
-		if err != .None || !request_charge(spent, len(name)) {
-			return msg, len(msg)
-		}
-		n_owner, enc_err := encode_name(name, owner[:])
-		if enc_err != .None {
-			return msg, len(msg)
-		}
-		owner_len = n_owner
-	}
-
 	built: bool
-	out, built = alloc_slice([]u8, end + owner_len + opt_end - opt_fixed, allocator)
+	out, built = assemble_cut(msg, end, n, sections, &left, allocator, spent)
 	if !built {
 		return msg, len(msg)
 	}
+	return out, end
+}
+
+/*
+Where the first `keep` records of `msg`, from `start`, end; where the additional
+section, from record `ahead`, starts among them; and whether the message's OPT
+record is one of them. False where a record cannot be walked.
+*/
+@(private = "file")
+walk_kept :: proc(msg: []u8, start, ahead, keep: int) -> (end, additional_at: int, opt_kept, ok: bool) {
+	end, additional_at = start, start
+	for i in 0 ..< keep {
+		if i == ahead {
+			additional_at = end
+		}
+		type, _, next, walked := skip_record(msg, end)
+		if !walked {
+			return
+		}
+		opt_kept |= i >= ahead && type == .OPT
+		end = next
+	}
+	return end, additional_at, opt_kept, true
+}
+
+// `glue_targets` of the `count` authority records at `start` of `msg`.
+@(private = "file")
+referral_glue :: proc(msg: []u8, start, count: int, allocator: mem.Allocator, spent: ^int) -> (glue: map[string]struct{}, ok: bool) {
+	r := Reader{msg = msg, pos = start, spent = spent}
+	authority, err := decode_records(&r, count, allocator)
+	if err != .None {
+		return nil, false
+	}
+	return glue_targets(authority, allocator)
+}
+
+// What the records behind a cut hold that the cut needs.
+@(private = "file")
+Left_Out :: struct {
+	// The in-domain name servers to read left-out addresses against.
+	glue:        map[string]struct{},
+	glue_unread: bool,
+	// Whether the message's OPT record is among the kept records.
+	opt_kept:    bool,
+	// The message's OPT record behind the cut: -1 at `opt_at` where none is.
+	opt_at:      int,
+	opt_fixed:   int,
+	opt_end:     int,
+}
+
+/*
+Walk the records from `n` to `total`, starting at `pos`, for what `l` holds.
+Addresses left out of a referral are read for glue up to `keep` of them; one
+more is glue unread. False where a record cannot be walked or an owner read.
+*/
+@(private = "file")
+walk_left_out :: proc(
+	l: ^Left_Out,
+	msg: []u8,
+	pos, n, ahead, total, keep: int,
+	owners: ^Owners,
+	allocator: mem.Allocator,
+) -> bool {
+	pos := pos
+	read := 0
+	for i in n ..< total {
+		type, fixed, next, ok := skip_record(msg, pos)
+		if !ok {
+			return false
+		}
+		if len(l.glue) > 0 && !l.glue_unread && (type == .A || type == .AAAA) {
+			if read == keep {
+				l.glue_unread = true
+			} else {
+				name, named := owners_read(owners, msg, pos, allocator)
+				folded, err := name_fold(name, mem.arena_allocator(&owners.arena))
+				if !named || err != nil {
+					return false
+				}
+				l.glue_unread = folded in l.glue
+				read += 1
+			}
+		}
+		if i >= ahead && type == .OPT && !l.opt_kept && l.opt_at < 0 {
+			l.opt_at, l.opt_fixed, l.opt_end = pos, fixed, next
+		}
+		pos = next
+	}
+	return true
+}
+
+/*
+The cut: `msg`'s first `end` bytes, its first `n` records, then the OPT record
+`l` found behind them with its owner written out, and the header's counts and
+TC to match. False where the owner cannot be read or `allocator` runs dry.
+*/
+@(private = "file")
+assemble_cut :: proc(
+	msg: []u8,
+	end, n: int,
+	sections: Section_Counts,
+	l: ^Left_Out,
+	allocator: mem.Allocator,
+	spent: ^int,
+) -> (
+	out: []u8,
+	ok: bool,
+) {
+	owner: [MAX_NAME_WIRE]u8
+	owner_len := 0
+	if l.opt_at >= 0 {
+		name, _, err := decode_name(msg, l.opt_at, allocator)
+		if err != .None || !request_charge(spent, len(name)) {
+			return nil, false
+		}
+		n_owner, enc_err := encode_name(name, owner[:])
+		if enc_err != .None {
+			return nil, false
+		}
+		owner_len = n_owner
+	}
+	out = alloc_slice([]u8, end + owner_len + l.opt_end - l.opt_fixed, allocator) or_return
 	copy(out, msg[:end])
 	copy(out[end:], owner[:owner_len])
-	copy(out[end + owner_len:], msg[opt_fixed:opt_end])
+	copy(out[end + owner_len:], msg[l.opt_fixed:l.opt_end])
 
 	answer := min(sections.answer, n)
 	authority := min(sections.authority, n - answer)
-	additional := n - answer - authority + (1 if opt_at >= 0 else 0)
+	additional := n - answer - authority + (1 if l.opt_at >= 0 else 0)
 	put_be16(out, 6, u16(answer))
 	put_be16(out, 8, u16(authority))
 	put_be16(out, 10, u16(additional))
-	if glue_unread {
+	if l.glue_unread {
 		out[2] |= 0x02
 	}
-	return out, end
+	return out, true
 }
 
 /*
@@ -189,7 +260,7 @@ whole_rrsets :: proc(
 	pos := additional_at
 	run_at, run_n := -1, 0
 	for i in ahead ..< keep {
-		_, rec_fixed, next, _ := skip_record(msg, pos)
+		_, rec_fixed, next, _ := skip_record(msg, pos) // lint:allow walked by `cut_to_fit` before the cut, so it reads
 		same := same_set(owners, msg, key_at(msg, pos, rec_fixed), cut, allocator) or_return
 		if !same {
 			run_at = -1
@@ -234,13 +305,19 @@ glue_targets :: proc(authority: []Record, allocator: mem.Allocator) -> (targets:
 	for ns in authority {
 		target := in_domain_target(ns) or_continue
 		if targets == nil {
-			targets = make(map[string]struct{}, len(authority), allocator)
+			merr: mem.Allocator_Error
+			targets, merr = make(map[string]struct{}, len(authority), allocator)
+			if merr != nil {
+				return nil, false
+			}
 		}
 		folded, err := name_fold(target, allocator)
 		if err != nil {
 			return targets, false
 		}
-		targets[folded] = {}
+		if _, ierr := map_insert(&targets, folded, struct{}{}); ierr != nil {
+			return targets, false
+		}
 	}
 	return targets, true
 }
@@ -272,10 +349,11 @@ owners_read :: proc(o: ^Owners, msg: []u8, at: int, allocator: mem.Allocator) ->
 		o.ready = true
 		o.first_at = -1
 	}
+	// Read over the last name, `first` too, so the room taken stays two names'.
+	o.arena.offset = o.held
 	if o.first_at == at {
 		return o.first, true
 	}
-	o.arena.offset = o.held
 	read, _, err := decode_name(msg, at, mem.arena_allocator(&o.arena))
 	return read, err == .None
 }

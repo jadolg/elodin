@@ -26,7 +26,7 @@ test_header_built_replies_clear_aa_and_z :: proc(t: ^testing.T) {
 		return
 	}
 
-	tc, tc_ok := truncated_response(wire, 1232, context.temp_allocator)
+	tc, tc_ok := truncated_response(wire, EDNS_UDP_SIZE, context.temp_allocator)
 	if testing.expect(t, tc_ok, "truncated_response built nothing") {
 		testing.expectf(t, tc[2] & 0x04 == 0, "AA echoed on the slipped reply: flags %02x%02x", tc[2], tc[3])
 		testing.expectf(t, tc[3] & 0x40 == 0, "Z echoed on the slipped reply: flags %02x%02x", tc[2], tc[3])
@@ -61,13 +61,13 @@ test_slipped_reply_carries_opt_when_the_query_did :: proc(t: ^testing.T) {
 		want_opt: bool,
 		want_do:  bool,
 	}
-	v1 := make_opt(1232, false)
+	v1 := make_opt(EDNS_UDP_SIZE, false)
 	v1.ttl |= 1 << 16
-	not_root := make_opt(1232, false)
+	not_root := make_opt(EDNS_UDP_SIZE, false)
 	not_root.name = "example."
 	CASES := []Case {
 		{what = "no OPT", opts = nil},
-		{what = "OPT, DO clear", opts = {make_opt(1232, false)}, want_opt = true},
+		{what = "OPT, DO clear", opts = {make_opt(EDNS_UDP_SIZE, false)}, want_opt = true},
 		{what = "OPT, DO set", opts = {make_opt(4096, true)}, want_opt = true, want_do = true},
 		{what = "OPT in version 1", opts = {v1}},
 		{what = "OPT owned by a name other than the root", opts = {not_root}},

@@ -150,26 +150,34 @@ truncated_response :: proc(query_bytes: []u8, udp_size: u16, allocator := contex
 	buf := alloc_slice([]u8, end + (EMPTY_OPT_SIZE if with_opt else 0), allocator) or_return
 	copy(buf, query_bytes[:end])
 	patch_reply_flags(buf, true, 0)
-	buf[4], buf[5] = u8(questions >> 8), u8(questions)
+	put_be16(buf, 4, questions)
 	for i in 6 ..< HEADER_SIZE {
 		buf[i] = 0
 	}
 	if with_opt {
-		ttl := EDNS_DO if do_bit else 0
-		opt := buf[end:]
-		// Owner the root, TYPE OPT, CLASS the payload size, TTL, RDLENGTH 0.
-		opt[0] = 0
-		opt[1], opt[2] = u8(u16(Type.OPT) >> 8), u8(Type.OPT)
-		opt[3], opt[4] = u8(udp_size >> 8), u8(udp_size)
-		opt[5], opt[6], opt[7], opt[8] = u8(ttl >> 24), u8(ttl >> 16), u8(ttl >> 8), u8(ttl)
-		opt[9], opt[10] = 0, 0
-		buf[11] = 1
+		put_opt_header(buf, end, udp_size, EDNS_DO if do_bit else 0, 0)
+		put_be16(buf, 10, 1)
 	}
 	return buf, true
 }
 
-// An OPT record with no options: the root, TYPE, CLASS, TTL and RDLENGTH.
-EMPTY_OPT_SIZE :: 1 + 2 + 2 + 4 + 2
+// An OPT record with no options: a record at its least, the root owner, TYPE,
+// CLASS, TTL and RDLENGTH.
+EMPTY_OPT_SIZE :: MIN_RECORD_WIRE
+
+/*
+An OPT record's fixed part at `out[at:]`, `EMPTY_OPT_SIZE` bytes: the root
+owner, TYPE OPT, the payload size `udp_size` as CLASS, `ttl` (extended rcode,
+version and flags) and RDLENGTH `rdlen`. The caller has made the room.
+*/
+@(private)
+put_opt_header :: proc "contextless" (out: []u8, at: int, udp_size: u16, ttl: u32, rdlen: int) {
+	out[at] = 0
+	put_be16(out, at + 1, u16(Type.OPT))
+	put_be16(out, at + 3, udp_size)
+	put_be32(out, at + 5, ttl)
+	put_be16(out, at + 9, u16(rdlen))
+}
 
 /*
 Whether the slipped reply to `query_bytes` carries an OPT record, and its DO
@@ -254,8 +262,8 @@ error_response :: proc(
 	from_msg: [HEADER_SIZE]u8
 	if len(header) < HEADER_SIZE && usable {
 		fv := transmute(u16)query.flags
-		from_msg[0], from_msg[1] = u8(query.id >> 8), u8(query.id)
-		from_msg[2], from_msg[3] = u8(fv >> 8), u8(fv)
+		put_be16(from_msg[:], 0, query.id)
+		put_be16(from_msg[:], 2, fv)
 		header = from_msg[:]
 	}
 	if len(header) < HEADER_SIZE {
@@ -291,9 +299,7 @@ patch_reply_flags :: proc(buf: []u8, tc: bool, rcode: u8) {
 	flags.aa = false
 	flags.z = false
 	flags.rcode = rcode
-	fv := transmute(u16)flags
-	buf[2] = u8(fv >> 8)
-	buf[3] = u8(fv)
+	put_be16(buf, 2, transmute(u16)flags)
 }
 
 // Where the wire name at `pos` ends; false when it runs off the end, uses a
@@ -887,7 +893,9 @@ cap_ttls :: proc(msg: []u8, ceiling: u32) {
 					ttl_run_settle(msg, run)
 					signed, run = run, Ttl_Run{}
 				}
-				if rec_ok && fixed + 12 <= len(msg) && signed.count > 0 && class == signed.class && section == signed.section {
+				// Type covered is RDATA's first two bytes, so an RDLENGTH under two
+				// covers nothing (`key_at` in `cut_to_fit` reads it the same way).
+				if rec_ok && next - (fixed + 10) >= 2 && signed.count > 0 && class == signed.class && section == signed.section {
 					covered := Type(be16(msg, fixed + 10))
 					if covered == signed.type && wire_names_equal(msg, pos, signed.owner) {
 						ttl = min(ttl, signed.lowest)

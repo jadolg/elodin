@@ -7,9 +7,9 @@ import "core:testing"
 A message whose OPT record is not the last one in the additional section, which
 is what sends `rewrite_edns_option` down its decode-and-re-encode path.
 */
-@(private = "file")
+@(private)
 opt_not_last :: proc(options: []EDNS_Option) -> []u8 {
-	opt := make_opt(1232, false)
+	opt := make_opt(EDNS_UDP_SIZE, false)
 	if options != nil {
 		opt.data = Rdata_OPT{options = options}
 	}
@@ -51,13 +51,7 @@ test_remove_edns_option_frees_its_scratch :: proc(t: ^testing.T) {
 	// The caller owns exactly one thing: the buffer it was handed.
 	delete(out, heap)
 
-	testing.expectf(
-		t,
-		len(track.allocation_map) == 0,
-		"remove_edns_option left %d allocation(s) (%d bytes) behind in the caller's allocator",
-		len(track.allocation_map),
-		track.current_memory_allocated,
-	)
+	expect_no_leaks(t, &track)
 
 	free_all(context.temp_allocator)
 }

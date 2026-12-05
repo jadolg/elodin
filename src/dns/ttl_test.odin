@@ -24,7 +24,7 @@ answer_with_ttls :: proc(ttls: []u32, ext_rcode: u8 = 0) -> []u8 {
 	m := Message {
 		question   = []Question{{name = "example.com.", type = .A, class = .IN}},
 		answer     = answer,
-		additional = []Record{make_opt(1232, true, ext_rcode)},
+		additional = []Record{make_opt(EDNS_UDP_SIZE, true, ext_rcode)},
 	}
 	m.flags.qr = true
 	return test_wire(m)
@@ -208,8 +208,7 @@ test_scan_refuses_a_message_past_max_message :: proc(t: ^testing.T) {
 	// `n` A records owned by the root, 15 bytes each, and nothing else.
 	a_records :: proc(n: int) -> []u8 {
 		msg := make([]u8, HEADER_SIZE + n * 15, context.temp_allocator)
-		msg[6] = u8(n >> 8)
-		msg[7] = u8(n)
+		put_be16(msg, 6, u16(n))
 		for i in 0 ..< n {
 			at := HEADER_SIZE + i * 15
 			msg[at + 2] = 1 // type A
@@ -384,4 +383,31 @@ test_wire_names_equal :: proc(t: ^testing.T) {
 	testing.expect(t, !wire_names_equal(msg[:], H + 23, H), "a forward pointer was followed, as the first name")
 	testing.expect(t, !wire_names_equal(msg[:], H, len(msg)), "a name past the end read as one")
 	free_all(context.temp_allocator)
+}
+
+/*
+An RRSIG too short to hold its type covered (RDLENGTH under two) covers nothing
+and keeps its own TTL: the two bytes behind its fixed fields are the next
+record's, here a root owner and the high byte of type 257, which read as A.
+*/
+@(test)
+test_cap_ttls_reads_no_type_covered_past_an_rrsig :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	wire := answer_records(
+		[]Record {
+			a_answer("set.example.", 3600, 1),
+			a_answer("set.example.", 10, 2),
+			{name = "set.example.", type = .RRSIG, class = .IN, ttl = 900, data = Rdata_Raw{data = []u8{}}},
+			{name = ".", type = Type(257), class = .IN, ttl = 600, data = Rdata_Raw{data = []u8{0, 5, 'i', 's', 's', 'u', 'e'}}},
+		},
+	)
+	cap_ttls(wire, TTL_MAX)
+	ttls, ok := answer_ttls(t, wire)
+	if !ok || !testing.expect_value(t, len(ttls), 4) {
+		return
+	}
+	want := [4]u32{10, 10, 900, 600}
+	for got, i in ttls {
+		testing.expectf(t, got == want[i], "record %d: TTL %d, want %d", i, got, want[i])
+	}
 }

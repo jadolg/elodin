@@ -20,7 +20,7 @@ two_opts :: proc(first_options: int) -> Message {
 		type  = .A,
 		class = .IN,
 	}
-	first := make_opt(1232, false)
+	first := make_opt(EDNS_UDP_SIZE, false)
 	// BADVERS: 16, all of it in the record's extended-rcode byte.
 	first.ttl = 0x0100_0000
 	if first_options > 0 {
@@ -57,7 +57,7 @@ second_opt_record_is_not_written :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(out.additional), 1)
 	opt, found := find_opt(out)
 	testing.expect(t, found, "the message lost its OPT record")
-	testing.expect_value(t, opt.class, Class(1232))
+	testing.expect_value(t, opt.class, Class(EDNS_UDP_SIZE))
 	testing.expect_value(t, rcode_of(out), Rcode(16))
 }
 

@@ -26,7 +26,7 @@ padded_query :: proc(name: string, options: []EDNS_Option, trailer := false) -> 
 		class = .IN,
 	}
 
-	opt := make_opt(1232, false)
+	opt := make_opt(EDNS_UDP_SIZE, false)
 	if options != nil {
 		opt.data = Rdata_OPT{options = options}
 	}
@@ -159,7 +159,7 @@ test_padding_replaces_padding_that_was_already_there :: proc(t: ^testing.T) {
 	}
 	wire := padded_query("example.com.", options)
 
-	out, ok := pad_response(wire, PAD_RESPONSE_BLOCK, MAX_MESSAGE, 1232, context.temp_allocator)
+	out, ok := pad_response(wire, PAD_RESPONSE_BLOCK, MAX_MESSAGE, EDNS_UDP_SIZE, context.temp_allocator)
 	if !testing.expect(t, ok, "an already-padded message was not repadded") {
 		return
 	}
@@ -210,7 +210,7 @@ test_a_response_that_lost_its_opt_record_still_gets_padded :: proc(t: ^testing.T
 	m.flags.qr = true
 	wire := test_wire(m)
 
-	out, ok := pad_response(wire, PAD_RESPONSE_BLOCK, MAX_MESSAGE, 1232, context.temp_allocator)
+	out, ok := pad_response(wire, PAD_RESPONSE_BLOCK, MAX_MESSAGE, EDNS_UDP_SIZE, context.temp_allocator)
 	if !testing.expect(t, ok, "a response with no OPT record was not padded") {
 		return
 	}
@@ -218,7 +218,7 @@ test_a_response_that_lost_its_opt_record_still_gets_padded :: proc(t: ^testing.T
 
 	decoded, derr := decode_message(out, context.temp_allocator)
 	testing.expect_value(t, derr, Decode_Error.None)
-	testing.expect_value(t, edns_udp_size(decoded), u16(1232))
+	testing.expect_value(t, edns_udp_size(decoded), u16(EDNS_UDP_SIZE))
 	_, found := find_edns_option(decoded, .Padding)
 	testing.expect(t, found, "the minted OPT record carries no padding")
 

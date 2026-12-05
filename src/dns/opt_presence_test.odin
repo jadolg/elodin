@@ -37,7 +37,7 @@ answer_with :: proc(additional: []Record) -> []u8 {
 @(private = "file")
 one_opt :: proc(options: []EDNS_Option = nil) -> []Record {
 	additional := make([]Record, 1, context.temp_allocator)
-	opt := make_opt(1232, false)
+	opt := make_opt(EDNS_UDP_SIZE, false)
 	if options != nil {
 		opt.data = Rdata_OPT{options = options}
 	}
@@ -103,7 +103,7 @@ question, which is exactly the pointer that has to still resolve afterwards.
 @(test)
 test_remove_opt_rebuilds_around_a_record_after_it :: proc(t: ^testing.T) {
 	additional := make([]Record, 2, context.temp_allocator)
-	additional[0] = make_opt(1232, false)
+	additional[0] = make_opt(EDNS_UDP_SIZE, false)
 	additional[1] = Record {
 		name  = QNAME,
 		type  = .A,
@@ -161,14 +161,14 @@ because an answer that arrived without an OPT record arrived without signatures.
 test_ensure_opt_mints_a_bare_record :: proc(t: ^testing.T) {
 	wire := answer_with(nil)
 
-	out, ok := ensure_opt(wire, 1232, context.temp_allocator)
+	out, ok := ensure_opt(wire, EDNS_UDP_SIZE, context.temp_allocator)
 	testing.expect(t, ok, "ensure_opt failed")
 
 	m, derr := decode_message(out, context.temp_allocator)
 	testing.expect_value(t, derr, Decode_Error.None)
 	testing.expect(t, edns_present(m), "no OPT record was added")
 	testing.expect_value(t, len(m.additional), 1)
-	testing.expect_value(t, int(edns_udp_size(m)), 1232)
+	testing.expect_value(t, int(edns_udp_size(m)), EDNS_UDP_SIZE)
 	testing.expect(t, !edns_do(m), "DO was set on an OPT record we invented")
 	testing.expect_value(t, int(edns_version(m)), 0)
 	testing.expect_value(t, int(peek_rcode(out)), int(Rcode.No_Error))
@@ -212,7 +212,7 @@ test_ensure_opt_leaves_an_existing_record_alone :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(m.additional), 1)
 	// The record that was already there wins; the size passed in is only for one
 	// that has to be minted.
-	testing.expect_value(t, int(edns_udp_size(m)), 1232)
+	testing.expect_value(t, int(edns_udp_size(m)), EDNS_UDP_SIZE)
 	nsid, has_nsid := find_edns_option(m, .NSID)
 	testing.expect(t, has_nsid, "the NSID option was lost")
 	testing.expect(t, mem.compare(nsid, []u8{'x'}) == 0, "the NSID option was corrupted")
@@ -231,7 +231,7 @@ come back as the answer it was, not merely as one that still decodes.
 test_ensure_opt_and_remove_opt_round_trip :: proc(t: ^testing.T) {
 	wire := answer_with(nil)
 
-	minted, added := ensure_opt(wire, 1232, context.temp_allocator)
+	minted, added := ensure_opt(wire, EDNS_UDP_SIZE, context.temp_allocator)
 	testing.expect(t, added, "ensure_opt failed")
 	stripped, removed := remove_opt(minted, context.temp_allocator)
 	testing.expect(t, removed, "remove_opt failed")

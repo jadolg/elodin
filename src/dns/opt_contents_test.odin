@@ -32,7 +32,7 @@ decode and encode again.
 @(private = "file")
 answer_with_options :: proc(options: []EDNS_Option, trailing := 0) -> []u8 {
 	additional := make([]Record, 1 + trailing, context.temp_allocator)
-	opt := make_opt(1232, false)
+	opt := make_opt(EDNS_UDP_SIZE, false)
 	opt.data = Rdata_OPT{options = options}
 	additional[0] = opt
 	for i in 0 ..< trailing {
@@ -82,7 +82,7 @@ expect_bare_opt :: proc(t: ^testing.T, wire: []u8, label: string) {
 	testing.expectf(t, len(rdata.options) == 0, "%s still carries %d option(s)", label, len(rdata.options))
 	// The fields beside the list are untouched, so the payload size a caller
 	// wrote before this ran is still readable after it.
-	testing.expectf(t, edns_udp_size(m) == 1232, "%s: the advertised size came back as %d", label, edns_udp_size(m))
+	testing.expectf(t, edns_udp_size(m) == EDNS_UDP_SIZE, "%s: the advertised size came back as %d", label, edns_udp_size(m))
 	testing.expectf(t, len(m.answer) == 1, "%s: the answer section holds %d records", label, len(m.answer))
 	_, found_option := peek_edns_option(wire, .NSID)
 	testing.expectf(t, !found_option, "%s: the NSID is still readable off the wire", label)
@@ -190,7 +190,7 @@ test_set_edns_version_and_flags_writes_only_its_own_two_fields :: proc(t: ^testi
 	questions := []Question{{name = NAME, type = .A, class = .IN}}
 	// An upstream's record: version 1, DO set, a reserved flag bit set, and the
 	// top half of a BADVERS in the extended rcode.
-	opt := make_opt(1232, true, u8(u16(Rcode.Bad_Vers) >> 4))
+	opt := make_opt(EDNS_UDP_SIZE, true, u8(u16(Rcode.Bad_Vers) >> 4))
 	opt.ttl |= u32(1) << 16
 	opt.ttl |= 0x0000_0040
 	additional := make([]Record, 1, context.temp_allocator)
@@ -250,7 +250,7 @@ test_strip_edns_options_drops_a_second_opt_record :: proc(t: ^testing.T) {
 
 	// Both carry options, and the second states version 1 with DO set: the
 	// fields a writer reaching only the first would leave behind.
-	first := make_opt(1232, false)
+	first := make_opt(EDNS_UDP_SIZE, false)
 	first.data = Rdata_OPT{options = two_options()}
 	second := make_opt(512, true)
 	second.ttl |= u32(1) << 16
@@ -312,7 +312,7 @@ test_strip_edns_options_drops_a_second_opt_behind_an_empty_first :: proc(t: ^tes
 	answer[0] = answer_record()
 
 	// Nothing in the first, everything in the second.
-	first := make_opt(1232, false)
+	first := make_opt(EDNS_UDP_SIZE, false)
 	second := make_opt(512, true)
 	second.ttl |= u32(1) << 16
 	second.data = Rdata_OPT{options = two_options()}

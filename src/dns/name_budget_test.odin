@@ -18,11 +18,16 @@ long_wire_name :: proc() -> []u8 {
 	return out[:]
 }
 
-// A response header with one question and the given answer and additional
-// counts.
+// A response header under ID 0x1234 with `flags` (QR, RD and RA unless told
+// otherwise), one question, and the given answer and additional counts.
 @(private)
-put_header :: proc(buf: ^[dynamic]u8, ancount: u16, arcount: u16 = 0) {
-	append(buf, 0x12, 0x34, 0x81, 0x80, 0, 1, u8(ancount >> 8), u8(ancount), 0, 0, u8(arcount >> 8), u8(arcount))
+put_header :: proc(buf: ^[dynamic]u8, ancount: u16, arcount: u16 = 0, flags: u16 = 0x8180) {
+	append(buf, 0x12, 0x34)
+	append_u16(buf, flags)
+	append_u16(buf, 1)
+	append_u16(buf, ancount)
+	append_u16(buf, 0)
+	append_u16(buf, arcount)
 }
 
 // One PX record - a type this decoder does not model, with a layout of two
@@ -31,7 +36,7 @@ put_header :: proc(buf: ^[dynamic]u8, ancount: u16, arcount: u16 = 0) {
 px_pointer_record :: proc() -> []u8 {
 	name := long_wire_name()
 	defer delete(name)
-	msg := make([dynamic]u8, 0, 512)
+	msg := make([dynamic]u8)
 	put_header(&msg, 1)
 	append(&msg, ..name)
 	append_u16(&msg, u16(Type.PX))
@@ -55,18 +60,19 @@ pointer_owned_rrset :: proc(name: []u8) -> []u8 {
 		put_pointer_record(&msg, .A, {93, 184, 216, 34})
 		count += 1
 	}
-	msg[6], msg[7] = u8(count >> 8), u8(count)
+	put_be16(msg[:], 6, u16(count))
 	return msg[:]
 }
 
-// A record of `type` owned by a pointer at the question's name, with a TTL of
-// an hour and `rdata` as it is.
+// A record of `type` owned by a pointer at offset `owner`, the question's name
+// unless told otherwise, with `ttl` and `rdata` as it is.
 @(private)
-put_pointer_record :: proc(buf: ^[dynamic]u8, type: Type, rdata: []u8) {
-	append(buf, 0xc0, 0x0c)
+put_pointer_record :: proc(buf: ^[dynamic]u8, type: Type, rdata: []u8, ttl: u32 = 3600, owner := HEADER_SIZE) {
+	append_u16(buf, 0xc000 | u16(owner))
 	append_u16(buf, u16(type))
 	append_u16(buf, u16(Class.IN))
-	append(buf, 0, 0, 0x0e, 0x10)
+	append_u16(buf, u16(ttl >> 16))
+	append_u16(buf, u16(ttl))
 	append_u16(buf, u16(len(rdata)))
 	append(buf, ..rdata)
 }
@@ -74,7 +80,7 @@ put_pointer_record :: proc(buf: ^[dynamic]u8, type: Type, rdata: []u8) {
 // A response asking `x.` `type`, answered by one record of it carrying `rdata`.
 @(private)
 one_record_message :: proc(type: Type, rdata: []u8) -> []u8 {
-	msg := make([dynamic]u8, 0, 512)
+	msg := make([dynamic]u8)
 	put_header(&msg, 1)
 	append(&msg, 1, 'x', 0)
 	append_u16(&msg, u16(type))
@@ -91,7 +97,7 @@ pointer_mx_answer :: proc() -> []u8 {
 	defer delete(name)
 
 	// 16 bytes a record: pointer owner, type, class, ttl, rdlength, rdata.
-	count := u16((MAX_MESSAGE - 12 - len(name) - 4) / 16)
+	count := u16((MAX_MESSAGE - HEADER_SIZE - len(name) - 4) / 16)
 	msg := make([dynamic]u8, 0, MAX_MESSAGE)
 	put_header(&msg, count)
 	append(&msg, ..name)
@@ -167,8 +173,7 @@ unwalkable_raw_answer :: proc() -> []u8 {
 		put_pointer_record(&msg, .NXT, {0xc0, 0x02})
 		count += 1
 	}
-	msg[6] = u8(count >> 8)
-	msg[7] = u8(count)
+	put_be16(msg[:], 6, u16(count))
 	return msg[:]
 }
 
@@ -298,12 +303,7 @@ answer_ending_in :: proc(type: Type, rdata: []u8, records: int) -> []u8 {
 
 	count := 1
 	for count < records - 1 {
-		append(&msg, 0xc0, 0x13)
-		append_u16(&msg, u16(Type.A))
-		append_u16(&msg, u16(Class.IN))
-		append(&msg, 0, 0, 0x0e, 0x10)
-		append_u16(&msg, 4)
-		append(&msg, 93, 184, 216, 34)
+		put_pointer_record(&msg, .A, {93, 184, 216, 34}, owner = 0x13)
 		count += 1
 	}
 
@@ -312,8 +312,7 @@ answer_ending_in :: proc(type: Type, rdata: []u8, records: int) -> []u8 {
 	put_pointer_record(&msg, type, rdata)
 	count += 1
 
-	msg[6] = u8(count >> 8)
-	msg[7] = u8(count)
+	put_be16(msg[:], 6, u16(count))
 	return msg[:]
 }
 
@@ -467,8 +466,7 @@ test_a_record_whose_names_do_not_expand_is_barely_charged :: proc(t: ^testing.T)
 		put_pointer_record(&msg, .PX, {0, 10, 0xc0, 0x0e, 0xc0, 0x0e})
 		count += 1
 	}
-	msg[6] = u8(count >> 8)
-	msg[7] = u8(count)
+	put_be16(msg[:], 6, u16(count))
 
 	used, err := decode_into_arena(msg[:])
 	testing.expect_value(t, err, Decode_Error.None)

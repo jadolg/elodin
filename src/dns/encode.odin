@@ -307,8 +307,7 @@ w_record :: proc(w: ^Writer, rec: Record) -> Encode_Error {
 	if rdlen > MAX_RDLENGTH {
 		return .Too_Large
 	}
-	w.buf[len_pos] = u8(rdlen >> 8)
-	w.buf[len_pos + 1] = u8(rdlen)
+	put_be16(w.buf[:], len_pos, u16(rdlen))
 	return .None
 }
 
@@ -823,18 +822,12 @@ encode_message :: proc(
 	}
 	fv := transmute(u16)flags
 
-	w.buf[0] = u8(m.id >> 8)
-	w.buf[1] = u8(m.id)
-	w.buf[2] = u8(fv >> 8)
-	w.buf[3] = u8(fv)
-	w.buf[4] = u8(qdcount >> 8)
-	w.buf[5] = u8(qdcount)
-	w.buf[6] = u8(counts[0] >> 8)
-	w.buf[7] = u8(counts[0])
-	w.buf[8] = u8(counts[1] >> 8)
-	w.buf[9] = u8(counts[1])
-	w.buf[10] = u8(counts[2] >> 8)
-	w.buf[11] = u8(counts[2])
+	put_be16(w.buf[:], 0, m.id)
+	put_be16(w.buf[:], 2, fv)
+	put_be16(w.buf[:], 4, u16(qdcount))
+	put_be16(w.buf[:], 6, u16(counts[0]))
+	put_be16(w.buf[:], 8, u16(counts[1]))
+	put_be16(w.buf[:], 10, u16(counts[2]))
 
 	return w.buf[:], truncated, .None
 }

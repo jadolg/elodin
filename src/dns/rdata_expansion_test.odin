@@ -73,7 +73,7 @@ opt_of_empty_options :: proc() -> []u8 {
 	append_u16(&msg, u16(Class.IN))
 	append(&msg, 0) // OPT's owner is the root
 	append_u16(&msg, u16(Type.OPT))
-	append_u16(&msg, 4096) // class: the requestor's payload size
+	append_u16(&msg, MAX_EDNS_UDP_SIZE) // class: the requestor's payload size
 	append(&msg, 0, 0, 0, 0)
 	options := (MAX_MESSAGE - (len(msg) + 2)) / 4
 	append_u16(&msg, u16(options * 4))
@@ -217,7 +217,7 @@ one_opt_message :: proc(rdata: []u8) -> []u8 {
 	append_u16(&msg, u16(Class.IN))
 	append(&msg, 0)
 	append_u16(&msg, u16(Type.OPT))
-	append_u16(&msg, 4096)
+	append_u16(&msg, MAX_EDNS_UDP_SIZE)
 	append(&msg, 0, 0, 0, 0)
 	append_u16(&msg, u16(len(rdata)))
 	append(&msg, ..rdata)

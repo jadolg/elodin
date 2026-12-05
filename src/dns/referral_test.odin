@@ -11,12 +11,7 @@ types 1 to 3 are NODATA, and nothing with an answer or another rcode is either
 */
 @(private = "file")
 referral_wire :: proc(rcode: Rcode, answer, authority: []Record) -> []u8 {
-	msg := Message {
-		question  = []Question{{name = "www.example.com.", type = .A, class = .IN}},
-		answer    = answer,
-		authority = authority,
-	}
-	msg.flags.qr = true
+	msg := response_to("www.example.com.", answer, authority, nil)
 	msg.flags.rcode = u8(rcode)
 	return test_wire(msg)
 }
@@ -48,7 +43,7 @@ test_peek_referral_reads_the_authority_section :: proc(t: ^testing.T) {
 	testing.expect(t, !peek_referral(authoritative), "AA set: an authority's SOA-less NODATA, not a referral")
 
 	// The composed rcode: BADVERS is 16, a zero low nibble under an OPT.
-	opt := make_opt(1232, false, 1)
+	opt := make_opt(EDNS_UDP_SIZE, false, 1)
 	badvers := Message {
 		question   = []Question{{name = "www.example.com.", type = .A, class = .IN}},
 		authority  = []Record{ns},
@@ -82,12 +77,7 @@ ns_record :: proc(zone: string) -> Record {
 // A response to www.corp. `qtype` with `answer` and `authority`.
 @(private = "file")
 chain_wire :: proc(answer, authority: []Record, aa := false, qtype := Type.A) -> []u8 {
-	msg := Message {
-		question  = []Question{{name = "www.corp.", type = qtype, class = .IN}},
-		answer    = answer,
-		authority = authority,
-	}
-	msg.flags.qr = true
+	msg := response_to("www.corp.", answer, authority, nil, qtype)
 	msg.flags.aa = aa
 	return test_wire(msg)
 }
