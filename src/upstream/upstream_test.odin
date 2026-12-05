@@ -272,9 +272,20 @@ Http_Mock :: struct {
 	listener: net.TCP_Socket,
 	reply:    string,
 	// Keep the connection open after the reply, until the client closes it or
-	// three seconds pass, as a server holding a kept-alive connection does.
+	// `HTTP_MOCK_HOLD` passes, as a server holding a kept-alive connection does.
 	hold:     bool,
 }
+
+/*
+How long a holding `Http_Mock` keeps a connection the client leaves open, and
+the idle bound `exchange_against` reads under against one: well inside the hold,
+so a read past the end of the reply ends in `.Timeout` rather than at the
+mock's close, and far past the moment any reply takes to cross loopback.
+*/
+@(private)
+HTTP_MOCK_HOLD :: 10 * time.Second
+@(private)
+HTTP_MOCK_IDLE :: 5 * time.Second
 
 @(private)
 http_mock_once :: proc(m: ^Http_Mock) {
@@ -286,7 +297,7 @@ http_mock_once :: proc(m: ^Http_Mock) {
 	drain_request(client)
 	_, _ = net.send_tcp(client, transmute([]u8)m.reply) // lint:allow a reply lost here fails the exchange under test
 	if m.hold {
-		if !mock_bound(client, 3 * time.Second) {
+		if !mock_bound(client, HTTP_MOCK_HOLD) {
 			return
 		}
 		buf: [dns.MAX_UDP_SIZE]u8
@@ -409,6 +420,7 @@ exchange_against :: proc(
 		&stream,
 		Http_Request{method = "GET", path = "/list.txt", host = "mock.invalid", accept = "text/plain"},
 		mem.tracking_allocator(track),
+		idle = HTTP_MOCK_IDLE if hold else 0,
 	)
 	return resp, err, true
 }
@@ -2996,16 +3008,13 @@ test_a_pooled_doh_connection_takes_this_querys_deadline :: proc(t: ^testing.T) {
 
 	// Two hundred milliseconds, against a server that says nothing. Both
 	// attempts are inside one deadline, so the whole call is.
-	start := time.tick_now()
-	_, err := exchange_doh_h1(u, wire, body, time.tick_add(loop.tick_now(), 200 * time.Millisecond), context.temp_allocator)
-	spent := time.tick_since(start)
+	stream_waits_reset()
+	deadline := time.tick_add(loop.tick_now(), 200 * time.Millisecond)
+	_, err := exchange_doh_h1(u, wire, body, deadline, context.temp_allocator)
 	testing.expectf(t, err == .Timeout, "a silent server reported %v", err)
-	testing.expectf(
-		t,
-		spent < 2 * time.Second,
-		"the pooled connection held a 200ms query for %v",
-		spent,
-	)
+	// The request written and the reply waited for, on the query's deadline
+	// rather than the five seconds the pooled connection was left with.
+	expect_stream_waits(t, 2, by = deadline)
 	// The timeout is the deadline spent, so nothing is left to redial with.
 	testing.expectf(t, sync.atomic_load(&m.conns) == 1, "a timed-out pooled query dialled again: %d connections", sync.atomic_load(&m.conns))
 	free_all(context.temp_allocator)
@@ -3096,16 +3105,13 @@ test_the_doh_h2_fallback_keeps_the_querys_deadline :: proc(t: ^testing.T) {
 		thread.destroy(releaser)
 	}
 
-	start := time.tick_now()
-	_, err := exchange_doh_h2(u, wire, body, time.Second, time.tick_add(start, time.Second), context.temp_allocator)
-	spent := time.tick_since(start)
+	stream_waits_reset()
+	deadline := time.tick_add(time.tick_now(), time.Second)
+	_, err := exchange_doh_h2(u, wire, body, time.Second, deadline, context.temp_allocator)
 	testing.expectf(t, err == .Timeout, "a silent server reported %v", err)
-	testing.expectf(
-		t,
-		spent < 1250 * time.Millisecond,
-		"a one-second query cost %v: the fallback started a clock of its own",
-		spent,
-	)
+	// The fallback's request and read run to the query's deadline, not to a
+	// clock of their own.
+	expect_stream_waits(t, 2, by = deadline)
 	free_all(context.temp_allocator)
 }
 
@@ -3390,7 +3396,7 @@ for a close that never came, and a CDN's `103 Early Hints` would swallow the 200
 behind it as its body and then be turned down for not being a 200.
 
 The mock holds the connection open after replying, as a server that means to
-keep it does, so reading past the end shows up as time spent. A 101 is refused:
+keep it does, so reading past the end shows up as a `.Timeout`. A 101 is refused:
 this client never asks to switch protocols. Interim responses are counted
 against the field limit, or a peer could send them forever.
 */
@@ -3438,12 +3444,8 @@ test_http_bodyless_statuses_end_at_the_fields :: proc(t: ^testing.T) {
 	for c in CASES {
 		track: mem.Tracking_Allocator
 		mem.tracking_allocator_init(&track, context.allocator)
-		start := time.tick_now()
 		resp, err, ok := exchange_against(t, c.reply, &track, hold = true)
-		spent := time.tick_since(start)
 		if ok {
-			// The mock holds for three seconds, so reading past the end costs that.
-			testing.expectf(t, spent < 2 * time.Second, "%q took %v: read past the end of the response", c.reply, spent)
 			if c.refused {
 				testing.expectf(t, err == .HTTP_Error, "%q got %v, status %d", c.reply, err, resp.status)
 			} else {
@@ -3633,11 +3635,13 @@ test_a_trickled_doh_response_is_bounded_by_the_query_timeout :: proc(t: ^testing
 	}
 	body := doh_body(wire)
 
-	start := time.tick_now()
-	_, err := exchange_doh_h1(u, wire, body, time.tick_add(loop.tick_now(), 500 * time.Millisecond), context.temp_allocator)
-	spent := time.tick_since(start)
+	stream_waits_reset()
+	deadline := time.tick_add(loop.tick_now(), 500 * time.Millisecond)
+	_, err := exchange_doh_h1(u, wire, body, deadline, context.temp_allocator)
 	testing.expectf(t, err == .Timeout, "a trickled response reported %v", err)
-	testing.expectf(t, spent < 1500 * time.Millisecond, "a 500ms query was held for %v", spent)
+	// The request, then a read per line the server trickled: every one on the
+	// query's deadline, none on a clock restarted by the line before it.
+	expect_stream_waits(t, 3, by = deadline)
 	free_all(context.temp_allocator)
 }
 
@@ -3654,24 +3658,24 @@ test_a_trickled_list_download_is_bounded_by_its_total :: proc(t: ^testing.T) {
 		if !ok {
 			return
 		}
+		stream_waits_reset()
 		start := time.tick_now()
 		body, err := fetch_url(fmt.tprintf("http://127.0.0.1:%d/list.txt", port), nil, time.Second, 500 * time.Millisecond, context.temp_allocator)
-		spent := time.tick_since(start)
 		stop_trickle(m, server)
 		testing.expectf(t, err == .Timeout, "a trickled body reported %v, %d bytes", err, len(body))
-		testing.expectf(t, spent < 1500 * time.Millisecond, "a 500ms fetch was held for %v", spent)
+		// The request and a read per chunk, all on the fetch's one total.
+		expect_stream_waits_share(t, start, 500 * time.Millisecond, 3)
 	}
 	{
 		m, server, port, ok := start_trickle(t, "HTTP/1.1 200 OK\r\n", "X: y\r\n", count = 1, interval = time.Second)
 		if !ok {
 			return
 		}
-		start := time.tick_now()
+		stream_waits_reset()
 		body, err := fetch_url(fmt.tprintf("http://127.0.0.1:%d/list.txt", port), nil, 300 * time.Millisecond, 10 * time.Second, context.temp_allocator)
-		spent := time.tick_since(start)
 		stop_trickle(m, server)
 		testing.expectf(t, err != .None, "a silent host was answered, %d bytes", len(body))
-		testing.expectf(t, spent < 1500 * time.Millisecond, "a host silent past a 300ms read timeout held the fetch for %v", spent)
+		expect_stream_waits(t, 2, idle = 300 * time.Millisecond)
 	}
 	free_all(context.temp_allocator)
 }
@@ -3769,16 +3773,18 @@ test_a_silent_tls_peer_is_a_timeout :: proc(t: ^testing.T) {
 		return
 	}
 	defer stream_close(&stream)
+	stream_waits_reset()
 	start := time.tick_now()
+	deadline := time.tick_add(start, 300 * time.Millisecond)
 	_, err := http_exchange(
 		&stream,
 		Http_Request{method = "GET", path = "/", host = "doh.invalid"},
 		context.temp_allocator,
-		deadline = time.tick_add(time.tick_now(), 300 * time.Millisecond),
+		deadline = deadline,
 	)
 	spent := time.tick_since(start)
 	testing.expectf(t, err == .Timeout, "a silent TLS peer reported %v after %v", err, spent)
-	testing.expectf(t, spent < 900 * time.Millisecond, "a 300ms deadline held for %v", spent)
+	expect_stream_waits(t, 2, by = deadline)
 	// Not a moment before it either: a TLS read that rounded the wait down to
 	// whole milliseconds would give up with a fraction of the budget left.
 	testing.expectf(t, spent >= 300 * time.Millisecond, "a 300ms deadline gave up after %v", spent)
@@ -3805,7 +3811,7 @@ test_a_peer_that_stops_reading_is_bounded_by_the_idle_bound :: proc(t: ^testing.
 }
 
 // A request body far larger than the socket buffers, to a peer that reads
-// nothing, ends in `.Timeout` well inside 1.5s under `deadline` (from now) and
+// nothing, ends in `.Timeout`, every write held to `deadline` (from now) and
 // `idle`; `bound_name` names the one that should end it.
 @(private = "file")
 expect_write_bounded :: proc(t: ^testing.T, deadline, idle: time.Duration, bound_name: string) {
@@ -3833,17 +3839,17 @@ expect_write_bounded :: proc(t: ^testing.T, deadline, idle: time.Duration, bound
 	defer stream_close(&stream)
 	body := make([]u8, 16 * 1024 * 1024)
 	defer delete(body)
-	start := time.tick_now()
+	stream_waits_reset()
+	by := time.tick_add(time.tick_now(), deadline)
 	_, err := http_exchange(
 		&stream,
 		Http_Request{method = "POST", path = "/", host = "doh.invalid", body = body},
 		context.temp_allocator,
-		deadline = time.tick_add(time.tick_now(), deadline),
+		deadline = by,
 		idle = idle,
 	)
-	spent := time.tick_since(start)
-	testing.expectf(t, err == .Timeout, "a peer that stopped reading reported %v after %v", err, spent)
-	testing.expectf(t, spent < 1500 * time.Millisecond, "%s held the write for %v", bound_name, spent)
+	testing.expectf(t, err == .Timeout, "a peer that stopped reading reported %v under %s", err, bound_name)
+	expect_stream_waits(t, 1, by = by, idle = idle)
 	free_all(context.temp_allocator)
 }
 
@@ -3864,11 +3870,10 @@ test_an_idle_bound_holds_without_a_deadline :: proc(t: ^testing.T) {
 	}
 	defer stream_close(&stream)
 	set_socket_timeouts(socket, 3 * time.Second)
-	start := time.tick_now()
+	stream_waits_reset()
 	_, err := http_exchange(&stream, Http_Request{method = "GET", path = "/", host = "mock.invalid"}, context.temp_allocator, idle = 300 * time.Millisecond)
-	spent := time.tick_since(start)
 	testing.expectf(t, err == .Timeout, "a silent peer under a 300ms idle bound reported %v", err)
-	testing.expectf(t, spent < 900 * time.Millisecond, "a 300ms idle bound held for %v", spent)
+	expect_stream_waits(t, 2, idle = 300 * time.Millisecond)
 	free_all(context.temp_allocator)
 }
 

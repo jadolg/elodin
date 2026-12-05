@@ -162,7 +162,7 @@ get_h2_conn :: proc(
 	// already spent waiting for the one in front of it. `dial_pipe` splits the
 	// two for the same reason. Floored, so a caller that is only just inside
 	// its deadline still makes one bounded attempt.
-	stream, proto, derr := negotiate_https(u, max(time.tick_diff(loop.tick_now(), deadline), time.Millisecond))
+	stream, proto, derr := negotiate_https(u, max(time.tick_diff(loop.tick_now(), deadline), MIN_SOCKET_WAIT))
 
 	/*
 	An h2 connection is built here, before `u.mu` is taken again: building it
@@ -175,13 +175,13 @@ get_h2_conn :: proc(
 		// Overrides the connect/handshake timeout `open_stream` applied: the
 		// reader now lives for as long as the connection does, and normal
 		// idle time between queries must not look like a read failure.
-		_ = net.set_option(stream.socket, .Receive_Timeout, H2_POLL_INTERVAL)
+		_ = net.set_option(stream.socket, .Receive_Timeout, H2_POLL_INTERVAL) // lint:allow a poll interval, not a deadline
 		if stream.tls != nil {
 			// A TLS connection stops taking its deadlines from the socket once the
 			// handshake is done - it waits outside the lock rather than in the
 			// kernel, so that a reader between queries does not hold the lock a
 			// writer needs - and has to be told separately.
-			tlsx.set_timeouts(stream.tls, H2_POLL_INTERVAL, timeout)
+			tlsx.set_timeouts(stream.tls, H2_POLL_INTERVAL, timeout) // lint:allow a poll interval and the connection's figure, not a deadline
 		}
 		hc = make_h2_conn(u, stream)
 		if hc == nil {
@@ -215,9 +215,9 @@ get_h2_conn :: proc(
 		`Pipe_Conn.timeout` exists to avoid. The h2 branch above overrides both
 		already, for its own reasons.
 		*/
-		set_socket_timeouts(stream.socket, timeout)
+		set_socket_timeouts(stream.socket, timeout) // lint:allow the connection's own figure, which per-wait deadlines override
 		if stream.tls != nil {
-			tlsx.set_timeouts(stream.tls, timeout, timeout)
+			tlsx.set_timeouts(stream.tls, timeout, timeout) // lint:allow the connection's own figure, which per-wait deadlines override
 		}
 		put_idle(u, stream)
 		return nil, false, .None

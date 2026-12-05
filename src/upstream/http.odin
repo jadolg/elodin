@@ -60,11 +60,8 @@ short send makes progress.
 */
 @(private)
 stream_write :: proc(s: ^Stream, buf: []u8, deadline := time.Tick{}, idle := time.Duration(0)) -> Error {
-	if wait, bounded := next_wait(deadline, idle); bounded {
-		if wait <= 0 {
-			return .Timeout
-		}
-		stream_set_write_timeout(s, wait)
+	if !stream_set_write_deadline(s, deadline, idle = idle) {
+		return .Timeout
 	}
 	if s.tls != nil {
 		if _, err := tlsx.write(s.tls, buf); err != .None {
@@ -80,36 +77,79 @@ stream_write :: proc(s: ^Stream, buf: []u8, deadline := time.Tick{}, idle := tim
 	return .None
 }
 
-/*
-How long the next read may wait, on whichever half the stream reads through.
+// The least a stream wait is handed: see `stream_set_read_deadline`.
+MIN_SOCKET_WAIT :: time.Millisecond
 
-Never under a millisecond, and that is not rounding. `SO_RCVTIMEO` is a
-`timeval`, so core:net turns a duration under a microsecond into a zero one -
-which on Linux does not mean "expire at once" but "no timeout at all", and the
-read that was meant to be the shortest of all would be the one that never
-returned. A caller reaching here with a sliver of its deadline left is
-ordinary: a waiter that woke a hair before its own expiry.
+/*
+Bound the next read to `deadline`, and to `idle` from now if that ends sooner,
+on whichever half the stream reads through. With neither, nothing is set and
+the socket's own timeouts apply. False, with nothing set, once `deadline` has
+passed.
+
+What is left is never put under `MIN_SOCKET_WAIT`, and that is not rounding.
+`SO_RCVTIMEO` is a `timeval`, so core:net turns a duration under a microsecond
+into a zero one - which on Linux does not mean "expire at once" but "no timeout
+at all", and the read that was meant to be the shortest of all would be the one
+that never returned. A caller reaching here with a sliver of its deadline left
+is ordinary: a waiter that woke a hair before its own expiry.
 */
 @(private)
-stream_set_read_timeout :: proc(s: ^Stream, timeout: time.Duration) {
-	bounded := max(timeout, time.Millisecond)
-	if s.tls != nil {
-		tlsx.set_read_timeout(s.tls, bounded)
-		return
+stream_set_read_deadline :: proc(s: ^Stream, deadline: time.Tick, idle := time.Duration(0)) -> bool {
+	wait, bounded := stream_wait_left(deadline, idle) or_return
+	if !bounded {
+		return true
 	}
-	_ = net.set_option(s.socket, .Receive_Timeout, bounded)
+	if s.tls != nil {
+		tlsx.set_read_timeout(s.tls, wait) // lint:allow the setter, past `stream_wait_left`
+	} else {
+		_ = net.set_option(s.socket, .Receive_Timeout, wait) // lint:allow the setter, past `stream_wait_left`
+	}
+	return true
 }
 
 // The same for the next write, with the same floor for the same reason:
 // `SO_SNDTIMEO` is a `timeval` too.
 @(private)
-stream_set_write_timeout :: proc(s: ^Stream, timeout: time.Duration) {
-	bounded := max(timeout, time.Millisecond)
-	if s.tls != nil {
-		tlsx.set_write_timeout(s.tls, bounded)
-		return
+stream_set_write_deadline :: proc(s: ^Stream, deadline: time.Tick, idle := time.Duration(0)) -> bool {
+	wait, bounded := stream_wait_left(deadline, idle) or_return
+	if !bounded {
+		return true
 	}
-	_ = net.set_option(s.socket, .Send_Timeout, bounded)
+	if s.tls != nil {
+		tlsx.set_write_timeout(s.tls, wait) // lint:allow the setter, past `stream_wait_left`
+	} else {
+		_ = net.set_option(s.socket, .Send_Timeout, wait) // lint:allow the setter, past `stream_wait_left`
+	}
+	return true
+}
+
+/*
+How long the next wait may run: what is left of `deadline`, or `idle` if that
+is shorter, floored at `MIN_SOCKET_WAIT` and noted for the tests
+(`note_stream_wait`). `bounded` is false with neither set; `ok` is false once
+`deadline` has passed. Both bounds are taken from one clock read, so a thread
+held up on its way here has spent its deadline but not its idle bound, which
+is a wait for the peer.
+*/
+@(private)
+stream_wait_left :: proc(deadline: time.Tick, idle: time.Duration) -> (wait: time.Duration, bounded, ok: bool) {
+	if deadline == {} && idle <= 0 {
+		return 0, false, true
+	}
+	now := loop.tick_now()
+	wait = idle
+	if deadline != {} {
+		left := time.tick_diff(now, deadline)
+		if left <= 0 {
+			return 0, true, false
+		}
+		if idle <= 0 || left < idle {
+			wait = left
+		}
+	}
+	wait = max(wait, MIN_SOCKET_WAIT)
+	note_stream_wait(now, time.tick_add(now, wait))
+	return wait, true, true
 }
 
 @(private)
@@ -124,7 +164,7 @@ stream_close :: proc(s: ^Stream) {
 
 /*
 Not `core:bufio`: every read here is held to the exchange's deadline, through
-`stream_set_read_timeout`, and a line ends at CRLF with a bare CR or LF in it
+`stream_set_read_deadline`, and a line ends at CRLF with a bare CR or LF in it
 refused (RFC 9112 2.2), where `bufio.reader_read_string` splits on a bare LF.
 */
 @(private)
@@ -157,11 +197,8 @@ reader_fill :: proc(r: ^Buf_Reader, unread := 0) -> Error {
 	the field limit and the body limit let it (#445). So each read waits for what
 	is left of the deadline at most.
 	*/
-	if wait, bounded := next_wait(r.deadline, r.idle); bounded {
-		if wait <= 0 {
-			return .Timeout
-		}
-		stream_set_read_timeout(r.stream, wait)
+	if !stream_set_read_deadline(r.stream, r.deadline, idle = r.idle) {
+		return .Timeout
 	}
 	chunk: [HTTP_READ_CHUNK]u8
 	// What has been read past is dropped rather than grown over, or a chunked
@@ -221,23 +258,6 @@ reader_fill :: proc(r: ^Buf_Reader, unread := 0) -> Error {
 		return .Too_Large
 	}
 	return .None
-}
-
-/*
-How long the next read or write may wait: what is left of `deadline`, or `idle`
-if that is shorter. `bounded` is false with neither set, and the timeouts
-already on the socket apply; a `wait` of zero or less is the deadline passed.
-*/
-@(private)
-next_wait :: proc(deadline: time.Tick, idle: time.Duration) -> (wait: time.Duration, bounded: bool) {
-	if deadline == {} {
-		return idle, idle > 0
-	}
-	left := time.tick_diff(loop.tick_now(), deadline)
-	if idle > 0 && idle < left {
-		return idle, true
-	}
-	return left, true
 }
 
 /*
@@ -881,7 +901,7 @@ the deadline exactly.
 */
 @(private)
 stream_time_left :: proc(timeout: time.Duration, deadline, now: time.Tick) -> time.Duration {
-	return timeout if timeout <= 0 else max(time.tick_diff(now, deadline), time.Millisecond)
+	return timeout if timeout <= 0 else max(time.tick_diff(now, deadline), MIN_SOCKET_WAIT)
 }
 
 /*
@@ -944,7 +964,7 @@ open_stream :: proc(
 		// `tlsx.handshake_loop` - so this is what bounds it. A dial that used the
 		// last of the budget still gets one bounded attempt: `stream_time_left`
 		// floors what is left at a millisecond.
-		set_socket_timeouts(socket, stream_time_left(timeout, deadline, loop.tick_now()))
+		set_socket_timeouts(socket, stream_time_left(timeout, deadline, loop.tick_now())) // lint:allow the handshake's bound, not yet recorded (#880)
 		_ = net.set_option(socket, .TCP_Nodelay, true)
 
 		if tls_ctx == nil {
