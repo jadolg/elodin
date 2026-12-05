@@ -11,8 +11,8 @@ import "elodin:netx"
 read "nothing was forwarded" off it, through `mock_untouched` and
 `nothing_reached`, are reading the right datagrams: all of them with no
 matcher, an empty one included; with `name`, any type asked about it; with
-`query`, its own question only. A datagram too long to read whole is -1, never
-absence.
+`query`, its own question only. A datagram too long to read whole is matched on
+what fits, which is where its question is.
 
 The mock is connected to the test's client, so the kernel drops what any other
 sender aims at its port: a port that may have been another case's a moment ago,
@@ -58,7 +58,7 @@ test_mock_heard_counts_what_its_matcher_takes :: proc(t: ^testing.T) {
 	}
 
 	asked := test_query("a.example.")
-	sent := [][]u8{asked, test_query("A.example.", .AAAA), test_query("b.example."), {}}
+	sent := [][]u8{{}, asked, test_query("A.example.", .AAAA), test_query("b.example.")}
 	Case :: struct {
 		name:  string,
 		query: []u8,
@@ -90,8 +90,9 @@ test_mock_heard_counts_what_its_matcher_takes :: proc(t: ^testing.T) {
 	testing.expect(t, mock_untouched(socket), "an empty socket read as touched")
 
 	long: [MOCK_BUF + 1]u8
+	copy(long[:], asked)
 	if _, err := net.send_udp(client, long[:], at); !testing.expectf(t, err == nil, "cannot send the long datagram: %v", err) {
 		return
 	}
-	testing.expect_value(t, mock_heard(socket), -1)
+	testing.expect_value(t, mock_heard(socket, query = asked), 1)
 }

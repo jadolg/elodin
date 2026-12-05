@@ -570,9 +570,9 @@ recv_named :: proc(socket: net.UDP_Socket, name: string, buf: []u8) -> (n: int, 
 /*
 How many datagrams are sitting unread in `socket`: all of them, or with `name`
 those asking any question about it, or with `query` those asking its question.
-At most one of the two. -1 when the read cannot be bounded, or a datagram cannot
-be read whole, so it cannot pass for absence. `first`, when given, gets the
-question of the first datagram counted, if it has one, in the temporary
+At most one of the two. -1 when the read cannot be bounded or the socket cannot
+be read, so a failed read cannot pass for absence. `first`, when given, gets the
+question of the first datagram counted that has one, in the temporary
 allocator.
 
 For the cases that expect nothing, or a known number of queries, to have been
@@ -602,7 +602,12 @@ mock_heard :: proc(socket: net.UDP_Socket, name := "", query: []u8 = nil, first:
 		if netx.timed_out(err) {
 			return
 		}
-		if err != nil {
+		// A datagram past the buffer is read as far as it goes: its question
+		// is at the front, which is all a matcher reads.
+		if err == .Interrupted {
+			continue
+		}
+		if err != nil && err != .Excess_Truncated {
 			return -1
 		}
 		q: dns.Question
@@ -618,7 +623,7 @@ mock_heard :: proc(socket: net.UDP_Socket, name := "", query: []u8 = nil, first:
 				continue
 			}
 		}
-		if first != nil && heard == 0 {
+		if first != nil && first.name == "" {
 			if !peeked {
 				q, peeked = dns.peek_question(buf[:n], context.temp_allocator)
 			}
