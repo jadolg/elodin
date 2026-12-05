@@ -79,20 +79,17 @@ exchange_doh_h2 :: proc(
 	// A refused stream is retried once too, on whatever get_h2_conn hands out
 	// next - usually the same, still healthy, connection.
 	for attempt in 0 ..< 2 {
-		remaining := time.tick_diff(loop.tick_now(), deadline)
-		if remaining <= 0 {
+		if time.tick_diff(loop.tick_now(), deadline) <= 0 {
 			return nil, .Timeout
 		}
-		conn, is_h2, cerr := get_h2_conn(u, timeout, remaining)
+		conn, is_h2, cerr := get_h2_conn(u, timeout, deadline)
 		if cerr != .None {
 			return nil, cerr
 		}
-		// What the dial and the wait in front of it left, rather than what
-		// this attempt started with: a caller queued behind somebody else's
-		// handshake has already spent part of its budget by the time it gets
-		// a connection.
-		remaining = time.tick_diff(loop.tick_now(), deadline)
-		if remaining <= 0 {
+		// Again after the dial and the wait in front of it: a caller queued
+		// behind somebody else's handshake may have spent its budget by the
+		// time it gets a connection.
+		if time.tick_diff(loop.tick_now(), deadline) <= 0 {
 			if is_h2 {
 				h2.client_unref(conn)
 			}
@@ -120,7 +117,7 @@ exchange_doh_h2 :: proc(
 				accept = "application/dns-message",
 				body = body,
 			},
-			remaining,
+			deadline,
 			allocator,
 		)
 		h2.client_unref(conn)
@@ -210,11 +207,10 @@ exchange_doh_h1 :: proc(
 	// Pooled connection first, then a fresh one; see exchange_pipelined for why a
 	// dead pooled connection must not count as an upstream failure.
 	for attempt in 0 ..< 2 {
-		remaining := time.tick_diff(loop.tick_now(), deadline)
-		if remaining <= 0 {
+		if time.tick_diff(loop.tick_now(), deadline) <= 0 {
 			return nil, .Timeout
 		}
-		stream, reused := doh_h1_stream(u, attempt, endpoint, epoch, remaining) or_return
+		stream, reused := doh_h1_stream(u, attempt, endpoint, epoch, deadline) or_return
 
 		resp, herr := http_exchange(
 			&stream,
@@ -247,7 +243,7 @@ the first, else a fresh dial. `reused` says which. A dial that finds the server
 now speaks h2 is closed and refused.
 */
 @(private)
-doh_h1_stream :: proc(u: ^Upstream, attempt: int, endpoint: net.Endpoint, epoch: int, remaining: time.Duration) -> (stream: Stream, reused: bool, err: Error) {
+doh_h1_stream :: proc(u: ^Upstream, attempt: int, endpoint: net.Endpoint, epoch: int, deadline: time.Tick) -> (stream: Stream, reused: bool, err: Error) {
 	conn: Idle_Conn
 	if attempt == 0 {
 		conn, reused = take_idle(u)
@@ -258,7 +254,7 @@ doh_h1_stream :: proc(u: ^Upstream, attempt: int, endpoint: net.Endpoint, epoch:
 		// before every write and read.
 		return conn.stream, true, .None
 	}
-	stream = open_stream(endpoint, u.tls_ctx, u.spec.hostname, remaining, u, epoch = epoch) or_return
+	stream = open_stream(endpoint, u.tls_ctx, u.spec.hostname, deadline, u, epoch = epoch) or_return
 	/*
 	A server that now picks h2 - another address after a move, or the
 	same one changed - would read HTTP/1.1 as a broken h2 preface. The
@@ -362,8 +358,9 @@ doh_h1_settle :: proc(
 	/*
 	A timeout is the deadline spent - `http_exchange` holds every read and
 	write to it - so it is not retried. Said here rather than left to the
-	`remaining <= 0` check in `exchange_doh_h1`, which a socket timeout firing a hair early
-	would slip past, dialling the upstream with a sliver it cannot use.
+	deadline check at the top of each attempt in `exchange_doh_h1`, which a socket
+	timeout firing a hair early would slip past, dialling the upstream with a
+	sliver it cannot use.
 
 	Nor is a reply past the size of a DNS message: that is what the server
 	sent, not a stale connection.
@@ -447,11 +444,17 @@ fetch_url :: proc(
 			tlsx.context_destroy(tls_ctx)
 		}
 
-		remaining := time.tick_diff(loop.tick_now(), deadline)
-		if remaining <= 0 {
+		// The fetch's total, or `timeout` from now if that ends first: the
+		// connect and the handshake are each a wait on the host.
+		now := loop.tick_now()
+		if time.tick_diff(now, deadline) <= 0 {
 			return nil, .Timeout
 		}
-		stream := open_stream(endpoint, tls_ctx, host_only, min(timeout, remaining)) or_return
+		dial_by := deadline
+		if timeout < time.tick_diff(now, deadline) {
+			dial_by = time.tick_add(now, timeout)
+		}
+		stream := open_stream(endpoint, tls_ctx, host_only, dial_by) or_return
 		defer stream_close(&stream)
 
 		resp, herr := http_exchange(

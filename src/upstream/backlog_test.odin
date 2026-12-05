@@ -745,7 +745,7 @@ test_a_gauge_goes_out_in_its_querys_write :: proc(t: ^testing.T) {
 		return
 	}
 	defer destroy(u)
-	c, derr := dial_pipe(u, 5 * time.Second, 5 * time.Second)
+	c, derr := dial_pipe(u, 5 * time.Second, time.tick_add(time.tick_now(), 5 * time.Second))
 	if !testing.expectf(t, derr == .None, "cannot dial: %v", derr) {
 		return
 	}

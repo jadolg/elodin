@@ -226,7 +226,7 @@ test_client_request_round_trip :: proc(t: ^testing.T) {
 			accept = "application/dns-message",
 			body = want,
 		},
-		2 * time.Second,
+		time.tick_add(time.tick_now(), 2 * time.Second),
 		allocator,
 	)
 	testing.expectf(t, err == .None, "request failed: %v", err)
@@ -274,7 +274,7 @@ test_client_multiplexes_concurrent_streams :: proc(t: ^testing.T) {
 				content_type = "application/dns-message",
 				body = body,
 			},
-			5 * time.Second,
+			time.tick_add(time.tick_now(), 5 * time.Second),
 		)
 		leg.ok = err == .None && resp.status == 200 && len(resp.body) == 3 &&
 			resp.body[0] == leg.id && resp.body[1] == leg.id && resp.body[2] == leg.id
@@ -395,7 +395,7 @@ test_client_response_past_max_body_is_too_large :: proc(t: ^testing.T) {
 			resp, err := client_request(
 				p.c,
 				Client_Request{method = "POST", scheme = "https", authority = "mock.invalid", path = "/dns-query", body = request[:1 + extra]},
-				2 * time.Second,
+				time.tick_add(time.tick_now(), 2 * time.Second),
 				heap,
 			)
 			if extra == 0 {
@@ -456,7 +456,7 @@ test_client_oversized_response_during_upload_is_too_large :: proc(t: ^testing.T)
 	resp, err := client_request(
 		c,
 		Client_Request{method = "POST", scheme = "https", authority = "mock.invalid", path = "/dns-query", body = body},
-		2 * time.Second,
+		time.tick_add(time.tick_now(), 2 * time.Second),
 	)
 	testing.expect_value(t, err, Client_Error.Too_Large)
 	testing.expect_value(t, resp.status, 500)
@@ -495,7 +495,7 @@ expect_client_reset_as :: proc(t: ^testing.T, code: Error_Code, want: Client_Err
 	_, err := client_request(
 		c,
 		GET_REQUEST,
-		2 * time.Second,
+		time.tick_add(time.tick_now(), 2 * time.Second),
 	)
 	testing.expect_value(t, err, want)
 	free_all(context.temp_allocator)
@@ -523,7 +523,7 @@ test_client_goaway_refuses_a_stream_it_does_not_name :: proc(t: ^testing.T) {
 	_, err := client_request(
 		c,
 		GET_REQUEST,
-		2 * time.Second,
+		time.tick_add(time.tick_now(), 2 * time.Second),
 	)
 	testing.expect_value(t, err, Client_Error.Refused)
 	// Set before the stream was refused, under the same lock.
@@ -565,7 +565,7 @@ test_client_takes_no_request_once_stream_ids_are_exhausted :: proc(t: ^testing.T
 	_, err := client_request(
 		c,
 		GET_REQUEST,
-		2 * time.Second,
+		time.tick_add(time.tick_now(), 2 * time.Second),
 	)
 	testing.expect_value(t, err, Client_Error.Closed)
 	testing.expect(t, client_going_away(c), "the connection still takes requests once stream ids were exhausted")
@@ -623,7 +623,7 @@ test_client_lets_a_pending_request_finish_when_stream_ids_are_exhausted :: proc(
 		_, w.err = client_request(
 			w.c,
 			GET_REQUEST,
-			4 * time.Second,
+			time.tick_add(time.tick_now(), 4 * time.Second),
 		)
 		w.elapsed = time.tick_since(started)
 	}
@@ -647,7 +647,7 @@ test_client_lets_a_pending_request_finish_when_stream_ids_are_exhausted :: proc(
 	_, berr := client_request(
 		c,
 		GET_REQUEST,
-		time.Second,
+		time.tick_add(time.tick_now(), time.Second),
 	)
 	testing.expect_value(t, berr, Client_Error.Closed)
 	testing.expect(t, client_going_away(c), "the connection still takes requests once stream ids were exhausted")
@@ -720,7 +720,7 @@ test_client_refuses_frame_larger_than_advertised_max :: proc(t: ^testing.T) {
 	_, err := client_request(
 		c,
 		GET_REQUEST,
-		2 * time.Second,
+		time.tick_add(time.tick_now(), 2 * time.Second),
 	)
 	testing.expect_value(t, err, Client_Error.Closed)
 
@@ -752,7 +752,7 @@ test_client_request_times_out_on_silence :: proc(t: ^testing.T) {
 	_, err := client_request(
 		c,
 		GET_REQUEST,
-		200 * time.Millisecond,
+		time.tick_add(time.tick_now(), 200 * time.Millisecond),
 	)
 	elapsed := time.tick_since(started)
 	testing.expect_value(t, err, Client_Error.Timeout)
@@ -785,7 +785,7 @@ test_client_reuses_connection_across_requests :: proc(t: ^testing.T) {
 		resp, err := client_request(
 			c,
 			Client_Request{method = "POST", scheme = "https", authority = "mock.invalid", path = "/dns-query", body = {u8(i)}},
-			2 * time.Second,
+			time.tick_add(time.tick_now(), 2 * time.Second),
 		)
 		testing.expectf(t, err == .None, "request %d failed: %v", i, err)
 		if err == .None {
@@ -1597,7 +1597,7 @@ test_client_request_sends_content_length :: proc(t: ^testing.T) {
 			content_type = "application/dns-message",
 			body = body,
 		},
-		10 * time.Millisecond,
+		time.tick_add(time.tick_now(), 10 * time.Millisecond),
 	)
 	testing.expect_value(t, rerr, Client_Error.Timeout)
 
@@ -1885,7 +1885,7 @@ Limit_Request :: struct {
 @(private = "file")
 limit_request_run :: proc(r: ^Limit_Request) {
 	req := GET_REQUEST
-	_, r.err = client_request(r.c, req, 5 * time.Second)
+	_, r.err = client_request(r.c, req, time.tick_add(time.tick_now(), 5 * time.Second))
 }
 
 // How many HEADERS the client has written, and the stream id of the last.
@@ -1996,7 +1996,7 @@ test_client_wait_for_a_stream_slot_ends_on_deadline_or_close :: proc(t: ^testing
 
 	req := GET_REQUEST
 	start := time.tick_now()
-	_, err := client_request(c, req, 100 * time.Millisecond)
+	_, err := client_request(c, req, time.tick_add(time.tick_now(), 100 * time.Millisecond))
 	testing.expect_value(t, err, Client_Error.Timeout)
 	testing.expect(t, time.tick_since(start) < 2 * time.Second, "the wait outlived the request's deadline")
 
@@ -2039,7 +2039,7 @@ test_client_a_zero_stream_limit_with_nothing_open_closes_the_connection :: proc(
 	_, err := client_request(
 		c,
 		GET_REQUEST,
-		2 * time.Second,
+		time.tick_add(time.tick_now(), 2 * time.Second),
 	)
 	testing.expect_value(t, err, Client_Error.Closed)
 	testing.expect(t, time.tick_since(start) < 500 * time.Millisecond, "the request waited on a connection that takes none")
@@ -2406,7 +2406,7 @@ test_client_response_without_room_is_this_ends :: proc(t: ^testing.T) {
 		backing = allocator,
 	}
 	arm(&f, 1, 1)
-	_, err := client_request(c, DOH_REQUEST, 2 * time.Second, testkit.fail_nth(&f))
+	_, err := client_request(c, DOH_REQUEST, time.tick_add(time.tick_now(), 2 * time.Second), testkit.fail_nth(&f))
 	testing.expect_value(t, err, Client_Error.Out_Of_Memory)
 	testing.expect(t, refused_any(&f), "nothing was refused")
 
@@ -2415,12 +2415,12 @@ test_client_response_without_room_is_this_ends :: proc(t: ^testing.T) {
 	arm(&f, 2, 2)
 	f.backing = heap
 	c.allocator = testkit.fail_nth(&f)
-	_, err = client_request(c, DOH_REQUEST, 2 * time.Second, allocator)
+	_, err = client_request(c, DOH_REQUEST, time.tick_add(time.tick_now(), 2 * time.Second), allocator)
 	c.allocator = heap
 	testing.expect_value(t, err, Client_Error.Out_Of_Memory)
 	testing.expect_value(t, f.seen, 3)
 
-	resp, again := client_request(c, DOH_REQUEST, 2 * time.Second, allocator)
+	resp, again := client_request(c, DOH_REQUEST, time.tick_add(time.tick_now(), 2 * time.Second), allocator)
 	testing.expect_value(t, again, Client_Error.None)
 	want := DOH_REQUEST.body
 	testing.expectf(t, string(resp.body) == string(want), "answered %x", resp.body)
@@ -2487,7 +2487,7 @@ test_client_request_cut_short_by_this_ends_memory_is_out_of_memory :: proc(t: ^t
 	// Set before the request goes out, and so before the reader decodes its answer.
 	c.decoder.allocator = testkit.fail_nth(&f)
 
-	_, err := client_request(c, DOH_REQUEST, 2 * time.Second)
+	_, err := client_request(c, DOH_REQUEST, time.tick_add(time.tick_now(), 2 * time.Second))
 	testing.expect_value(t, err, Client_Error.Out_Of_Memory)
 	end_peer(&p)
 	testing.expect(t, answer.sent, "the client sent no GOAWAY")
@@ -2508,7 +2508,7 @@ run_request :: proc(r: ^Pending_Request) {
 	req := DOH_REQUEST
 	req.body = r.body
 	resp: Client_Response
-	resp, r.err = client_request(r.c, req, 5 * time.Second)
+	resp, r.err = client_request(r.c, req, time.tick_add(time.tick_now(), 5 * time.Second))
 	r.status = resp.status
 	delete(resp.body)
 	free_all(context.temp_allocator)
@@ -2736,7 +2736,7 @@ test_a_head_reply_is_not_held_to_its_content_length :: proc(t: ^testing.T) {
 	resp, err := client_request(
 		p.c,
 		Client_Request{method = "HEAD", scheme = "https", authority = "mock.invalid", path = "/dns-query"},
-		2 * time.Second,
+		time.tick_add(time.tick_now(), 2 * time.Second),
 	)
 	testing.expect_value(t, err, Client_Error.None)
 	testing.expect_value(t, resp.status, 200)
@@ -2774,7 +2774,7 @@ test_a_refused_write_closes_the_client :: proc(t: ^testing.T) {
 		}
 		testing.expectf(t, !client_closed(c), "%s: the preface was refused", tc.what)
 		sync.atomic_store(&w.allowed, tc.allowed)
-		_, err := client_request(c, tc.req, REFUSED_WRITE_WAIT)
+		_, err := client_request(c, tc.req, time.tick_add(time.tick_now(), REFUSED_WRITE_WAIT))
 		testing.expectf(t, err == .Closed, "%s: a refused write came back %v", tc.what, err)
 		testing.expectf(t, client_closed(c), "%s: the connection is open after a refused write", tc.what)
 		testing.expectf(t, sync.atomic_load(&w.refused) == 1, "%s: %d writes refused, not one", tc.what, w.refused)
@@ -2804,7 +2804,7 @@ test_a_refused_write_wakes_the_requests_on_the_client :: proc(t: ^testing.T) {
 	}
 	parked :: proc(w: ^Waiter) {
 		started := time.tick_now()
-		_, w.err = client_request(w.c, GET_REQUEST, REFUSED_WRITE_WAIT)
+		_, w.err = client_request(w.c, GET_REQUEST, time.tick_add(time.tick_now(), REFUSED_WRITE_WAIT))
 		w.elapsed = time.tick_since(started)
 	}
 	a := Waiter {
@@ -2820,7 +2820,7 @@ test_a_refused_write_wakes_the_requests_on_the_client :: proc(t: ^testing.T) {
 	}
 
 	sync.atomic_store(&w.allowed, 0)
-	_, err := client_request(c, GET_REQUEST, REFUSED_WRITE_WAIT)
+	_, err := client_request(c, GET_REQUEST, time.tick_add(time.tick_now(), REFUSED_WRITE_WAIT))
 	testing.expect_value(t, err, Client_Error.Closed)
 	thread.join(th)
 	testing.expect_value(t, a.err, Client_Error.Closed)
@@ -2850,7 +2850,7 @@ test_a_refused_write_ends_the_client_read :: proc(t: ^testing.T) {
 	}
 	defer client_unref(c)
 	sync.atomic_store(&w.allowed, 0)
-	_, rerr := client_request(c, GET_REQUEST, REFUSED_WRITE_WAIT)
+	_, rerr := client_request(c, GET_REQUEST, time.tick_add(time.tick_now(), REFUSED_WRITE_WAIT))
 	// The premise: the request's write was the one refused.
 	testing.expect_value(t, rerr, Client_Error.Closed)
 

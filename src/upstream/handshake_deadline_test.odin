@@ -90,9 +90,10 @@ test_open_stream_spends_one_deadline_across_the_retry :: proc(t: ^testing.T) {
 	}
 	mock_thread := must_start(t, thread.create_and_start_with_poly_data(&m, reset_then_stall))
 
-	start := time.tick_now()
-	stream, oerr := open_stream(bound, cctx, "", BUDGET)
-	spent := time.tick_since(start)
+	deadline := time.tick_add(time.tick_now(), BUDGET)
+	stream_waits_reset()
+	stream, oerr := open_stream(bound, cctx, "", deadline)
+	returned := time.tick_now()
 	if oerr == .None {
 		stream_close(&stream)
 	}
@@ -103,9 +104,10 @@ test_open_stream_spends_one_deadline_across_the_retry :: proc(t: ^testing.T) {
 	testing.expect_value(t, sync.atomic_load(&m.resets), 1)
 	testing.expect_value(t, sync.atomic_load(&m.stalled), 1)
 	testing.expectf(t, oerr == .Timeout, "a stalled retry reported %v", oerr)
-	// Above the budget by enough for a slow machine; below the 1.7s a fresh
-	// `timeout` for the retry comes to.
-	testing.expectf(t, spent < 1400 * time.Millisecond, "a %v open_stream was held for %v", time.Duration(BUDGET), spent)
+	testing.expectf(t, time.tick_diff(deadline, returned) >= 0, "the stalled retry gave up %v before the deadline", time.tick_diff(returned, deadline))
+	// A handshake bound per attempt, and a connect wait for each dial that did
+	// not connect at once: every one to the caller's deadline.
+	expect_stream_waits(t, 2, by = deadline)
 	free_all(context.temp_allocator)
 }
 
@@ -116,10 +118,10 @@ test_open_stream_retries_only_inside_its_deadline :: proc(t: ^testing.T) {
 	now := time.tick_now()
 	ahead := time.tick_add(now, time.Second)
 	behind := time.tick_add(now, -time.Second)
-	testing.expect(t, retry_due(time.Second, ahead, now, 0), "no retry with a second left")
-	testing.expect(t, !retry_due(time.Second, behind, now, 0), "a retry after the deadline")
-	testing.expect(t, !retry_due(time.Second, ahead, now, 1), "a second retry")
-	testing.expect(t, retry_due(0, behind, now, 0), "no retry under no deadline")
+	testing.expect(t, retry_due(ahead, now, 0), "no retry with a second left")
+	testing.expect(t, !retry_due(behind, now, 0), "a retry after the deadline")
+	testing.expect(t, !retry_due(ahead, now, 1), "a second retry")
+	testing.expect(t, retry_due({}, now, 0), "no retry under no deadline")
 }
 
 /*
@@ -144,13 +146,32 @@ test_an_expired_deadline_is_a_millisecond_on_the_socket :: proc(t: ^testing.T) {
 	}
 }
 
-// A positive timeout never reaches the socket as zero, which is no timeout at
-// all: a deadline met exactly, or already gone, leaves a millisecond (#499).
+/*
+A dial or a handshake waits to its caller's deadline itself, noted as it is
+handed, and never to a zero, which is no timeout at all: a deadline already gone
+leaves `MIN_SOCKET_WAIT` (#499). No deadline stays none.
+*/
 @(test)
-test_what_is_left_of_a_stream_deadline_is_never_zero :: proc(t: ^testing.T) {
-	now := time.tick_now()
-	testing.expect_value(t, stream_time_left(time.Second, now, now), time.Millisecond)
-	testing.expect_value(t, stream_time_left(time.Second, time.tick_add(now, -time.Second), now), time.Millisecond)
-	testing.expect_value(t, stream_time_left(time.Second, time.tick_add(now, 300 * time.Millisecond), now), 300 * time.Millisecond)
-	testing.expect_value(t, stream_time_left(0, now, now), time.Duration(0))
+test_a_dial_waits_to_its_callers_deadline :: proc(t: ^testing.T) {
+	stream_waits_reset()
+	ahead := time.tick_add(time.tick_now(), time.Hour)
+	wait, until := dial_wait(ahead)
+	testing.expectf(t, until == ahead, "a dial with an hour left waits to %v past its deadline", time.tick_diff(ahead, until))
+	testing.expectf(t, 0 < wait && wait <= time.Hour, "a dial with an hour left was handed %v", wait)
+
+	behind := time.tick_add(time.tick_now(), -time.Second)
+	wait, until = dial_wait(behind)
+	testing.expect_value(t, wait, MIN_SOCKET_WAIT)
+	testing.expectf(t, time.tick_diff(behind, until) > time.Second, "a dial past its deadline waits to %v after it", time.tick_diff(behind, until))
+
+	wait, until = dial_wait({})
+	testing.expect_value(t, wait, time.Duration(0))
+	testing.expect_value(t, until, time.Tick{})
+
+	w := stream_waits_taken()
+	if !testing.expect_value(t, w.count, 2) {
+		return
+	}
+	testing.expect_value(t, w.kept[0].deadline, ahead)
+	testing.expect_value(t, time.tick_diff(w.kept[1].at, w.kept[1].deadline), MIN_SOCKET_WAIT)
 }

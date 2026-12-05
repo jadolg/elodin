@@ -789,7 +789,7 @@ test_a_request_without_room_is_not_sent_short :: proc(t: ^testing.T) {
 				err: Client_Error
 				{
 					context.temp_allocator = testkit.fail_nth(&tf)
-					_, err = client_request(c, req, 0, allocator)
+					_, err = client_request(c, req, time.tick_now(), allocator)
 				}
 				refused := at > 0 && (refused_any(&tf) if sweep_temp else refused_any(&hf))
 				n := len(log.frames)

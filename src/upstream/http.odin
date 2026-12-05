@@ -881,27 +881,12 @@ read_chunked :: proc(r: ^Buf_Reader, allocator: mem.Allocator, limit: int) -> (b
 }
 
 // Whether `open_stream` makes its one retry: only from the first attempt, and only
-// inside the deadline. Out of time, the first attempt's failure is the one
-// reported, not a `Timeout` that hides it. `now` is passed in so a test can put
-// it either side of the deadline.
+// inside the deadline, if there is one. Out of time, the first attempt's failure
+// is the one reported, not a `Timeout` that hides it. `now` is passed in so a test
+// can put it either side of the deadline.
 @(private)
-retry_due :: proc(timeout: time.Duration, deadline, now: time.Tick, attempt: int) -> bool {
-	return attempt == 0 && (timeout <= 0 || time.tick_diff(now, deadline) > 0)
-}
-
-/*
-What is left of `open_stream`'s deadline at `now`.
-
-Zero is no deadline, and stays zero. No configuration reaches it - the loader
-refuses an `upstream.timeout` under a millisecond (#499) - and a positive timeout
-never decays into it: what is left is floored at a millisecond, since a deadline
-met to the nanosecond, or one already gone, would otherwise hand the socket a
-zero, which is no timeout at all. `now` is passed in so a test can put it on
-the deadline exactly.
-*/
-@(private)
-stream_time_left :: proc(timeout: time.Duration, deadline, now: time.Tick) -> time.Duration {
-	return timeout if timeout <= 0 else max(time.tick_diff(now, deadline), MIN_SOCKET_WAIT)
+retry_due :: proc(deadline, now: time.Tick, attempt: int) -> bool {
+	return attempt == 0 && (deadline == {} || time.tick_diff(now, deadline) > 0)
 }
 
 /*
@@ -924,22 +909,22 @@ out on a second look, and a handshake that ran out of time has already spent the
 caller's budget - retrying it would spend it twice. A reset comes back
 immediately, so the retry costs a round trip.
 
-The same reset can also surface before the handshake starts: `dial_tcp_timeout`
+The same reset can also surface before the handshake starts: `dial_tcp_until`
 reports `Dial_Reset` when the peer closed before this side finished connecting,
 which is retried on the same terms.
 
-`timeout` is one deadline over all of it - both dials, both handshakes - so each
-step is given what the ones before it left, and a peer slow to accept, slow to
-shake hands, or resetting the first attempt just short of the deadline costs the
-caller its budget once rather than once per step (#346). The socket leaves
-carrying whatever is left; every caller sets its own timeouts on the stream
-before using it.
+`deadline` is the caller's, over all of it - both dials, both handshakes - so
+each step waits to it, and a peer slow to accept, slow to shake hands, or
+resetting the first attempt just short of the deadline costs the caller its
+budget once rather than once per step (#346). A zero `deadline` is none. A TLS
+stream leaves carrying whatever was left of it, and a plain one no timeout at
+all; every caller sets its own timeouts on the stream before using it.
 */
 open_stream :: proc(
 	endpoint: net.Endpoint,
 	tls_ctx: ^tlsx.Context,
 	hostname: string,
-	timeout: time.Duration,
+	deadline: time.Tick,
 	u: ^Upstream = nil,
 	// What `endpoint_of` gave with `endpoint`; the stream carries it.
 	epoch := 0,
@@ -947,29 +932,28 @@ open_stream :: proc(
 	stream: Stream,
 	err: Error,
 ) {
-	dial := dial_tcp_timeout
+	dial := dial_tcp_until
 	if u != nil && u.dial != nil {
 		dial = u.dial
 	}
-	deadline := time.tick_add(loop.tick_now(), timeout)
 	for attempt in 0 ..< 2 {
-		socket, derr := dial(endpoint, stream_time_left(timeout, deadline, loop.tick_now()))
+		socket, derr := dial(endpoint, deadline)
 		if derr != .None {
-			if derr != .Dial_Reset || !retry_due(timeout, deadline, loop.tick_now(), attempt) {
+			if derr != .Dial_Reset || !retry_due(deadline, loop.tick_now(), attempt) {
 				return {}, derr
 			}
 			continue
 		}
-		// The handshake's deadline is the socket's receive timeout - see
-		// `tlsx.handshake_loop` - so this is what bounds it. A dial that used the
-		// last of the budget still gets one bounded attempt: `stream_time_left`
-		// floors what is left at a millisecond.
-		set_socket_timeouts(socket, stream_time_left(timeout, deadline, loop.tick_now())) // lint:allow the handshake's bound, not yet recorded (#880)
 		_ = net.set_option(socket, .TCP_Nodelay, true)
-
 		if tls_ctx == nil {
 			return Stream{socket = socket, epoch = epoch}, .None
 		}
+		// The handshake's deadline is the socket's receive timeout - see
+		// `tlsx.handshake_loop` - so this is what bounds it. A dial that used the
+		// last of the budget still gets one bounded attempt: `dial_wait` floors
+		// what is left at `MIN_SOCKET_WAIT`.
+		wait, _ := dial_wait(deadline)
+		set_socket_timeouts(socket, wait) // lint:allow the handshake's bound, noted by `dial_wait`
 		conn, terr := tlsx.client_connect(tls_ctx, socket, hostname)
 		if terr == .None {
 			return Stream{socket = socket, tls = conn, epoch = epoch}, .None
@@ -978,7 +962,7 @@ open_stream :: proc(
 		// here rather than at the point the error surfaces.
 		detail := tlsx.describe_error(terr, context.temp_allocator)
 		net.close(socket)
-		if terr == .Closed && retry_due(timeout, deadline, loop.tick_now(), attempt) {
+		if terr == .Closed && retry_due(deadline, loop.tick_now(), attempt) {
 			logx.debugf("TLS handshake with %q failed: %s, retrying once", quote.Quoted(hostname), detail)
 			continue
 		}

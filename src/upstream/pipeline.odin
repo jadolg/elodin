@@ -676,22 +676,18 @@ Dial one connection.
 `timeout` is what this upstream is configured with and what the connection
 keeps - its socket timeouts, and the ceiling `pipe_framing_deadline` puts on
 finishing a message half read.
-`budget` is what this particular dial may spend, which is whatever the caller
-has left of its own deadline and so may be a good deal less. Kept apart because
-a caller dialling with a sliver left must not leave every later reader on that
-connection holding a sliver too.
+`deadline` is the caller's, which this particular dial is held to, and so may
+be a good deal sooner. Kept apart because a caller dialling with a sliver left
+must not leave every later reader on that connection holding a sliver too.
 */
 @(private)
-dial_pipe :: proc(u: ^Upstream, timeout, budget: time.Duration) -> (c: ^Pipe_Conn, err: Error) {
-	// A caller whose deadline went while it was getting here still makes one
-	// bounded attempt rather than handing a negative timeval to the socket.
-	spend := max(budget, MIN_SOCKET_WAIT)
+dial_pipe :: proc(u: ^Upstream, timeout: time.Duration, deadline: time.Tick) -> (c: ^Pipe_Conn, err: Error) {
 	endpoint, epoch := endpoint_of(u) or_return
 	// `tls_ctx` is nil for `tcp` and for a `udp` upstream's retry, which then
 	// dial plain, with the same retry of a reset dial as `tls`.
-	stream := open_stream(endpoint, u.tls_ctx, u.spec.hostname, spend, u, epoch = epoch) or_return
-	// `open_stream` left the stream on the dial's budget; what it carries from
-	// here is the connection's.
+	stream := open_stream(endpoint, u.tls_ctx, u.spec.hostname, deadline, u, epoch = epoch) or_return
+	// `open_stream` left a TLS stream on the dial's budget and a plain one on
+	// none; what it carries from here is the connection's.
 	if stream.tls != nil {
 		tlsx.set_timeouts(stream.tls, timeout, timeout) // lint:allow the connection's own figure, which per-wait deadlines override
 	} else {
@@ -775,8 +771,7 @@ get_pipe :: proc(
 		`exchange_pipelined` hands every stage the same deadline: what it is
 		owed is its timeout, not one per stage it passes through.
 		*/
-		remaining := time.tick_diff(loop.tick_now(), deadline)
-		if remaining <= 0 {
+		if time.tick_diff(loop.tick_now(), deadline) <= 0 {
 			sync.mutex_unlock(&u.mu)
 			return nil, .Timeout
 		}
@@ -800,7 +795,7 @@ get_pipe :: proc(
 				// it is closed again the moment this query is done with it.
 				// The shared one stays where it is for everyone else.
 				sync.mutex_unlock(&u.mu)
-				c, err = dial_pipe(u, timeout, time.tick_diff(loop.tick_now(), deadline))
+				c, err = dial_pipe(u, timeout, deadline)
 				return c, err
 			case .Gone:
 			}
@@ -808,7 +803,7 @@ get_pipe :: proc(
 		if !u.connecting {
 			break
 		}
-		loop.cond_wait_with_timeout(&u.conn_cond, &u.mu, remaining)
+		wait_for_dial_locked(u, deadline)
 	}
 
 	u.connecting = true
@@ -819,7 +814,7 @@ get_pipe :: proc(
 	// holds its own and tears it down when it is finished with it.
 	_ = pipe_unref(stale)
 
-	dialled, derr := dial_pipe(u, timeout, time.tick_diff(loop.tick_now(), deadline))
+	dialled, derr := dial_pipe(u, timeout, deadline)
 
 	sync.mutex_lock(&u.mu)
 	u.connecting = false
@@ -1227,14 +1222,13 @@ pipe_wait :: proc(c: ^Pipe_Conn, w: ^Pipe_Waiter, id: u16) -> Error {
 			delete_key(&c.waiters, id)
 			return c.err
 		}
-		remaining := time.tick_diff(loop.tick_now(), w.deadline)
-		if remaining <= 0 {
+		if time.tick_diff(loop.tick_now(), w.deadline) <= 0 {
 			pipe_time_out(c, w, id)
 			return .Timeout
 		}
 		if c.reading {
 			w.parked = true
-			loop.cond_wait_with_timeout(&w.cond, &c.mu, remaining)
+			_ = loop.cond_wait_until(&w.cond, &c.mu, w.deadline)
 			w.parked = false
 			continue
 		}

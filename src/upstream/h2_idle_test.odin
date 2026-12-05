@@ -216,7 +216,7 @@ test_an_h2_conn_from_before_a_move_is_not_handed_out :: proc(t: ^testing.T) {
 	}
 	defer h2_idle_teardown(&f)
 
-	conn, ok, err := get_h2_conn(f.u, time.Second, 200 * time.Millisecond)
+	conn, ok, err := get_h2_conn(f.u, time.Second, time.tick_add(time.tick_now(), 200 * time.Millisecond))
 	if testing.expectf(t, ok && conn == f.hc.client, "the premise: the current connection is handed out (%v)", err) {
 		h2.client_unref(conn)
 	}
@@ -225,7 +225,7 @@ test_an_h2_conn_from_before_a_move_is_not_handed_out :: proc(t: ^testing.T) {
 	f.u.epoch += 1
 	sync.mutex_unlock(&f.u.mu)
 	testing.expect(t, h2_idle_kept(&f), "the premise: the upstream still holds it")
-	conn, ok, err = get_h2_conn(f.u, time.Second, 200 * time.Millisecond)
+	conn, ok, err = get_h2_conn(f.u, time.Second, time.tick_add(time.tick_now(), 200 * time.Millisecond))
 	testing.expect(t, !(ok && conn == f.hc.client), "a connection to the old address was handed out")
 	if ok && conn != nil {
 		h2.client_unref(conn)
@@ -260,7 +260,7 @@ test_a_busy_h2_conn_from_before_a_move_is_let_finish :: proc(t: ^testing.T) {
 	defer h2_idle_teardown(&f)
 
 	// A caller still holding it is a stream still open.
-	held, ok, err := get_h2_conn(f.u, time.Second, 200 * time.Millisecond)
+	held, ok, err := get_h2_conn(f.u, time.Second, time.tick_add(time.tick_now(), 200 * time.Millisecond))
 	if !testing.expectf(t, ok && held == f.hc.client, "the premise: the current connection is handed out (%v)", err) {
 		return
 	}
@@ -273,7 +273,7 @@ test_a_busy_h2_conn_from_before_a_move_is_let_finish :: proc(t: ^testing.T) {
 	sync.mutex_lock(&f.u.mu)
 	f.u.epoch += 1
 	sync.mutex_unlock(&f.u.mu)
-	next, next_ok, _ := get_h2_conn(f.u, time.Second, 200 * time.Millisecond) // lint:allow the listener speaks no TLS; only what became of the old connection is checked
+	next, next_ok, _ := get_h2_conn(f.u, time.Second, time.tick_add(time.tick_now(), 200 * time.Millisecond)) // lint:allow the listener speaks no TLS; only what became of the old connection is checked
 	if next_ok && next != nil {
 		h2.client_unref(next)
 	}
@@ -311,7 +311,7 @@ test_a_busy_h2_conn_from_before_a_move_is_let_finish :: proc(t: ^testing.T) {
 	sync.mutex_lock(&f.u.mu)
 	f.u.epoch += 1
 	sync.mutex_unlock(&f.u.mu)
-	third, third_ok, _ := get_h2_conn(f.u, time.Second, 200 * time.Millisecond) // lint:allow only what became of the earlier connections is checked
+	third, third_ok, _ := get_h2_conn(f.u, time.Second, time.tick_add(time.tick_now(), 200 * time.Millisecond)) // lint:allow only what became of the earlier connections is checked
 	if third_ok && third != nil {
 		h2.client_unref(third)
 	}
@@ -342,12 +342,12 @@ test_an_h2_conn_the_peer_sent_goaway_on_is_set_aside :: proc(t: ^testing.T) {
 	defer h2_idle_teardown(&f)
 
 	// A caller still holding it is a stream still open.
-	held, ok, err := get_h2_conn(f.u, time.Second, 200 * time.Millisecond)
+	held, ok, err := get_h2_conn(f.u, time.Second, time.tick_add(time.tick_now(), 200 * time.Millisecond))
 	if !testing.expectf(t, ok && held == f.hc.client, "the premise: the current connection is handed out (%v)", err) {
 		return
 	}
 	sync.atomic_store(&f.hc.client.going_away, true)
-	next, next_ok, _ := get_h2_conn(f.u, time.Second, 200 * time.Millisecond) // lint:allow the listener speaks no TLS; only what became of the old connection is checked
+	next, next_ok, _ := get_h2_conn(f.u, time.Second, time.tick_add(time.tick_now(), 200 * time.Millisecond)) // lint:allow the listener speaks no TLS; only what became of the old connection is checked
 	testing.expect(t, !(next_ok && next == f.hc.client), "a connection the peer sent GOAWAY on was handed out")
 	if next_ok && next != nil {
 		h2.client_unref(next)

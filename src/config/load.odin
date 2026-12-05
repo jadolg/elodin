@@ -341,12 +341,9 @@ its default and AdGuard Home a zero `upstream_timeout`; refused here instead, as
 every other figure this file cannot honour is, so the server says what it will
 not do rather than quietly doing something else.
 
-The ceiling is the same refusal from the other end. A dial hands `poll` the
-timeout in milliseconds as a C int, which wraps past about 596h into a negative
-that `dial_tcp_timeout` floors to one millisecond, and two of a timeout past
-about 1.28 million hours overflow into a budget already spent - either way every
-query fails at once. A day is far above any upstream worth waiting on and far
-below either edge.
+The ceiling is the same refusal from the other end: two of a timeout past about
+1.28 million hours overflow into a budget already spent, and every query fails at
+once. A day is far above any upstream worth waiting on and far below that edge.
 */
 MAX_UPSTREAM_TIMEOUT :: 24 * time.Hour
 

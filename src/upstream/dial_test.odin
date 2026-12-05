@@ -40,17 +40,23 @@ test_a_dialled_connection_stays_non_blocking :: proc(t: ^testing.T) {
 	testing.expect(t, int(fd_flags) & 1 != 0, "the dialled socket survives an exec")
 }
 
+// `dial_tcp_until` for a test, with `timeout` from now.
+@(private)
+dial_tcp_timeout :: proc(endpoint: net.Endpoint, timeout: time.Duration) -> (net.TCP_Socket, Error) {
+	return dial_tcp_until(endpoint, time.tick_add(time.tick_now(), timeout))
+}
+
 // Dials `reset_once_dial` has made; this file's test is its only user.
 @(private = "file")
 reset_once_dials: int
 
 // The peer resetting the first dial before it connected, and the rest landing.
 @(private = "file")
-reset_once_dial :: proc(endpoint: net.Endpoint, timeout: time.Duration) -> (net.TCP_Socket, Error) {
+reset_once_dial :: proc(endpoint: net.Endpoint, deadline: time.Tick) -> (net.TCP_Socket, Error) {
 	if sync.atomic_add(&reset_once_dials, 1) == 0 {
 		return 0, .Dial_Reset
 	}
-	return dial_tcp_timeout(endpoint, timeout)
+	return dial_tcp_until(endpoint, deadline)
 }
 
 /*
@@ -81,7 +87,7 @@ test_a_tcp_dial_reset_before_it_connected_is_retried :: proc(t: ^testing.T) {
 	defer destroy(u)
 	u.dial = reset_once_dial
 
-	c, err := dial_pipe(u, time.Second, time.Second)
+	c, err := dial_pipe(u, time.Second, time.tick_add(time.tick_now(), time.Second))
 	if !testing.expectf(t, err == .None, "a reset dial was not retried: %v", err) {
 		return
 	}
