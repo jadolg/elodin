@@ -82,29 +82,14 @@ mock_reply :: proc(edns := false, fillers := 0) -> []u8 {
 			data  = dns.Rdata_TXT{strings = txt},
 		}
 	}
-	questions := [1]dns.Question{{name = QNAME, type = .A, class = .IN}}
-	msg := dns.Message {
-		id       = CLIENT_ID,
-		question = questions[:],
-		answer   = answer,
-	}
-	msg.flags.qr = true
-	msg.flags.rd = true
-	msg.flags.ra = true
-
+	additional: []dns.Record
 	if edns {
 		// The upstream's own figure, which is neither the client's nor this
 		// server's ceiling.
-		additional := make([]dns.Record, 1, context.temp_allocator)
-		additional[0] = dns.make_opt(4096, false)
-		msg.additional = additional
+		additional = make([]dns.Record, 1, context.temp_allocator)
+		additional[0] = opt_record(4096)
 	}
-
-	wire, _, err := dns.encode_message(msg, context.temp_allocator)
-	if err != .None {
-		panic("the mock's reply does not encode")
-	}
-	return wire
+	return test_reply(QNAME, .A, ..answer, additional = additional)
 }
 
 /*
@@ -136,7 +121,9 @@ test_a_cached_answer_gives_a_non_edns_client_no_opt :: proc(t: ^testing.T) {
 	testing.expect_value(t, outcome, Outcome.Cached)
 
 	m, derr := dns.decode_message(hit, context.temp_allocator)
-	testing.expect_value(t, derr, dns.Decode_Error.None)
+	if !testing.expect_value(t, derr, dns.Decode_Error.None) {
+		return
+	}
 	testing.expect(t, !dns.edns_present(m), "a cached OPT record crossed to a client that sent none")
 	expect_the_answer_survived(t, m, "the cached answer", ANSWER_ADDR, CLIENT_ID)
 
@@ -170,7 +157,9 @@ test_a_cached_answer_gives_an_edns_client_the_ceiling :: proc(t: ^testing.T) {
 		return
 	}
 	bare, bare_err := dns.decode_message(filled, context.temp_allocator)
-	testing.expect_value(t, bare_err, dns.Decode_Error.None)
+	if !testing.expect_value(t, bare_err, dns.Decode_Error.None) {
+		return
+	}
 	testing.expect(t, !dns.edns_present(bare), "the non-EDNS client was given an OPT record")
 
 	hit, outcome, ok := handle_query(&h.srv, client_query(true), .UDP, TEST_CLIENT, context.temp_allocator)
@@ -178,7 +167,9 @@ test_a_cached_answer_gives_an_edns_client_the_ceiling :: proc(t: ^testing.T) {
 	testing.expect_value(t, outcome, Outcome.Cached)
 
 	m, derr := dns.decode_message(hit, context.temp_allocator)
-	testing.expect_value(t, derr, dns.Decode_Error.None)
+	if !testing.expect_value(t, derr, dns.Decode_Error.None) {
+		return
+	}
 	if testing.expect(t, dns.edns_present(m), "an EDNS client got a cached answer with no OPT record") {
 		testing.expect_value(t, int(dns.peek_udp_size(hit)), config.DEFAULT_MAX_UDP_RESPONSE)
 		testing.expect(t, !dns.edns_do(m), "a minted OPT record claims DO over an unsigned answer")
@@ -210,7 +201,9 @@ test_a_forwarded_answer_gives_a_non_edns_client_no_opt :: proc(t: ^testing.T) {
 	}
 
 	m, derr := dns.decode_message(out, context.temp_allocator)
-	testing.expect_value(t, derr, dns.Decode_Error.None)
+	if !testing.expect_value(t, derr, dns.Decode_Error.None) {
+		return
+	}
 	testing.expect(t, !dns.edns_present(m), "an upstream's OPT record reached a client that sent none")
 	expect_the_answer_survived(t, m, "the forwarded answer", ANSWER_ADDR, CLIENT_ID)
 
@@ -225,8 +218,8 @@ buffer does not have, and there is nothing behind them to drop: `encode_message`
 writes the answer section, finds the OPT will not fit, and reports a truncation.
 Refitting that reply hands the client a *complete* answer with TC set and still
 no OPT record - so it discards what it already had and asks again over TCP, every
-time, for nothing. `advertise_udp_size` reports false on the same answer either
-way, which is what says the refit bought nothing.
+time, for nothing. `dns.set_edns_udp_size` finds no OPT record to write into on
+the same answer either way, which is what says the refit bought nothing.
 
 Measured with the cache off, because the mismatch is not a cache-only one: an
 upstream that dropped EDNS produces it on the forwarding path too, and that is
@@ -264,7 +257,9 @@ test_an_opt_record_that_will_not_fit_is_not_minted :: proc(t: ^testing.T) {
 	}
 
 	m, derr := dns.decode_message(out, context.temp_allocator)
-	testing.expect_value(t, derr, dns.Decode_Error.None)
+	if !testing.expect_value(t, derr, dns.Decode_Error.None) {
+		return
+	}
 	testing.expectf(
 		t,
 		!m.flags.tc,
@@ -368,16 +363,13 @@ test_an_upstream_opt_this_server_cannot_account_for_is_refused :: proc(t: ^testi
 @(private = "file")
 with_one_option :: proc(reply: dns.Message) -> dns.Message {
 	unparsed := reply
-	unparsed.additional = make([]dns.Record, 1, context.temp_allocator)
-	unparsed.additional[0] = dns.make_opt(4096, false)
 	options := make([]dns.EDNS_Option, 1, context.temp_allocator)
 	options[0] = dns.EDNS_Option {
 		code = 65001,
 		data = {1, 2, 3, 4},
 	}
-	unparsed.additional[0].data = dns.Rdata_OPT {
-		options = options,
-	}
+	unparsed.additional = make([]dns.Record, 1, context.temp_allocator)
+	unparsed.additional[0] = opt_record(4096, options = options)
 	return unparsed
 }
 

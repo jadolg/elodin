@@ -2450,11 +2450,14 @@ conn_arm_read :: proc(c: Conn, b: ^Read_Budget, now: time.Tick) -> bool {
 	return true
 }
 
-// One read against a budget: the only place the message's deadline is started, so
-// that every reader shares one answer to what counts as the message beginning.
+/*
+One read against a budget: the only place the message's deadline is started, so
+that every reader shares one answer to what counts as the message beginning.
+`clock` is the time it is judged by, which a case steps rather than waits out.
+*/
 @(private)
-conn_read_budgeted :: proc(c: Conn, buf: []u8, b: ^Read_Budget) -> (n: int, ok: bool) {
-	if !conn_arm_read(c, b, loop.tick_now()) {
+conn_read_budgeted :: proc(c: Conn, buf: []u8, b: ^Read_Budget, clock := loop.tick_now) -> (n: int, ok: bool) {
+	if !conn_arm_read(c, b, clock()) {
 		return 0, false
 	}
 	/*
@@ -2470,7 +2473,7 @@ conn_read_budgeted :: proc(c: Conn, buf: []u8, b: ^Read_Budget) -> (n: int, ok: 
 	n, ok = conn_read(c, buf)
 	loop.set_idle(false)
 	if ok && b.idle > 0 && b.deadline == (time.Tick{}) {
-		b.deadline = time.tick_add(loop.tick_now(), b.idle)
+		b.deadline = time.tick_add(clock(), b.idle)
 	}
 	return n, ok
 }
@@ -2541,14 +2544,14 @@ stream_fill :: proc(c: Conn, r: ^Stream_Reader, b: ^Read_Budget) -> bool {
 	return ok
 }
 
-// Read exactly `len(buf)` bytes, within what the budget has left. The budget is a
-// parameter rather than a default so that a path added later has to say what
-// bounds it as a whole; a zero `idle` is the one that means nothing does.
+// Read exactly `len(buf)` bytes, within what the budget has left by `clock`. The
+// budget is a parameter rather than a default so that a path added later has to
+// say what bounds it as a whole; a zero `idle` is the one that means nothing does.
 @(private)
-conn_read_full :: proc(c: Conn, buf: []u8, b: ^Read_Budget) -> bool {
+conn_read_full :: proc(c: Conn, buf: []u8, b: ^Read_Budget, clock := loop.tick_now) -> bool {
 	got := 0
 	for got < len(buf) {
-		n, ok := conn_read_budgeted(c, buf[got:], b)
+		n, ok := conn_read_budgeted(c, buf[got:], b, clock)
 		if !ok {
 			return false
 		}

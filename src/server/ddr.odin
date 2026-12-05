@@ -256,9 +256,6 @@ ddr_record :: proc(owner, target: string, params: []u8) -> dns.Record {
 @(private)
 svc_params :: proc(alpn: []string, port, default_port: int, doh_path: string, allocator: mem.Allocator) -> (params: []u8, ok: bool) {
 	DOH_TEMPLATE :: "{?dns}"
-	put_u16 :: proc(b: ^[dynamic]u8, v: u16) {
-		append(b, u8(v >> 8), u8(v))
-	}
 	// The ALPN list as TLS writes it, each protocol behind its length.
 	alpn_len := 0
 	for p in alpn {
@@ -267,20 +264,20 @@ svc_params :: proc(alpn: []string, port, default_port: int, doh_path: string, al
 	// Reserved whole - each key's four-byte header and its value - so no
 	// append below can leave a key without its value.
 	b := dns.alloc_list([dynamic]u8, 4 + alpn_len + 6 + 4 + len(doh_path) + len(DOH_TEMPLATE), allocator) or_return
-	put_u16(&b, SVC_KEY_ALPN)
-	put_u16(&b, u16(alpn_len))
+	dns.append_u16(&b, SVC_KEY_ALPN)
+	dns.append_u16(&b, u16(alpn_len))
 	for p in alpn {
 		append(&b, u8(len(p)))
 		append(&b, ..transmute([]u8)p)
 	}
 	if port != default_port {
-		put_u16(&b, SVC_KEY_PORT)
-		put_u16(&b, 2)
-		put_u16(&b, u16(port))
+		dns.append_u16(&b, SVC_KEY_PORT)
+		dns.append_u16(&b, 2)
+		dns.append_u16(&b, u16(port))
 	}
 	if doh_path != "" {
-		put_u16(&b, SVC_KEY_DOHPATH)
-		put_u16(&b, u16(len(doh_path) + len(DOH_TEMPLATE)))
+		dns.append_u16(&b, SVC_KEY_DOHPATH)
+		dns.append_u16(&b, u16(len(doh_path) + len(DOH_TEMPLATE)))
 		append(&b, ..transmute([]u8)doh_path)
 		append(&b, DOH_TEMPLATE)
 	}

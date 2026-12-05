@@ -7,6 +7,7 @@ import "core:testing"
 import "elodin:config"
 import "elodin:dns"
 import "elodin:dnssec"
+import "elodin:testkit"
 
 /*
 RFC 8145 4.1: a DNSKEY lookup for a trust anchor's zone carries the anchors' key
@@ -80,7 +81,7 @@ test_a_key_tag_query_holds_an_upstream_wait_place :: proc(t: ^testing.T) {
 	testing.expect_value(t, s.upstream_waits, 0)
 	testing.expect_value(t, s.pending, 0)
 	testing.expect(t, track.total_allocation_count > 0, "a query with a place to wait in was never built")
-	testing.expectf(t, len(track.allocation_map) == 0, "the query turned away kept %d allocations", len(track.allocation_map))
+	testkit.expect_no_leaks(t, &track, "the query turned away")
 }
 
 /*

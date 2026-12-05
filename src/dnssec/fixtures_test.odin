@@ -117,12 +117,12 @@ rrsig_record :: proc(owner: string, sig: Rrsig, ttl := u32(300)) -> dns.Record {
 		panic("cannot encode the signer")
 	}
 	out := make([dynamic]u8, 0, RRSIG_SIGNER + n + len(sig.signature), context.temp_allocator)
-	append_u16(&out, u16(sig.type_covered))
+	dns.append_u16(&out, u16(sig.type_covered))
 	append(&out, sig.algorithm, sig.labels)
 	append_u32(&out, sig.original_ttl)
 	append_u32(&out, sig.expiration)
 	append_u32(&out, sig.inception)
-	append_u16(&out, sig.key_tag)
+	dns.append_u16(&out, sig.key_tag)
 	append(&out, ..name[:n])
 	append(&out, ..sig.signature)
 	return dns.Record{name = owner, type = .RRSIG, class = .IN, ttl = ttl, data = dns.Rdata_Raw{data = out[:]}}

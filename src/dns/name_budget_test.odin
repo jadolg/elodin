@@ -34,8 +34,8 @@ px_pointer_record :: proc() -> []u8 {
 	msg := make([dynamic]u8, 0, 512)
 	put_header(&msg, 1)
 	append(&msg, ..name)
-	put_u16(&msg, u16(Type.PX))
-	put_u16(&msg, u16(Class.IN))
+	append_u16(&msg, u16(Type.PX))
+	append_u16(&msg, u16(Class.IN))
 	// Preference 10, then both names a pointer at the question's.
 	put_pointer_record(&msg, .PX, {0, 10, 0xc0, 0x0c, 0xc0, 0x0c})
 	return msg[:]
@@ -48,8 +48,8 @@ pointer_owned_rrset :: proc(name: []u8) -> []u8 {
 	msg := make([dynamic]u8, 0, MAX_MESSAGE)
 	put_header(&msg, 0)
 	append(&msg, ..name)
-	put_u16(&msg, u16(Type.A))
-	put_u16(&msg, u16(Class.IN))
+	append_u16(&msg, u16(Type.A))
+	append_u16(&msg, u16(Class.IN))
 	count := 0
 	for len(msg) + 16 <= MAX_MESSAGE {
 		put_pointer_record(&msg, .A, {93, 184, 216, 34})
@@ -59,20 +59,15 @@ pointer_owned_rrset :: proc(name: []u8) -> []u8 {
 	return msg[:]
 }
 
-@(private)
-put_u16 :: proc(buf: ^[dynamic]u8, v: u16) {
-	append(buf, u8(v >> 8), u8(v))
-}
-
 // A record of `type` owned by a pointer at the question's name, with a TTL of
 // an hour and `rdata` as it is.
 @(private)
 put_pointer_record :: proc(buf: ^[dynamic]u8, type: Type, rdata: []u8) {
 	append(buf, 0xc0, 0x0c)
-	put_u16(buf, u16(type))
-	put_u16(buf, u16(Class.IN))
+	append_u16(buf, u16(type))
+	append_u16(buf, u16(Class.IN))
 	append(buf, 0, 0, 0x0e, 0x10)
-	put_u16(buf, u16(len(rdata)))
+	append_u16(buf, u16(len(rdata)))
 	append(buf, ..rdata)
 }
 
@@ -82,8 +77,8 @@ one_record_message :: proc(type: Type, rdata: []u8) -> []u8 {
 	msg := make([dynamic]u8, 0, 512)
 	put_header(&msg, 1)
 	append(&msg, 1, 'x', 0)
-	put_u16(&msg, u16(type))
-	put_u16(&msg, u16(Class.IN))
+	append_u16(&msg, u16(type))
+	append_u16(&msg, u16(Class.IN))
 	put_pointer_record(&msg, type, rdata)
 	return msg[:]
 }
@@ -100,8 +95,8 @@ pointer_mx_answer :: proc() -> []u8 {
 	msg := make([dynamic]u8, 0, MAX_MESSAGE)
 	put_header(&msg, count)
 	append(&msg, ..name)
-	put_u16(&msg, u16(Type.MX))
-	put_u16(&msg, u16(Class.IN))
+	append_u16(&msg, u16(Type.MX))
+	append_u16(&msg, u16(Class.IN))
 	for _ in 0 ..< count {
 		// Preference 10, and the exchange the question's name again.
 		put_pointer_record(&msg, .MX, {0, 10, 0xc0, 0x0c})
@@ -129,19 +124,19 @@ pointer_px_answer :: proc() -> []u8 {
 	count := u16((MAX_MESSAGE - 19 - (len(name) + 16) - 1) / 18 + 1)
 	put_header(&msg, count)
 	append(&msg, 1, 'x', 0)
-	put_u16(&msg, u16(Type.PX))
-	put_u16(&msg, u16(Class.IN))
+	append_u16(&msg, u16(Type.PX))
+	append_u16(&msg, u16(Class.IN))
 	for i in 0 ..< count {
 		if i == 0 {
 			append(&msg, ..name)
 		} else {
 			append(&msg, 0xc0, 0x0c)
 		}
-		put_u16(&msg, u16(Type.PX))
-		put_u16(&msg, u16(Class.IN))
+		append_u16(&msg, u16(Type.PX))
+		append_u16(&msg, u16(Class.IN))
 		append(&msg, 0, 0, 0x0e, 0x10)
-		put_u16(&msg, 6) // rdlength
-		put_u16(&msg, 10) // preference
+		append_u16(&msg, 6) // rdlength
+		append_u16(&msg, 10) // preference
 		append(&msg, 0xc0, u8(long_at))
 		append(&msg, 0xc0, u8(long_at))
 	}
@@ -162,8 +157,8 @@ unwalkable_raw_answer :: proc() -> []u8 {
 	msg := make([dynamic]u8, 0, MAX_MESSAGE)
 	put_header(&msg, 0)
 	append(&msg, 1, 'x', 0)
-	put_u16(&msg, u16(Type.NXT))
-	put_u16(&msg, u16(Class.IN))
+	append_u16(&msg, u16(Type.NXT))
+	append_u16(&msg, u16(Class.IN))
 	count := 0
 	for len(msg) + 14 <= MAX_MESSAGE {
 		// A pointer where the name belongs, so the walk is attempted, aimed at
@@ -289,25 +284,25 @@ answer_ending_in :: proc(type: Type, rdata: []u8, records: int) -> []u8 {
 	msg := make([dynamic]u8, 0, 16384)
 	put_header(&msg, 0)
 	append(&msg, 1, 'x', 0)
-	put_u16(&msg, u16(Type.A))
-	put_u16(&msg, u16(Class.IN))
+	append_u16(&msg, u16(Type.A))
+	append_u16(&msg, u16(Class.IN))
 
 	// The long name inline, as the first record's owner, for the rest to point
 	// at - so the owner names are what spends nearly all of the budget.
 	append(&msg, ..name)
-	put_u16(&msg, u16(Type.A))
-	put_u16(&msg, u16(Class.IN))
+	append_u16(&msg, u16(Type.A))
+	append_u16(&msg, u16(Class.IN))
 	append(&msg, 0, 0, 0x0e, 0x10)
-	put_u16(&msg, 4)
+	append_u16(&msg, 4)
 	append(&msg, 93, 184, 216, 34)
 
 	count := 1
 	for count < records - 1 {
 		append(&msg, 0xc0, 0x13)
-		put_u16(&msg, u16(Type.A))
-		put_u16(&msg, u16(Class.IN))
+		append_u16(&msg, u16(Type.A))
+		append_u16(&msg, u16(Class.IN))
 		append(&msg, 0, 0, 0x0e, 0x10)
-		put_u16(&msg, 4)
+		append_u16(&msg, 4)
 		append(&msg, 93, 184, 216, 34)
 		count += 1
 	}
@@ -401,24 +396,24 @@ test_a_rebuilt_message_still_decodes :: proc(t: ^testing.T) {
 	defer delete(msg)
 	put_header(&msg, 400)
 	append(&msg, ..name[:])
-	put_u16(&msg, u16(Type.PX))
-	put_u16(&msg, u16(Class.IN))
+	append_u16(&msg, u16(Type.PX))
+	append_u16(&msg, u16(Class.IN))
 	for _ in 0 ..< 100 {
 		append(&msg, 0xc0, 0x0c)
-		put_u16(&msg, u16(Type.PX))
-		put_u16(&msg, u16(Class.IN))
+		append_u16(&msg, u16(Type.PX))
+		append_u16(&msg, u16(Class.IN))
 		append(&msg, 0, 0, 0x0e, 0x10)
-		put_u16(&msg, 6)
-		put_u16(&msg, 10)
+		append_u16(&msg, 6)
+		append_u16(&msg, 10)
 		append(&msg, 0xc0, 0x0c)
 		append(&msg, 0xc0, 0x0c)
 	}
 	for _ in 0 ..< 300 {
 		append(&msg, 0xc0, 0x0c)
-		put_u16(&msg, u16(Type.A))
-		put_u16(&msg, u16(Class.IN))
+		append_u16(&msg, u16(Type.A))
+		append_u16(&msg, u16(Class.IN))
 		append(&msg, 0, 0, 0x0e, 0x10)
-		put_u16(&msg, 4)
+		append_u16(&msg, 4)
 		append(&msg, 93, 184, 216, 34)
 	}
 
@@ -463,8 +458,8 @@ test_a_record_whose_names_do_not_expand_is_barely_charged :: proc(t: ^testing.T)
 	defer delete(msg)
 	put_header(&msg, 0)
 	append(&msg, 1, 'x', 0)
-	put_u16(&msg, u16(Type.PX))
-	put_u16(&msg, u16(Class.IN))
+	append_u16(&msg, u16(Type.PX))
+	append_u16(&msg, u16(Class.IN))
 	count := 0
 	for len(msg) + 18 <= 30000 {
 		// Preference 10, and both names point at the root that ends the

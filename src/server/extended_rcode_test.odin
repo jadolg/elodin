@@ -70,23 +70,16 @@ not one of them; what matters here is that the answer section carries the record
 */
 @(private = "file")
 tlsa_reply :: proc(nibble: u8 = 0, ext: Maybe(u8) = nil, answer := false) -> []u8 {
-	question := [1]dns.Question{{name = TLSA_NAME, type = .TLSA, class = .IN}}
-	msg := dns.Message {
-		question = question[:],
-	}
-	msg.flags.qr = true
-	msg.flags.rd = true
-	msg.flags.ra = true
-	msg.flags.rcode = nibble & 0xf
+	additional: []dns.Record
 	if ext_byte, has := ext.?; has {
-		additional := make([]dns.Record, 1, context.temp_allocator)
+		additional = make([]dns.Record, 1, context.temp_allocator)
 		additional[0] = dns.make_opt(config.DEFAULT_MAX_UDP_RESPONSE, true, ext_byte)
-		msg.additional = additional
 	}
+	records: []dns.Record
 	if answer {
 		rdata := make([]u8, 7, context.temp_allocator)
 		copy(rdata, []u8{3, 1, 1, 0xde, 0xad, 0xbe, 0xef})
-		records := make([]dns.Record, 1, context.temp_allocator)
+		records = make([]dns.Record, 1, context.temp_allocator)
 		records[0] = dns.Record {
 			name  = TLSA_NAME,
 			type  = .TLSA,
@@ -94,13 +87,8 @@ tlsa_reply :: proc(nibble: u8 = 0, ext: Maybe(u8) = nil, answer := false) -> []u
 			ttl   = 300,
 			data  = dns.Rdata_Raw{data = rdata},
 		}
-		msg.answer = records
 	}
-	wire, _, err := dns.encode_message(msg, context.temp_allocator)
-	if err != .None {
-		panic("the TLSA reply does not encode")
-	}
-	return wire
+	return test_reply(TLSA_NAME, .TLSA, ..records, rcode = dns.Rcode(nibble & 0xf), additional = additional)
 }
 
 // The premise every case below rests on, asserted against the fixture rather
@@ -192,7 +180,9 @@ test_an_extended_rcode_is_not_forwarded_to_the_client :: proc(t: ^testing.T) {
 	)
 
 	decoded, derr := dns.decode_message(out, context.temp_allocator)
-	testing.expect_value(t, derr, dns.Decode_Error.None)
+	if !testing.expect_value(t, derr, dns.Decode_Error.None) {
+		return
+	}
 	// What a stub reads, and the whole of the harm: NOERROR over an empty answer
 	// section is a name with no TLSA record.
 	testing.expectf(
@@ -275,7 +265,9 @@ test_an_extended_rcode_with_a_nonzero_nibble_is_not_forwarded_either :: proc(t: 
 	)
 
 	decoded, derr := dns.decode_message(out, context.temp_allocator)
-	testing.expect_value(t, derr, dns.Decode_Error.None)
+	if !testing.expect_value(t, derr, dns.Decode_Error.None) {
+		return
+	}
 	testing.expect_value(t, dns.rcode_of(decoded), dns.Rcode.Serv_Fail)
 	testing.expect_value(t, decoded.id, CLIENT_ID)
 	testing.expect_value(t, len(decoded.answer), 0)
@@ -320,7 +312,9 @@ test_a_broken_upstream_is_asked_past_for_an_extended_rcode :: proc(t: ^testing.T
 	testing.expect_value(t, dns.peek_rcode(out), dns.Rcode.No_Error)
 
 	decoded, derr := dns.decode_message(out, context.temp_allocator)
-	testing.expect_value(t, derr, dns.Decode_Error.None)
+	if !testing.expect_value(t, derr, dns.Decode_Error.None) {
+		return
+	}
 	if testing.expect(t, len(decoded.answer) == 1, "the client was not served the record the second upstream had") {
 		testing.expect_value(t, decoded.answer[0].type, dns.Type.TLSA)
 	}
@@ -414,7 +408,9 @@ asked_past :: proc(t: ^testing.T, rcode: dns.Rcode) {
 	testing.expect_value(t, dns.peek_rcode(out), dns.Rcode.No_Error)
 
 	decoded, derr := dns.decode_message(out, context.temp_allocator)
-	testing.expect_value(t, derr, dns.Decode_Error.None)
+	if !testing.expect_value(t, derr, dns.Decode_Error.None) {
+		return
+	}
 	if testing.expectf(t, len(decoded.answer) == 1, "%v: the client was not served the record the second upstream had", rcode) {
 		testing.expect_value(t, decoded.answer[0].type, dns.Type.TLSA)
 	}
@@ -520,7 +516,9 @@ test_a_clients_extended_rcode_byte_is_not_forwarded :: proc(t: ^testing.T) {
 	// same question and carries an OPT record for the upstream to answer into -
 	// with this server's payload size rather than the client's.
 	seen, serr := dns.decode_message(x.seen[:x.seen_len], context.temp_allocator)
-	testing.expect_value(t, serr, dns.Decode_Error.None)
+	if !testing.expect_value(t, serr, dns.Decode_Error.None) {
+		return
+	}
 	if testing.expect(t, len(seen.question) == 1, "the forwarded query lost its question") {
 		testing.expect(t, dns.name_equal_fold(seen.question[0].name, TLSA_NAME), "the forwarded question changed")
 	}
@@ -591,7 +589,7 @@ test_a_dnssec_refusal_names_which_refusal_it_was :: proc(t: ^testing.T) {
 			EDE_SIGNATURE_NOT_YET_VALID,
 			"a signature short of its inception",
 		},
-		{{status = .Indeterminate, reason = "chain of trust unavailable"}, EDE_NO_REACHABLE_AUTHORITY, "a chain this server could not walk"},
+		{{status = .Indeterminate, reason = dnssec.CHAIN_UNAVAILABLE}, EDE_NO_REACHABLE_AUTHORITY, "a chain this server could not walk"},
 		{
 			{status = .Indeterminate, reason = dnssec.NSEC3_OVER_CEILING},
 			EDE_UNSUPPORTED_NSEC3_ITERATIONS,
@@ -608,7 +606,7 @@ test_a_dnssec_refusal_names_which_refusal_it_was :: proc(t: ^testing.T) {
 			"an allowance of ours",
 		},
 		{
-			{status = .Indeterminate, reason = "lookup budget spent"},
+			{status = .Indeterminate, reason = dnssec.LOOKUPS_SPENT},
 			EDE_NO_REACHABLE_AUTHORITY,
 			"the allowance beside it, which answers the same way",
 		},

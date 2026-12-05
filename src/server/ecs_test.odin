@@ -227,16 +227,14 @@ test_a_client_subnet_does_not_survive_the_dnssec_rewrite :: proc(t: ^testing.T) 
 	free_all(context.temp_allocator)
 }
 
-// An OPT record carrying `n` ECS options at once, each naming a different /24.
+// An OPT record carrying two ECS options at once, each naming a different /24.
 @(private = "file")
-ecs_opt_repeated :: proc(n: int) -> dns.Record {
-	options := make([]dns.EDNS_Option, n, context.temp_allocator)
-	for i in 0 ..< n {
-		options[i] = dns.EDNS_Option{code = u16(dns.EDNS_Option_Code.Client_Subnet), data = ecs_payload({198, 51, u8(100 + i), 0})}
+ecs_opt_repeated :: proc() -> dns.Record {
+	options := make([]dns.EDNS_Option, 2, context.temp_allocator)
+	for &option, i in options {
+		option = dns.EDNS_Option{code = u16(dns.EDNS_Option_Code.Client_Subnet), data = ecs_payload({198, 51, u8(100 + i), 0})}
 	}
-	opt := opt_record()
-	opt.data = dns.Rdata_OPT{options = options}
-	return opt
+	return opt_record(options = options)
 }
 
 /*
@@ -266,7 +264,9 @@ test_a_client_subnet_is_stripped_from_an_opt_that_is_not_last :: proc(t: ^testin
 	wire := query_with_records("cdn.example.", ecs_opt({198, 51, 100, 0}), extra)
 
 	decoded, derr := dns.decode_message(wire, context.temp_allocator)
-	testing.expect_value(t, derr, dns.Decode_Error.None)
+	if !testing.expect_value(t, derr, dns.Decode_Error.None) {
+		return
+	}
 	_, noticed := dns.find_edns_option(decoded, .Client_Subnet)
 	testing.expect(t, noticed, "the subnet was not noticed at all")
 
@@ -275,7 +275,9 @@ test_a_client_subnet_is_stripped_from_an_opt_that_is_not_last :: proc(t: ^testin
 		return
 	}
 	after, aerr := dns.decode_message(out, context.temp_allocator)
-	testing.expect_value(t, aerr, dns.Decode_Error.None)
+	if !testing.expect_value(t, aerr, dns.Decode_Error.None) {
+		return
+	}
 	_, survived := dns.find_edns_option(after, .Client_Subnet)
 	testing.expect(t, !survived, "the subnet survived the strip")
 	// The record that followed the OPT is still there and still readable.
@@ -296,10 +298,12 @@ would either leak a subnet or start refusing ordinary queries.
 */
 @(test)
 test_a_repeated_client_subnet_in_one_opt_is_stripped_whole :: proc(t: ^testing.T) {
-	wire := query_with_records("cdn.example.", ecs_opt_repeated(2))
+	wire := query_with_records("cdn.example.", ecs_opt_repeated())
 
 	decoded, derr := dns.decode_message(wire, context.temp_allocator)
-	testing.expect_value(t, derr, dns.Decode_Error.None)
+	if !testing.expect_value(t, derr, dns.Decode_Error.None) {
+		return
+	}
 	_, noticed := dns.find_edns_option(decoded, .Client_Subnet)
 	testing.expect(t, noticed, "the repeated subnet was not noticed")
 
