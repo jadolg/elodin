@@ -570,8 +570,10 @@ recv_named :: proc(socket: net.UDP_Socket, name: string, buf: []u8) -> (n: int, 
 /*
 How many datagrams are sitting unread in `socket`: all of them, or with `name`
 those asking any question about it, or with `query` those asking its question.
--1 when the read cannot be bounded. `first`, when given, gets the question of
-the first datagram counted, if it has one, in the temporary allocator.
+At most one of the two. -1 when the read cannot be bounded, or a datagram cannot
+be read whole, so it cannot pass for absence. `first`, when given, gets the
+question of the first datagram counted, if it has one, in the temporary
+allocator.
 
 For the cases that expect nothing, or a known number of queries, to have been
 forwarded. Read once the call that may have sent them has returned: a query this
@@ -589,6 +591,7 @@ it: a straggler on a port that may have been another case's a moment ago.
 */
 @(private)
 mock_heard :: proc(socket: net.UDP_Socket, name := "", query: []u8 = nil, first: ^dns.Question = nil) -> (heard: int) {
+	assert(name == "" || query == nil, "two matchers for one count")
 	if net.set_option(socket, .Receive_Timeout, MOCK_DRAIN_WAIT) != nil {
 		return -1
 	}
@@ -596,25 +599,31 @@ mock_heard :: proc(socket: net.UDP_Socket, name := "", query: []u8 = nil, first:
 	buf: [MOCK_BUF]u8
 	for {
 		n, _, err := net.recv_udp(socket, buf[:])
-		if err != nil {
+		if netx.timed_out(err) {
 			return
 		}
+		if err != nil {
+			return -1
+		}
 		q: dns.Question
+		peeked := false
 		switch {
 		case query != nil:
 			if !dns.same_question(buf[:n], query) {
 				continue
 			}
 		case name != "":
-			ok: bool
-			q, ok = dns.peek_question(buf[:n], context.temp_allocator)
-			if !ok || !dns.name_equal_fold(q.name, name) {
+			q, peeked = dns.peek_question(buf[:n], context.temp_allocator)
+			if !peeked || !dns.name_equal_fold(q.name, name) {
 				continue
 			}
 		}
 		if first != nil && heard == 0 {
-			if peeked, ok := dns.peek_question(buf[:n], context.temp_allocator); ok {
-				first^ = peeked
+			if !peeked {
+				q, peeked = dns.peek_question(buf[:n], context.temp_allocator)
+			}
+			if peeked {
+				first^ = q
 			}
 		}
 		heard += 1
@@ -1393,8 +1402,8 @@ test_client_cookie :: proc() -> []u8 {
 /*
 Answer `query` from a cache holding `stored` for `name`, with cookies under
 the RFC 9018 secret, so the whole client-facing path runs with no upstream
-behind it. `ok` is false when the fixture could not be set up or nothing was
-served.
+behind it, with `handle_query`'s outcome. `ok` is false when the fixture could
+not be set up or nothing was served.
 */
 @(private)
 cookie_roundtrip :: proc(
@@ -1408,6 +1417,7 @@ cookie_roundtrip :: proc(
 	loc := #caller_location,
 ) -> (
 	out: []u8,
+	outcome: Outcome,
 	ok: bool,
 ) {
 	cfg := test_config()
@@ -1424,15 +1434,14 @@ cookie_roundtrip :: proc(
 		answers = answers,
 	}
 	if !testing.expect(t, start_cookies(&s), "the cookie keeper would not start", loc = loc) {
-		return nil, false
+		return nil, {}, false
 	}
 	defer release_parts(&s, {.Cookie_Secrets, .Cookies})
 
 	if !seed_cache(t, answers, name, stored, loc = loc) {
-		return nil, false
+		return nil, {}, false
 	}
-	response, _, served := handle_query(&s, query, proto, client, context.temp_allocator)
-	return response, served
+	return handle_query(&s, query, proto, client, context.temp_allocator)
 }
 
 // The entry `answers` holds under `key`, or nil. Every shard is looked in:
@@ -1492,6 +1501,8 @@ An A record's address is 1.2.3.4, which no rebinding check refuses. Allocated wi
 
 `answer_records`, when set, keeps that many in the answer section and moves the
 rest to the additional section, where a reading of the answer alone does not go.
+Not with `trailing_authority`, whose record would then follow the additional
+section it belongs before.
 */
 @(private)
 name_budget_bomb :: proc(records := 0, trailing_authority := false, type := dns.Type.MX, answer_records := 0) -> []u8 {
@@ -1520,6 +1531,7 @@ name_budget_bomb :: proc(records := 0, trailing_authority := false, type := dns.
 		}
 		count += 1
 	}
+	assert(answer_records == 0 || !trailing_authority, "an authority record after the additional section")
 	answers := min(answer_records, count) if answer_records > 0 else count
 	msg[6], msg[7] = u8(answers >> 8), u8(answers)
 	msg[10], msg[11] = u8((count - answers) >> 8), u8(count - answers)

@@ -149,7 +149,10 @@ in `cookie_fit_test.odin`.
 */
 @(private = "file")
 answer_once :: proc(t: ^testing.T, stored: []u8, query: []u8, loc := #caller_location) -> (out: []u8, ok: bool) {
-	return cookie_roundtrip(t, QNAME, stored, query, .UDP, CLIENT, enabled = false, loc = loc)
+	outcome: Outcome
+	out, outcome, ok = cookie_roundtrip(t, QNAME, stored, query, .UDP, CLIENT, enabled = false, loc = loc)
+	testing.expect_value(t, outcome, Outcome.Cached, loc = loc)
+	return
 }
 
 // What the cases below read off a reply.

@@ -249,7 +249,8 @@ roundtrip :: proc(t: ^testing.T, c: Roundtrip) -> (out: []u8, ok: bool) {
 	if !testing.expect_value(t, qenc, dns.Encode_Error.None) {
 		return nil, false
 	}
-	return cookie_roundtrip(t, "example.com.", stored_wire, query_wire, c.proto, c.client, enabled = !c.disabled, require = c.require)
+	out, _, ok = cookie_roundtrip(t, "example.com.", stored_wire, query_wire, c.proto, c.client, enabled = !c.disabled, require = c.require)
+	return
 }
 
 @(private = "file")

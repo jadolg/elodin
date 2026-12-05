@@ -12,7 +12,8 @@ is the request's, not each reading's.
 `decode_answer` reads the upstream's reply for the cache and again for the
 answer section alone, `fit_response` reads it a third time when it passes the
 client's limit, and the validator reads a reply of its own for every step of the
-chain - `READINGS` of them, all into the one arena the request is served from. A fresh `dns.NAME_BUDGET` for each, with nothing bounding what it
+chain - `READINGS` of them, all into the one arena the request is served from.
+A fresh `dns.NAME_BUDGET` for each, with nothing bounding what it
 allocated besides names, would let five kilobytes of wire reach 23 MB of names
 and a full-length TXT record reach 37 MB of `string` headers, in a single
 in-flight request; a few dozen such queries in flight at once are the box.
