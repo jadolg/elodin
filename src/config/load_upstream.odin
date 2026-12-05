@@ -243,7 +243,7 @@ same thing - a plain zone name, covering itself and everything below it - and
 refuse the same three ways of writing one that matches nothing a client can ask
 for. An operator arrives with `*.corp.example` from the `rewrites` section, or
 `.corp.example` from `no_proxy`, or with the root; kept as written, each would
-sit in the file looking like the fix while nothing about the deployment changed.
+sit in the file looking like a remedy while nothing about the deployment changed.
 
 The failures the two lists are guarding are different - there an exemption that
 never fires and every internal name still answering NODATA, here a zone that
@@ -428,7 +428,7 @@ A route into a zone the special-use table already answers never fires.
 `special_use_zone` runs in `resolve_query` before anything is forwarded, so a
 name inside an enabled entry is answered from the table and the route below it
 is never consulted. Written together they are the exact mistake the rest of this
-section is shaped against: a route sitting in the file looking like the fix
+section is shaped against: a route sitting in the file looking like a remedy
 while the names it claims go on being answered somewhere else - and the one that
 costs the most is `home.arpa`, since an operator who turned the key on to stop
 the leak and then added the route to send the names to their router keeps the
