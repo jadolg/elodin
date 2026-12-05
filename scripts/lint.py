@@ -542,12 +542,16 @@ def socket_closed_twice(path, source, hits):
             if again.search(lines[j]) and not ALLOW.search(lines[j]):
                 hits.append(f"{path}:{j + 1}: socket-closed-twice: close_conn already closed "
                             f"the socket\n    {lines[j].strip()}")
+
+
+def tls_cleared_alone(path, source, hits):
+    """An itest connection's `tls` cleared outside `close_conn`, its socket kept."""
     # A TLS session's close closes its socket too, so clearing only `tls` leaves
     # a closed socket for `close_conn` to close again. `close_conn` itself is
     # the one place that clears it.
     if "src/itest/" not in path or path.endswith("itest/client.odin"):
         return
-    for i, line in enumerate(lines):
+    for i, line in enumerate(source.splitlines()):
         if re.search(r"\.tls\s*=\s*nil\b", line) and not ALLOW.search(line):
             hits.append(f"{path}:{i + 1}: socket-closed-twice: a closed TLS session took its socket "
                         f"with it; clear the whole connection\n    {line.strip()}")
@@ -636,6 +640,7 @@ def main():
         quoted_formats(path, source, hits)
         mock_stop_before_start(path, source, hits)
         socket_closed_twice(path, source, hits)
+        tls_cleared_alone(path, source, hits)
     test_only_procs(sources, hits)
     for path in workflow_files():
         with open(os.path.join(ROOT, path), encoding="utf-8") as f:

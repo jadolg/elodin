@@ -219,12 +219,13 @@ CLOSES = [
 ]
 # Outside the itest a `tls` field is another type's.
 hits = []
-lint.socket_closed_twice("src/upstream/x.odin", "\ts.tls = nil\n", hits)
+lint.tls_cleared_alone("src/upstream/x.odin", "\ts.tls = nil\n", hits)
 if hits:
     failures.append(f"socket-closed-twice outside the itest: got {hits}")
 for source, want in CLOSES:
     hits = []
     lint.socket_closed_twice("src/itest/x.odin", source, hits)
+    lint.tls_cleared_alone("src/itest/x.odin", source, hits)
     if bool(hits) != want:
         failures.append(f"socket-closed-twice on {source!r}: got {hits}, want {want}")
 
