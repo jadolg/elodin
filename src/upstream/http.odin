@@ -337,9 +337,9 @@ CHUNK_PIECE :: 64 * 1024
 /*
 Read until the peer closes, for responses with no length information.
 
-Bounded by `limit`, like every other framing path: the header scan stops at 64
-KB, and both the chunked and the Content-Length readers check the exchange's
-`max_body`.
+Bounded by `limit`, like every other framing path: the head is at most
+`MAX_HTTP_HEADERS` lines of at most `MAX_HTTP_LINE` each, and both the chunked
+and the Content-Length readers check the exchange's `max_body`.
 This one has nothing to check against, so without `limit` a peer that never
 sent a length - by omitting both headers, or by sending a Content-Length that is
 not a length - would decide on its own how much of our memory to take.
@@ -435,8 +435,8 @@ MAX_HTTP_HEADERS :: 100
 @(private)
 MAX_REDIRECTS :: 5
 
-// The longest field or status line `reader_line` reads, and so the furthest the
-// header scan reaches.
+// The longest field or status line `reader_line` reads: with `MAX_HTTP_HEADERS`,
+// what bounds the head.
 @(private)
 MAX_HTTP_LINE :: 64 * 1024
 

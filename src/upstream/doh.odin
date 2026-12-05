@@ -3,6 +3,7 @@ package upstream
 import "core:fmt"
 import "core:mem"
 import "core:net"
+import "core:strings"
 import "core:sync"
 import "core:time"
 import "elodin:config"
@@ -537,23 +538,35 @@ so `spec.hostname` is kept without them. RFC 9110 7.2: the port goes with it
 unless it is https's own, and it is the url's: `port:` is where to dial, which
 the target the url names does not change. A url that will not split, which
 config refuses before this runs, names no port. Built once, by `make_upstream`,
-into `allocator`.
+into `allocator`; false when it has no room.
 */
 @(private)
-doh_authority :: proc(hostname, url: string, allocator := context.temp_allocator) -> string {
+doh_authority :: proc(hostname, url: string, allocator := context.temp_allocator) -> (authority: string, ok: bool) #optional_ok {
 	_, is6 := netx.parse_ip6_address(hostname)
 	_, url_host, _, split := netx.split_url(url)
 	_, port, ported := netx.split_port(url_host)
 	bare := !split || !ported || port == 443 || port == 0
+	// Formatted into scratch sized once for the longest - the brackets and a
+	// port `split_port` keeps within 65535 - and then copied whole: a builder
+	// that grows could be refused partway and hand back a prefix.
+	buf, err := make([]u8, len(hostname) + len("[]:65535"), context.temp_allocator)
+	if err != nil {
+		return "", false
+	}
+	text: string
 	switch {
 	case is6 && bare:
-		return fmt.aprintf("[%s]", hostname, allocator = allocator)
+		text = fmt.bprintf(buf, "[%s]", hostname)
 	case is6:
-		return fmt.aprintf("[%s]:%d", hostname, port, allocator = allocator)
+		text = fmt.bprintf(buf, "[%s]:%d", hostname, port)
 	case bare:
-		return fmt.aprintf("%s", hostname, allocator = allocator)
+		text = fmt.bprintf(buf, "%s", hostname)
+	case:
+		text = fmt.bprintf(buf, "%s:%d", hostname, port)
 	}
-	return fmt.aprintf("%s:%d", hostname, port, allocator = allocator)
+	cerr: mem.Allocator_Error
+	authority, cerr = strings.clone(text, allocator)
+	return authority, cerr == nil
 }
 
 /*

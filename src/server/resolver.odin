@@ -563,7 +563,7 @@ the trade every comparable resolver made in 2020.
 Not configurable, and deliberately: an operator lowering it gains nothing TCP
 does not already give them, and one raising it is asking for the fragments.
 */
-UPSTREAM_UDP_SIZE :: 1232
+UPSTREAM_UDP_SIZE :: dns.EDNS_UDP_SIZE
 
 /*
 The UDP payload size this server puts in an answer's OPT record.
@@ -3848,7 +3848,7 @@ upstream_refusal :: proc(
 	built: bool,
 ) {
 	refusal := dns.make_response(msg, .Serv_Fail, allocator)
-	attach_extended_error(&refusal, EDE_OTHER, why, allocator)
+	attach_extended_error(&refusal, dns.EDE_OTHER, why, allocator)
 	/*
 	`truncated` as well as the error, and neither is live: what this pair says is
 	that a refusal is only worth sending whole.
@@ -3896,7 +3896,7 @@ message will not build, the FORMERR goes out bare through `error_response`.
 @(private)
 meta_type_refusal :: proc(query: []u8, msg: dns.Message, limit: int, allocator: mem.Allocator) -> (out: []u8, built: bool) {
 	refusal := dns.make_response(msg, .Form_Err, allocator)
-	attach_extended_error(&refusal, EDE_INVALID_QUERY_TYPE, "", allocator)
+	attach_extended_error(&refusal, dns.EDE_INVALID_QUERY_TYPE, "", allocator)
 	if encoded, truncated, enc_err := dns.encode_message(refusal, allocator, limit); enc_err == .None && !truncated {
 		return encoded, true
 	}

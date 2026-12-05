@@ -21,3 +21,8 @@ cookie_secret_lifetime :: proc() -> u32 {
 
 COOKIE_SECRET_LIFETIME :: 86_400
 COOKIE_SECRET_JITTER :: 40
+
+// RFC 7873 section 4: a client cookie is 8 bytes, and a server cookie 8 to 32.
+COOKIE_CLIENT_LEN :: 8
+COOKIE_SERVER_MIN :: 8
+COOKIE_SERVER_MAX :: 32

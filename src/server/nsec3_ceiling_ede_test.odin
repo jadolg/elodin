@@ -276,7 +276,7 @@ test_an_answer_insecure_over_the_iteration_ceiling_carries_ede_27 :: proc(t: ^te
 	testing.expect_value(t, outcome, Outcome.Forwarded)
 	code, found := ceiling_ede_of(t, first)
 	testing.expect(t, found, "the forwarded answer carries no extended error")
-	testing.expect_value(t, code, u16(EDE_UNSUPPORTED_NSEC3_ITERATIONS))
+	testing.expect_value(t, code, u16(dns.EDE_UNSUPPORTED_NSEC3_ITERATIONS))
 
 	// And from the cache, which is where the next client gets it.
 	second, again, served_again := handle_query(&f.srv, wire, .UDP, "test", context.temp_allocator)
@@ -284,7 +284,7 @@ test_an_answer_insecure_over_the_iteration_ceiling_carries_ede_27 :: proc(t: ^te
 	testing.expect_value(t, again, Outcome.Cached)
 	code, found = ceiling_ede_of(t, second)
 	testing.expect(t, found, "the cached answer lost its extended error")
-	testing.expect_value(t, code, u16(EDE_UNSUPPORTED_NSEC3_ITERATIONS))
+	testing.expect_value(t, code, u16(dns.EDE_UNSUPPORTED_NSEC3_ITERATIONS))
 
 	/*
 	And once the entry has expired, through both ways `cache.stale_timeout`
@@ -306,7 +306,7 @@ test_an_answer_insecure_over_the_iteration_ceiling_carries_ede_27 :: proc(t: ^te
 	testing.expect_value(t, refreshed_outcome, Outcome.Forwarded)
 	code, found = ceiling_ede_of(t, refreshed)
 	testing.expect(t, found, "the refreshed answer lost its extended error")
-	testing.expect_value(t, code, u16(EDE_UNSUPPORTED_NSEC3_ITERATIONS))
+	testing.expect_value(t, code, u16(dns.EDE_UNSUPPORTED_NSEC3_ITERATIONS))
 
 	expire_all(answers)
 	sync.atomic_store(&f.mock.silent, true)
@@ -316,14 +316,14 @@ test_an_answer_insecure_over_the_iteration_ceiling_carries_ede_27 :: proc(t: ^te
 	testing.expect_value(t, stale_outcome, Outcome.Cached)
 	code, found = ceiling_ede_of(t, stale)
 	testing.expect(t, found, "the stale answer lost its extended error")
-	testing.expect_value(t, code, u16(EDE_UNSUPPORTED_NSEC3_ITERATIONS))
+	testing.expect_value(t, code, u16(dns.EDE_UNSUPPORTED_NSEC3_ITERATIONS))
 }
 
 // Only the ceiling's insecure answer gets the code, and only a client that sent
 // an OPT record to put it in.
 @(test)
 test_ede_27_is_only_for_the_ceilings_insecure_answers :: proc(t: ^testing.T) {
-	testing.expect_value(t, ceiling_ede({status = .Insecure, reason = dnssec.NSEC3_OVER_CEILING}), u16(EDE_UNSUPPORTED_NSEC3_ITERATIONS))
+	testing.expect_value(t, ceiling_ede({status = .Insecure, reason = dnssec.NSEC3_OVER_CEILING}), u16(dns.EDE_UNSUPPORTED_NSEC3_ITERATIONS))
 	testing.expect_value(t, ceiling_ede({status = .Insecure, reason = dnssec.UNSIGNED_ZONE}), u16(0))
 	testing.expect_value(t, ceiling_ede({status = .Secure}), u16(0))
 
@@ -340,7 +340,7 @@ test_ede_27_is_only_for_the_ceilings_insecure_answers :: proc(t: ^testing.T) {
 		question = answer.question,
 	}
 	spent: int
-	out := attach_answer_ede(wire, plain, .Forwarded, u16(EDE_UNSUPPORTED_NSEC3_ITERATIONS), dns.MAX_UDP_SIZE, config.DEFAULT_MAX_UDP_RESPONSE, &spent, context.temp_allocator)
+	out := attach_answer_ede(wire, plain, .Forwarded, u16(dns.EDE_UNSUPPORTED_NSEC3_ITERATIONS), dns.MAX_UDP_SIZE, config.DEFAULT_MAX_UDP_RESPONSE, &spent, context.temp_allocator)
 	testing.expect(t, len(out) == len(wire), "a client that sent no OPT record is given none")
 	free_all(context.temp_allocator)
 }
@@ -373,7 +373,7 @@ test_a_cname_rewrite_to_an_answer_over_the_ceiling_keeps_ede_27 :: proc(t: ^test
 	testing.expect_value(t, outcome, Outcome.Rewritten)
 	code, found := ceiling_ede_of(t, out)
 	testing.expect(t, found, "the chain lost its target's extended error")
-	testing.expect_value(t, code, u16(EDE_UNSUPPORTED_NSEC3_ITERATIONS))
+	testing.expect_value(t, code, u16(dns.EDE_UNSUPPORTED_NSEC3_ITERATIONS))
 }
 
 /*

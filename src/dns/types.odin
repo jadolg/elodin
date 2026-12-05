@@ -3,6 +3,10 @@ package dns
 MAX_LABEL_LEN :: 63
 MAX_NAME_WIRE :: 255
 MAX_UDP_SIZE :: 512
+// The EDNS0 payload size DNS Flag Day 2020 settled on: a message this size fits
+// the 1280-byte minimum IPv6 MTU (RFC 8200 section 5) with its headers, so it
+// is not fragmented on any path.
+EDNS_UDP_SIZE :: 1232
 MAX_MESSAGE :: 65535
 // The longest <character-string>: one length octet's worth (RFC 1035 3.3).
 MAX_CHARACTER_STRING :: 255

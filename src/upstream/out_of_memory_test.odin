@@ -444,7 +444,7 @@ test_a_cookie_strip_without_memory_is_not_the_upstreams :: proc(t: ^testing.T) {
 	u := Upstream {
 		spec = config.Upstream_Spec{name = "strip", kind = .UDP},
 	}
-	option := [COOKIE_CLIENT_LEN + COOKIE_SERVER_MIN]u8{}
+	option := [dns.COOKIE_CLIENT_LEN + dns.COOKIE_SERVER_MIN]u8{}
 	msg := dns.Message {
 		id         = 0x0636,
 		flags      = {qr = true},
@@ -592,4 +592,111 @@ test_an_h2_dial_without_room_is_closed :: proc(t: ^testing.T) {
 	// stream was closed (close_notify) rather than left open.
 	testing.expectf(t, p.alpn[0] == "h2" && p.alpn[1] == "h2", "negotiated %v", p.alpn)
 	testing.expect_value(t, p.ended[0], tlsx.Error.Closed)
+}
+
+/*
+A plain dial with no room for the connection, or for its table of waiters,
+reports `Out_Of_Memory` and closes the stream it dialled, rather than write
+through nil.
+*/
+@(test)
+test_a_pipe_dial_without_room_is_closed :: proc(t: ^testing.T) {
+	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
+	if !testing.expectf(t, lerr == nil, "cannot listen: %v", lerr) {
+		return
+	}
+	defer net.close(listener)
+	bound, berr := net.bound_endpoint(listener)
+	if !testing.expectf(t, berr == nil, "no bound port: %v", berr) {
+		return
+	}
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+	u, uerr := make_upstream(
+		config.Upstream_Spec{name = "dry", kind = .TCP, address = "127.0.0.1", port = bound.port},
+		0,
+		time.Second,
+		context.allocator,
+	)
+	if !testing.expectf(t, uerr == .None, "cannot build the upstream: %v", uerr) {
+		return
+	}
+	defer destroy(u)
+	heap := u.allocator
+	// The connection, then its waiters: the kernel completes the connect from
+	// the backlog, so nothing accepts it.
+	for at in 1 ..= 2 {
+		f := testkit.Fail_Nth {
+			backing  = mem.tracking_allocator(&track),
+			fail_at  = at,
+			fail_for = 1,
+		}
+		u.allocator = testkit.fail_nth(&f)
+		c, err := dial_pipe(u, time.Second, time.Second)
+		u.allocator = heap
+		testing.expectf(t, c == nil && err == .Out_Of_Memory, "allocation %d refused: %v, %v", at, c, err)
+		testing.expectf(t, f.seen == at, "allocation %d refused after %d", at, f.seen)
+		// The dial connected before the allocation, so its connection is
+		// waiting to be accepted; closed, it reads as the end of the stream.
+		peer, _, aerr := net.accept_tcp(listener)
+		if !testing.expectf(t, aerr == nil, "the dial with allocation %d refused was not accepted: %v", at, aerr) {
+			continue
+		}
+		defer net.close(peer)
+		if !testing.expect_value(t, net.set_option(peer, .Receive_Timeout, 2 * time.Second), nil) {
+			continue
+		}
+		buf: [1]u8
+		n, rerr := net.recv_tcp(peer, buf[:])
+		testing.expectf(t, n == 0 && rerr == nil, "the dial with allocation %d refused left its stream open (%d, %v)", at, n, rerr)
+	}
+	testkit.expect_no_leaks(t, &track, "a dial refused an allocation")
+}
+
+/*
+An upstream built while any one of its allocations is refused is not built:
+none is kept with a name, address, url or authority cut short, which would
+fail every query, or send a wrong `:authority`, until a reload.
+*/
+@(test)
+test_an_upstream_without_room_is_not_built :: proc(t: ^testing.T) {
+	spec := config.Upstream_Spec {
+		name      = "doh",
+		kind      = .HTTPS,
+		address   = "2606:4700::1111",
+		port      = 8443,
+		hostname  = "2606:4700::1111",
+		url       = "https://[2606:4700::1111]:8443/dns-query",
+		path      = "/dns-query",
+		bootstrap = {"192.0.2.1"},
+	}
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+	refused := 0
+	for at := 1; ; at += 1 {
+		f := testkit.Fail_Nth {
+			backing  = mem.tracking_allocator(&track),
+			fail_at  = at,
+			fail_for = 1,
+		}
+		u, err := make_upstream(spec, 1, time.Second, testkit.fail_nth(&f), resolve = false)
+		if f.seen < at {
+			// Nothing was refused: the upstream is whole.
+			if testing.expectf(t, err == .None, "built with nothing refused: %v", err) {
+				testing.expectf(t, u.authority == "[2606:4700::1111]:8443", "the authority is %q", u.authority)
+				destroy(u)
+			}
+			break
+		}
+		refused += 1
+		if !testing.expectf(t, u == nil && err != .None, "allocation %d refused: built with authority %q, url %q (%v)", at, u.authority if u != nil else "", u.spec.url if u != nil else "", err) {
+			destroy(u)
+		}
+	}
+	// The spec's strings, the authority, the idle list, the TLS context: each
+	// was refused in turn.
+	testing.expectf(t, refused >= 10, "only %d allocations were refused", refused)
+	testkit.expect_no_leaks(t, &track, "an upstream refused an allocation")
 }

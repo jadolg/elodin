@@ -415,7 +415,6 @@ w_readd_opt :: proc(
 // Whether two records are of one RRset: one owner, type and class (RFC 2181
 // section 5), and for signatures one type covered, so a signature that will not
 // fit takes none over another type with it.
-@(private)
 same_rrset :: proc(a, b: Record) -> bool {
 	if a.type != b.type || a.class != b.class || !name_equal_fold(a.name, b.name) {
 		return false

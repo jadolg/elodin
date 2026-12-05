@@ -307,20 +307,21 @@ make_upstream :: proc(
 	if u == nil {
 		return nil, .Out_Of_Memory
 	}
-	u.spec = clone_spec(spec, allocator)
 	u.allocator = allocator
-	if spec.kind == .HTTPS {
-		u.authority = doh_authority(u.spec.hostname, u.spec.url, allocator)
-		// Empty only when the formatting found no room: a DoH upstream with no
-		// authority would send an empty Host or `:authority` until a reload.
-		if u.authority == "" {
-			destroy(u)
-			return nil, .Out_Of_Memory
-		}
+	// An upstream kept with a field cut short would fail every query, or send
+	// a wrong Host or `:authority`, until a reload.
+	spec_ok, authority_ok, idle_err := true, true, mem.Allocator_Error.None
+	u.spec, spec_ok = clone_spec(spec, allocator)
+	if spec.kind == .HTTPS && spec_ok {
+		u.authority, authority_ok = doh_authority(u.spec.hostname, u.spec.url, allocator)
+	}
+	u.idle, idle_err = make([dynamic]Idle_Conn, 0, max(max_idle, 1), allocator)
+	if !spec_ok || !authority_ok || idle_err != nil {
+		destroy(u)
+		return nil, .Out_Of_Memory
 	}
 	u.max_idle = max(max_idle, 0)
 	u.idle_timeout = idle_timeout
-	u.idle = make([dynamic]Idle_Conn, 0, max(max_idle, 1), allocator)
 	u.max_outstanding = outstanding if outstanding > 0 else PIPELINE_MAX_OUTSTANDING
 	u.cookies = cookies
 	init_cookie(u)
@@ -366,20 +367,33 @@ An upstream can outlive the configuration it was built from: a reload that
 leaves the upstream section alone hands the running groups to the next
 configuration and releases the one they were read from. So it holds its own
 copy rather than views into a file that is about to be freed.
+
+False when `allocator` had no room for a copy. What was copied is in `out`
+either way, for `free_spec`.
 */
 @(private)
-clone_spec :: proc(spec: config.Upstream_Spec, allocator: mem.Allocator) -> config.Upstream_Spec {
-	out := spec
-	out.name = strings.clone(spec.name, allocator)
-	out.address = strings.clone(spec.address, allocator)
-	out.hostname = strings.clone(spec.hostname, allocator)
-	out.url = strings.clone(spec.url, allocator)
-	out.path = strings.clone(spec.path, allocator)
-	out.bootstrap = make([]string, len(spec.bootstrap), allocator)
-	for b, i in spec.bootstrap {
-		out.bootstrap[i] = strings.clone(b, allocator)
+clone_spec :: proc(spec: config.Upstream_Spec, allocator: mem.Allocator) -> (out: config.Upstream_Spec, ok: bool) {
+	clone :: proc(s: string, allocator: mem.Allocator, ok: ^bool) -> string {
+		c, err := strings.clone(s, allocator)
+		ok^ &&= err == nil
+		return c
 	}
-	return out
+	out = spec
+	ok = true
+	out.name = clone(spec.name, allocator, &ok)
+	out.address = clone(spec.address, allocator, &ok)
+	out.hostname = clone(spec.hostname, allocator, &ok)
+	out.url = clone(spec.url, allocator, &ok)
+	out.path = clone(spec.path, allocator, &ok)
+	berr: mem.Allocator_Error
+	out.bootstrap, berr = make([]string, len(spec.bootstrap), allocator)
+	if berr != nil {
+		return out, false
+	}
+	for b, i in spec.bootstrap {
+		out.bootstrap[i] = clone(b, allocator, &ok)
+	}
+	return out, ok
 }
 
 @(private)
@@ -1132,7 +1146,7 @@ response_matches :: proc(query, response: []u8) -> bool {
 	}
 
 	// A query with no question (a bare NOTIFY, say) has nothing to compare.
-	if query[4] == 0 && query[5] == 0 {
+	if qd, _ := dns.peek_qdcount(query); qd == 0 {
 		return true
 	}
 	/*

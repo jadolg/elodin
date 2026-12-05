@@ -148,7 +148,7 @@ test_local_answers_with_no_memory :: proc(t: ^testing.T) {
 
 	// The extended error is advice; the OPT record it would go in is left as it was.
 	resp := dns.make_response(msg, .Serv_Fail, context.temp_allocator)
-	attach_extended_error(&resp, EDE_NO_REACHABLE_AUTHORITY, "why", none)
+	attach_extended_error(&resp, dns.EDE_NO_REACHABLE_AUTHORITY, "why", none)
 	testing.expect_value(t, len(resp.additional), 1)
 	_, has_options := resp.additional[0].data.(dns.Rdata_OPT)
 	testing.expect(t, !has_options, "an extended error was attached with no memory to attach it")

@@ -75,9 +75,9 @@ opt_loop :: proc(m: ^Opt_Mock) {
 @(private = "file")
 doubled_cookie_opts :: proc(query: []u8) -> []dns.Record {
 	client, asked := dns.peek_edns_option(query, .Cookie)
-	cookie := make([]u8, COOKIE_CLIENT_LEN + 8, context.temp_allocator)
-	if asked && len(client) >= COOKIE_CLIENT_LEN {
-		copy(cookie, client[:COOKIE_CLIENT_LEN])
+	cookie := make([]u8, dns.COOKIE_CLIENT_LEN + 8, context.temp_allocator)
+	if asked && len(client) >= dns.COOKIE_CLIENT_LEN {
+		copy(cookie, client[:dns.COOKIE_CLIENT_LEN])
 	}
 	options := make([]dns.EDNS_Option, 1, context.temp_allocator)
 	options[0] = dns.EDNS_Option{code = u16(dns.EDNS_Option_Code.Cookie), data = cookie}

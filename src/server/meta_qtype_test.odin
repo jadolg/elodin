@@ -69,15 +69,15 @@ test_meta_qtypes_are_answered_without_forwarding :: proc(t: ^testing.T) {
 	defer harness_stop(&h)
 
 	CASES := []Meta_Case {
-		{type = .OPT, rcode = .Form_Err, ede = EDE_INVALID_QUERY_TYPE},
-		{type = .NXNAME, rcode = .Form_Err, ede = EDE_INVALID_QUERY_TYPE},
-		{type = dns.Type(200), rcode = .Form_Err, ede = EDE_INVALID_QUERY_TYPE},
-		{type = dns.Type(248), rcode = .Form_Err, ede = EDE_INVALID_QUERY_TYPE},
-		{type = .TKEY, rcode = .Form_Err, ede = EDE_INVALID_QUERY_TYPE},
-		{type = .TSIG, rcode = .Form_Err, ede = EDE_INVALID_QUERY_TYPE},
+		{type = .OPT, rcode = .Form_Err, ede = dns.EDE_INVALID_QUERY_TYPE},
+		{type = .NXNAME, rcode = .Form_Err, ede = dns.EDE_INVALID_QUERY_TYPE},
+		{type = dns.Type(200), rcode = .Form_Err, ede = dns.EDE_INVALID_QUERY_TYPE},
+		{type = dns.Type(248), rcode = .Form_Err, ede = dns.EDE_INVALID_QUERY_TYPE},
+		{type = .TKEY, rcode = .Form_Err, ede = dns.EDE_INVALID_QUERY_TYPE},
+		{type = .TSIG, rcode = .Form_Err, ede = dns.EDE_INVALID_QUERY_TYPE},
 		// Whatever the class: RFC 9824 section 3.5's MUST is for any query.
-		{type = .TSIG, class = .CH, rcode = .Form_Err, ede = EDE_INVALID_QUERY_TYPE},
-		{type = .NXNAME, class = .HS, rcode = .Form_Err, ede = EDE_INVALID_QUERY_TYPE},
+		{type = .TSIG, class = .CH, rcode = .Form_Err, ede = dns.EDE_INVALID_QUERY_TYPE},
+		{type = .NXNAME, class = .HS, rcode = .Form_Err, ede = dns.EDE_INVALID_QUERY_TYPE},
 		{type = .MAILB, rcode = .Not_Impl, ede = -1},
 		{type = .MAILA, rcode = .Not_Impl, ede = -1},
 		{type = .AXFR, rcode = .Refused, ede = -1},

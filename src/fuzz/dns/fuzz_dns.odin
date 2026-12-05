@@ -27,7 +27,7 @@ fuzz_one :: proc "c" (data: [^]u8, size: uint) -> i32 {
 	The response block, because that is the direction whose input is hostile:
 	the query it pads on the way upstream is one of ours.
 	*/
-	_, _ = dns.pad_response(data[:size], dns.PAD_RESPONSE_BLOCK, dns.MAX_MESSAGE, 1232)
+	_, _ = dns.pad_response(data[:size], dns.PAD_RESPONSE_BLOCK, dns.MAX_MESSAGE, dns.EDNS_UDP_SIZE) // lint:allow the driver looks for crashes, not answers
 	// Every upstream reply is judged by this on the raw bytes, and its alias
 	// branch walks and decodes them on its own (issues #410, #451).
 	_ = dns.peek_referral(data[:size])
@@ -68,7 +68,7 @@ reencode :: proc(raw: []u8) {
 	if whole, _, whole_err := dns.encode_message(m); whole_err == .None {
 		size = len(whole)
 	}
-	limit := 512 + int(m.id) % max(1, size - 512)
+	limit := dns.MAX_UDP_SIZE + int(m.id) % max(1, size - dns.MAX_UDP_SIZE)
 	out, truncated, enc_err := dns.encode_message(m, max_size = limit)
 	#partial switch enc_err {
 	case .None:
@@ -92,7 +92,10 @@ reencode :: proc(raw: []u8) {
 
 /*
 The cut `fit_response` and `cache.get` make before anything is read
-(`dns.cut_to_fit`), at a limit chosen as `reencode` chooses it. A message that
+(`dns.cut_to_fit`), at a limit the input's ID picks between `dns.MAX_UDP_SIZE`
+and one byte short of the input's own length. The input's length, not the
+encoded one `reencode` uses: the cut works on the input's bytes, so that is the
+length a limit has to fall short of to cut anything. A message that
 reads whole reads cut, `kept` says whether anything was cut, and the cut fits to
 the answer and authority records and the rcode the whole message fits to: the
 records it leaves out are ones no fit to the limit writes.
@@ -148,7 +151,7 @@ check_whole_rrsets :: proc(m, fitted: dns.Message) {
 	heads, lens: [MAX_RUNS]int
 	n := 0
 	for rec, i in m.additional {
-		if n > 0 && one_rrset(m.additional[heads[n - 1]], rec) {
+		if n > 0 && dns.same_rrset(m.additional[heads[n - 1]], rec) {
 			lens[n - 1] += 1
 			continue
 		}
@@ -160,7 +163,7 @@ check_whole_rrsets :: proc(m, fitted: dns.Message) {
 	}
 	for a in 0 ..< n {
 		for b in a + 1 ..< n {
-			if one_rrset(m.additional[heads[a]], m.additional[heads[b]]) {
+			if dns.same_rrset(m.additional[heads[a]], m.additional[heads[b]]) {
 				return
 			}
 		}
@@ -168,32 +171,16 @@ check_whole_rrsets :: proc(m, fitted: dns.Message) {
 	for i := 0; i < len(fitted.additional); {
 		rec := fitted.additional[i]
 		j := i + 1
-		for j < len(fitted.additional) && one_rrset(rec, fitted.additional[j]) {
+		for j < len(fitted.additional) && dns.same_rrset(rec, fitted.additional[j]) {
 			j += 1
 		}
 		for r in 0 ..< n {
-			if rec.type != .OPT && one_rrset(m.additional[heads[r]], rec) && lens[r] != j - i {
+			if rec.type != .OPT && dns.same_rrset(m.additional[heads[r]], rec) && lens[r] != j - i {
 				panic("an additional RRset went out in part")
 			}
 		}
 		i = j
 	}
-}
-
-// One RRset as the encoder groups records: owner, type, class, and for a
-// signature the type it covers (RFC 4034 section 3.1.1).
-@(private = "file")
-one_rrset :: proc(a, b: dns.Record) -> bool {
-	return a.type == b.type && a.class == b.class && dns.name_equal_fold(a.name, b.name) && covered(a) == covered(b)
-}
-
-@(private = "file")
-covered :: proc(r: dns.Record) -> u16 {
-	raw, is_raw := r.data.(dns.Rdata_Raw)
-	if r.type != .RRSIG || !is_raw || len(raw.data) < 2 {
-		return 0
-	}
-	return u16(raw.data[0]) << 8 | u16(raw.data[1])
 }
 
 /*
@@ -290,7 +277,7 @@ edit_in_place :: proc(raw: []u8) {
 			panic("a removed option is still there")
 		}
 	}
-	if out, ok := dns.ensure_edns_option(raw, .Ext_Error, {0, 0}, 1232); ok {
+	if out, ok := dns.ensure_edns_option(raw, .Ext_Error, {0, 0}, dns.EDNS_UDP_SIZE); ok {
 		if _, found := dns.peek_edns_option(out, .Ext_Error); !found {
 			panic("an ensured option is not there")
 		}
@@ -301,13 +288,13 @@ edit_in_place :: proc(raw: []u8) {
 	// input's; that ARCOUNT changes nothing a name reads is the decoder's
 	// refusal of a pointer into the header (issue #605).
 	if m, err := dns.decode_message(raw); err == .None && !dns.edns_present(m) {
-		if out, ok := dns.ensure_opt(raw, 1232); ok {
+		if out, ok := dns.ensure_opt(raw, dns.EDNS_UDP_SIZE); ok {
 			after, aerr := dns.decode_message(out)
 			if aerr != .None || !dns.edns_present(after) || len(after.answer) != len(m.answer) {
 				panic("a minted OPT record broke a message that decoded")
 			}
 			appended := len(out) == len(raw) + 11 && string(out[:10]) == string(raw[:10]) && string(out[12:len(raw)]) == string(raw[12:])
-			if appended && (dns.peek_rcode(out) != dns.peek_rcode(raw) || !dns.set_edns_udp_size(out, 512)) {
+			if appended && (dns.peek_rcode(out) != dns.peek_rcode(raw) || !dns.set_edns_udp_size(out, dns.MAX_UDP_SIZE)) {
 				panic("an appended OPT record is not the one the readers find")
 			}
 		}
@@ -324,7 +311,7 @@ edit_in_place :: proc(raw: []u8) {
 	// and against its second half, a different query as the cache meets one.
 	dns.copy_question_case(copy_of(raw), raw)
 	dns.copy_question_case(copy_of(raw), raw[len(raw) / 2:])
-	_ = dns.set_edns_udp_size(copy_of(raw), 1232) // lint:allow the edit has to run, whatever it finds
+	_ = dns.set_edns_udp_size(copy_of(raw), dns.EDNS_UDP_SIZE) // lint:allow the edit has to run, whatever it finds
 	_ = dns.set_edns_version_and_flags(copy_of(raw), 0, true) // lint:allow the edit has to run, whatever it finds
 }
 

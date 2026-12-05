@@ -6,7 +6,6 @@ import "core:strings"
 import "core:time"
 import "elodin:config"
 import "elodin:dns"
-import "elodin:server"
 
 /*
 DNSSEC validation, end to end.
@@ -284,7 +283,7 @@ run_dnssec_cases :: proc(r: ^Runner) {
 				ede:      int,
 			}{
 				{ANCHORED_REVERSE_ANCHOR, .No_Error, true, -1},
-				{"168.192.in-addr.arpa. IN DS 18109 15 2 0000000000000000000000000000000000000000000000000000000000000000", .Serv_Fail, false, server.EDE_DNSSEC_BOGUS},
+				{"168.192.in-addr.arpa. IN DS 18109 15 2 0000000000000000000000000000000000000000000000000000000000000000", .Serv_Fail, false, dns.EDE_DNSSEC_BOGUS},
 			}) {
 			anchored_port := next_port(r)
 			cfg := dnssec_config(
@@ -347,9 +346,9 @@ run_dnssec_cases :: proc(r: ^Runner) {
 						ede:   int,
 					}{
 						{"seed.alias.cntest.", .No_Error, -1},
-						{"x.bare.cntest.", .Serv_Fail, server.EDE_DNSSEC_BOGUS},
-						{"x.wild.cntest.", .Serv_Fail, server.EDE_DNSSEC_BOGUS},
-						{"x.stray.cntest.", .Serv_Fail, server.EDE_DNSSEC_BOGUS},
+						{"x.bare.cntest.", .Serv_Fail, dns.EDE_DNSSEC_BOGUS},
+						{"x.wild.cntest.", .Serv_Fail, dns.EDE_DNSSEC_BOGUS},
+						{"x.stray.cntest.", .Serv_Fail, dns.EDE_DNSSEC_BOGUS},
 					}) {
 					res := query_udp(cut_udp, build_query(c.name, u16(dns.Type.A), edns_size = config.DEFAULT_MAX_UDP_RESPONSE, dnssec_ok = true))
 					if check(r, res.ok, "no response for %s", c.name) {

@@ -2,7 +2,6 @@ package itest
 
 import "elodin:config"
 import "elodin:dns"
-import "elodin:server"
 
 /*
 Issue #360: a signature outside its validity window reaches the client as RFC
@@ -303,16 +302,16 @@ run_dnssec_lapsed_cases :: proc(r: ^Runner) {
 		// Asked before, so it has to come from the remembered verdict.
 		cached: bool,
 	} {
-		{"dnssec: a DS signed by its parent past its expiration is code 7", "www.dsx.", .Serv_Fail, server.EDE_SIGNATURE_EXPIRED, EXPIRED, false},
-		{"dnssec: a DNSKEY set signed before its inception is code 8", "www.dkx.", .Serv_Fail, server.EDE_SIGNATURE_NOT_YET_VALID, NOT_YET, false},
-		{"dnssec: an answer signed past its expiration is code 7", "late.lt.", .Serv_Fail, server.EDE_SIGNATURE_EXPIRED, EXPIRED, false},
-		{"dnssec: an answer signed before its inception is code 8", "early.lt.", .Serv_Fail, server.EDE_SIGNATURE_NOT_YET_VALID, NOT_YET, false},
-		{"dnssec: the cached refusal of that answer is code 8 too", "early.lt.", .Serv_Fail, server.EDE_SIGNATURE_NOT_YET_VALID, NOT_YET, true},
-		{"dnssec: an unsigned delegation whose DS denial is not yet valid is code 8", "www.unsigned.lt.", .Serv_Fail, server.EDE_SIGNATURE_NOT_YET_VALID, NOT_YET, false},
-		{"dnssec: an NXDOMAIN whose cover is not yet valid is code 8", "nope.lt.", .Serv_Fail, server.EDE_SIGNATURE_NOT_YET_VALID, NOT_YET, false},
-		{"dnssec: a wildcard answer whose cover expired is code 7", "x.wl.", .Serv_Fail, server.EDE_SIGNATURE_EXPIRED, EXPIRED, false},
+		{"dnssec: a DS signed by its parent past its expiration is code 7", "www.dsx.", .Serv_Fail, dns.EDE_SIGNATURE_EXPIRED, EXPIRED, false},
+		{"dnssec: a DNSKEY set signed before its inception is code 8", "www.dkx.", .Serv_Fail, dns.EDE_SIGNATURE_NOT_YET_VALID, NOT_YET, false},
+		{"dnssec: an answer signed past its expiration is code 7", "late.lt.", .Serv_Fail, dns.EDE_SIGNATURE_EXPIRED, EXPIRED, false},
+		{"dnssec: an answer signed before its inception is code 8", "early.lt.", .Serv_Fail, dns.EDE_SIGNATURE_NOT_YET_VALID, NOT_YET, false},
+		{"dnssec: the cached refusal of that answer is code 8 too", "early.lt.", .Serv_Fail, dns.EDE_SIGNATURE_NOT_YET_VALID, NOT_YET, true},
+		{"dnssec: an unsigned delegation whose DS denial is not yet valid is code 8", "www.unsigned.lt.", .Serv_Fail, dns.EDE_SIGNATURE_NOT_YET_VALID, NOT_YET, false},
+		{"dnssec: an NXDOMAIN whose cover is not yet valid is code 8", "nope.lt.", .Serv_Fail, dns.EDE_SIGNATURE_NOT_YET_VALID, NOT_YET, false},
+		{"dnssec: a wildcard answer whose cover expired is code 7", "x.wl.", .Serv_Fail, dns.EDE_SIGNATURE_EXPIRED, EXPIRED, false},
 		{"dnssec: an expired signature beside a current one still validates", "both.lt.", .No_Error, -1, "", false},
-		{"dnssec: a current signature that fails beside an expired one is code 6", "mixed.lt.", .Serv_Fail, server.EDE_DNSSEC_BOGUS, "no valid signature", false},
+		{"dnssec: a current signature that fails beside an expired one is code 6", "mixed.lt.", .Serv_Fail, dns.EDE_DNSSEC_BOGUS, "no valid signature", false},
 	}
 	for c in cases {
 		start_case(r, c.name)

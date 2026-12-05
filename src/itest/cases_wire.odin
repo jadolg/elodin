@@ -640,7 +640,7 @@ run_wire_cases :: proc(r: ^Runner) {
 				h := parse_header(r, res.wire)
 				check_eq_int(r, h.rcode, int(dns.Rcode.Serv_Fail), fmt.tprintf("query %d: rcode", i))
 				code, text := extended_error_with_text(r, res.wire)
-				check(r, code == server.EDE_OTHER && text == server.OVER_BUDGET_TEXT, "query %d: extended error %d %q", i, code, text)
+				check(r, code == dns.EDE_OTHER && text == server.OVER_BUDGET_TEXT, "query %d: extended error %d %q", i, code, text)
 				if i == 0 {
 					first_fetch = mock_total(mock) - before
 				}

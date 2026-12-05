@@ -3,7 +3,6 @@ package itest
 import "core:fmt"
 import "elodin:config"
 import "elodin:dns"
-import "elodin:server"
 
 /*
 Start `mock` and, in front of it, a validating server that trusts `anchor` alone,
@@ -76,7 +75,7 @@ check_signed_verdicts :: proc(r: ^Runner, udp_port: int, verdicts: []Signed_Verd
 			check_eq_int(r, h.rcode, int(c.rcode), "rcode")
 			check(r, h.ad == (c.rcode == .No_Error), "AD is %v", h.ad)
 			if c.rcode == .Serv_Fail {
-				check_eq_int(r, extended_error(r, res.wire), server.EDE_DNSSEC_BOGUS, "extended DNS error")
+				check_eq_int(r, extended_error(r, res.wire), dns.EDE_DNSSEC_BOGUS, "extended DNS error")
 			}
 		}
 		end_case(r)

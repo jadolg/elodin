@@ -7,7 +7,6 @@ import "core:strings"
 import "core:time"
 import "elodin:config"
 import "elodin:dns"
-import "elodin:server"
 import "elodin:testkit"
 import "elodin:tlsx"
 
@@ -934,11 +933,11 @@ run_transport_cases :: proc(r: ^Runner) {
 			ede:   int,
 		}
 		ASKS := []Ask {
-			{qtype = u16(dns.Type.OPT), rcode = .Form_Err, ede = server.EDE_INVALID_QUERY_TYPE},
-			{qtype = u16(dns.Type.NXNAME), rcode = .Form_Err, ede = server.EDE_INVALID_QUERY_TYPE},
-			{qtype = 200, rcode = .Form_Err, ede = server.EDE_INVALID_QUERY_TYPE},
-			{qtype = u16(dns.Type.TKEY), rcode = .Form_Err, ede = server.EDE_INVALID_QUERY_TYPE},
-			{qtype = u16(dns.Type.TSIG), rcode = .Form_Err, ede = server.EDE_INVALID_QUERY_TYPE},
+			{qtype = u16(dns.Type.OPT), rcode = .Form_Err, ede = dns.EDE_INVALID_QUERY_TYPE},
+			{qtype = u16(dns.Type.NXNAME), rcode = .Form_Err, ede = dns.EDE_INVALID_QUERY_TYPE},
+			{qtype = 200, rcode = .Form_Err, ede = dns.EDE_INVALID_QUERY_TYPE},
+			{qtype = u16(dns.Type.TKEY), rcode = .Form_Err, ede = dns.EDE_INVALID_QUERY_TYPE},
+			{qtype = u16(dns.Type.TSIG), rcode = .Form_Err, ede = dns.EDE_INVALID_QUERY_TYPE},
 			{qtype = u16(dns.Type.MAILB), rcode = .Not_Impl, ede = -1},
 			{qtype = u16(dns.Type.MAILA), rcode = .Not_Impl, ede = -1},
 		}

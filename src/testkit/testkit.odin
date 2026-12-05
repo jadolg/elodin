@@ -2,7 +2,8 @@
 Fixtures the unit tests of more than one package share. A package's tests cannot
 reach another package's `_test.odin` files, so a helper two packages' tests need
 lives here, and only test files import it. It imports `dns`, `loop` and `netx`,
-so their own tests cannot import it: they keep their own copies, each saying so.
+and `loop` imports `brlock`, so the tests of those four cannot import it: they
+keep their own copies, each saying so.
 */
 package testkit
 
@@ -259,6 +260,7 @@ private_dir :: proc(prefix: string) -> (dir: string, ok: bool) {
 }
 
 // How long an ended run's private directory is left before a sweep takes it.
+@(private)
 PRIVATE_DIR_STALE :: time.Hour
 
 /*

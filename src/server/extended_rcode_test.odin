@@ -576,23 +576,23 @@ test_a_dnssec_refusal_names_which_refusal_it_was :: proc(t: ^testing.T) {
 		code:   int,
 		what:   string,
 	} {
-		{{status = .Bogus, reason = dnssec.DENIAL_NOT_PROVEN}, EDE_DNSSEC_BOGUS, "a forgery"},
+		{{status = .Bogus, reason = dnssec.DENIAL_NOT_PROVEN}, dns.EDE_DNSSEC_BOGUS, "a forgery"},
 		// RFC 8914 sections 4.8 and 4.9: a forgery verdict that rests on a
 		// signature's validity period says which side of it (issue #360).
 		{
 			{status = .Bogus, reason = "signature expired at 2026-07-03T10:00:00Z", lapsed = {window = .Expired}},
-			EDE_SIGNATURE_EXPIRED,
+			dns.EDE_SIGNATURE_EXPIRED,
 			"a signature past its expiration",
 		},
 		{
 			{status = .Bogus, reason = "signature not yet valid until 2026-08-03T10:00:00Z", lapsed = {window = .Not_Yet_Valid}},
-			EDE_SIGNATURE_NOT_YET_VALID,
+			dns.EDE_SIGNATURE_NOT_YET_VALID,
 			"a signature short of its inception",
 		},
-		{{status = .Indeterminate, reason = dnssec.CHAIN_UNAVAILABLE}, EDE_NO_REACHABLE_AUTHORITY, "a chain this server could not walk"},
+		{{status = .Indeterminate, reason = dnssec.CHAIN_UNAVAILABLE}, dns.EDE_NO_REACHABLE_AUTHORITY, "a chain this server could not walk"},
 		{
 			{status = .Indeterminate, reason = dnssec.NSEC3_OVER_CEILING},
-			EDE_UNSUPPORTED_NSEC3_ITERATIONS,
+			dns.EDE_UNSUPPORTED_NSEC3_ITERATIONS,
 			"a zone asking for more hashing than this server does",
 		},
 		// No code of its own describes "this server would not spend more CPU on
@@ -602,12 +602,12 @@ test_a_dnssec_refusal_names_which_refusal_it_was :: proc(t: ^testing.T) {
 		// package does not make.
 		{
 			{status = .Indeterminate, reason = dnssec.NSEC3_BUDGET_SPENT},
-			EDE_NO_REACHABLE_AUTHORITY,
+			dns.EDE_NO_REACHABLE_AUTHORITY,
 			"an allowance of ours",
 		},
 		{
 			{status = .Indeterminate, reason = dnssec.LOOKUPS_SPENT},
-			EDE_NO_REACHABLE_AUTHORITY,
+			dns.EDE_NO_REACHABLE_AUTHORITY,
 			"the allowance beside it, which answers the same way",
 		},
 	}

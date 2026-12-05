@@ -9,6 +9,7 @@ import "core:sys/linux"
 import "core:sys/posix"
 import "core:testing"
 import "core:unicode/utf8"
+import "elodin:testkit"
 
 /*
 One test proc for the logger's state, on purpose.
@@ -376,7 +377,7 @@ open_scratch_log :: proc(t: ^testing.T) -> (dir: string, path: string, ok: bool)
 	return dir, path, true
 }
 
-// The pid keeps a run in another checkout from removing this one's files.
+// A `testkit.private_dir` under the temporary directory, named for `name`.
 @(private = "file")
 scratch_dir :: proc(t: ^testing.T, name: string) -> (dir: string, ok: bool) {
 	tmp, terr := os.temp_directory(context.temp_allocator)
@@ -389,13 +390,9 @@ scratch_dir :: proc(t: ^testing.T, name: string) -> (dir: string, ok: bool) {
 	if real, rerr := os.get_absolute_path(tmp, context.temp_allocator); rerr == nil {
 		tmp = real
 	}
-	dir, _ = filepath.join({tmp, fmt.tprintf("%s-%d", name, posix.getpid())}, context.temp_allocator)
-	os.remove_all(dir)
-	if err := os.make_directory(dir); err != nil {
-		testing.expectf(t, false, "cannot create %s: %v", dir, err)
-		return
-	}
-	return dir, true
+	dir, ok = testkit.private_dir(fmt.tprintf("%s/%s-", tmp, name))
+	testing.expectf(t, ok, "cannot make a directory under %s", tmp)
+	return
 }
 
 @(private = "file")

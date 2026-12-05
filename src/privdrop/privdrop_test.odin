@@ -7,6 +7,7 @@ import "core:path/filepath"
 import "core:strings"
 import "core:sys/posix"
 import "core:testing"
+import "elodin:testkit"
 
 /*
 Every test here runs unprivileged, which is exactly where the interesting
@@ -364,7 +365,7 @@ test_can_reopen :: proc(t: ^testing.T) {
 	testing.expect(t, !os.exists(missing), "checking a missing file created it")
 }
 
-// The pid keeps a run in another checkout from removing this one's files.
+// A `testkit.private_dir` under the temporary directory, named for `name`.
 @(private = "file")
 scratch_dir :: proc(t: ^testing.T, name: string) -> (dir: string, ok: bool) {
 	tmp, terr := os.temp_directory(context.temp_allocator)
@@ -372,19 +373,9 @@ scratch_dir :: proc(t: ^testing.T, name: string) -> (dir: string, ok: bool) {
 		testing.expectf(t, false, "no temporary directory: %v", terr)
 		return
 	}
-	dir = path_in(t, tmp, fmt.tprintf("%s-%d", name, posix.getpid())) or_return
-	// A run that died under this pid left it behind.
-	if os.exists(dir) {
-		if err := os.remove_all(dir); err != nil {
-			testing.expectf(t, false, "cannot remove the leftover %s: %v", dir, err)
-			return
-		}
-	}
-	if err := os.make_directory(dir); err != nil {
-		testing.expectf(t, false, "cannot create %s: %v", dir, err)
-		return
-	}
-	return dir, true
+	dir, ok = testkit.private_dir(fmt.tprintf("%s/%s-", tmp, name))
+	testing.expectf(t, ok, "cannot make a directory under %s", tmp)
+	return
 }
 
 // `name` under `dir`; a join that cannot allocate fails the test.

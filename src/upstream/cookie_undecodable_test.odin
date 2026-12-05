@@ -381,8 +381,8 @@ test_upstream_reply_cookie_reads_a_reply_that_does_not_decode :: proc(t: ^testin
 	raw, found := reply_cookie(wire)
 	testing.expect(t, found, "the cookie in an undecodable reply was not found, so it would be passed on")
 	if found {
-		testing.expect_value(t, len(raw), COOKIE_CLIENT_LEN + len(SERVER_COOKIE))
-		testing.expect(t, mem.compare(raw[COOKIE_CLIENT_LEN:], SERVER_COOKIE) == 0, "the wrong bytes were read")
+		testing.expect_value(t, len(raw), dns.COOKIE_CLIENT_LEN + len(SERVER_COOKIE))
+		testing.expect(t, mem.compare(raw[dns.COOKIE_CLIENT_LEN:], SERVER_COOKIE) == 0, "the wrong bytes were read")
 	}
 
 	// And `remove_edns_option` agrees there is one to take out, so the guard and
@@ -474,9 +474,9 @@ probe_mock_reply :: proc(m: ^Probe_Mock, query: []u8) -> (reply: []u8, ok: bool)
 	if !m.issue || !has_cookie {
 		return wire, true
 	}
-	option := make([]u8, COOKIE_CLIENT_LEN + len(SERVER_COOKIE), context.temp_allocator)
-	copy(option[:COOKIE_CLIENT_LEN], sent[:min(COOKIE_CLIENT_LEN, len(sent))])
-	copy(option[COOKIE_CLIENT_LEN:], SERVER_COOKIE)
+	option := make([]u8, dns.COOKIE_CLIENT_LEN + len(SERVER_COOKIE), context.temp_allocator)
+	copy(option[:dns.COOKIE_CLIENT_LEN], sent[:min(dns.COOKIE_CLIENT_LEN, len(sent))])
+	copy(option[dns.COOKIE_CLIENT_LEN:], SERVER_COOKIE)
 	out, set_ok := dns.set_edns_option(wire, .Cookie, option[:], context.temp_allocator)
 	if !set_ok {
 		return wire, true

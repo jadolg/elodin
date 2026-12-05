@@ -1,7 +1,6 @@
 package upstream
 
 import "core:c"
-import "core:mem"
 import "core:net"
 import "core:sys/linux"
 import "core:sys/posix"
@@ -45,13 +44,12 @@ dial_tcp_timeout :: proc(endpoint: net.Endpoint, timeout: time.Duration) -> (soc
 		posix.close(fd)
 	}
 
-	storage: posix.sockaddr_in6
-	addr_len: posix.socklen_t
-	fill_sockaddr(endpoint, &storage, &addr_len)
-
-	res := posix.connect(fd, cast(^posix.sockaddr)&storage, addr_len)
-	if res != .OK {
-		if posix.errno() != .EINPROGRESS {
+	addr, _, addr_ok := loop.sock_addr(endpoint)
+	if !addr_ok {
+		return 0, .Dial_Failed
+	}
+	if cerr := linux.connect(lfd, &addr); cerr != .NONE {
+		if cerr != .EINPROGRESS {
 			return 0, .Dial_Failed
 		}
 		deadline := time.tick_add(loop.tick_now(), max(timeout, time.Millisecond))
@@ -81,15 +79,6 @@ dial_tcp_timeout :: proc(endpoint: net.Endpoint, timeout: time.Duration) -> (soc
 
 	ok = true
 	return net.TCP_Socket(fd), .None
-}
-
-// `endpoint` as a socket address for `posix.connect`, built by `loop.sock_addr`.
-@(private)
-fill_sockaddr :: proc(endpoint: net.Endpoint, storage: ^posix.sockaddr_in6, out_len: ^posix.socklen_t) {
-	addr, size, _ := loop.sock_addr(endpoint) // lint:allow callers pass only an IPv4 or IPv6 endpoint
-	storage^ = {}
-	mem.copy(storage, &addr, int(size))
-	out_len^ = posix.socklen_t(size)
 }
 
 /*

@@ -37,20 +37,20 @@ fail against anyone else's secret.
 // Defined with the setting it is read from, so `--check` and startup cannot
 // disagree about what a usable secret looks like.
 COOKIE_SECRET_LEN :: config.COOKIE_SECRET_LEN
-COOKIE_CLIENT_LEN :: 8
 // Version, three reserved bytes, a four-byte timestamp and an eight-byte hash.
 COOKIE_SERVER_LEN :: 16
-COOKIE_REPLY_LEN :: COOKIE_CLIENT_LEN + COOKIE_SERVER_LEN
+COOKIE_REPLY_LEN :: dns.COOKIE_CLIENT_LEN + COOKIE_SERVER_LEN
 COOKIE_VERSION :: 1
 // Where the server cookie's timestamp sits, past its version and reserved
 // bytes, and the client and server cookie up to its hash, which the hash covers
 // (RFC 9018 section 4).
-COOKIE_TIME_AT :: COOKIE_CLIENT_LEN + 4
+COOKIE_TIME_AT :: dns.COOKIE_CLIENT_LEN + 4
 COOKIE_HEAD_LEN :: COOKIE_TIME_AT + 4
 
-// Shortest and longest a COOKIE option may legally be (RFC 7873 section 5.2.2).
-COOKIE_MIN_LEN :: 16
-COOKIE_MAX_LEN :: 40
+// Shortest and longest a COOKIE option may legally be with a server cookie in
+// it (RFC 7873 section 5.2.2).
+COOKIE_MIN_LEN :: dns.COOKIE_CLIENT_LEN + dns.COOKIE_SERVER_MIN
+COOKIE_MAX_LEN :: dns.COOKIE_CLIENT_LEN + dns.COOKIE_SERVER_MAX
 
 /*
 How far either side of now a timestamp may sit, in seconds (RFC 9018 section
@@ -142,7 +142,7 @@ Cookie_Verdict :: enum u8 {
 
 Cookie_Request :: struct {
 	verdict: Cookie_Verdict,
-	client:  [COOKIE_CLIENT_LEN]u8,
+	client:  [dns.COOKIE_CLIENT_LEN]u8,
 	// The client address, in the 4 or 16 bytes the hash is taken over.
 	ip:      [16]u8,
 	ip_len:  int,
@@ -276,7 +276,7 @@ inspect_cookie :: proc(k: ^Cookie_Keeper, m: dns.Message, client: string) -> (re
 	if !found || k == nil {
 		return {}
 	}
-	if len(raw) != COOKIE_CLIENT_LEN && (len(raw) < COOKIE_MIN_LEN || len(raw) > COOKIE_MAX_LEN) {
+	if len(raw) != dns.COOKIE_CLIENT_LEN && (len(raw) < COOKIE_MIN_LEN || len(raw) > COOKIE_MAX_LEN) {
 		return Cookie_Request{verdict = .Malformed}
 	}
 
@@ -289,10 +289,10 @@ inspect_cookie :: proc(k: ^Cookie_Keeper, m: dns.Message, client: string) -> (re
 		return Cookie_Request{verdict = .Unbindable}
 	}
 	req.ip_len = n
-	copy(req.client[:], raw[:COOKIE_CLIENT_LEN])
+	copy(req.client[:], raw[:dns.COOKIE_CLIENT_LEN])
 
 	req.verdict = .Unproven
-	if len(raw) > COOKIE_CLIENT_LEN && verify_cookie(k, raw, req, cookie_now()) {
+	if len(raw) > dns.COOKIE_CLIENT_LEN && verify_cookie(k, raw, req, cookie_now()) {
 		req.verdict = .Valid
 	}
 	return req
@@ -371,7 +371,7 @@ cookie_priming_rcode :: proc(msg: dns.Message, req: Cookie_Request) -> (rcode: d
 	// `.Unproven` is a client cookie alone as well as a server cookie that did
 	// not check out, and only the second is BADCOOKIE.
 	raw, _ := dns.find_edns_option(msg, .Cookie)
-	if req.verdict == .Unproven && len(raw) > COOKIE_CLIENT_LEN {
+	if req.verdict == .Unproven && len(raw) > dns.COOKIE_CLIENT_LEN {
 		return .Bad_Cookie, true
 	}
 	return .No_Error, true
@@ -474,8 +474,8 @@ make_cookie :: proc(k: ^Cookie_Keeper, req: Cookie_Request, now: u32) -> (out: [
 	// A local copy because a parameter's array fields cannot be sliced: they are
 	// not addressable. Not a defensive copy, and not one to tidy away.
 	binding := req
-	copy(out[:COOKIE_CLIENT_LEN], binding.client[:])
-	out[COOKIE_CLIENT_LEN] = COOKIE_VERSION
+	copy(out[:dns.COOKIE_CLIENT_LEN], binding.client[:])
+	out[dns.COOKIE_CLIENT_LEN] = COOKIE_VERSION
 	// The reserved bytes after the version go zeroed, as this version sends them.
 	endian.unchecked_put_u32be(out[COOKIE_TIME_AT:], now)
 
@@ -524,7 +524,7 @@ verify_cookie :: proc(k: ^Cookie_Keeper, raw: []u8, req: Cookie_Request, now: u3
 	if len(raw) != COOKIE_REPLY_LEN {
 		return false
 	}
-	if raw[COOKIE_CLIENT_LEN] != COOKIE_VERSION {
+	if raw[dns.COOKIE_CLIENT_LEN] != COOKIE_VERSION {
 		return false
 	}
 	ts := endian.unchecked_get_u32be(raw[COOKIE_TIME_AT:])
