@@ -11,6 +11,7 @@ import "elodin:config"
 import "elodin:dns"
 import "elodin:filter"
 import "elodin:loop"
+import "elodin:testkit"
 
 /*
 Issue #311: identical questions that arrive while the first is still out are one
@@ -147,10 +148,9 @@ serve_mock :: proc(m: ^Mock) {
 		if m.queries == 1 {
 			// Bounded under the upstream timeout, so that without coalescing
 			// every client is still answered and it is the count that fails.
-			_ = wait_until(proc(data: rawptr) -> bool { // lint:allow the count judges the hold
-					m := (^Mock)(data)
+			_ = testkit.wait_until(m, proc(m: ^Mock) -> bool { // lint:allow the count judges the hold
 					return waiting_on(m.srv) >= m.hold_for
-				}, m, HOLD_LIMIT)
+				}, HOLD_LIMIT)
 		}
 		if m.silent || (m.drop_first && m.queries == 1) {
 			continue
@@ -362,9 +362,7 @@ start_clients :: proc(t: ^testing.T, srv: ^Server, b: Burst, clients: ^[CLIENTS]
 		threads[i] = thread.create_and_start_with_poly_data(&clients[i], ask)
 		// Let the leader register before anybody else asks.
 		if b.mixed && i == 0 {
-			registered := wait_until(proc(data: rawptr) -> bool {
-					return flight_open((^Server)(data))
-				}, srv, HOLD_LIMIT)
+			registered := testkit.wait_until(srv, flight_open, HOLD_LIMIT)
 			testing.expect(t, registered, "the leader never registered its flight")
 		}
 	}
@@ -381,10 +379,9 @@ land_by_hand :: proc(t: ^testing.T, srv: ^Server, b: Burst, leaders: ^[2]Flight,
 			count: int,
 		}
 		w := Waiting{srv, asking}
-		_ = wait_until(proc(data: rawptr) -> bool { // lint:allow asserted by the expect_value below
-				w := (^Waiting)(data)
+		_ = testkit.wait_until(&w, proc(w: ^Waiting) -> bool { // lint:allow asserted by the expect_value below
 				return waiting_on(w.srv) >= w.count
-			}, &w, HOLD_LIMIT)
+			}, HOLD_LIMIT)
 		testing.expect_value(t, waiting_on(srv), asking)
 		time.sleep(b.land_after) // lint:allow the landing is timed against real deadlines
 		leaders[round].stored = b.evicted

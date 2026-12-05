@@ -6,6 +6,7 @@ import "core:testing"
 import "core:thread"
 import "core:time"
 import "elodin:loop"
+import "elodin:testkit"
 
 /*
 The connection limit is `len(entries) - permanent`, so `permanent` has to keep
@@ -44,10 +45,9 @@ wait_for_active :: proc(cm: ^Conn_Manager, want: int) -> int {
 		want: int,
 	}
 	a := Active{cm, want}
-	_ = wait_until(proc(data: rawptr) -> bool { // lint:allow the caller asserts the count returned
-			a := (^Active)(data)
+	_ = testkit.wait_until(&a, proc(a: ^Active) -> bool { // lint:allow the caller asserts the count returned
 			return active_connections(a.cm) == a.want
-		}, &a, 2 * time.Second)
+		}, 2 * time.Second)
 	return active_connections(cm)
 }
 
@@ -325,12 +325,11 @@ test_spawn_after_shutdown_is_refused :: proc(t: ^testing.T) {
 @(private = "file")
 start_shutdown :: proc(cm: ^Conn_Manager) -> (shutdown: ^thread.Thread, stopped: bool) {
 	shutdown = thread.create_and_start_with_poly_data(cm, conn_manager_shutdown)
-	stopped = wait_until(proc(data: rawptr) -> bool {
-			cm := (^Conn_Manager)(data)
+	stopped = testkit.wait_until(cm, proc(cm: ^Conn_Manager) -> bool {
 			sync.mutex_lock(&cm.mu)
 			defer sync.mutex_unlock(&cm.mu)
 			return cm.stopped
-		}, cm, 2 * time.Second)
+		}, 2 * time.Second)
 	return
 }
 

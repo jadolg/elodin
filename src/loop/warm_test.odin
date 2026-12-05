@@ -33,22 +33,26 @@ burst_job :: proc(data: rawptr) {
 @(private = "file")
 burst :: proc(t: ^testing.T, l: ^Loop, n: int) -> bool {
 	// On the heap, and freed only once every fiber is gone: a failure below
-	// returns with fibers that still wait on `b.gate` and post `b.done`, so it
-	// leaves `b` behind rather than let them write to a stack frame since reused.
+	// returns with fibers that may still post `b.done`, so it leaves `b` behind
+	// rather than let them write to a stack frame since reused.
 	b := new(Burst)
-	for _ in 0 ..< n {
+	// A failure before the gate opens opens it for the fibers already spawned:
+	// the loop stops only once they are done, so `finish` would wait on them.
+	for i in 0 ..< n {
 		if _, ok := spawn(l, burst_job, b); !testing.expect(t, ok) {
+			sema_post(&b.gate, n = i)
 			return false
 		}
 	}
 	for _ in 0 ..< n {
-		if !testing.expect(t, sync.sema_wait_with_timeout(&b.started, 5 * time.Second)) {
+		if !testing.expect(t, sync.sema_wait_with_timeout(&b.started, WAIT)) {
+			sema_post(&b.gate, n = n)
 			return false
 		}
 	}
-	sema_post(&b.gate, n)
+	sema_post(&b.gate, n = n)
 	for _ in 0 ..< n {
-		if !testing.expect(t, sync.sema_wait_with_timeout(&b.done, 5 * time.Second)) {
+		if !testing.expect(t, sync.sema_wait_with_timeout(&b.done, WAIT)) {
 			return false
 		}
 	}
@@ -110,11 +114,8 @@ test_a_busy_loop_keeps_the_stacks_it_uses :: proc(t: ^testing.T) {
 	if _, ok := spawn(l, noop, nil); !testing.expect(t, ok) {
 		return
 	}
-	start := time.tick_now()
-	for warm_count(l) != M && time.tick_since(start) < 5 * time.Second {
-		time.sleep(time.Millisecond)
-	}
-	testing.expectf(t, warm_count(l) == M, "%d stacks warm, want the %d the last window used", warm_count(l), M)
+	trimmed := wait_until(l, proc(l: ^Loop) -> bool {return warm_count(l) == M})
+	testing.expectf(t, trimmed, "%d stacks warm, want the %d the last window used", warm_count(l), M)
 }
 
 // The loop's clock in the idle test below, moved by its test thread.
@@ -158,7 +159,7 @@ test_an_idle_loop_gives_back_its_warm_stacks :: proc(t: ^testing.T) {
 			return
 		}
 	}
-	trimmed := wait_until(proc(l: ^Loop) -> bool {return warm_count(l) <= WARM_IDLE_KEEP}, l)
+	trimmed := wait_until(l, proc(l: ^Loop) -> bool {return warm_count(l) <= WARM_IDLE_KEEP})
 	testing.expectf(t, trimmed, "%d stacks still warm after an idle window", warm_count(l))
 }
 

@@ -7,6 +7,7 @@ import "core:testing"
 import "core:time"
 import "elodin:config"
 import "elodin:dns"
+import "elodin:testkit"
 
 /*
 Bound listeners read nothing until `arm_listeners` (#681): no reader, accept
@@ -59,7 +60,7 @@ test_a_bound_listener_reads_nothing_until_armed :: proc(t: ^testing.T) {
 
 	// The premise: the datagram is waiting in a reader's socket. The kernel
 	// picks the socket, so any of them.
-	if !testing.expect(t, wait_until(queued_in_a_reader, &l, 5 * time.Second), "the datagram is not waiting in a reader's socket: read before arming") {
+	if !testing.expect(t, testkit.wait_until(&l, queued_in_a_reader, 5 * time.Second), "the datagram is not waiting in a reader's socket: read before arming") {
 		return
 	}
 
@@ -70,7 +71,7 @@ test_a_bound_listener_reads_nothing_until_armed :: proc(t: ^testing.T) {
 	testing.expect(t, l.metrics_thread != nil, "the metrics endpoint is not served once armed")
 
 	expect_answered(t, client, query[:])
-	testing.expect(t, wait_until(accepted_one, &l, 5 * time.Second), "the queued connection was not accepted once armed")
+	testing.expect(t, testkit.wait_until(&l, accepted_one, 5 * time.Second), "the queued connection was not accepted once armed")
 }
 
 // A UDP listener with `readers` readers, a TCP listener and the metrics
@@ -102,8 +103,8 @@ expect_answered :: proc(t: ^testing.T, client: net.UDP_Socket, query: []u8) {
 
 // Whether a datagram waits unread in any of the `^Listeners` readers' sockets.
 @(private = "file")
-queued_in_a_reader :: proc(data: rawptr) -> bool {
-	for reader in (^Listeners)(data).udp {
+queued_in_a_reader :: proc(l: ^Listeners) -> bool {
+	for reader in l.udp {
 		if unread_bytes(linux.Fd(reader.socket)) > 0 {
 			return true
 		}
@@ -113,8 +114,8 @@ queued_in_a_reader :: proc(data: rawptr) -> bool {
 
 // Whether the `^Listeners` hold a connection beside their permanent loops.
 @(private = "file")
-accepted_one :: proc(data: rawptr) -> bool {
-	cm := &(^Listeners)(data).conns
+accepted_one :: proc(l: ^Listeners) -> bool {
+	cm := &l.conns
 	sync.mutex_lock(&cm.mu)
 	defer sync.mutex_unlock(&cm.mu)
 	return len(cm.entries) > cm.permanent

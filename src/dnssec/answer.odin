@@ -221,8 +221,8 @@ validate_answer :: proc(
 	*/
 	shape, end := chain_walk(msg.answer, qname, qtype, class)
 	/*
-	Not gated on `worst`, for the same reason the rcode guard below is not, and
-	this one is the load-bearing half of the pair.
+	Not gated on `worst`, and the guards below are not either, for the reason
+	given here.
 
 	`validate` sends a response here on the strength of the answer section
 	holding one authenticatable record - any record, at any name. So a forged
@@ -288,17 +288,9 @@ validate_answer :: proc(
 	`denial_contradicted` follows the chain to that name and asks only whether
 	an authenticated record is sitting at it.
 
-	Not gated on the whole message being `Secure`, which would be a way round
-	the whole thing. `worst` is the worst verdict any RRset in the section reached,
-	and the section is the sender's to fill: one unsigned RRset appended from a
-	zone that really is unsigned - `www.reddit.com. A` in the captured set -
-	comes back `Insecure`, drags `worst` down with it, and would leave the
-	flipped rcode sailing past a check that only ran on `Secure`. `Insecure` is
-	not refused; `resolve_query` forwards it, so the client still reads NXDOMAIN
-	with the zone's own signed records underneath, which is the harm again minus
-	the AD bit - and it costs the attacker one appended record and no forgery.
-	`Bogus` and `Indeterminate` are the two left out, because those are refused
-	already and the reason they carry is the one that explains the refusal.
+	Not gated on `worst` being `Secure`, for the reason the question guard above
+	gives: one appended unsigned RRset would drag it to `Insecure`, which is
+	forwarded, and the client would still read the flipped NXDOMAIN.
 
 	What makes that safe is `denial_contradicted` reading none of the sender's
 	additions: it walks the RRsets this path authenticated and nothing else, so
@@ -332,10 +324,11 @@ validate_answer :: proc(
 	// for its own RRsets.
 	denials := make([dynamic]Verified_Denial, 0, 1, allocator)
 	/*
-	Not gated on `worst` being `Secure`, for the reason the rcode guard above
+	Not gated on `worst` being `Secure`, for the reason the question guard above
 	gives: a genuine wildcard record replayed for a name with records of its own
-	would ride out on one appended unsigned RRset. A proof that fails is refused whatever else the section holds;
-	one that holds leaves the verdict where the rest of the answer put it.
+	would ride out on one appended unsigned RRset. A proof that fails is refused
+	whatever else the section holds; one that holds leaves the verdict where the
+	rest of the answer put it.
 	*/
 	if a.worst != .Bogus && a.worst != .Indeterminate && prove_expansions(v, budget, msg, class, unix, now, allocator, &a, &proved, &denials) {
 		return {status = a.worst, reason = a.reason, detail = a.detail, lapsed = a.lapsed}
@@ -382,10 +375,11 @@ validate_answer :: proc(
 	wildcard record as the answer for a name that has its own records, adds a
 	proven denial for the target, and the expansion is never asked about.
 
-	Not gated on `worst` being `Secure`, for the reason the rcode guard above
+	Not gated on `worst` being `Secure`, for the reason the question guard above
 	gives: a denial an attacker forged behind a signed CNAME would ride out on
-	one appended unsigned RRset, which leaves the chain untouched. So an unproven denial is refused whatever else the
-	section holds, and a proven one leaves the verdict where the rest put it.
+	one appended unsigned RRset, which leaves the chain untouched. So an
+	unproven denial is refused whatever else the section holds, and a proven one
+	leaves the verdict where the rest put it.
 	*/
 	if a.worst != .Bogus && a.worst != .Indeterminate && shape == .Chain_Only && denial_claimed(msg) {
 		denied := validate_denial(v, budget, msg, end, qtype, class, unix, now, allocator, &denials)
@@ -1714,8 +1708,7 @@ unproven_zone :: proc(budget: ^Budget, trust: Status) -> (status: Status, proved
 
 /*
 Verify the NSEC and NSEC3 records of an authority section and hand back the ones
-that held up. An unverified denial record is worse than none, so a single
-failure discards the lot.
+that held up. A set that fails to verify is dropped on its own; the rest stand.
 
 `verified` names the RRsets whose signatures were checked here, for a caller
 that has to decide which of them may go out under an AD bit. It is not the same
@@ -1858,12 +1851,16 @@ verified_set :: proc(
 		The encloser is what the caller does not get to discard here. A short
 		Labels field means the signature was made over `*.<encloser>` and says
 		nothing about the owner the record arrived under, so an attacker may
-		rewrite that owner freely - and the sets this routine verifies are the
-		ones nobody checks a wildcard proof for afterwards. Both are types RFC
-		4592 section 4 never has a wildcard produce: an NSEC is synthesised
-		only for a query matching it exactly (section 4.7), and a wildcard
-		owning an SOA is the apex, which is no source of synthesis (section
-		4.1). `signed_labels` drops a literal leading `*.`, so a wildcard's own
+		rewrite that owner freely - and nobody checks a wildcard proof for the
+		sets this routine verifies afterwards. They are a denial's NSEC and
+		NSEC3 records, an SOA, and the DS set and CNAME `zone_step` reads. RFC
+		4592 section 4 never has a wildcard produce a denial record or an SOA:
+		an NSEC is synthesised only for a query matching it exactly (section
+		4.7), and a wildcard owning an SOA is the apex, which is no source of
+		synthesis (section 4.1). The DS set and the CNAME are the parent's word
+		about the name itself, and a wildcard can produce a CNAME, so one
+		expanded from a wildcard says nothing about that name (see
+		`zone_step`). `signed_labels` drops a literal leading `*.`, so a wildcard's own
 		NSEC - the record that proves NODATA for a type the wildcard lacks -
 		still comes back with no encloser and still passes.
 		*/

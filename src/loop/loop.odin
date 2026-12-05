@@ -1,6 +1,5 @@
 package loop
 
-import "base:intrinsics"
 import "base:runtime"
 import "core:sync"
 import "core:sys/linux"
@@ -254,11 +253,7 @@ run :: proc(l: ^Loop) {
 		if l.trim_owed > 0 {
 			timeout = 0
 		}
-		// `epoll_pwait` with no mask, not `core:sys/linux`'s `epoll_wait`, which
-		// on arm64 hands `epoll_pwait` a `timespec` pointer where it takes
-		// milliseconds, so a 20 ms wait lasted hours; arm64 has no plain
-		// `epoll_wait`.
-		n, err := linux.epoll_pwait(l.epfd, raw_data(events[:]), i32(len(events)), timeout, nil)
+		n, err := linux.epoll_wait(l.epfd, raw_data(events[:]), i32(len(events)), timeout)
 		if err != .NONE && err != .EINTR {
 			// Nothing the loop can do about a broken epoll descriptor but say so;
 			// spinning on it would be worse.

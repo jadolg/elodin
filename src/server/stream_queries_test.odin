@@ -403,13 +403,13 @@ test_stream_a_stalled_reader_holds_no_place :: proc(t: ^testing.T) {
 	}
 	session := &st.session
 
-	all_waiting :: proc(data: rawptr) -> bool {
-		in_flight, pending := stalled_counts((^Stalled_Session)(data))
+	all_waiting :: proc(st: ^Stalled_Session) -> bool {
+		in_flight, pending := stalled_counts(st)
 		return in_flight == STREAM_MAX_IN_FLIGHT && pending == 0
 	}
 	// The premise is in the first count: a query is out of `in_flight` only
 	// once its answer is written, so all of them in it are all of them waiting.
-	if !wait_until(all_waiting, &st, STALL_TIMEOUT / 2) {
+	if !testkit.wait_until(&st, all_waiting, STALL_TIMEOUT / 2) {
 		in_flight, pending := stalled_counts(&st)
 		testing.expectf(t, in_flight == STREAM_MAX_IN_FLIGHT, "%d of %d queries in flight, the reader waiting on a place", in_flight, STREAM_MAX_IN_FLIGHT)
 		testing.expectf(t, pending == 0, "%d of max_pending held by answers waiting on the client", pending)
@@ -470,10 +470,10 @@ refused_stream_answer :: proc(t: ^testing.T, charged: int, refuse := 0) -> (e: E
 		return
 	}
 
-	broken :: proc(data: rawptr) -> bool {
-		return sync.atomic_load(&(^Stream_Session)(data).broken)
+	broken :: proc(session: ^Stream_Session) -> bool {
+		return sync.atomic_load(&session.broken)
 	}
-	e.broken = wait_until(broken, &st.session, STALL_TIMEOUT / 2)
+	e.broken = testkit.wait_until(&st.session, broken, STALL_TIMEOUT / 2)
 	e.pending = queries_pending(&st.server)
 	e.charged = sync.atomic_load(&st.session.answer_bytes)
 	// Read once the server has had its say, which frees the write under way.

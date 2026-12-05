@@ -889,18 +889,20 @@ an attacker chose; the genuine one is what it would keep out.
 
 Counted across the question instead, and spent only on signatures that could
 actually verify - see `signature_worth_trying`, which refuses the rest for
-nothing. Every verification a question can reach comes from here, at three call
-sites: `validate_rrset` for an answer's own RRsets, `verified_set` for a
-denial's proof and for the DS set and CNAME `zone_step` reads, and the RRSIGs
-over a DNSKEY set in `fetch_keys`. The chain walk's sets come out of a response,
-so the length of their signature list is whoever answered the lookup's to
-choose, and `MAX_LOOKUPS_PER_QUERY` allows 32 such lookups per question (#193).
-A fourth spender is not a verification: `find_vouched_key` charges each DS
-digest it computes, as BIND charges a DS match to its validation quota, because
-the DS records naming a key's tag are the parent's to pad and each is a hash
-over the whole key (issue #794).
+nothing. Every verification a question can reach comes from here:
+`validate_rrset` for an answer's own RRsets, `verified_set` for a denial's proof
+and for the DS set and CNAME `zone_step` reads, and the RRSIGs over a DNSKEY set
+in `fetch_keys`. The chain walk's sets come out of a response, so the length of
+their signature list is whoever answered the lookup's to choose, and
+`MAX_LOOKUPS_PER_QUERY` bounds such lookups per question (#193).
 
-One budget for all four, so no path keeps a private allowance that can be
+Two charges are not verifications. `find_vouched_key` charges each DS digest it
+computes, as BIND charges a DS match to its validation quota, because the DS
+records naming a key's tag are the parent's to pad and each is a hash over the
+whole key (issue #794). `dname_covered` charges each further CNAME that reuses a
+DNAME's cached verdict what checking the DNAME again would spend (#795).
+
+One budget for all of them, so no path keeps a private allowance that can be
 emptied on its own - and so the chain walk shares what it spends with the
 answer. That is deliberate, and it costs something: a padded DS set early in a
 walk can exhaust what a later step needs and leave a resolvable name

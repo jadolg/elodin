@@ -426,7 +426,7 @@ test_idle_reader_does_not_block_a_writer :: proc(t: ^testing.T) {
 	}
 
 	testing.expect(t, sync.sema_wait_with_timeout(&idle.reading, 5 * time.Second), "the reader never started")
-	testing.expect(t, wait_until_asleep(idle.tid), "the reader never parked in its wait")
+	testing.expect(t, testkit.wait_until_asleep(idle.tid, ASLEEP_WAIT), "the reader never parked in its wait")
 
 	payload := [8]u8{1, 2, 3, 4, 5, 6, 7, 8}
 	_, werr := write(p.client, payload[:])
@@ -462,32 +462,8 @@ idle_worker :: proc(i: ^Idle_Ctx) {
 
 // How long `wait_until_asleep` waits.
 @(private = "file")
+// How long the reader is given to park in its wait.
 ASLEEP_WAIT :: 5 * time.Second
-
-/*
-Waits up to `ASLEEP_WAIT` for thread `tid` of this process to be asleep, as
-`/proc` reports it: nothing it runs before the wait blocks, so asleep is in the
-wait. loop_test.odin holds the same procedure: a package's tests cannot reach
-another's.
-*/
-@(private = "file")
-wait_until_asleep :: proc(tid: linux.Pid) -> bool {
-	path_buf: [64]u8
-	path := fmt.bprintf(path_buf[:], "/proc/self/task/%d/stat", tid)
-	start := time.tick_now()
-	for time.tick_since(start) < ASLEEP_WAIT {
-		if data, err := os.read_entire_file(path, context.temp_allocator); err == nil {
-			// The state follows the command name, which may hold anything but
-			// ends at the last ')'.
-			stat := string(data)
-			if end := strings.last_index_byte(stat, ')'); end >= 0 && end + 2 < len(stat) && stat[end + 2] == 'S' {
-				return true
-			}
-		}
-		time.sleep(time.Millisecond) // lint:allow /proc reports a thread's state; there is no event to wait on
-	}
-	return false
-}
 
 /*
 Dial the loopback server once and hand back what the handshake made of it.
