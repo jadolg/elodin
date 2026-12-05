@@ -191,7 +191,8 @@ test_swap_waits_for_matches_on_other_threads :: proc(t: ^testing.T) {
 	// are scheduled, rather than for a number of swaps they might all sleep through.
 	before := sync.atomic_load(&sh.matched)
 	since := time.tick_now()
-	for swaps := 0; started && (swaps < 2000 || sync.atomic_load(&sh.matched) - before < 1000); swaps += 1 {
+	swaps := 0
+	for ; started && (swaps < 2000 || sync.atomic_load(&sh.matched) - before < 1000); swaps += 1 {
 		if time.tick_since(since) > WAIT {
 			break
 		}
@@ -211,6 +212,7 @@ test_swap_waits_for_matches_on_other_threads :: proc(t: ^testing.T) {
 		return
 	}
 	matched := sync.atomic_load(&sh.matched) - before
+	testing.expectf(t, swaps >= 2000, "the deadline cut the swaps short at %d of 2000", swaps)
 	testing.expectf(t, matched >= 1000, "the readers matched %d times against the swaps, not 1000", matched)
 	testing.expect_value(t, sync.atomic_load(&sh.wrong), 0)
 }

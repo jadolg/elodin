@@ -382,7 +382,8 @@ test_free_rejectable_dnskey_padding_costs_the_chain_nothing :: proc(t: ^testing.
 }
 
 /*
-Duplicated DS records do not multiply the DNSKEY check by their count.
+Duplicated DS records multiply the DNSKEY check by their count no further than
+the query's budget.
 
 The sharpest form of this, because it needs the fewest forged signatures. The
 signature loop in `fetch_keys` is nested inside a loop over the DS records that
@@ -403,7 +404,7 @@ step, twice `MAX_VERIFICATIONS_PER_QUERY`. The sixteen DS digests charge 16 of
 it, so only the signature loop's charge reaches the bound.
 */
 @(test)
-test_duplicate_ds_records_do_not_multiply_the_dnskey_check :: proc(t: ^testing.T) {
+test_duplicate_ds_records_multiply_the_dnskey_check_no_further_than_the_budget :: proc(t: ^testing.T) {
 	status, budget := kt_walk([]Padding {
 		{name = "cloudflare.com.", type = .DS, records = 15},
 		{name = "cloudflare.com.", type = .DNSKEY, sigs = 8, drop_real = true},

@@ -597,11 +597,13 @@ test_regex_budget_per_set :: proc(t: ^testing.T) {
 	defer set_destroy(block)
 	defer set_destroy(allow)
 
+	// Each pattern costs at least a program byte per repeat, so the budget
+	// refuses one by the time it has been charged for this many.
 	i := 0
 	for block.regex_refused == 0 {
 		parse_rule(block, allow, fmt.tprintf("/^r%d[0-9a-f]{{60}}$/", i))
 		i += 1
-		if !testing.expect(t, i < 100_000, "the budget never refused a pattern") {
+		if !testing.expect(t, i <= MAX_REGEX_TOTAL / 60 + 1, "the budget never refused a pattern") {
 			return
 		}
 	}
@@ -643,8 +645,9 @@ test_regex_budget_charges_class_entries :: proc(t: ^testing.T) {
 	strings.write_byte(&class, ']')
 	classes := strings.repeat(strings.to_string(class), (MAX_REGEX_PATTERN - 8) / len(strings.to_string(class)), context.temp_allocator)
 	entries *= len(classes) / len(strings.to_string(class))
+	// Each pattern costs at least its class entries.
 	for i := 0; block.regex_refused == 0; i += 1 {
-		if !testing.expect(t, i < 100_000, "the budget never refused a pattern") {
+		if !testing.expect(t, i <= MAX_REGEX_TOTAL / entries + 1, "the budget never refused a pattern") {
 			return
 		}
 		parse_rule(block, allow, fmt.tprintf("/%s%d/", classes, i))
@@ -751,8 +754,9 @@ test_regex_budget_stops_at_the_first_refusal :: proc(t: ^testing.T) {
 	defer set_destroy(block)
 	defer set_destroy(allow)
 
+	// Each pattern costs at least a program byte per repeat.
 	for i := 0; block.regex_refused == 0; i += 1 {
-		if !testing.expect(t, i < 100_000, "the budget never refused a pattern") {
+		if !testing.expect(t, i <= MAX_REGEX_TOTAL / 300 + 1, "the budget never refused a pattern") {
 			return
 		}
 		parse_rule(block, allow, fmt.tprintf("/^r%d[0-9a-f]{{300}}$/", i))

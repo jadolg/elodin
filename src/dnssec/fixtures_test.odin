@@ -276,8 +276,8 @@ An upstream that counts what it is asked: every lookup, the lookups no fixture
 answers, the first name asked, and every name and type in order. The names and
 the list are on the temporary allocator, so a `free_all` of it ends the record:
 an upstream is read before that, and made anew after. It answers from
-`fixtures`, so with none it answers nothing. A nil ctx refuses without counting, for a test that reaches no upstream
-at all.
+`fixtures`, so with none it answers nothing. A nil ctx refuses without
+counting, for a test that reaches no upstream at all.
 */
 Counting_Upstream :: struct {
 	fixtures: []Fixture,
