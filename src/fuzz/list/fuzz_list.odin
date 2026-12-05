@@ -39,6 +39,11 @@ fuzz_one :: proc "c" (data: [^]u8, size: uint) -> i32 {
 
 	e := filter.engine_make()
 	defer filter.engine_destroy(e)
+	// Made after the input has taken what it will of the arena: no memory left
+	// for it is the input's size, not a parser's bug.
+	if e == nil {
+		return 0
+	}
 	filter.engine_swap(e, block, allow)
 	name := text
 	if i := strings.index_byte(text, '\n'); i >= 0 {

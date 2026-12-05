@@ -1167,7 +1167,7 @@ copy_question_case :: proc(resp: []u8, query: []u8) {
 	if len(resp) < HEADER_SIZE || len(query) < HEADER_SIZE {
 		return
 	}
-	if resp[4] == 0 && resp[5] == 0 {
+	if qd, _ := peek_qdcount(resp); qd == 0 {
 		return
 	}
 	q_end, q_ok := skip_name(query, HEADER_SIZE)
@@ -1195,7 +1195,9 @@ same_question :: proc(a, b: []u8) -> bool {
 	if len(a) < HEADER_SIZE || len(b) < HEADER_SIZE {
 		return false
 	}
-	if a[4] == 0 && a[5] == 0 || b[4] == 0 && b[5] == 0 {
+	a_qd, _ := peek_qdcount(a)
+	b_qd, _ := peek_qdcount(b)
+	if a_qd == 0 || b_qd == 0 {
 		return false
 	}
 	p := HEADER_SIZE

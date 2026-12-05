@@ -180,6 +180,7 @@ bootstrap_resolve :: proc(
 			}
 			sync.mutex_lock(&bootstrap_cache.mu)
 			if bootstrap_cache.entries == nil {
+				// Takes nothing until the first insert.
 				bootstrap_cache.entries = make(map[string]Bootstrap_Entry)
 			}
 			// Storing under a key the map already holds keeps the key it has, so
@@ -197,7 +198,11 @@ bootstrap_resolve :: proc(
 				*/
 				bootstrap_prune()
 				if len(bootstrap_cache.entries) < BOOTSTRAP_MAX_ENTRIES {
-					bootstrap_cache.entries[strings.clone(key, bootstrap_cache.entries.allocator)] = entry
+					// A key that could not be copied would be stored as "", which
+					// no lookup asks for, and hold an entry until it expired.
+					if owned, cerr := strings.clone(key, bootstrap_cache.entries.allocator); cerr == nil {
+						bootstrap_cache.entries[owned] = entry
+					}
 				}
 			}
 			sync.mutex_unlock(&bootstrap_cache.mu)
@@ -426,7 +431,8 @@ bootstrap_answer :: proc(msg: dns.Message, name: string, qtype: dns.Type, keep: 
 	*/
 	first: []u8
 	kept := false
-	keep_raw, keep_len := address_raw(keep)
+	keep_raw, keep_v6 := netx.address_bytes(keep)
+	keep_len := 16 if keep_v6 else 4 if keep != nil else 0
 	owner, shortest := chain_owner(msg, name)
 	// What would make an answer with no address on the chain less than
 	// "the name has none of this type": a CNAME left unfollowed, or an
@@ -531,17 +537,4 @@ split_http_url :: proc(url: string) -> (scheme, host, path: string, port: int, h
 		resolved_port = 443 if s == "https" else 80
 	}
 	return s, h, netx.origin_form(p), resolved_port, name, true
-}
-
-// An address's bytes in network order, and how many there are; none for nil.
-@(private)
-address_raw :: proc(a: net.Address) -> (raw: [16]u8, n: int) {
-	switch v in a {
-	case net.IP4_Address:
-		raw[0], raw[1], raw[2], raw[3] = v[0], v[1], v[2], v[3]
-		return raw, 4
-	case net.IP6_Address:
-		return transmute([16]u8)v, 16
-	}
-	return raw, 0
 }

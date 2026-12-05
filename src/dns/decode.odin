@@ -823,6 +823,15 @@ peek_flags :: proc(msg: []u8) -> (flags: Flags, ok: bool) {
 	return transmute(Flags)(be16(msg, 2)), true
 }
 
+// The question count (RFC 1035 section 4.1.1), read off the header without
+// parsing anything; false for a message too short to hold it.
+peek_qdcount :: proc(msg: []u8) -> (count: u16, ok: bool) {
+	if len(msg) < 6 {
+		return 0, false
+	}
+	return be16(msg, 4), true
+}
+
 /*
 Whether `msg` is a response (QR=1, RFC 1035 section 4.1.1), read off the header
 without parsing anything; false for one too short to have the bit.

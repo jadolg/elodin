@@ -311,17 +311,10 @@ Pipe_Conn :: struct {
 	silent:    int,
 	backlog:   Pipe_Backlog,
 	/*
-	What this connection was dialled with, and the budget a message half read
-	is finished on.
-
-	A caller's own deadline is the wrong bound there. Whoever is reading is a
-	caller like any other and may have a sliver of its deadline left - that is
-	the ordinary case for taking the reading on - but once the length prefix
-	has been consumed the framing is committed to finishing that message, and
-	giving up partway leaves the stream unreadable for everyone. So the bound
-	is the connection's rather than the reader's: how long a peer may take over
-	a message it has already started, which is the timeout the upstream is
-	configured with.
+	What this connection was dialled with: its socket timeouts, and the ceiling
+	on what a message already started is finished on. `pipe_framing_deadline`
+	gives that message the reader's own time left or `PIPE_FRAMING_GRACE`,
+	whichever is larger, and never more than this.
 	*/
 	timeout:   time.Duration,
 
@@ -681,7 +674,8 @@ pipe_hand_on :: proc(c: ^Pipe_Conn, self: ^Pipe_Waiter) {
 Dial one connection.
 
 `timeout` is what this upstream is configured with and what the connection
-keeps - its socket timeouts, and the budget a message half read is finished on.
+keeps - its socket timeouts, and the ceiling `pipe_framing_deadline` puts on
+finishing a message half read.
 `budget` is what this particular dial may spend, which is whatever the caller
 has left of its own deadline and so may be a good deal less. Kept apart because
 a caller dialling with a sliver left must not leave every later reader on that
@@ -705,6 +699,16 @@ dial_pipe :: proc(u: ^Upstream, timeout, budget: time.Duration) -> (c: ^Pipe_Con
 	}
 
 	c = new(Pipe_Conn, u.allocator)
+	if c == nil {
+		stream_close(&stream)
+		return nil, .Out_Of_Memory
+	}
+	waiters, werr := make(map[u16]^Pipe_Waiter, 16, u.allocator)
+	if werr != nil {
+		free(c, u.allocator)
+		stream_close(&stream)
+		return nil, .Out_Of_Memory
+	}
 	c.stream = stream
 	c.allocator = u.allocator
 	c.refs = 1
@@ -714,7 +718,7 @@ dial_pipe :: proc(u: ^Upstream, timeout, budget: time.Duration) -> (c: ^Pipe_Con
 	// peer. From there it counts, since on one connection what matters is only
 	// that two queries in flight differ.
 	c.next_id = dns.random_id()
-	c.waiters = make(map[u16]^Pipe_Waiter, 16, u.allocator)
+	c.waiters = waiters
 	c.last = loop.moment_now()
 	c.timeout = timeout
 	return c, .None
@@ -969,53 +973,13 @@ pipe_query :: proc(
 		deadline = deadline,
 	}
 
-	sync.mutex_lock(&c.mu)
-	if c.dead {
-		err = c.err
-		sync.mutex_unlock(&c.mu)
-		return nil, err
-	}
-	id, taken := pipe_take_id(c)
-	if !taken {
-		sync.mutex_unlock(&c.mu)
-		return nil, .IO_Error
-	}
-	w.asked = loop.tick_now()
 	// `c.waiters` and the backlog's probe hold it only while this waits: `pipe_wait`
 	// or the reader takes it out of `c.waiters`, and the probe is never followed,
 	// only compared against what `c.waiters` holds. Through `rawptr` so the escape
 	// analysis takes that.
 	wp := (^Pipe_Waiter)(rawptr(&w))
-	admitted, gauge := pipe_admit(c, wp, id, time.tick_diff(w.asked, deadline))
-	if !admitted {
-		sync.mutex_unlock(&c.mu)
-		return nil, .Backlogged
-	}
-	dns.set_id_in_place(asked, id)
-	w.seen = c.replies
-	c.waiters[id] = wp
-	gauge_id: u16
-	if gauge {
-		gauge_id, gauge = pipe_gauge_take(c)
-	}
-	sync.mutex_unlock(&c.mu)
-
-	gauge_msg := PIPE_GAUGE
-	behind: []u8
-	if gauge {
-		dns.set_id_in_place(gauge_msg[:], gauge_id)
-		behind = gauge_msg[:]
-	}
-	if werr := pipe_write(c, asked, deadline, behind = behind); werr != .None {
-		sync.mutex_lock(&c.mu)
-		delete_key(&c.waiters, id)
-		pipe_gauge_lost(c, gauge, gauge_id)
-		sync.mutex_unlock(&c.mu)
-		// A write that put bytes on the wire, or found the socket broken, has
-		// already killed the connection: a half-written query leaves the
-		// stream out of frame, and `pipe_write` kills it before it lets the
-		// next writer take its turn. One that timed out having sent nothing
-		// leaves it standing.
+	id, gauge_id, gauge := pipe_enlist(c, wp, deadline) or_return
+	if werr := pipe_send(c, asked, id, deadline, gauge, gauge_id); werr != .None {
 		return nil, werr
 	}
 	if werr := pipe_wait(c, &w, id); werr != .None {
@@ -1031,6 +995,62 @@ pipe_query :: proc(
 		return nil, .Bad_Response
 	}
 	return pipe_reply_copy(reply, query, allocator)
+}
+
+/*
+Enter `w` on `c` under an ID of its own, written into its query, and take a
+gauge to send behind it where the backlog asks for one. The connection's error
+when it is dead, `IO_Error` when no ID is free, and `Backlogged` when the backlog
+turns the query away.
+*/
+@(private)
+pipe_enlist :: proc(c: ^Pipe_Conn, w: ^Pipe_Waiter, deadline: time.Tick) -> (id, gauge_id: u16, gauge: bool, err: Error) {
+	sync.mutex_lock(&c.mu)
+	defer sync.mutex_unlock(&c.mu)
+	if c.dead {
+		return 0, 0, false, c.err
+	}
+	taken, admitted: bool
+	if id, taken = pipe_take_id(c); !taken {
+		return 0, 0, false, .IO_Error
+	}
+	w.asked = loop.tick_now()
+	if admitted, gauge = pipe_admit(c, w, id, time.tick_diff(w.asked, deadline)); !admitted {
+		return 0, 0, false, .Backlogged
+	}
+	dns.set_id_in_place(w.query, id)
+	w.seen = c.replies
+	c.waiters[id] = w
+	if gauge {
+		gauge_id, gauge = pipe_gauge_take(c)
+	}
+	return id, gauge_id, gauge, .None
+}
+
+/*
+Write the query `pipe_enlist` entered as `id`, with the gauge behind it if one
+was taken. A failed write takes both back. One that put bytes on the wire, or
+found the socket broken, has already killed the connection: a half-written query
+leaves the stream out of frame, and `pipe_write` kills it before it lets the
+next writer take its turn. One that timed out having sent nothing leaves it
+standing.
+*/
+@(private)
+pipe_send :: proc(c: ^Pipe_Conn, asked: []u8, id: u16, deadline: time.Tick, gauge: bool, gauge_id: u16) -> Error {
+	gauge_msg := PIPE_GAUGE
+	behind: []u8
+	if gauge {
+		dns.set_id_in_place(gauge_msg[:], gauge_id)
+		behind = gauge_msg[:]
+	}
+	werr := pipe_write(c, asked, deadline, behind = behind)
+	if werr != .None {
+		sync.mutex_lock(&c.mu)
+		delete_key(&c.waiters, id)
+		pipe_gauge_lost(c, gauge, gauge_id)
+		sync.mutex_unlock(&c.mu)
+	}
+	return werr
 }
 
 /*
@@ -1102,6 +1122,72 @@ pipe_take_id :: proc(c: ^Pipe_Conn) -> (id: u16, ok: bool) {
 }
 
 /*
+A caller whose deadline passed leaves: its ID is taken back, and the connection
+counts the timeout when it looks like the connection rather than the answer.
+Called with `c.mu`.
+
+Nobody is left on this connection and nothing came back on it for
+anybody while this caller waited. Evidence the connection has
+stopped rather than that one answer is late - and nothing else here
+would ever notice. A peer that goes away without a FIN or an RST (a
+firewall dropping an idle mapping, an upstream rebooting, a route
+moving) leaves the writes succeeding into the send buffer and every
+read timing out, and a read timeout deliberately does not kill the
+connection. The idle reaper cannot help either: a connection under
+steady traffic is never idle. Left alone, the upstream would sit
+wedged on one useless socket until the kernel gave up on the
+unacked data, which on Linux is about fifteen minutes.
+
+Evidence rather than proof, which is why it is counted rather than
+acted on. A forwarder with one query in flight at a time meets both
+conditions on every lone timeout it ever has, so acting on the
+first would dial a new connection for each slow name - a new
+connection being the one thing the upstream this was all written
+for rate-limits. Two in a row with nothing at all in between is a
+connection that has stopped; one is a slow answer.
+
+"In a row" is all it means, though, and the count is cleared by a
+reply arriving rather than by time passing: on a quiet forwarder
+two unrelated slow names, however far apart, are two in a row and
+cost one spurious handshake. Cheap enough to leave, and a timestamp
+of the last reply rather than a bare count is what would fix it.
+
+Killing it means `exchange_pipelined` finds the connection dead and the
+next query dials a fresh one.
+
+Both conditions are load-bearing. A reply having arrived for
+somebody says the connection is delivering, so a slow answer to
+this one query is this query's problem. And a caller still waiting
+says the same about the future: an impatient caller must not take
+down a connection whose answer to a patient one is still on its
+way.
+
+ponytail: the second condition is also this check's ceiling, and it
+bites hardest where pipelining is doing most - with queries in
+flight at all times a new one almost always overlaps the one timing
+out, so the count never advances and a wedged connection is not
+caught here at all. It is still caught, a tier up and a few seconds
+later: three failures park the upstream for the cooldown, the pause
+drains the waiters, and the queries after it find the connection
+with nobody on it. Widening this to notice silence across
+overlapping callers - a timestamp of the last reply rather than a
+count of lone timeouts - is what to do if that window ever shows up
+as an outage rather than as a dip.
+*/
+@(private)
+pipe_time_out :: proc(c: ^Pipe_Conn, w: ^Pipe_Waiter, id: u16) {
+	delete_key(&c.waiters, id)
+	pipe_note_gave_up(c, w)
+	c.last = loop.moment_now()
+	if c.replies == w.seen && len(c.waiters) == 0 {
+		c.silent += 1
+		if c.silent >= PIPE_SILENT_TIMEOUTS {
+			pipe_kill(c, .Timeout)
+		}
+	}
+}
+
+/*
 Wait for this caller's reply, reading the socket for everyone if nobody is.
 
 The caller that finds `reading` clear takes it, reads one message off the wire,
@@ -1143,64 +1229,7 @@ pipe_wait :: proc(c: ^Pipe_Conn, w: ^Pipe_Waiter, id: u16) -> Error {
 		}
 		remaining := time.tick_diff(loop.tick_now(), w.deadline)
 		if remaining <= 0 {
-			delete_key(&c.waiters, id)
-			pipe_note_gave_up(c, w)
-			c.last = loop.moment_now()
-			/*
-			Nobody is left on this connection and nothing came back on it for
-			anybody while this caller waited. Evidence the connection has
-			stopped rather than that one answer is late - and nothing else here
-			would ever notice. A peer that goes away without a FIN or an RST (a
-			firewall dropping an idle mapping, an upstream rebooting, a route
-			moving) leaves the writes succeeding into the send buffer and every
-			read timing out, and a read timeout deliberately does not kill the
-			connection. The idle reaper cannot help either: a connection under
-			steady traffic is never idle. Left alone, the upstream would sit
-			wedged on one useless socket until the kernel gave up on the
-			unacked data, which on Linux is about fifteen minutes.
-
-			Evidence rather than proof, which is why it is counted rather than
-			acted on. A forwarder with one query in flight at a time meets both
-			conditions on every lone timeout it ever has, so acting on the
-			first would dial a new connection for each slow name - a new
-			connection being the one thing the upstream this was all written
-			for rate-limits. Two in a row with nothing at all in between is a
-			connection that has stopped; one is a slow answer.
-
-			"In a row" is all it means, though, and the count is cleared by a
-			reply arriving rather than by time passing: on a quiet forwarder
-			two unrelated slow names, however far apart, are two in a row and
-			cost one spurious handshake. Cheap enough to leave, and a timestamp
-			of the last reply rather than a bare count is what would fix it.
-
-			Killing it means `exchange_pipelined` finds the connection dead and the
-			next query dials a fresh one.
-
-			Both conditions are load-bearing. A reply having arrived for
-			somebody says the connection is delivering, so a slow answer to
-			this one query is this query's problem. And a caller still waiting
-			says the same about the future: an impatient caller must not take
-			down a connection whose answer to a patient one is still on its
-			way.
-
-			ponytail: the second condition is also this check's ceiling, and it
-			bites hardest where pipelining is doing most - with queries in
-			flight at all times a new one almost always overlaps the one timing
-			out, so the count never advances and a wedged connection is not
-			caught here at all. It is still caught, a tier up and a few seconds
-			later: three failures park the upstream for the cooldown, the pause
-			drains the waiters, and the queries after it find the connection
-			with nobody on it. Widening this to notice silence across
-			overlapping callers - a timestamp of the last reply rather than a
-			count of lone timeouts - is what to do if that window ever shows up
-			as an outage rather than as a dip.
-			*/
-			if c.replies == w.seen && len(c.waiters) == 0 {
-				c.silent += 1
-				if c.silent >= PIPE_SILENT_TIMEOUTS {
-					pipe_kill(c, .Timeout)
-				}
-			}
+			pipe_time_out(c, w, id)
 			return .Timeout
 		}
 		if c.reading {
@@ -1263,7 +1292,7 @@ Read one reply off the wire and hand it to its waiter.
 untouched. Every other error means the stream can no longer be read as a
 sequence of messages and the connection is finished.
 
-The reads are bounded differently on purpose, and `Pipe_Conn.timeout` says why:
+The reads are bounded differently on purpose, and `PIPE_FRAMING_GRACE` says why:
 until a byte of the message has been taken, this caller is free to give up and
 hand the reading to somebody else; from the first byte on, the message has to
 be finished or the connection is no longer readable at all.
@@ -1375,7 +1404,7 @@ pipe_deliver :: proc(c: ^Pipe_Conn, msg: []u8) {
 		}
 		// A response with no question is the gauge's own error from a server
 		// that echoes none: no verdict and no sample, as for one given up.
-		if dns.peek_is_response(msg) && msg[4] == 0 && msg[5] == 0 {
+		if qd, qd_ok := dns.peek_qdcount(msg); dns.peek_is_response(msg) && qd_ok && qd == 0 {
 			b.gauge_out = false
 			delete(msg, c.allocator)
 			return
@@ -1504,8 +1533,8 @@ pipe_write :: proc(c: ^Pipe_Conn, query: []u8, deadline: time.Tick, behind: []u8
 	sent, err := pipe_write_framed(c, framed, deadline)
 	if err != .None && (sent > 0 || err != .Timeout) {
 		/*
-		A timeout only when something went out, which is the rule the read path
-		has followed from the start: a transfer that moved nothing left the
+		A timeout only when something went out, which is the read path's rule
+		too: a transfer that moved nothing left the
 		stream in frame, so what happened is one caller's timeout and not
 		everybody's failure. Any other failure is the socket's - a reset or a
 		broken pipe fails every write after it the same way - and
@@ -1536,10 +1565,7 @@ pipe_write_framed :: proc(c: ^Pipe_Conn, framed: []u8, deadline: time.Tick) -> (
 		// `tlsx.write` takes its deadline once per call rather than per
 		// syscall, so one call is already bounded; what it is bounded *by* is
 		// the connection's budget, so it is told this caller's instead.
-		tlsx.set_write_timeout(
-			c.stream.tls,
-			min(max(time.tick_diff(loop.tick_now(), deadline), PIPE_FRAMING_GRACE), c.timeout),
-		)
+		tlsx.set_write_timeout(c.stream.tls, time.tick_diff(loop.tick_now(), pipe_framing_deadline(c, deadline)))
 		/*
 		A failed `SSL_write` is reported as having sent something whatever it
 		wrote, and deliberately. OpenSSL may have put part of a record on the

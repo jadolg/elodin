@@ -1045,3 +1045,31 @@ encode_with_every_opt :: proc(
 	out[11] = u8(arcount)
 	return out, truncated, .None
 }
+
+// Extended DNS error codes, RFC 8914 section 4. The server sends them only to
+// clients that use EDNS0, which is the only place there is to put them, and the
+// upstream group reads them on the replies it is given.
+//
+// Section 4.1, "Other", for the server's `unreadable_rcode_refusal`: the error
+// does not match any of the pre-defined codes, so the EXTRA-TEXT is what carries
+// it. There is no code for "the responder's rcode is not one a client can be
+// handed", and inventing a nearer-sounding one - a network error, an
+// unreachable authority - would say something untrue about an upstream that
+// answered.
+EDE_OTHER :: 0
+EDE_DNSSEC_BOGUS :: 6
+EDE_SIGNATURE_EXPIRED :: 7
+EDE_SIGNATURE_NOT_YET_VALID :: 8
+EDE_NSEC_MISSING :: 12
+// Code 15, "Blocked", for the server's rebinding guard: the answer was withheld
+// for an internal security policy of the resolver's, which is exactly what that
+// is. 17 ("Filtered") is the one for filtering the client itself asked for, and
+// nobody asked for this.
+EDE_BLOCKED :: 15
+EDE_CENSORED :: 16
+EDE_FILTERED :: 17
+EDE_NO_REACHABLE_AUTHORITY :: 22
+EDE_UNSUPPORTED_NSEC3_ITERATIONS :: 27
+// Code 30, "Invalid Query Type" (RFC 9824 section 3.5): a question for a type
+// that ought not appear in a query.
+EDE_INVALID_QUERY_TYPE :: 30

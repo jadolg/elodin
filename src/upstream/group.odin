@@ -340,10 +340,10 @@ resolve_readable :: proc(
 Ask the group, and sweep it once when what came back is not a reply `acceptable`
 will have.
 
-The two callers above differ only in what they will take - a chain lookup wants
+The callers above differ only in what they will take - a chain lookup wants
 a reply that says something about the name, a client's own question wants one
 whose rcode the client can read - and everything else about the sweep is common
-to both, so it is written once here.
+to all of them, so it is written once here.
 
 Transport failures are deliberately not retried: `resolve` has already exhausted
 them, every server for `attempts` rounds within its budget: two timeouts, or
@@ -453,8 +453,8 @@ resolve_insisting :: proc(
 	nothing else to offer; this has the rest of the group.
 
 	A group whose every member is parked therefore sweeps nobody, and the first
-	reply stands - which is the same answer as before for a group that has
-	nothing to give, reached without the wait.
+	reply stands: a group that has nothing to give gives the reply it had,
+	without the wait.
 
 	Under `strategy: race` the sweep asks members the race has already asked in
 	parallel, and whose replies `resolve_race` threw away once it had a winner.
@@ -478,11 +478,10 @@ resolve_insisting :: proc(
 	exchange for it instead, and the upgrade path above is what would fix it in
 	place.
 
-	What bounds it meanwhile is the rule below: the sweep stops at the first
-	member it cannot reach, so it spends at most one `g.timeout` waiting however
-	many members are left. What a racing group pays is therefore duplicated
-	exchanges rather than waiting - its members are there and answer, they simply
-	answer the same unusable thing.
+	What bounds it meanwhile is the sweep's budget below: the waiting is capped
+	by what the call may spend, whatever the members left. What a racing group
+	pays is therefore duplicated exchanges rather than waiting - its members are
+	there and answer, they simply answer the same unusable thing.
 	*/
 	/*
 	Counted here, against the member whose reply sent the group looking, and
@@ -668,9 +667,8 @@ sweep_passes_over :: proc(sw: ^Sweep, u: ^Upstream) -> bool {
 	what parks a server, so the first two cost `g.timeout` each and leave it
 	`healthy`. Without this, a group of one unreachable member and one that
 	answers REFUSED pays that timeout twice for one question - once in
-	`resolve`, once more here - to be handed the same REFUSED, which is a
-	second `timeout` added to a query that took one before the sweep existed
-	(issue #309).
+	`resolve`, once more here - to be handed the same REFUSED, a second
+	`timeout` added to a query whose first exchange took one (issue #309).
 
 	Only what this call proved. A failure from a minute ago is somebody
 	else's news and the member goes on being asked, because a group whose
@@ -902,9 +900,9 @@ or an operator taking the broken member out of the group. Narrowing the set to
 code 6 alone would not change the shape, only which broken validator does it.
 */
 @(private)
-BOGUS_EDE_FIRST :: 6
+BOGUS_EDE_FIRST :: dns.EDE_DNSSEC_BOGUS
 @(private)
-BOGUS_EDE_LAST :: 12
+BOGUS_EDE_LAST :: dns.EDE_NSEC_MISSING
 
 /*
 And the extended errors that make a REFUSED a statement about the name: 15
@@ -934,9 +932,9 @@ refusing is named in its own logs, and an upstream meant to filter belongs on
 its own rather than in a group.
 */
 @(private)
-POLICY_EDE_FIRST :: 15
+POLICY_EDE_FIRST :: dns.EDE_BLOCKED
 @(private)
-POLICY_EDE_LAST :: 17
+POLICY_EDE_LAST :: dns.EDE_FILTERED
 
 /*
 Whether a reply is one the client's own question can be answered with.

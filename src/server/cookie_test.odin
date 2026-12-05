@@ -138,7 +138,7 @@ test_cookie_rejects_odd_lengths :: proc(t: ^testing.T) {
 
 	wrong_version := make([]u8, COOKIE_REPLY_LEN, context.temp_allocator)
 	copy(wrong_version, issued[:])
-	wrong_version[COOKIE_CLIENT_LEN] = COOKIE_VERSION + 1
+	wrong_version[dns.COOKIE_CLIENT_LEN] = COOKIE_VERSION + 1
 	testing.expect(t, !verify_cookie(&k, wrong_version, req, 1_000_000), "an unknown cookie version verified")
 	free_all(context.temp_allocator)
 }
@@ -280,7 +280,7 @@ test_cookie_roundtrip_issues_one :: proc(t: ^testing.T) {
 		return
 	}
 	testing.expect_value(t, len(got), COOKIE_REPLY_LEN)
-	testing.expect(t, mem.compare(got[:COOKIE_CLIENT_LEN], sent) == 0, "the client cookie was not echoed")
+	testing.expect(t, mem.compare(got[:dns.COOKIE_CLIENT_LEN], sent) == 0, "the client cookie was not echoed")
 
 	// And it is one this server would accept back.
 	k := secret_keeper(RFC9018_SECRET_KEY)

@@ -87,12 +87,12 @@ expect_refusal :: proc(t: ^testing.T, road: Road, response: []u8, outcome: Outco
 	if road.rebind {
 		testing.expectf(t, outcome == .Blocked, "%s: %s outcome %v", road.name, what, outcome)
 		testing.expectf(t, dns.peek_rcode(response) == .No_Error, "%s: %s answered %v", road.name, what, dns.peek_rcode(response))
-		testing.expectf(t, code == EDE_BLOCKED && text == "rebind", "%s: %s extended error %d %q", road.name, what, code, text)
+		testing.expectf(t, code == dns.EDE_BLOCKED && text == "rebind", "%s: %s extended error %d %q", road.name, what, code, text)
 		return
 	}
 	testing.expectf(t, outcome == .Failed, "%s: %s outcome %v", road.name, what, outcome)
 	testing.expectf(t, dns.peek_rcode(response) == .Serv_Fail, "%s: %s answered %v", road.name, what, dns.peek_rcode(response))
-	testing.expectf(t, code == EDE_OTHER && text == OVER_BUDGET_TEXT, "%s: %s extended error %d %q", road.name, what, code, text)
+	testing.expectf(t, code == dns.EDE_OTHER && text == OVER_BUDGET_TEXT, "%s: %s extended error %d %q", road.name, what, code, text)
 }
 
 // `bomb` handed to `finish_answer` as the upstream's reply to the question

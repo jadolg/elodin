@@ -3,7 +3,6 @@ package itest
 import "elodin:config"
 import "elodin:dns"
 import "elodin:dnssec"
-import "elodin:server"
 import "elodin:testkit"
 
 /*
@@ -199,7 +198,7 @@ run_dnssec_ds_budget_cases :: proc(r: ^Runner) {
 		check_eq_int(r, h.rcode, int(dns.Rcode.Serv_Fail), "rcode")
 		check(r, !h.ad, "AD is set")
 		code, text := extended_error_with_text(r, res.wire)
-		check_eq_int(r, code, server.EDE_NO_REACHABLE_AUTHORITY, "extended DNS error")
+		check_eq_int(r, code, dns.EDE_NO_REACHABLE_AUTHORITY, "extended DNS error")
 		check(r, text == dnssec.VERIFICATIONS_SPENT, "extra text %q", text)
 		_, tcp_after, _ := mock_counts(mock) // lint:allow only the TCP count is asked for
 		check(r, tcp_after > tcp_before, "the padded DS set was never fetched over TCP")

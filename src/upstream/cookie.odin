@@ -26,17 +26,11 @@ Held per upstream: a different server learns a different client cookie, so the
 cookie cannot be used to correlate this resolver across the servers it asks.
 */
 
-COOKIE_CLIENT_LEN :: 8
-@(private)
-COOKIE_SERVER_MIN :: 8
-@(private)
-COOKIE_SERVER_MAX :: 32
-
 @(private)
 Cookie :: struct {
-	client:        [COOKIE_CLIENT_LEN]u8,
+	client:        [dns.COOKIE_CLIENT_LEN]u8,
 	// What the server last gave us, empty until it has.
-	server:        [COOKIE_SERVER_MAX]u8,
+	server:        [dns.COOKIE_SERVER_MAX]u8,
 	server_len:    int,
 	/*
 	Whether this server has issued a cookie since it was last parked or moved:
@@ -102,7 +96,7 @@ attach_cookie :: proc(
 	ok: bool,
 	dry: bool,
 ) {
-	option: [COOKIE_CLIENT_LEN + COOKIE_SERVER_MAX]u8
+	option: [dns.COOKIE_CLIENT_LEN + dns.COOKIE_SERVER_MAX]u8
 	n := 0
 
 	sync.mutex_lock(&u.mu)
@@ -197,8 +191,8 @@ cookie_matches :: proc(u: ^Upstream, query, response: []u8) -> bool {
 	carried := false
 	if held || moved {
 		sent, carried = dns.peek_edns_option(query, .Cookie)
-		earlier := carried && len(sent) >= COOKIE_CLIENT_LEN && mem.compare(sent[:COOKIE_CLIENT_LEN], echoed[:]) != 0
-		expected = carried && (held || len(sent) > COOKIE_CLIENT_LEN || (moved && earlier))
+		earlier := carried && len(sent) >= dns.COOKIE_CLIENT_LEN && mem.compare(sent[:dns.COOKIE_CLIENT_LEN], echoed[:]) != 0
+		expected = carried && (held || len(sent) > dns.COOKIE_CLIENT_LEN || (moved && earlier))
 	}
 
 	raw, found := reply_cookie(response)
@@ -211,14 +205,14 @@ cookie_matches :: proc(u: ^Upstream, query, response: []u8) -> bool {
 	if !held && !moved {
 		sent, carried = dns.peek_edns_option(query, .Cookie)
 	}
-	if carried && len(sent) >= COOKIE_CLIENT_LEN {
-		copy(echoed[:], sent[:COOKIE_CLIENT_LEN])
+	if carried && len(sent) >= dns.COOKIE_CLIENT_LEN {
+		copy(echoed[:], sent[:dns.COOKIE_CLIENT_LEN])
 	}
-	if len(raw) != COOKIE_CLIENT_LEN &&
-	   (len(raw) < COOKIE_CLIENT_LEN + COOKIE_SERVER_MIN || len(raw) > COOKIE_CLIENT_LEN + COOKIE_SERVER_MAX) {
+	if len(raw) != dns.COOKIE_CLIENT_LEN &&
+	   (len(raw) < dns.COOKIE_CLIENT_LEN + dns.COOKIE_SERVER_MIN || len(raw) > dns.COOKIE_CLIENT_LEN + dns.COOKIE_SERVER_MAX) {
 		return false
 	}
-	for i in 0 ..< COOKIE_CLIENT_LEN {
+	for i in 0 ..< dns.COOKIE_CLIENT_LEN {
 		if raw[i] != echoed[i] {
 			return false
 		}
@@ -298,17 +292,17 @@ query sent before the address moved, and its server cookie is the old one's.
 @(private)
 learn_cookie :: proc(u: ^Upstream, response: []u8) {
 	raw, found := reply_cookie(response)
-	if !found || len(raw) < COOKIE_CLIENT_LEN {
+	if !found || len(raw) < dns.COOKIE_CLIENT_LEN {
 		return
 	}
-	server := raw[COOKIE_CLIENT_LEN:]
-	if len(server) < COOKIE_SERVER_MIN || len(server) > COOKIE_SERVER_MAX {
+	server := raw[dns.COOKIE_CLIENT_LEN:]
+	if len(server) < dns.COOKIE_SERVER_MIN || len(server) > dns.COOKIE_SERVER_MAX {
 		return
 	}
 
 	sync.mutex_lock(&u.mu)
 	defer sync.mutex_unlock(&u.mu)
-	if mem.compare(raw[:COOKIE_CLIENT_LEN], u.cookie.client[:]) != 0 {
+	if mem.compare(raw[:dns.COOKIE_CLIENT_LEN], u.cookie.client[:]) != 0 {
 		return
 	}
 	u.cookie.server_len = copy(u.cookie.server[:], server)

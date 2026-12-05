@@ -537,23 +537,30 @@ so `spec.hostname` is kept without them. RFC 9110 7.2: the port goes with it
 unless it is https's own, and it is the url's: `port:` is where to dial, which
 the target the url names does not change. A url that will not split, which
 config refuses before this runs, names no port. Built once, by `make_upstream`,
-into `allocator`.
+into `allocator`; false when it has no room.
 */
 @(private)
-doh_authority :: proc(hostname, url: string, allocator := context.temp_allocator) -> string {
+doh_authority :: proc(hostname, url: string, allocator := context.temp_allocator) -> (authority: string, ok: bool) #optional_ok {
 	_, is6 := netx.parse_ip6_address(hostname)
 	_, url_host, _, split := netx.split_url(url)
 	_, port, ported := netx.split_port(url_host)
 	bare := !split || !ported || port == 443 || port == 0
+	// Sized once for the longest: the brackets and a port `split_port` keeps
+	// within 65535. A builder that grows could be refused partway and hand back
+	// a prefix.
+	buf, err := make([]u8, len(hostname) + len("[]:65535"), allocator)
+	if err != nil {
+		return "", false
+	}
 	switch {
 	case is6 && bare:
-		return fmt.aprintf("[%s]", hostname, allocator = allocator)
+		return fmt.bprintf(buf, "[%s]", hostname), true
 	case is6:
-		return fmt.aprintf("[%s]:%d", hostname, port, allocator = allocator)
+		return fmt.bprintf(buf, "[%s]:%d", hostname, port), true
 	case bare:
-		return fmt.aprintf("%s", hostname, allocator = allocator)
+		return fmt.bprintf(buf, "%s", hostname), true
 	}
-	return fmt.aprintf("%s:%d", hostname, port, allocator = allocator)
+	return fmt.bprintf(buf, "%s:%d", hostname, port), true
 }
 
 /*

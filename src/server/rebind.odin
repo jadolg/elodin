@@ -445,7 +445,7 @@ rebind_nodata :: proc(
 	out_msg := dns.make_response(query, .No_Error, allocator)
 	soa := [1]dns.Record{synth_soa(q.name, live(s).cfg.blocking.block_ttl)}
 	out_msg.authority = soa[:]
-	attach_extended_error(&out_msg, EDE_BLOCKED, "rebind", allocator)
+	attach_extended_error(&out_msg, dns.EDE_BLOCKED, "rebind", allocator)
 
 	encoded, _, enc_err := dns.encode_message(out_msg, allocator, limit)
 	if enc_err != .None {

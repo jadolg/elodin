@@ -8,7 +8,6 @@ import "core:time"
 import "elodin:config"
 import "elodin:dns"
 import "elodin:server"
-import "elodin:upstream"
 
 /*
 DNS cookies on the client-facing path (RFC 7873, RFC 9018).
@@ -87,7 +86,7 @@ check_primed :: proc(r: ^Runner, res: Query_Result, rcode: dns.Rcode) -> (issued
 	if !check(r, found, "the priming answer carries no COOKIE option") || !check_eq_int(r, len(got), server.COOKIE_REPLY_LEN, "cookie length") {
 		return nil
 	}
-	check(r, slice.equal(got[:server.COOKIE_CLIENT_LEN], CLIENT_COOKIE), "the client cookie was not echoed")
+	check(r, slice.equal(got[:dns.COOKIE_CLIENT_LEN], CLIENT_COOKIE), "the client cookie was not echoed")
 	return got
 }
 
@@ -115,7 +114,7 @@ run_cookie_cases :: proc(r: ^Runner) {
 			got, found := find_cookie(r, res.wire)
 			if check(r, found, "the answer carries no COOKIE option") {
 				check_eq_int(r, len(got), server.COOKIE_REPLY_LEN, "cookie length")
-				check(r, slice.equal(got[:server.COOKIE_CLIENT_LEN], CLIENT_COOKIE), "the client cookie was not echoed")
+				check(r, slice.equal(got[:dns.COOKIE_CLIENT_LEN], CLIENT_COOKIE), "the client cookie was not echoed")
 			}
 		}
 	}
@@ -317,7 +316,7 @@ run_cookie_rate_limit_cases :: proc(r: ^Runner, upstream_port: int) {
 // Whether a forwarded cookie starts with the client's own.
 @(private = "file")
 forwarded_client_cookie :: proc(forwarded: []u8) -> bool {
-	return slice.equal(forwarded[:min(upstream.COOKIE_CLIENT_LEN, len(forwarded))], CLIENT_COOKIE)
+	return slice.equal(forwarded[:min(dns.COOKIE_CLIENT_LEN, len(forwarded))], CLIENT_COOKIE)
 }
 
 /*
@@ -394,7 +393,7 @@ run_upstream_cookie_cases :: proc(r: ^Runner) {
 				sent, found := find_cookie(r, mock_last_query(mock))
 				if check(r, found, "the upstream saw no cookie") {
 					// Nothing learned yet, so this is a client cookie alone.
-					check_eq_int(r, len(sent), upstream.COOKIE_CLIENT_LEN, "cookie length on the first query")
+					check_eq_int(r, len(sent), dns.COOKIE_CLIENT_LEN, "cookie length on the first query")
 				}
 
 				// The second query should carry what the first one learned.
@@ -403,8 +402,8 @@ run_upstream_cookie_cases :: proc(r: ^Runner) {
 					again, had := find_cookie(r, mock_last_query(mock))
 					if check(r, had, "the second query carried no cookie") {
 						// The client's own and the mock's server cookie.
-						check_eq_int(r, len(again), upstream.COOKIE_CLIENT_LEN + len(MOCK_SERVER_COOKIE), "cookie length on the second query")
-						check(r, slice.equal(again[:upstream.COOKIE_CLIENT_LEN], sent), "the client cookie changed between queries")
+						check_eq_int(r, len(again), dns.COOKIE_CLIENT_LEN + len(MOCK_SERVER_COOKIE), "cookie length on the second query")
+						check(r, slice.equal(again[:dns.COOKIE_CLIENT_LEN], sent), "the client cookie changed between queries")
 					}
 				}
 			}

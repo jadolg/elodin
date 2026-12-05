@@ -3,7 +3,6 @@ package upstream
 import "core:mem"
 import "core:net"
 import "core:sys/linux"
-import "core:sys/posix"
 import "core:time"
 import "elodin:dns"
 import "elodin:loop"
@@ -200,10 +199,8 @@ open_udp :: proc(endpoint: net.Endpoint) -> (net.UDP_Socket, bool) {
 		return {}, false
 	}
 	// A UDP connect sends nothing: it fixes the peer, and binds the random port.
-	storage: posix.sockaddr_in6
-	addr_len: posix.socklen_t
-	fill_sockaddr(endpoint, &storage, &addr_len)
-	if posix.connect(posix.FD(fd), cast(^posix.sockaddr)&storage, addr_len) != .OK {
+	addr, _, addr_ok := loop.sock_addr(endpoint)
+	if !addr_ok || linux.connect(fd, &addr) != .NONE {
 		linux.close(fd)
 		return {}, false
 	}

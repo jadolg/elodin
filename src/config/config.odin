@@ -207,7 +207,7 @@ client's OPT record about, and so the largest ceiling there is any point setting
 */
 MIN_UDP_RESPONSE :: dns.MAX_UDP_SIZE
 MAX_UDP_RESPONSE :: dns.MAX_EDNS_UDP_SIZE
-DEFAULT_MAX_UDP_RESPONSE :: 1232
+DEFAULT_MAX_UDP_RESPONSE :: dns.EDNS_UDP_SIZE
 
 /*
 The most reader threads `listeners.udp.readers` will accept.

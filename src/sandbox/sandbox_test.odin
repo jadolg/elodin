@@ -374,12 +374,12 @@ i386_getpid_page :: proc() -> (call: proc "c" (), ok: bool) {
 @(private = "file")
 I386_GETPID :: 20
 
-// A scratch directory with a file in it, for the Landlock tests.
+// A `testkit.private_dir` with a file in it, for the Landlock tests.
 @(private = "file")
 scratch_dir :: proc(t: ^testing.T, name: string, loc := #caller_location) -> (dir: string, ok: bool) {
-	dir = fmt.aprintf("/tmp/elodin-sandbox-test-%d-%s", posix.getpid(), name, allocator = context.temp_allocator)
-	if err := os.make_directory(dir); err != nil {
-		testing.expectf(t, false, "cannot make %s: %v", dir, err, loc = loc)
+	dir, ok = testkit.private_dir(fmt.tprintf("/tmp/elodin-sandbox-test-%s-", name))
+	if !ok {
+		testing.expectf(t, false, "cannot make a directory for %s", name, loc = loc)
 		return "", false
 	}
 	path := strings.concatenate({dir, "/existing"}, context.temp_allocator)

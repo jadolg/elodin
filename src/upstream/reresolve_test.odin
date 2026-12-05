@@ -258,7 +258,7 @@ test_an_upstream_hostname_is_asked_again_once_its_ttl_is_past :: proc(t: ^testin
 		sync.mutex_lock(&u.mu)
 		epoch := u.epoch
 		// A server cookie learned from the address held.
-		u.cookie.server_len = COOKIE_SERVER_MIN
+		u.cookie.server_len = dns.COOKIE_SERVER_MIN
 		client := u.cookie.client
 		u.proto = .H1
 		u.idle_died = 5 * time.Second
@@ -588,7 +588,7 @@ cookied_query :: proc(t: ^testing.T, u: ^Upstream) -> (query: []u8, ok: bool) {
 
 // A reply to `query` echoing `client`, with a server cookie behind it.
 @(private = "file")
-cookied_reply :: proc(t: ^testing.T, query: []u8, client: [COOKIE_CLIENT_LEN]u8) -> (reply: []u8, ok: bool) {
+cookied_reply :: proc(t: ^testing.T, query: []u8, client: [dns.COOKIE_CLIENT_LEN]u8) -> (reply: []u8, ok: bool) {
 	msg, derr := dns.decode_message(query, context.temp_allocator)
 	if !testing.expectf(t, derr == .None, "cannot decode the query: %v", derr) {
 		return nil, false
@@ -597,10 +597,10 @@ cookied_reply :: proc(t: ^testing.T, query: []u8, client: [COOKIE_CLIENT_LEN]u8)
 	if !testing.expectf(t, eerr == .None, "cannot encode the reply: %v", eerr) {
 		return nil, false
 	}
-	option: [COOKIE_CLIENT_LEN + COOKIE_SERVER_MIN]u8
+	option: [dns.COOKIE_CLIENT_LEN + dns.COOKIE_SERVER_MIN]u8
 	echoed := client
-	copy(option[:COOKIE_CLIENT_LEN], echoed[:])
-	option[COOKIE_CLIENT_LEN], option[len(option) - 1] = 0x5e, 0x5e
+	copy(option[:dns.COOKIE_CLIENT_LEN], echoed[:])
+	option[dns.COOKIE_CLIENT_LEN], option[len(option) - 1] = 0x5e, 0x5e
 	out, set_ok := dns.set_edns_option(wire, .Cookie, option[:], context.temp_allocator)
 	return out, testing.expect(t, set_ok, "cannot set the reply's cookie")
 }
@@ -671,7 +671,7 @@ test_replies_to_queries_from_before_a_move_keep_their_cookie :: proc(t: ^testing
 	sync.mutex_lock(&u.mu)
 	learned = u.cookie.server_len
 	sync.mutex_unlock(&u.mu)
-	testing.expect_value(t, learned, COOKIE_SERVER_MIN)
+	testing.expect_value(t, learned, dns.COOKIE_SERVER_MIN)
 	free_all(context.temp_allocator)
 }
 
@@ -773,7 +773,7 @@ rolled_over_member :: proc(t: ^testing.T, close_window: bool) -> (u: ^Upstream, 
 		return nil, nil, false
 	}
 	sent, carried := dns.peek_edns_option(query, .Cookie)
-	if !testing.expect(t, carried && len(sent) == COOKIE_CLIENT_LEN, "the premise: the query after the rollover carries the new client cookie alone") {
+	if !testing.expect(t, carried && len(sent) == dns.COOKIE_CLIENT_LEN, "the premise: the query after the rollover carries the new client cookie alone") {
 		destroy(u)
 		return nil, nil, false
 	}
