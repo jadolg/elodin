@@ -703,7 +703,9 @@ One_List :: struct {
 	listener: net.TCP_Socket,
 	body:     string,
 	count:    int,
-	// Requests answered whole, read once the thread is joined.
+	// Requests answered, whether or not the answer got through, and those
+	// answered whole; both read once the thread is joined.
+	asked:    int,
 	served:   int,
 }
 
@@ -735,6 +737,7 @@ serve_one_list :: proc(one: ^One_List) {
 		_, herr := net.send_tcp(client, transmute([]u8)head)
 		_, berr := net.send_tcp(client, transmute([]u8)one.body)
 		net.close(client)
+		one.asked += 1
 		if herr == nil && berr == nil {
 			one.served += 1
 		}
@@ -769,7 +772,7 @@ start_one_list :: proc(
 		net.close(listener)
 		return
 	}
-	one^ = One_List{listener, body, count, 0}
+	one^ = One_List{listener = listener, body = body, count = count}
 	server = thread.create_and_start_with_poly_data(one, serve_one_list)
 	if !testing.expect(t, server != nil, "cannot start the list server", loc = loc) {
 		net.close(listener)
@@ -1600,7 +1603,7 @@ test_a_rebuild_downloads_each_list_once :: proc(t: ^testing.T) {
 		}
 		for l in 0 ..< 2 {
 			stop_one_list(&ones[l], servers[l])
-			testing.expectf(t, ones[l].served <= 1, "run %d: list %d was downloaded %d times", fail_at, l, ones[l].served)
+			testing.expectf(t, ones[l].asked <= 1, "run %d: list %d was downloaded %d times", fail_at, l, ones[l].asked)
 		}
 		if f.seen < fail_at {
 			testing.expect(t, blocked_count(&s, "once-0", N) == N && blocked_count(&s, "once-1", N) == N, "a rebuild with every allocation granted is not whole")

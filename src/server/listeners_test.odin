@@ -916,6 +916,10 @@ test_the_wait_for_a_message_is_not_spent_on_reading_it :: proc(t: ^testing.T) {
 		return
 	}
 	defer net.close(accepted)
+	// Both halves in before the reads, so the socket wait each read is armed with
+	// - what is left of the budget by `stepped_clock` - never runs out on a sender
+	// the scheduler held back.
+	thread.join(client)
 	// Long, so that what ends a read here is the budget and never the socket.
 	if !set_wait(t, accepted, .Receive_Timeout, 5 * time.Second) {
 		return

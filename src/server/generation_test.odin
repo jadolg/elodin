@@ -715,12 +715,14 @@ test_a_reload_that_adds_a_list_keeps_each_lists_history :: proc(t: ^testing.T) {
 	that loaded before is then unavailable. Its rules stay in effect, which is
 	what `reload_filters` does for a list it has a record of loading.
 	*/
-	dir, made := testkit.private_dir("/tmp/elodin-server-generation-test-lists-")
+	LISTS_DIR_PREFIX :: "/tmp/elodin-server-generation-test-lists-"
+	testkit.sweep_private_dirs(LISTS_DIR_PREFIX)
+	dir, made := testkit.private_dir(LISTS_DIR_PREFIX)
 	if !testing.expect(t, made, "cannot make the lists' cache directory") {
 		return
 	}
 	defer delete(dir, runtime.heap_allocator())
-	defer os.remove(dir)
+	defer os.remove_all(dir)
 	LISTS :: `blocking: {{ enabled: true, cache_dir: %q, lists: [%s] }}`
 	a_list := `{ name: a, url: "http://127.0.0.1:1/a.txt" }`
 	b_list := `{ name: b, url: "http://127.0.0.1:1/b.txt" }`
