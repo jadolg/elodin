@@ -124,15 +124,8 @@ test_udp_receive_buffer_is_a_size :: proc(t: ^testing.T) {
 // sitting in the file looking like a setting.
 @(test)
 test_reader_settings_are_udp_only :: proc(t: ^testing.T) {
-	_, err := load_string(
-		MINIMAL + "listeners:\n  tcp:\n    readers: 4\n    receive_buffer: 4MiB\n",
-		context.temp_allocator,
-	)
-	e, has := err.?
-	if testing.expect(t, has, "reader settings under a stream listener were accepted") {
-		testing.expect_value(t, len(e.messages), 2)
-		testing.expect_value(t, e.messages[0], "listeners.tcp.readers: unknown key")
-		testing.expect_value(t, e.messages[1], "listeners.tcp.receive_buffer: unknown key")
-	}
+	src := MINIMAL + "listeners:\n  tcp:\n    readers: 4\n    receive_buffer: 4MiB\n"
+	expect_refused(t, src, "listeners.tcp.readers: unknown key", exact = true, count = 2)
+	expect_refused(t, src, "listeners.tcp.receive_buffer: unknown key", exact = true, count = 2)
 	free_all(context.temp_allocator)
 }

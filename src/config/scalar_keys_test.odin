@@ -1,6 +1,5 @@
 package config
 
-import "core:slice"
 import "core:strings"
 import "core:testing"
 
@@ -55,19 +54,13 @@ plaintext sent with nothing said.
 */
 @(test)
 test_upstream_type_list_does_not_load_as_udp :: proc(t: ^testing.T) {
-	src := "upstream:\n  servers:\n    - address: 1.1.1.1\n      type: [tls]\n"
-	cfg, err := load_string(src, context.temp_allocator)
-	e, has := err.?
-	if !testing.expectf(t, has, "type: [tls] loaded, as %v", cfg.upstream.servers) {
-		return
-	}
 	// Refused for the `type`, not for some other reason that would pass this
 	// with the list still read as no `type`.
-	testing.expectf(
+	expect_refused(
 		t,
-		slice.contains(e.messages, "upstream.servers[0].type: expected a string"),
-		"refused for something else: %v",
-		e.messages,
+		"upstream:\n  servers:\n    - address: 1.1.1.1\n      type: [tls]\n",
+		"upstream.servers[0].type: expected a string",
+		exact = true,
 	)
 }
 
@@ -75,11 +68,11 @@ test_upstream_type_list_does_not_load_as_udp :: proc(t: ^testing.T) {
 // quoted empty string is still a word nobody knows.
 @(test)
 test_upstream_type_null_keeps_default :: proc(t: ^testing.T) {
-	cfg, err := load_string(
+	cfg, ok := expect_loads(
+		t,
 		"upstream:\n  servers:\n    - address: 1.1.1.1\n      type: ~\n    - url: https://9.9.9.9/dns-query\n      type:\n",
-		context.temp_allocator,
 	)
-	if !testing.expectf(t, err == nil, "%v", err) {
+	if !ok {
 		return
 	}
 	testing.expect_value(t, cfg.upstream.servers[0].kind, Upstream_Kind.UDP)
@@ -99,16 +92,16 @@ test_upstream_type_null_keeps_default :: proc(t: ^testing.T) {
 test_blocking_response_null_is_zero_ip :: proc(t: ^testing.T) {
 	for v in ([]string{"null", "Null", "NULL", "\"null\""}) {
 		src := strings.concatenate({MINIMAL + "blocking:\n  response: ", v, "\n"}, context.temp_allocator)
-		cfg, err := load_string(src, context.temp_allocator)
-		if !testing.expectf(t, err == nil, "%s: %v", v, err) {
+		cfg, ok := expect_loads(t, src)
+		if !ok {
 			continue
 		}
 		testing.expectf(t, cfg.blocking.response == .Zero_IP, "%s: %v", v, cfg.blocking.response)
 	}
 	for v in ([]string{"~", ""}) {
 		src := strings.concatenate({MINIMAL + "blocking:\n  response: ", v, "\n"}, context.temp_allocator)
-		cfg, err := load_string(src, context.temp_allocator)
-		if !testing.expectf(t, err == nil, "%q: %v", v, err) {
+		cfg, ok := expect_loads(t, src)
+		if !ok {
 			continue
 		}
 		testing.expectf(t, cfg.blocking.response == .NX_Domain, "%q: %v", v, cfg.blocking.response)

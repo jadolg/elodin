@@ -6,7 +6,7 @@ import "core:testing"
 
 /*
 What may be in flight is sized by memory alone: a query waiting on an upstream
-costs no CPU, so two cores carry as many as thirty-two - what binds is what each
+costs no CPU, so two cores carry as many as sixty-four - what binds is what each
 can come to hold (`QUERY_MEMORY_BYTES`), against an eighth of memory.
 */
 @(test)
@@ -288,10 +288,10 @@ test_configured_max_pending_wins :: proc(t: ^testing.T) {
 /*
 A route's pool counts too, which is the whole reason this is a procedure.
 
-`main` builds one group per `upstream.zones` entry, so a configuration with
-routes holds several pools rather than one; counting only the top-level servers
-would under-report the descriptors a routed configuration wants by exactly the
-part that grows with the routing.
+`server.build_upstreams` builds one group per `upstream.zones` entry, so a
+configuration with routes holds several pools rather than one; counting only the
+top-level servers would under-report the descriptors a routed configuration
+wants by exactly the part that grows with the routing.
 */
 @(test)
 test_pooled_upstream_connections_counts_every_route :: proc(t: ^testing.T) {

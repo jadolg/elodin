@@ -62,8 +62,7 @@ test_a_ttl_outside_rfc_2181_range_is_refused :: proc(t: ^testing.T) {
 			v:    string,
 			secs: u32,
 		}{{"5m", 300}, {"3600", 3600}, {"0x12c", 300}, {"0o454", 300}, {"+300", 300}, {"1.5m", 90}, {"2.3h", 8280}, {"\"0x12c\"", 300}, {"\"+300\"", 300}, {"\"300\"", 300}}) {
-		cfg, err := load_string(rw(c.v), context.temp_allocator)
-		if testing.expectf(t, err == nil, "%s refused: %v", c.v, err) {
+		if cfg, ok := expect_loads(t, rw(c.v)); ok {
 			testing.expectf(t, cfg.rewrites[0].ttl == c.secs, "%s read as %d", c.v, cfg.rewrites[0].ttl)
 		}
 	}
