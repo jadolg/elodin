@@ -405,6 +405,94 @@ test_a_drain_reads_on_only_from_a_frames_start :: proc(t: ^testing.T) {
 }
 
 /*
+A stream whose header block is still open when the drain refuses it is gone
+before its CONTINUATION arrives. The block is still decoded, keeping HPACK in
+step, for no stream, and the drain reads on to the credit for the left body.
+*/
+@(test)
+test_a_drain_decodes_an_open_header_block_for_no_stream :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	allocator := track_allocations(&track)
+	released: Released
+	shut := [6]u8{0, u8(Setting.Initial_Window_Size), 0, 0, 0, 0}
+	increment := [4]u8{0, 0, 1, 0}
+	ping := [8]u8{}
+	block := request_block()
+	half := len(block) / 2
+	head := concat(
+		transmute([]u8)string(PREFACE),
+		frame_bytes(.Settings, 0, 0, shut[:]),
+		frame_bytes(.Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 1, block),
+		frame_bytes(.Headers, FLAG_END_STREAM, 3, block[:half]),
+	)
+	trailing_len := FRAME_HEADER_SIZE + len(ping)
+	// Off the temp allocator, which `serve` resets between frames.
+	input := concat(
+		head,
+		frame_bytes(.Continuation, FLAG_END_HEADERS, 3, block[half:]),
+		frame_bytes(.Window_Update, 0, 1, increment[:]),
+		frame_bytes(.Ping, 0, 0, ping[:]),
+		allocator = context.allocator,
+	)
+	defer delete(input)
+	sh := Stopping_Harness {
+		h       = {in_data = input},
+		stop_at = len(head),
+	}
+	c := make_conn(IO{user = &sh, read = stopping_read, write = serve_harness_write}, answer_owned, &released, allocator)
+	c.release = count_release
+	c.write_timeout = REGRESSION_WAIT
+	c.stop = &sh.stop
+
+	serve(c)
+
+	bytes, ended, refused := 0, false, 0
+	pos := 0
+	for fh in next_frame(sh.h.written[:], &pos) {
+		if fh.type == .Data && fh.stream_id == 1 {
+			bytes += fh.length
+			ended = fh.flags & FLAG_END_STREAM != 0
+		}
+		if fh.type == .Rst_Stream && fh.stream_id == 3 {
+			refused += 1
+		}
+	}
+	testing.expect_value(t, refused, 1)
+	testing.expectf(t, bytes == ANSWER_SIZE && ended, "%d bytes of DATA, ended %v", bytes, ended)
+	testing.expect_value(t, released.calls, 1)
+	testing.expectf(t, sh.h.in_pos == len(input) - trailing_len, "read %d bytes of %d", sh.h.in_pos, len(input))
+	delete(sh.h.written)
+	conn_done(t, c, &track, "drain past an open header block")
+}
+
+// The stream a drain refuses with its header block open is no longer the block's.
+@(test)
+test_a_drain_leaves_no_open_header_block_on_a_stream_it_refused :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	allocator := track_allocations(&track)
+	log: Frame_Log
+	released: Released
+	c := waiting_conn(t, &log, &released, allocator)
+	block := request_block()
+	testing.expect(
+		t,
+		handle_headers(c, Frame_Header{length = len(block) / 2, type = .Headers, flags = FLAG_END_STREAM, stream_id = 3}, block[:len(block) / 2]),
+		"a frame the case builds on was refused",
+	)
+	// The premise: stream 3's block is open, and its stream is the block's.
+	testing.expect_value(t, c.continuation_on, 3)
+	testing.expect(t, c.block_stream != nil && c.block_stream == c.streams[3], "stream 3 is not the open block's")
+
+	drain(c)
+
+	testing.expect_value(t, count_frames(&log, .Rst_Stream, 3), 1)
+	testing.expect(t, c.block_stream == nil, "the open block still names the stream the drain refused")
+	delete(c.header_block)
+	c.header_block = nil
+	conn_done(t, c, &track, "drain refusing an open block", &log)
+}
+
+/*
 A connection error in a frame the drain reads is said with a second GOAWAY
 carrying its code, under the last stream id the first named (RFC 9113 5.4.1, 6.8).
 */

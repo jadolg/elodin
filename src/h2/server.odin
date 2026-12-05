@@ -478,6 +478,10 @@ read the stop cut short partway through a frame has left the next one's start
 unknown, and nothing more is read. A connection error in what is read is said
 with a second GOAWAY carrying its code, under the last stream id already named
 (sections 5.4.1 and 6.8).
+
+Nothing is read until every handler is done, so one that waits on the window in
+`write_body` - a body given without `Response.owned` - holds the drain until its
+deadline and is then reset. A body given with `owned` never waits there.
 */
 @(private)
 drain :: proc(c: ^Conn, framed := true) {
@@ -490,6 +494,11 @@ drain :: proc(c: ^Conn, framed := true) {
 		// A body left in `owned` is a stream that was answered.
 		if !s.dispatched && s.owned == nil && s.state != .Closed {
 			append(&refused, s)
+			// A block it has open is still decoded, keeping HPACK in step, for
+			// no stream; see `finish_headers`.
+			if s == c.block_stream {
+				c.block_stream = nil
+			}
 		}
 	}
 	loop.unlock(&c.mu)
