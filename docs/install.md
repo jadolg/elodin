@@ -463,7 +463,9 @@ cached answer it has no reason to, in this order:
    runs, and every upstream group, trust anchor and cookie secret a change needs
    is built before anything is swapped in. A file that fails any of that is
    logged (`reload: ... is not usable; keeping the configuration already in
-   effect`) and changes nothing. A query already being answered finishes under
+   effect`) and changes nothing. So does a file there is no memory to read
+   whole (`there is no memory to read the configuration`), which at startup
+   ends the process instead. A query already being answered finishes under
    the configuration it started with. A change to the rule sets rebuilds them
    afterwards on the blocklists' own thread, once any rebuild in progress is
    over (`reload: the rules are rebuilt once the rebuild in progress is over`).

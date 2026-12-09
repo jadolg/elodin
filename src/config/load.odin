@@ -1,5 +1,6 @@
 package config
 
+import "base:runtime"
 import "core:fmt"
 import "core:mem"
 import "core:os"
@@ -51,18 +52,62 @@ load_file :: proc(
 	err: Maybe(Load_Error),
 ) {
 	data, read_err := os.read_entire_file(path, allocator)
+	// The file read, and `allocator` refused the room to hold it.
+	if _, refused := read_err.(runtime.Allocator_Error); refused {
+		return {}, Load_Error{out_of_memory[:]}
+	}
 	if read_err != nil {
-		msgs := make([]string, 1, allocator)
-		msgs[0] = fmt.aprintf("cannot read config file %q: %v", quote.Quoted(path), read_err, allocator = allocator)
+		msgs, made := dns.alloc_slice([]string, 1, allocator)
+		if !made {
+			return {}, Load_Error{out_of_memory[:]}
+		}
+		// Watched, as `aprintf` hands back what it had written by a refusal: a
+		// message cut short, or none.
+		dry := false
+		watch := dns.Dry_Watch{allocator, &dry}
+		msgs[0] = fmt.aprintf("cannot read config file %q: %v", quote.Quoted(path), read_err, allocator = dns.dry_watch_allocator(&watch))
+		if dry {
+			return {}, Load_Error{out_of_memory[:]}
+		}
 		return {}, Load_Error{msgs}
 	}
 	return load_string(string(data), allocator, tls_files)
 }
 
+// What a load is refused with where its allocator, or the temp allocator, refused a request.
+@(rodata)
+out_of_memory := [1]string{"there is no memory to read the configuration"}
+
+/*
+The configuration in `src`, allocated from `allocator`, or every reason it is
+refused. Refused with `out_of_memory` alone where `allocator` or the temp
+allocator refuses any request the load makes: a refused append or map insert
+drops its entry without a word, and a configuration built short is one missing
+a server, a list or a check.
+*/
 load_string :: proc(src: string, allocator := context.allocator, tls_files := true) -> (cfg: Config, err: Maybe(Load_Error)) {
+	heap := dns.kept_watch(allocator)
+	if heap == nil {
+		return {}, Load_Error{out_of_memory[:]}
+	}
+	temp := dns.Dry_Watch{context.temp_allocator, &heap.dry}
+	context.temp_allocator = dns.dry_watch_allocator(&temp)
+	cfg, err = load_watched(src, dns.dry_watch_allocator(&heap.watch), tls_files)
+	if heap.dry {
+		return {}, Load_Error{out_of_memory[:]}
+	}
+	return cfg, err
+}
+
+@(private)
+load_watched :: proc(src: string, allocator: mem.Allocator, tls_files: bool) -> (cfg: Config, err: Maybe(Load_Error)) {
 	root, perr := yaml.parse(src, allocator)
 	if e, has := perr.?; has {
-		msgs := make([]string, 1, allocator)
+		msgs, made := dns.alloc_slice([]string, 1, allocator)
+		if !made {
+			// The watch saw it, and `load_string` says so.
+			return {}, nil
+		}
 		msgs[0] = fmt.aprintf("line %d: %s", e.line, e.msg, allocator = allocator)
 		return {}, Load_Error{msgs}
 	}
@@ -549,7 +594,10 @@ load_rebind :: proc(l: ^Loader, cfg: ^Config) {
 		*/
 		ROOT :: "exempts every name; set rebind.enabled to false if that is what you mean"
 
-		out := make([]string, len(list), l.allocator)
+		out, made := dns.alloc_slice([]string, len(list), l.allocator)
+		if !made {
+			return
+		}
 		kept := 0
 		for entry, i in list {
 			// The wildcard and empty-label refusals with it, shared with

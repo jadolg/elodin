@@ -4,6 +4,7 @@ import "core:math"
 import "core:strconv"
 import "core:strings"
 import "core:time"
+import "elodin:dns"
 import "elodin:netx"
 
 // Look a key up in a mapping. Returns nil for a missing key or a non-mapping.
@@ -299,8 +300,9 @@ duration_unit :: proc(unit: string) -> (scale: f64, ok: bool) {
 	return 0, false
 }
 
-// Convenience for `key: value` or `key: [a, b]`, both yielding a string slice.
-as_string_list :: proc(n: ^Node, allocator := context.allocator) -> ([]string, bool) {
+// Convenience for `key: value` or `key: [a, b]`, both yielding a string slice;
+// false for another shape, and where `allocator` refuses the slice.
+as_string_list :: proc(n: ^Node, allocator := context.allocator) -> (out: []string, ok: bool) {
 	if n == nil {
 		return nil, false
 	}
@@ -308,17 +310,17 @@ as_string_list :: proc(n: ^Node, allocator := context.allocator) -> ([]string, b
 		if is_null(n) {
 			return nil, true
 		}
-		out := make([]string, 1, allocator)
+		out = dns.alloc_slice([]string, 1, allocator) or_return
 		out[0] = n.scalar
 		return out, true
 	}
 	if n.kind != .Sequence {
 		return nil, false
 	}
-	out := make([]string, len(n.seq), allocator)
+	out = dns.alloc_slice([]string, len(n.seq), allocator) or_return
 	for item, i in n.seq {
-		s, ok := as_string(item)
-		if !ok {
+		s, is_string := as_string(item)
+		if !is_string {
 			delete(out, allocator)
 			return nil, false
 		}

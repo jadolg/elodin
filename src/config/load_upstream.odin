@@ -364,7 +364,10 @@ load_route_domains :: proc(
 	ROOT :: "routes every name; put those servers in upstream.servers if that is what you mean"
 
 	domains_path := fmt.tprintf("%s.domains", path)
-	out := make([]string, len(list), l.allocator)
+	out, made := dns.alloc_slice([]string, len(list), l.allocator)
+	if !made {
+		return nil
+	}
 	kept := 0
 	for written, j in list {
 		domain, good := canonical_zone_entry(l, written, domains_path, j, ROOT)
