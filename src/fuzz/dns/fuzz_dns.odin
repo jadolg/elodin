@@ -96,7 +96,8 @@ The cut `fit_response` and `cache.get` make before anything is read
 and one byte short of the input's own length. The input's length, not the
 encoded one `reencode` uses: the cut works on the input's bytes, so that is the
 length a limit has to fall short of to cut anything. A message that
-reads whole reads cut, `kept` says whether anything was cut, and the cut fits to
+reads whole reads cut - each name reads only bytes before the end of its own
+pointer (issue #886) - `kept` says whether anything was cut, and the cut fits to
 the answer and authority records and the rcode the whole message fits to: the
 records it leaves out are ones no fit to the limit writes.
 */

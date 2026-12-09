@@ -170,6 +170,24 @@ header_pointer_answer :: proc(allocator := context.allocator) -> []u8 {
 }
 
 @(private = "file")
+OVER_POINTER_QNAME :: "overptr.wire.test."
+
+// The question, an A record at it ending in the octet 2, and a second A record
+// whose owner points at that octet: a label of two octets, the pointer itself,
+// ended by the zero that starts its type. The labels run over the pointer that
+// led to them, so they are no prior occurrence of a name (issue #886).
+@(private = "file")
+over_pointer_answer :: proc(allocator := context.allocator) -> []u8 {
+	msg := make([dynamic]u8, allocator)
+	append(&msg, 0, 0, 0x81, 0x80, 0, 1, 0, 2, 0, 0, 0, 0)
+	append(&msg, 7, 'o', 'v', 'e', 'r', 'p', 't', 'r', 4, 'w', 'i', 'r', 'e', 4, 't', 'e', 's', 't', 0, 0, 1, 0, 1)
+	append(&msg, 0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 2)
+	two := len(msg) - 1
+	append(&msg, 0xc0, u8(two), 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 9)
+	return msg[:]
+}
+
+@(private = "file")
 OVER_BUDGET_QNAME :: "overbudget.wire.test."
 
 @(private = "file")
@@ -350,6 +368,9 @@ run_wire_cases :: proc(r: ^Runner) {
 	header_pointer := header_pointer_answer(context.allocator)
 	defer delete(header_pointer)
 	mock_reply(mock, HEADER_POINTER_QNAME, u16(dns.Type.A), header_pointer)
+	over_pointer := over_pointer_answer(context.allocator)
+	defer delete(over_pointer)
+	mock_reply(mock, OVER_POINTER_QNAME, u16(dns.Type.A), over_pointer)
 
 	if !mock_start_or_skip(r, mock, "wire") {
 		return
@@ -610,6 +631,32 @@ run_wire_cases :: proc(r: ^Runner) {
 			}
 			check_eq_int(r, asked(r, cached_port, mock, FLAT_QNAME), 1, "upstream queries for a readable answer asked twice")
 			check_eq_int(r, asked(r, cached_port, mock, HEADER_POINTER_QNAME), 2, "upstream queries for an answer pointing into the header asked twice")
+		}
+	}
+	end_case(r)
+
+	start_case(r, "malformed: an upstream answer whose name runs over its own pointer is not read, and not cached")
+	{
+		/*
+		Issue #886. The second owner's labels run over the pointer that led to
+		them, so they lie in no prefix of the message that ends at it: the
+		answer cut for a client's payload size would read differently from the
+		whole. The decoder refuses the pointer, so the answer is one this server
+		has not read, and is never stored, like the header pointer above.
+		*/
+		_, derr := dns.decode_message(over_pointer, context.temp_allocator)
+		check(r, derr == .Bad_Pointer, "the premise: the answer reads as %v, not as a bad pointer", derr)
+		cached_port := next_port(r)
+		cached_cfg := config_passthrough(cached_port, upstream_port, cache = "{ enabled: true }")
+		cached, started := start_server(r, Server_Options{config = cached_cfg, udp_port = cached_port, tcp_port = cached_port})
+		if started {
+			defer stop_server(&cached)
+			before := mock_total(mock)
+			for i in 0 ..< 2 {
+				res := query_udp(cached_port, build_query(OVER_POINTER_QNAME, u16(dns.Type.A), edns_size = config.DEFAULT_MAX_UDP_RESPONSE))
+				check(r, res.ok, "query %d: no response", i)
+			}
+			check_eq_int(r, mock_total(mock) - before, 2, "upstream queries for an answer whose name runs over its pointer asked twice")
 		}
 	}
 	end_case(r)

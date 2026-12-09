@@ -33,11 +33,63 @@ append_escaped_byte :: proc(buf: []u8, n: int, c: u8) -> int {
 }
 
 /*
+Why `n` bytes at `pos` of `msg` cannot be read for a name whose reading has to
+stop at `limit`: past the end of `msg`, a short buffer, and past `limit` within
+it, a pointer that did not lead to a prior occurrence (`decode_name`).
+*/
+@(private)
+name_read_fault :: proc "contextless" (msg: []u8, pos, n, limit: int) -> Decode_Error {
+	if pos < 0 || pos + n > len(msg) {
+		return .Short_Buffer
+	}
+	if pos + n > limit {
+		return .Bad_Pointer
+	}
+	return .None
+}
+
+/*
+Follows the compression pointer at `pos` by `decode_name`'s rule, for a name
+whose labels since the last hop began at `start^` and must end by `limit^`: the
+pointer's two octets end by `limit^`, and its target is before `start^` and past
+the header. The two move to the target, which is returned.
+*/
+@(private)
+follow_pointer :: proc "contextless" (msg: []u8, pos: int, start, limit: ^int) -> (target: int, err: Decode_Error) {
+	if fault := name_read_fault(msg, pos, 2, limit^); fault != .None {
+		return 0, fault
+	}
+	target = int(be16(msg, pos) & 0x3fff)
+	// Nor into the header, where no name lives: one that does reads the ID, the
+	// flags or a count as label data, and those are bytes this server writes in
+	// place - the ID for each client, AD, and ARCOUNT when an OPT record is
+	// appended or cut - so the name a client reads would not be the one checked
+	// here (issue #605). RFC 1035 section 4.1.4 and RFC 9267 section 2 are
+	// silent on it; Knot refuses it (`knot_dname_wire_check`), BIND and Unbound
+	// do not. A standalone name has no header, and no pointer either.
+	if target >= start^ || target < HEADER_SIZE {
+		return 0, .Bad_Pointer
+	}
+	start^, limit^ = target, start^
+	return target, .None
+}
+
+/*
 Decode a domain name starting at `offset`.
 
 Returns the presentation form, plus the offset of the first byte after the name
 *in the section being parsed* (following a compression pointer does not advance
 the caller's cursor past the pointer itself).
+
+A pointer leads to "a prior occurance of the same name" (RFC 1035 section
+4.1.4), which lies wholly before the labels read so far: so its target is before
+where they start, and the labels read from it end before there too. RFC 9267
+section 2 asks only for a target before the pointer, which lets the labels at
+it run on over the pointer and past the record holding it; BIND's
+`dns_name_fromwire` holds each target below the last (`biggest_pointer`). Read
+this way, every byte a name reads lies before the end of its own pointer, so a
+prefix of the message reads each name in it as the whole message does
+(`cut_to_fit`, issue #886).
 */
 decode_name :: proc(msg: []u8, offset: int, allocator := context.allocator) -> (name: string, next: int, err: Decode_Error) {
 	buf: [MAX_NAME_PRESENTATION]u8
@@ -47,10 +99,12 @@ decode_name :: proc(msg: []u8, offset: int, allocator := context.allocator) -> (
 	next = -1
 	wire_len := 0
 	jumps := 0
+	// Where the labels read since the last jump start, and where they must end.
+	start, limit := offset, len(msg)
 
 	for {
-		if pos < 0 || pos >= len(msg) {
-			return "", 0, .Short_Buffer
+		if fault := name_read_fault(msg, pos, 1, limit); fault != .None {
+			return "", 0, fault
 		}
 		n := msg[pos]
 
@@ -72,8 +126,8 @@ decode_name :: proc(msg: []u8, offset: int, allocator := context.allocator) -> (
 				return cloned, next, .None
 			}
 			label_len := int(n)
-			if pos + 1 + label_len > len(msg) {
-				return "", 0, .Short_Buffer
+			if fault := name_read_fault(msg, pos, 1 + label_len, limit); fault != .None {
+				return "", 0, fault
 			}
 			wire_len += 1 + label_len
 			// The 255 of RFC 1035 2.3.4 counts the whole encoding, and every
@@ -93,27 +147,15 @@ decode_name :: proc(msg: []u8, offset: int, allocator := context.allocator) -> (
 			pos += 1 + label_len
 
 		case 0xc0:
-			if pos + 1 >= len(msg) {
-				return "", 0, .Short_Buffer
+			target, fault := follow_pointer(msg, pos, &start, &limit)
+			if fault != .None {
+				return "", 0, fault
 			}
-			target := (int(n & 0x3f) << 8) | int(msg[pos + 1])
 			if next < 0 {
 				next = pos + 2
 			}
-			// A pointer must always point backwards; that alone bounds the
-			// walk, but keep an explicit counter as a second line of defence.
-			//
-			// Nor into the header, where no name lives: one that does reads
-			// the ID, the flags or a count as label data, and those are bytes
-			// this server writes in place - the ID for each client, AD, and
-			// ARCOUNT when an OPT record is appended or cut - so the name a
-			// client reads would not be the one checked here (issue #605).
-			// RFC 1035 section 4.1.4 and RFC 9267 section 2 are silent on it;
-			// Knot refuses it (`knot_dname_wire_check`), BIND and Unbound do
-			// not. A standalone name has no header, and no pointer either.
-			if target >= pos || target < HEADER_SIZE {
-				return "", 0, .Bad_Pointer
-			}
+			// Each target is below the last, which alone bounds the walk; the
+			// counter is a second line of defence.
 			jumps += 1
 			if jumps > MAX_NAME_WIRE / 2 {
 				return "", 0, .Loop_Detected

@@ -332,16 +332,15 @@ skip_name :: proc(msg: []u8, pos: int, pointers := true) -> (next: int, ok: bool
 /*
 Whether the name at `pos` is the root: a zero octet, or a compression pointer
 that leads to one (RFC 1035 section 4.1.4), which is the name the decoder reads
-as ".". A pointer that does not point backwards, one into the header, or one
-past the jumps `decode_name` follows, is not root, so the two agree on every
-owner.
+as ".". A pointer `follow_pointer` refuses, or one past the jumps `decode_name`
+follows, is not root, so the two agree on every owner.
 */
 @(private)
 name_is_root :: proc(msg: []u8, pos: int) -> bool {
-	p := pos
-	for jumps := 0; p + 1 < len(msg) && msg[p] & 0xc0 == 0xc0; jumps += 1 {
-		target := int(be16(msg, p) & 0x3fff)
-		if target >= p || target < HEADER_SIZE || jumps == MAX_NAME_WIRE / 2 {
+	p, start, limit := pos, pos, len(msg)
+	for jumps := 0; p < len(msg) && msg[p] & 0xc0 == 0xc0; jumps += 1 {
+		target, err := follow_pointer(msg, p, &start, &limit)
+		if err != .None || jumps == MAX_NAME_WIRE / 2 {
 			return false
 		}
 		p = target
@@ -963,40 +962,36 @@ ttl_run_settle :: proc(msg: []u8, run: Ttl_Run) {
 /*
 Whether the names at `a` and `b` in `msg` are one name, compression pointers
 followed and letters compared without regard to ASCII case (RFC 4343). False
-for any that cannot be read, or that points forwards, at itself or into the
-header, which `decode_name` refuses too. Bounded by `2 * MAX_NAME_WIRE` steps besides, as a
+for any that cannot be read, or holds a pointer `follow_pointer` refuses, as
+`decode_name` refuses them too. Bounded by `2 * MAX_NAME_WIRE` steps besides, as a
 name holds at most `MAX_NAME_WIRE` bytes.
 */
 @(private)
 wire_names_equal :: proc(msg: []u8, a, b: int) -> bool {
 	pa, pb := a, b
+	// Where each side's labels since its last hop began, and must end by.
+	start_a, limit_a, start_b, limit_b := a, len(msg), b, len(msg)
 	for _ in 0 ..< 2 * MAX_NAME_WIRE {
-		// The same bytes from here on are the same name from here on.
-		if pa == pb {
+		// The same bytes read under the same bound are the same name from here on.
+		if pa == pb && limit_a == limit_b {
 			return true
 		}
-		if pa >= len(msg) || pb >= len(msg) {
+		if name_read_fault(msg, pa, 1, limit_a) != .None || name_read_fault(msg, pb, 1, limit_b) != .None {
 			return false
 		}
-		// Backwards only, as `decode_name` follows them: each hop lands
-		// earlier, so a loop cannot form and the walk is bounded by the bytes.
+		// Each hop lands before the last, so a loop cannot form and the walk is
+		// bounded by the bytes.
 		if msg[pa] & 0xC0 == 0xC0 {
-			if pa + 1 >= len(msg) {
-				return false
-			}
-			target := int(be16(msg, pa) & 0x3fff)
-			if target >= pa || target < HEADER_SIZE {
+			target, err := follow_pointer(msg, pa, &start_a, &limit_a)
+			if err != .None {
 				return false
 			}
 			pa = target
 			continue
 		}
 		if msg[pb] & 0xC0 == 0xC0 {
-			if pb + 1 >= len(msg) {
-				return false
-			}
-			target := int(be16(msg, pb) & 0x3fff)
-			if target >= pb || target < HEADER_SIZE {
+			target, err := follow_pointer(msg, pb, &start_b, &limit_b)
+			if err != .None {
 				return false
 			}
 			pb = target
@@ -1009,7 +1004,7 @@ wire_names_equal :: proc(msg: []u8, a, b: int) -> bool {
 		if la == 0 {
 			return true
 		}
-		if pa + 1 + la > len(msg) || pb + 1 + lb > len(msg) {
+		if name_read_fault(msg, pa, 1 + la, limit_a) != .None || name_read_fault(msg, pb, 1 + lb, limit_b) != .None {
 			return false
 		}
 		for k in 1 ..= la {

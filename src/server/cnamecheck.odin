@@ -185,11 +185,14 @@ rest of this file, and both unreadable-answer paths in the resolver, answer it
 the same way.
 
 It costs little that a client keeps: a CNAME reaches `Rdata_Raw` only when the
-name inside it ran outside the message, pointed forward or into the header
-(issue #605), came to more than 255 octets, or did not end where its RDLENGTH
-says (RFC 1035 section 3.2.1), and the whole message decoded around it - so
-this is a target a strict client cannot read either, and a reply Unbound and
-BIND reject, in an answer that otherwise parsed.
+name inside it ran outside the message, pointed into the header (issue #605) or
+at anything but a prior occurrence of a name (issue #886), came to more than 255
+octets, or did not end where its RDLENGTH says (RFC 1035 section 3.2.1), and the
+whole message decoded around it - so this is a target no well-formed reply
+carries, in an answer that otherwise parsed. A lenient client may still read
+one: RFC 9267 section 2 asks only that a pointer point backwards, which a name
+run over its own pointer does. Blocking refuses it all the same, since what it
+reads as cannot be checked here.
 */
 @(private)
 cloaked_chain_target :: proc(
