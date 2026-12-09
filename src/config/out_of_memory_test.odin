@@ -1,6 +1,7 @@
 package config
 
 import "core:mem/virtual"
+import "core:strings"
 import "core:testing"
 import "elodin:testkit"
 
@@ -135,6 +136,39 @@ test_lists_sharing_a_cache_file_are_refused_without_memory :: proc(t: ^testing.T
 			break
 		}
 		refused += 1
+	}
+	testing.expect(t, refused > 0, "no request was refused")
+}
+
+/*
+A file that cannot be read is refused with the reason, or with `out_of_memory`
+alone where `allocator` refused the message, and never with a message that came
+back empty (#885).
+*/
+@(test)
+test_an_unread_file_is_refused_with_its_reason_or_out_of_memory :: proc(t: ^testing.T) {
+	refused := 0
+	for fail_at := 1; ; fail_at += 1 {
+		arena: virtual.Arena
+		if !testing.expect(t, virtual.arena_init_growing(&arena) == nil, "no arena") {
+			return
+		}
+		f := testkit.Fail_Nth{fail_at = fail_at, fail_for = max(int), backing = virtual.arena_allocator(&arena)}
+		_, err := load_file("/nonexistent/elodin-oom-test.yaml", testkit.fail_nth(&f))
+		e, has := err.?
+		served := f.seen < fail_at
+		ok := has && len(e.messages) == 1
+		if ok && served {
+			ok = strings.has_prefix(e.messages[0], "cannot read config file")
+		} else if ok {
+			ok = e.messages[0] == out_of_memory[0]
+			refused += 1
+		}
+		testing.expectf(t, ok, "refused from request %d: %v", fail_at, err)
+		virtual.arena_destroy(&arena)
+		if served {
+			break
+		}
 	}
 	testing.expect(t, refused > 0, "no request was refused")
 }

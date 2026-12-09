@@ -56,7 +56,14 @@ load_file :: proc(
 		if !made {
 			return {}, Load_Error{out_of_memory[:]}
 		}
-		msgs[0] = fmt.aprintf("cannot read config file %q: %v", quote.Quoted(path), read_err, allocator = allocator)
+		// Watched, as `aprintf` hands back what it had written by a refusal: a
+		// message cut short, or none.
+		dry := false
+		watch := dns.Dry_Watch{allocator, &dry}
+		msgs[0] = fmt.aprintf("cannot read config file %q: %v", quote.Quoted(path), read_err, allocator = dns.dry_watch_allocator(&watch))
+		if dry {
+			return {}, Load_Error{out_of_memory[:]}
+		}
 		return {}, Load_Error{msgs}
 	}
 	return load_string(string(data), allocator, tls_files)
