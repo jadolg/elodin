@@ -181,9 +181,10 @@ test_the_gauge_decides_whether_slow_replies_are_a_queue :: proc(t: ^testing.T) {
 	g.gauge_waited = left
 	testing.expect(t, backlogged(b.c, left), "a slow gauge did not shut the gate")
 
-	// None ever back is no verdict, even beside a reply whose query is dated
-	// when the clock began.
-	g.gauge_waited, g.gauge_went, g.gauge_back, g.asked = 0, {}, false, {}
+	// None ever back is no verdict, whatever moment `gauge_went` holds.
+	g.gauge_waited = 0
+	testing.expect(t, pipe_gauge_quick(b.c, left), "a quick gauge back was no verdict")
+	g.gauge_back = false
 	testing.expect(t, !pipe_gauge_quick(b.c, left), "a gauge never back counted as a quick one")
 }
 
@@ -842,10 +843,12 @@ test_a_history_older_than_the_clock_is_read_as_any_other :: proc(t: ^testing.T) 
 
 	// A quick gauge that went before the clock began, and every sample's query
 	// asked no later: it clears them.
+	testing.expect(t, pipe_window_slow(c, left), "the window was not slow, so no gauge was asked for a verdict")
 	for &asked in g.asked {
 		asked = time.tick_add(before, -time.Millisecond)
 	}
 	g.gauge_out, g.gauge_waited, g.gauge_went = false, 0, before
+	testing.expect(t, pipe_window_slow(c, left), "the window was not slow, so no gauge was asked for a verdict")
 	testing.expect(t, !backlogged(c, left), "a quick gauge back from before the clock began was no verdict")
 	// One that went the moment it began is as much a verdict.
 	for &asked in g.asked {
