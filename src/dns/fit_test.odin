@@ -1,6 +1,7 @@
 package dns
 
 import "core:bytes"
+import "core:fmt"
 import "core:mem"
 import "core:strings"
 import "core:testing"
@@ -51,6 +52,37 @@ with_opt :: proc(records: []Record, at: int, ext_rcode: u8 = 0) -> []Record {
 	return out
 }
 
+/*
+An answer with an extended rcode and an OPT record of a shape this server never
+builds (#887): RDATA that does not read as an option list, or an owner other
+than the root. Ahead of it, an RRset too large to fit, which the encode leaves
+out whole, and behind that more RRsets than the room it leaves holds. The whole
+message's fit has them to fill that room with, and the cut, past whose end they
+lie, does not, so the two state one rcode only where the encode keeps the OPT
+record its room.
+*/
+@(private = "file")
+odd_opt_message :: proc(raw: bool) -> Message {
+	opt := make_opt(MAX_EDNS_UDP_SIZE, true, ext_rcode = 1)
+	if raw {
+		// An option header claiming more than the RDATA holds.
+		held := make([]u8, 24, context.temp_allocator)
+		for &b in held {
+			b = 0xff
+		}
+		opt.data = Rdata_Raw{data = held}
+	} else {
+		opt.name = "x.example."
+	}
+	additional := make([dynamic]Record, context.temp_allocator)
+	append(&additional, ..a_run("big.example.com.", 60))
+	for i in 0 ..< 600 {
+		append(&additional, Record{name = fmt.tprintf("h%d.example.com.", i), type = .A, class = .IN, ttl = 300, data = Rdata_A{addr = {10, 1, u8(i >> 8), u8(i)}}})
+	}
+	append(&additional, opt)
+	return response_to("example.com.", a_run("example.com.", 1), nil, additional[:])
+}
+
 @(test)
 test_cut_to_fit_fits_as_the_whole_message_does :: proc(t: ^testing.T) {
 	// The shapes are built here, so the scratch is freed once, after them all.
@@ -85,6 +117,41 @@ test_cut_to_fit_fits_as_the_whole_message_does :: proc(t: ^testing.T) {
 			if got_ok {
 				testing.expectf(t, bytes.equal(got, want), "%s at %d: the cut fits to %d bytes, the whole message to %d", shape.label, limit, len(got), len(want))
 			}
+		}
+	}
+}
+
+/*
+`odd_opt_message` cut and fitted states the rcode, and the answer and authority
+records, its whole fit does (#887). Not its additional records: the cut runs
+through the RRset ahead of the OPT record and leaves the ones behind it out,
+which the whole message's fit may write (see `cut_to_fit`).
+*/
+@(test)
+test_cut_to_fit_keeps_the_rcode_of_an_odd_opt_record :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	for raw in ([?]bool{true, false}) {
+		msg := test_wire(odd_opt_message(raw = raw))
+		whole, err := decode_message(msg, context.temp_allocator)
+		opt, found := find_opt(whole)
+		_, held := opt.data.(Rdata_Raw)
+		if !testing.expectf(t, err == .None && found && rcode_of(whole) == .Bad_Vers && held == raw && (opt.name == ".") == raw, "raw %v: the fixture does not read as built: %v, OPT %v", raw, err, opt) {
+			continue
+		}
+		for limit in FIT_LIMITS {
+			want_wire, want_ok := fit_whole(t, msg, limit)
+			cut, kept := cut_to_fit(msg, limit, context.temp_allocator)
+			got_wire, got_ok := fit_whole(t, cut, limit)
+			if !want_ok || !got_ok || !testing.expectf(t, kept < len(msg), "raw %v at %d: nothing was cut", raw, limit) {
+				continue
+			}
+			want, want_err := decode_message(want_wire, context.temp_allocator)
+			got, got_err := decode_message(got_wire, context.temp_allocator)
+			if !testing.expectf(t, want_err == .None && got_err == .None, "raw %v at %d: a fit does not decode: %v, %v", raw, limit, want_err, got_err) {
+				continue
+			}
+			testing.expectf(t, rcode_of(want) == .Bad_Vers && rcode_of(got) == .Bad_Vers, "raw %v at %d: the whole message fits to %v, the cut to %v", raw, limit, rcode_of(want), rcode_of(got))
+			testing.expectf(t, len(want.answer) == len(got.answer) && len(want.authority) == len(got.authority) && want.flags.tc == got.flags.tc, "raw %v at %d: the fits differ in their answer, authority or TC", raw, limit)
 		}
 	}
 }

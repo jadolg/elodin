@@ -280,38 +280,92 @@ test_a_truncation_drops_a_record_to_keep_the_opt_record :: proc(t: ^testing.T) {
 }
 
 /*
-Three shapes the walk back must not read as its own, all of them reachable from
-a reply this decoder will hand back unchanged and none of them from a message
-this server builds.
+OPT records of shapes this server never builds and a reply can carry, each 23
+bytes on the wire, beside the 23-byte root-owned option list the walk back is
+written for: an owner other than the root (RFC 6891 section 6.1.2 makes it the
+root, the decoder reads the RDATA and never looks at the name, and `w_record`
+writes whatever is there in full), and RDATA that does not read as an option
+list, which the decoder holds raw. `ok` is false where the fixture's RDATA did
+not take the shape it is named for.
+*/
+@(private = "file")
+Odd_Opt :: struct {
+	label: string,
+	opt:   Record,
+}
 
-An OPT record whose owner name is not the root. RFC 6891 section 6.1.2 makes it
-the root, the decoder reads the RDATA and never looks at the name, and
-`w_record` writes whatever is there in full - so the eleven bytes the walk back
-reserves would be short by the length of the name. Records would go back for a
-record that then did not fit either, which is worse than the truncation it was
-trying to improve, so no room is kept for one at all.
+@(private = "file")
+odd_opts :: proc(ext_rcode: u8 = 0) -> [3]Odd_Opt {
+	option := make([]EDNS_Option, 1, context.temp_allocator)
+	option[0] = {code = 65001, data = make([]u8, 8, context.temp_allocator)}
+	// An option header claiming more than the RDATA holds.
+	raw := make([]u8, 12, context.temp_allocator)
+	for &b in raw {
+		b = 0xff
+	}
+	base := make_opt(EDNS_UDP_SIZE, false, ext_rcode)
+	root, named, held := base, base, base
+	root.data = Rdata_OPT{options = option}
+	// "x." is two bytes longer than the root; the option, two shorter.
+	option_short := make([]EDNS_Option, 1, context.temp_allocator)
+	option_short[0] = {code = 65001, data = make([]u8, 6, context.temp_allocator)}
+	named.name = "x."
+	named.data = Rdata_OPT{options = option_short}
+	held.data = Rdata_Raw{data = raw}
+	return {{"a root owner and an option list", root}, {"an owner other than the root", named}, {"RDATA held raw", held}}
+}
+
+/*
+The walk back keeps room for an OPT record of any shape at its own length (#887):
+records go back for it as for the root-owned option list, and it fits once they
+have. Room is the first answer record plus 33 bytes: the second answer record is
+16 and fits, the authority record behind it does not, and the 23-byte OPT record
+does not fit behind both answer records, only behind one.
 */
 @(test)
-test_a_non_root_opt_owner_keeps_no_room :: proc(t: ^testing.T) {
+test_an_opt_record_of_any_shape_keeps_its_room :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
-	named := make_opt(EDNS_UDP_SIZE, false)
-	named.name = QNAME
-	additional := make([]Record, 1, context.temp_allocator)
-	additional[0] = named
-	whole := message_with(additional)
-
-	// The room the root-owner case sheds a record at; see the case above.
-	room := encoded_size(one_answer()) + 21
-
-	got, truncated, ok := encode_within(t, whole, room)
-	if !ok {
-		return
+	room := encoded_size(one_answer()) + 33
+	for c in odd_opts() {
+		additional := make([]Record, 1, context.temp_allocator)
+		additional[0] = c.opt
+		whole := message_with(additional)
+		if !testing.expectf(t, encoded_size(whole) - encoded_size(message_with(nil)) == 23, "%s: the fixture's OPT record is not 23 bytes", c.label) {
+			continue
+		}
+		got, truncated, ok := encode_within(t, whole, room)
+		if !ok {
+			continue
+		}
+		opt, found := find_opt(got)
+		testing.expectf(t, truncated && found && opt.name == c.opt.name, "%s: truncated %v, OPT record %v", c.label, truncated, found)
+		testing.expectf(t, len(got.answer) == 1 && len(got.authority) == 0, "%s: %d answer and %d authority records, not 1 and 0", c.label, len(got.answer), len(got.authority))
 	}
-	testing.expect(t, truncated, "an answer record was dropped without a truncation being reported")
-	// Both, where the root-owner case keeps one: the record that would not fit
-	// took nothing with it.
-	testing.expect_value(t, len(got.answer), 2)
-	testing.expect_value(t, len(got.additional), 0)
+}
+
+/*
+An answer whose additional section is over the limit, in RRsets of their own,
+keeps its extended rcode whatever shape its OPT record takes (#887): the records
+ahead of it leave it its room, so it is written, the rcode stays BADVERS, and
+the records left out are additional data, with no TC. Without that room the
+records fill the space, the record goes, and BADVERS reads as NOERROR.
+*/
+@(test)
+test_an_extended_rcode_survives_an_opt_record_of_any_shape :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	for c in odd_opts(ext_rcode = 1) {
+		additional := make([dynamic]Record, 0, 61, context.temp_allocator)
+		for i in 0 ..< 60 {
+			append(&additional, Record{name = fmt.tprintf("h%d.example.com.", i), type = .A, class = .IN, ttl = 300, data = Rdata_A{addr = {10, 0, 0, u8(i)}}})
+		}
+		append(&additional, c.opt)
+		m := response_to(QNAME, nil, nil, additional[:])
+		got, truncated, ok := encode_within(t, m, MAX_UDP_SIZE)
+		if !ok {
+			continue
+		}
+		testing.expectf(t, rcode_of(got) == .Bad_Vers && !truncated && len(got.additional) < 61, "%s: rcode %v, truncated %v, %d additional records", c.label, rcode_of(got), truncated, len(got.additional))
+	}
 }
 
 /*

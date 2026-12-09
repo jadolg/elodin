@@ -312,13 +312,16 @@ w_record :: proc(w: ^Writer, rec: Record) -> Encode_Error {
 }
 
 /*
-The OPT record's own encoded length: a root owner name, the four fixed fields,
-and four bytes of header per option carried.
+The OPT record's own encoded length: its owner name, the four fixed fields, and
+its RDATA, which is four bytes of header per option carried, or the bytes as
+the decoder held them where they did not read as an option list.
 
-Nothing about it depends on where in the message it lands - the owner name is
-the root and its RDATA holds no name to compress - so this can be worked out
-before a byte is written, which is what `encode_message` needs to keep room for
-it behind a truncation.
+Nothing about it depends on where in the message it lands - `w_record` writes
+the owner uncompressed and the RDATA holds no name to compress - so this can be
+worked out before a byte is written, which is what `encode_message` needs to
+keep room for it behind a truncation. RFC 6891 section 6.1.2 makes the owner the
+root, but the decoder reads the RDATA and never looks at the name, so a reply
+can carry another, and it costs what it is long.
 
 `ok` is false wherever that arithmetic is not the record's, and the caller keeps
 no room rather than the wrong amount:
@@ -326,14 +329,9 @@ no room rather than the wrong amount:
   - a message with no OPT record in its additional section, which is the section
     `find_opt` reads and the only one an OPT record is the message's EDNS record
     in;
-  - an owner name other than the root. RFC 6891 section 6.1.2 makes it the root
-    and `w_record` writes it uncompressed, so a decoded reply that carries
-    something else - the decoder reads the RDATA and never looks at the name -
-    would cost as many bytes as the name is long. Reserving eleven for it is how
-    the walk back below sheds records for a record that then does not fit
-    anyway.
-  - RDATA of another shape than an option list. Nothing builds one, and nothing
-    here has to guess at what it encodes to.
+  - an owner name that does not encode, which `w_record` refuses too;
+  - RDATA of another shape. Nothing builds one, and nothing here has to guess
+    at what it encodes to.
 */
 @(private)
 opt_wire_len :: proc(m: Message) -> (n: int, ok: bool) {
@@ -341,15 +339,24 @@ opt_wire_len :: proc(m: Message) -> (n: int, ok: bool) {
 		if rec.type != .OPT {
 			continue
 		}
-		if rec.name != "." {
+		owner: [MAX_NAME_WIRE]u8
+		owner_len, err := encode_name(rec.name, owner[:])
+		if err != .None {
 			return 0, false
 		}
-		n = EMPTY_OPT_SIZE
-		if rdata, is_opt := rec.data.(Rdata_OPT); is_opt {
-			for o in rdata.options {
+		// The root's one byte is in `EMPTY_OPT_SIZE`.
+		n = EMPTY_OPT_SIZE - 1 + owner_len
+		if rec.data == nil {
+			return n, true
+		}
+		#partial switch d in rec.data {
+		case Rdata_OPT:
+			for o in d.options {
 				n += 4 + len(o.data)
 			}
-		} else if rec.data != nil {
+		case Rdata_Raw:
+			n += len(d.data)
+		case:
 			return 0, false
 		}
 		return n, true
