@@ -207,6 +207,9 @@ Pipe_Backlog :: struct {
 	comes for nobody answers one of those, so its query was asked no later.
 	*/
 	given_up_asked: time.Tick,
+	// Whether any has been, as no tick is free to mean none: the monotonic
+	// clock starts at boot, so a history older than that reads below zero.
+	given_up:       bool,
 	/*
 	The shortest wait of any reply this connection has handed to its caller:
 	the round trip and the server's quickest answer, with nobody queued in
@@ -235,10 +238,12 @@ Pipe_Backlog :: struct {
 	gauge_sent:   time.Tick,
 	/*
 	The latest gauge to come back: what it waited, and when it went out, which
-	is the moment it speaks for. Zero `gauge_went` when none has come back.
+	is the moment it speaks for. `gauge_back` false when none has come back: a
+	flag rather than a zero `gauge_went`, which is a moment like any other.
 	*/
 	gauge_waited: time.Duration,
 	gauge_went:   time.Tick,
+	gauge_back:   bool,
 }
 
 @(private)
@@ -514,7 +519,7 @@ pipe_gauge_quick :: proc(c: ^Pipe_Conn, left: time.Duration) -> bool {
 	if b.gauge_out && loop.tick_since(b.gauge_sent) - b.floor >= left / 2 {
 		return false
 	}
-	if b.gauge_went == {} || b.gauge_waited - b.floor >= left / 2 {
+	if !b.gauge_back || b.gauge_waited - b.floor >= left / 2 {
 		return false
 	}
 	for asked in b.asked {
@@ -627,8 +632,8 @@ pipe_note_wait :: proc(c: ^Pipe_Conn, waited: time.Duration, asked: time.Tick, a
 // `w`'s caller gives up on its query, whose reply is nobody's from now. Called with `c.mu`.
 @(private)
 pipe_note_gave_up :: proc(c: ^Pipe_Conn, w: ^Pipe_Waiter) {
-	if b := &c.backlog; time.tick_diff(b.given_up_asked, w.asked) > 0 {
-		b.given_up_asked = w.asked
+	if b := &c.backlog; !b.given_up || time.tick_diff(b.given_up_asked, w.asked) > 0 {
+		b.given_up, b.given_up_asked = true, w.asked
 	}
 }
 
@@ -1392,7 +1397,7 @@ pipe_deliver :: proc(c: ^Pipe_Conn, msg: []u8) {
 			// Sampled, but no floor: `.` is answered from the server's cache,
 			// quicker than the clients' names the floor is the quickest of.
 			pipe_note_wait(c, waited, b.gauge_sent, false)
-			b.gauge_waited, b.gauge_went = waited, b.gauge_sent
+			b.gauge_waited, b.gauge_went, b.gauge_back = waited, b.gauge_sent, true
 			delete(msg, c.allocator)
 			return
 		}

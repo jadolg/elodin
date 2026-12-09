@@ -42,7 +42,7 @@ make_backlogged :: proc(b: ^Backlogged, waited: time.Duration, floor := 10 * tim
 	c.waiters[1] = &b.probe
 	c.backlog.probe, c.backlog.probe_id = &b.probe, 1
 	c.backlog.gauge_sent = time.tick_add(loop.tick_now(), -waited)
-	c.backlog.gauge_waited, c.backlog.gauge_went = waited, c.backlog.gauge_sent
+	c.backlog.gauge_waited, c.backlog.gauge_went, c.backlog.gauge_back = waited, c.backlog.gauge_sent, true
 	b.c = c
 }
 
@@ -55,6 +55,9 @@ note_wait :: proc(c: ^Pipe_Conn, waited: time.Duration) {
 // When the latest query in `c`'s window was asked.
 @(private = "file")
 latest_asked :: proc(c: ^Pipe_Conn) -> (latest: time.Tick) {
+	// From the first sample, not the zero tick: on a clock that booted less
+	// than a fixture's history ago, every one of them is below zero.
+	latest = c.backlog.asked[0]
 	for asked in c.backlog.asked {
 		if time.tick_diff(latest, asked) > 0 {
 			latest = asked
@@ -178,9 +181,10 @@ test_the_gauge_decides_whether_slow_replies_are_a_queue :: proc(t: ^testing.T) {
 	g.gauge_waited = left
 	testing.expect(t, backlogged(b.c, left), "a slow gauge did not shut the gate")
 
-	// None ever back is no verdict, even beside a reply whose query is dated
-	// when the clock began.
-	g.gauge_waited, g.gauge_went, g.asked = 0, {}, {}
+	// None ever back is no verdict, whatever moment `gauge_went` holds.
+	g.gauge_waited = 0
+	testing.expect(t, pipe_gauge_quick(b.c, left), "a quick gauge back was no verdict")
+	g.gauge_back = false
 	testing.expect(t, !pipe_gauge_quick(b.c, left), "a gauge never back counted as a quick one")
 }
 
@@ -810,4 +814,46 @@ test_a_short_timeout_is_gauged_more_often :: proc(t: ^testing.T) {
 
 	c.timeout = time.Hour
 	testing.expect_value(t, pipe_gauge_every(c), PIPE_GAUGE_EVERY)
+}
+
+/*
+A history older than the monotonic clock, which starts at boot: on a machine up
+for less than a fixture backdates its samples, every tick in it is below zero.
+The CI runners booted for a job are such machines. Nothing here may read the
+zero tick as "none": a query given up on before it is the latest given up on,
+and a gauge back from before it, or from it, is a verdict.
+*/
+@(test)
+test_a_history_older_than_the_clock_is_read_as_any_other :: proc(t: ^testing.T) {
+	left := time.Minute
+	b: Backlogged
+	make_backlogged(&b, left)
+	defer free_conn(b.c)
+	c := b.c
+	g := &c.backlog
+	before := time.Tick{_nsec = -i64(time.Second)}
+
+	w: Pipe_Waiter
+	w.asked = before
+	pipe_note_gave_up(c, &w)
+	testing.expect(t, g.given_up && g.given_up_asked == before, "a query given up on before the clock began was not dated")
+	earlier := Pipe_Waiter{asked = time.tick_add(before, -time.Second)}
+	pipe_note_gave_up(c, &earlier)
+	testing.expect(t, g.given_up_asked == before, "a query asked earlier dated the given-up queries earlier")
+
+	// A quick gauge that went before the clock began, and every sample's query
+	// asked no later: it clears them.
+	testing.expect(t, pipe_window_slow(c, left), "the window was not slow, so no gauge was asked for a verdict")
+	for &asked in g.asked {
+		asked = time.tick_add(before, -time.Millisecond)
+	}
+	g.gauge_out, g.gauge_waited, g.gauge_went = false, 0, before
+	testing.expect(t, pipe_window_slow(c, left), "the window was not slow, so no gauge was asked for a verdict")
+	testing.expect(t, !backlogged(c, left), "a quick gauge back from before the clock began was no verdict")
+	// One that went the moment it began is as much a verdict.
+	for &asked in g.asked {
+		asked = time.Tick{_nsec = -i64(time.Millisecond)}
+	}
+	g.gauge_went = {}
+	testing.expect(t, !backlogged(c, left), "a quick gauge back from the moment the clock began was no verdict")
 }
