@@ -2,6 +2,7 @@ package yaml
 
 import "core:mem"
 import "core:strings"
+import "elodin:dns"
 import "elodin:netx"
 
 /*
@@ -61,6 +62,9 @@ Error :: struct {
 
 MAX_DEPTH :: 200
 
+// What `parse` reports when its allocator refused a request.
+OUT_OF_MEMORY :: "there is no memory to read the document"
+
 @(private)
 Line :: struct {
 	indent: int,
@@ -86,19 +90,34 @@ is_document_marker :: proc(line: string) -> bool {
 	return line == "---" || line == "..."
 }
 
+/*
+The document in `src` as a tree allocated from `allocator`, or the first error
+in it with its line. Where `allocator` refuses any request the parse made, the
+error is `OUT_OF_MEMORY` and no tree comes back: a refused append, map insert or
+builder write drops what it was given without a word, and a tree built short
+reads as a document without what it could not store.
+*/
 parse :: proc(src: string, allocator := context.allocator) -> (root: ^Node, err: Maybe(Error)) {
-	p := Parser {
-		allocator = allocator,
-		lines     = make([dynamic]Line, 0, 64, allocator),
+	watch := dns.kept_watch(allocator)
+	if watch == nil {
+		return nil, Error{0, OUT_OF_MEMORY}
 	}
+	p := Parser {
+		allocator = dns.dry_watch_allocator(&watch.watch),
+	}
+	p.lines = make([dynamic]Line, 0, 64, p.allocator)
 	defer delete(p.lines)
 
 	scan_lines(&p, src) or_return
 
 	if len(p.lines) == 0 {
-		return new_mapping(&p), nil
+		root = new_mapping(&p)
+	} else {
+		root = parse_block(&p, p.lines[0].indent)
 	}
-	root = parse_block(&p, p.lines[0].indent)
+	if watch.dry {
+		return nil, Error{0, OUT_OF_MEMORY}
+	}
 	if e, has := p.err.?; has {
 		return nil, e
 	}
@@ -356,9 +375,16 @@ strip_comment :: proc(s: string) -> string {
 	return s
 }
 
+// A node of `kind`, or nil where the allocator refused it, which `parse` reports
+// with no tree: the parse ends there, so no line is read into the nil, and
+// `parse_flow`, which reads within a line, stops on it.
 @(private)
 new_node :: proc(p: ^Parser, kind: Kind) -> ^Node {
 	n := new(Node, p.allocator)
+	if n == nil {
+		p.pos = len(p.lines)
+		return nil
+	}
 	n.kind = kind
 	return n
 }
@@ -366,6 +392,9 @@ new_node :: proc(p: ^Parser, kind: Kind) -> ^Node {
 @(private)
 new_mapping :: proc(p: ^Parser) -> ^Node {
 	n := new_node(p, .Mapping)
+	if n == nil {
+		return nil
+	}
 	n.keys = make([dynamic]string, 0, 8, p.allocator)
 	n.fields = make(map[string]^Node, 8, p.allocator)
 	return n
@@ -374,6 +403,9 @@ new_mapping :: proc(p: ^Parser) -> ^Node {
 @(private)
 new_sequence :: proc(p: ^Parser) -> ^Node {
 	n := new_node(p, .Sequence)
+	if n == nil {
+		return nil
+	}
 	n.seq = make([dynamic]^Node, 0, 8, p.allocator)
 	return n
 }
@@ -381,6 +413,9 @@ new_sequence :: proc(p: ^Parser) -> ^Node {
 @(private)
 new_scalar :: proc(p: ^Parser, value: string, quoted: bool) -> ^Node {
 	n := new_node(p, .Scalar)
+	if n == nil {
+		return nil
+	}
 	n.scalar = value
 	n.quoted = quoted
 	return n
@@ -675,6 +710,9 @@ parse_flow :: proc(p: ^Parser, text: string, line_num: int) -> (node: ^Node, con
 	closing := byte(']') if text[0] == '[' else byte('}')
 	is_seq := text[0] == '['
 	node = new_sequence(p) if is_seq else new_mapping(p)
+	if node == nil {
+		return nil, 0, false
+	}
 
 	// Entries are separated by exactly one `,`, and one may trail the last:
 	// `[,x]`, `[x,,y]` and `[[a] [b]]` are not YAML.

@@ -500,7 +500,10 @@ load_allow_from :: proc(l: ^Loader, n: ^yaml.Node, cfg: ^Config) {
 		return
 	}
 
-	out := make([]Prefix, len(list), l.allocator)
+	out, made := dns.alloc_slice([]Prefix, len(list), l.allocator)
+	if !made {
+		return
+	}
 	kept := 0
 	for entry, i in list {
 		p, pok := parse_prefix(entry)

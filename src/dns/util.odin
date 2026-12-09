@@ -1280,6 +1280,26 @@ dry_watch_proc :: proc(
 }
 
 /*
+A `Dry_Watch` that holds its own flag, for a result whose lists and maps keep the
+watched allocator as theirs after the call that built it returns. Made in
+`backing`, so it lives as long as anything allocated through it; nil where
+`backing` refuses it.
+*/
+Kept_Watch :: struct {
+	watch: Dry_Watch,
+	dry:   bool,
+}
+
+kept_watch :: proc(backing: mem.Allocator) -> ^Kept_Watch {
+	w, err := new(Kept_Watch, backing)
+	if err != nil || w == nil {
+		return nil
+	}
+	w.watch = {backing, &w.dry}
+	return w
+}
+
+/*
 An empty list with room for `n` from `allocator`, or false where it ran dry.
 Reserved whole, so no append within it can fail and drop an element.
 */
