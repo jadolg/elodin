@@ -1169,8 +1169,9 @@ pc_additional_end :: proc(m: Pw_Msg) -> int {
 What elodin's OPT record costs on the wire, or zero where it has none.
 
 The room `encode_message` holds back while it fills the additional section,
-worked out the way `dns.opt_wire_len` works it out: the root owner name, the
-fixed ten bytes, the RDLENGTH, and four bytes of header per option.
+worked out the way `dns.opt_wire_len` works it out for elodin's own record,
+which is the root's and holds an option list: the root owner name, the fixed ten
+bytes, the RDLENGTH, and four bytes of header per option.
 */
 @(private = "file")
 pc_opt_cost :: proc(m: Pw_Msg) -> int {
