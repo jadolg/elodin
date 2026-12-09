@@ -1,5 +1,6 @@
 package config
 
+import "base:runtime"
 import "core:fmt"
 import "core:mem"
 import "core:os"
@@ -51,6 +52,10 @@ load_file :: proc(
 	err: Maybe(Load_Error),
 ) {
 	data, read_err := os.read_entire_file(path, allocator)
+	// The file read, and `allocator` refused the room to hold it.
+	if _, refused := read_err.(runtime.Allocator_Error); refused {
+		return {}, Load_Error{out_of_memory[:]}
+	}
 	if read_err != nil {
 		msgs, made := dns.alloc_slice([]string, 1, allocator)
 		if !made {

@@ -1,5 +1,7 @@
 package config
 
+import "core:fmt"
+import "core:os"
 import "core:mem/virtual"
 import "core:strings"
 import "core:testing"
@@ -131,11 +133,12 @@ test_lists_sharing_a_cache_file_are_refused_without_memory :: proc(t: ^testing.T
 	for fail_at := 1; ; fail_at += 1 {
 		f := testkit.Fail_Nth{fail_at = fail_at, fail_for = 1}
 		o := refuse_load(SHARED, &f, .Temp)
-		testing.expectf(t, !o.loaded && o.messages > 0, "request %d refused: the pair loaded", fail_at)
 		if f.seen < fail_at {
+			testing.expectf(t, !o.loaded && o.messages == 1 && o.first == "another message", "nothing refused, and the pair came back %v", o)
 			break
 		}
 		refused += 1
+		testing.expectf(t, !o.loaded && o.messages == 1 && o.first == "out of memory", "request %d refused: %v", fail_at, o)
 	}
 	testing.expect(t, refused > 0, "no request was refused")
 }
@@ -171,4 +174,44 @@ test_an_unread_file_is_refused_with_its_reason_or_out_of_memory :: proc(t: ^test
 		}
 	}
 	testing.expect(t, refused > 0, "no request was refused")
+}
+
+/*
+A file read whole into an allocator that refuses from some request on is refused
+with `out_of_memory` alone, refused once or from there on, wherever the
+refusal lands: in the read itself, which
+`os.read_entire_file` reports as an allocator error, or in the load (#885).
+*/
+@(test)
+test_a_file_read_without_memory_is_refused_with_out_of_memory :: proc(t: ^testing.T) {
+	path := fmt.tprintf("/tmp/elodin-oom-%d.yaml", os.get_pid())
+	defer free_all(context.temp_allocator)
+	if !testing.expect(t, os.write_entire_file(path, OOM_DOC) == nil, "cannot write the configuration") {
+		return
+	}
+	defer os.remove(path)
+	for fail_for in ([?]int{1, max(int)}) {
+		refused := 0
+		for fail_at := 1; ; fail_at += 1 {
+			arena: virtual.Arena
+			if !testing.expect(t, virtual.arena_init_growing(&arena) == nil, "no arena") {
+				return
+			}
+			f := testkit.Fail_Nth{fail_at = fail_at, fail_for = fail_for, backing = virtual.arena_allocator(&arena)}
+			_, err := load_file(path, testkit.fail_nth(&f), tls_files = false)
+			e, has := err.?
+			served := f.seen < fail_at
+			if served {
+				testing.expectf(t, !has, "nothing refused, and the load came back %v", err)
+			} else {
+				refused += 1
+				testing.expectf(t, has && len(e.messages) == 1 && e.messages[0] == out_of_memory[0], "%d refused from request %d: %v", fail_for, fail_at, err)
+			}
+			virtual.arena_destroy(&arena)
+			if served {
+				break
+			}
+		}
+		testing.expectf(t, refused > 0, "%d refused: no request was", fail_for)
+	}
 }

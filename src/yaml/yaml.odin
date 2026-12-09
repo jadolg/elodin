@@ -108,7 +108,14 @@ parse :: proc(src: string, allocator := context.allocator) -> (root: ^Node, err:
 	p.lines = make([dynamic]Line, 0, 64, p.allocator)
 	defer delete(p.lines)
 
-	scan_lines(&p, src) or_return
+	// The line list is short where a request was refused, so a line error is
+	// about another document than this one: the refusal comes first.
+	if scan_err := scan_lines(&p, src); scan_err != nil {
+		if watch.dry {
+			return nil, Error{0, OUT_OF_MEMORY}
+		}
+		return nil, scan_err
+	}
 
 	if len(p.lines) == 0 {
 		root = new_mapping(&p)

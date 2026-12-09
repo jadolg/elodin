@@ -77,3 +77,32 @@ test_parse_refused_memory_is_an_error :: proc(t: ^testing.T) {
 		testing.expectf(t, refused > 0, "%d refused: no request was", fail_for)
 	}
 }
+
+/*
+A parse refused memory before it reaches a line it would report is refused with
+`OUT_OF_MEMORY`, not that line's error: the line list it read is short, so what
+it would say of the document is about another one.
+*/
+@(test)
+test_a_refusal_comes_before_a_syntax_error :: proc(t: ^testing.T) {
+	doc := strings.concatenate({strings.repeat("k: v\n", 80, context.temp_allocator), "a:\n\tb: c\n"}, context.temp_allocator)
+	defer free_all(context.temp_allocator)
+	_, whole := parse(doc, context.temp_allocator)
+	want, failed := whole.?
+	if !testing.expectf(t, failed && want.msg != OUT_OF_MEMORY, "the document does not fail on its tab: %v", whole) {
+		return
+	}
+	refused := 0
+	for fail_at := 1; ; fail_at += 1 {
+		f := testkit.Fail_Nth{fail_at = fail_at, fail_for = 1}
+		_, err := parse(doc, testkit.fail_nth(&f))
+		e, has := err.?
+		if f.seen < fail_at {
+			testing.expectf(t, has && e == want, "nothing refused, and the parse came back %v", err)
+			break
+		}
+		refused += 1
+		testing.expectf(t, has && e.msg == OUT_OF_MEMORY, "request %d refused: %v", fail_at, err)
+	}
+	testing.expect(t, refused > 0, "no request was refused")
+}
