@@ -285,8 +285,7 @@ bytes on the wire, beside the 23-byte root-owned option list the walk back is
 written for: an owner other than the root (RFC 6891 section 6.1.2 makes it the
 root, the decoder reads the RDATA and never looks at the name, and `w_record`
 writes whatever is there in full), and RDATA that does not read as an option
-list, which the decoder holds raw. `ok` is false where the fixture's RDATA did
-not take the shape it is named for.
+list, which the decoder holds raw.
 */
 @(private = "file")
 Odd_Opt :: struct {

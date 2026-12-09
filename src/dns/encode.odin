@@ -376,7 +376,7 @@ does not fit.
 Compression targets recorded for the dropped bytes are stale by the time this
 runs, so nothing written here may reference them: the map is cleared and the
 writer put into uncompressed mode, which an OPT record does not need anyway -
-its owner is the root and its RDATA holds no name.
+`w_record` writes its owner in full whatever it is, and its RDATA holds no name.
 
 `rcode_lost` is the one thing a caller cannot work out for itself: an rcode of
 16 or more lives half in the header and half in this record's TTL (RFC 6891

@@ -55,11 +55,11 @@ with_opt :: proc(records: []Record, at: int, ext_rcode: u8 = 0) -> []Record {
 /*
 An answer with an extended rcode and an OPT record of a shape this server never
 builds (#887): RDATA that does not read as an option list, or an owner other
-than the root. Ahead of it, an RRset too large to fit, which the encode leaves
-out whole, and behind that more RRsets than the room it leaves holds. The whole
-message's fit has them to fill that room with, and the cut, past whose end they
-lie, does not, so the two state one rcode only where the encode keeps the OPT
-record its room.
+than the root. Ahead of it, one RRset of 60 A records, and behind that more
+RRsets than any limit holds. Where nothing keeps the OPT record its room, those
+fill it and the rcode is lost: at 512 bytes, where the RRset does not fit and is
+left out whole, in the whole message's fit alone, since the cut ends inside the
+RRset; at the larger limits, in both.
 */
 @(private = "file")
 odd_opt_message :: proc(raw: bool) -> Message {
