@@ -2175,6 +2175,95 @@ def ds_digest_budget():
         nsec = [RR(www, NSEC, nsec_rdata(zone, [A, RRSIG, NSEC]))]
         emit("db_%s_www_ds" % tag, www, "DS", message(www, DS, [], nsec + [sign(nsec, key)]))
 
+
+@scenario
+def child_signs_parent_wildcard():
+    """Cover a child zone's key signing an answer as the parent's wildcard."""
+    # The aggressive-NSEC poisoning of CVE-2026-11721, CVE-2026-44690 and
+    # CVE-2026-52688: whoever holds a signed child zone makes a signature that a
+    # resolver takes as an expansion of the parent's wildcard, and the parent's
+    # own NSEC proof that no closer name exists finishes the job. Every record
+    # here is one the attacker can really get: the parent's NSEC and SOA come
+    # from one harmless query, and the child's key is theirs.
+    #
+    # `cwtest.` is NSEC-signed (the technique was only shown against NSEC) and
+    # holds an apex, a wildcard, the delegation to `evil.cwtest.` and one
+    # ordinary name. Canonical order runs cwtest. -> *.cwtest. -> evil.cwtest.
+    # -> real.cwtest. -> cwtest., so `real.cwtest.`'s span covers `victim.cwtest.`.
+    root = Key(".", "cwild-root")
+    parent = Key("cwtest.", "cwild-parent")
+    child = Key("evil.cwtest.", "cwild-attacker")
+
+    root_keys = [RR(".", DNSKEY, root.rdata)]
+    print("// anchor: %s" % root.ds_text())
+    emit("cw_root_dnskey", ".", "DNSKEY", message(".", DNSKEY, root_keys + [sign(root_keys, root)]))
+
+    parent_ds = [RR(parent.zone, DS, parent.ds())]
+    emit("cw_parent_ds", parent.zone, "DS", message(parent.zone, DS, parent_ds + [sign(parent_ds, root)]))
+    parent_keys = [RR(parent.zone, DNSKEY, parent.rdata)]
+    emit("cw_parent_dnskey", parent.zone, "DNSKEY",
+         message(parent.zone, DNSKEY, parent_keys + [sign(parent_keys, parent)]))
+
+    # The child is a genuine, securely delegated zone: the attack needs nothing
+    # forged on the way to its key.
+    child_ds = [RR(child.zone, DS, child.ds())]
+    emit("cw_child_ds", child.zone, "DS", message(child.zone, DS, child_ds + [sign(child_ds, parent)]))
+    child_keys = [RR(child.zone, DNSKEY, child.rdata)]
+    emit("cw_child_dnskey", child.zone, "DNSKEY",
+         message(child.zone, DNSKEY, child_keys + [sign(child_keys, child)]))
+
+    soa = [soa_rr(parent.zone)]
+    soa_sig = sign(soa, parent)
+    wild_nsec = [RR("*.cwtest.", NSEC, nsec_rdata("evil.cwtest.", [A, RRSIG, NSEC]))]
+    wild_sig = sign(wild_nsec, parent)
+    real_nsec = [RR("real.cwtest.", NSEC, nsec_rdata("cwtest.", [A, RRSIG, NSEC]))]
+    real_sig = sign(real_nsec, parent)
+
+    # The chain walk asks for a DS at `victim.cwtest.` on the way down: the name
+    # does not exist, and the wildcard that answers for it holds no DS.
+    victim = "victim.cwtest."
+    emit("cw_victim_ds", victim, "DS",
+         message(victim, DS, [], wild_nsec + [wild_sig] + real_nsec + [real_sig] + soa + [soa_sig]))
+
+    # The control: the parent's own wildcard answering for `victim.cwtest.`,
+    # proved by the parent's own cover of the next closer name. Every refusal
+    # below rests on this proof; if this stopped validating they would pass
+    # for the wrong reason.
+    honest = [a_rr(victim, "192.0.2.1")]
+    emit("cw_honest_wildcard", victim, "A",
+         message(victim, A, honest + [sign(honest, parent, labels=1)],
+                 real_nsec + [real_sig] + soa + [soa_sig]))
+
+    # The attack: an address of the attacker's choosing, signed with the
+    # child's key over `*.cwtest.` and naming the child as signer, beside the
+    # same genuine proof from the parent.
+    forged = [a_rr(victim, "203.0.113.66")]
+    emit("cw_child_signed_wildcard", victim, "A",
+         message(victim, A, forged + [sign(forged, child, labels=1)],
+                 real_nsec + [real_sig] + soa + [soa_sig]))
+
+    # The same, with the signer field naming the parent: the signature is
+    # computed over that field, so this one is consistent, and only the key it
+    # was made with gives it away.
+    emit("cw_child_key_parent_signer", victim, "A",
+         message(victim, A, forged + [sign(forged, child, signer=parent.zone, labels=1)],
+                 real_nsec + [real_sig] + soa + [soa_sig]))
+
+    # The same signature placed on a name inside the child, whose Labels field
+    # claims the expansion came from the parent's `*.cwtest.`: one label above
+    # the zone that signed it.
+    inside = "www.evil.cwtest."
+    inside_set = [a_rr(inside, "203.0.113.66")]
+    emit("cw_child_claims_parent_encloser", inside, "A",
+         message(inside, A, inside_set + [sign(inside_set, child, labels=1)],
+                 real_nsec + [real_sig] + soa + [soa_sig]))
+    # The child's genuine answer for that name, so the child's chain is shown
+    # sound, and the DS denial the walk asks for on the way to it.
+    emit("cw_child_honest", inside, "A", message(inside, A, inside_set + [sign(inside_set, child)]))
+    inside_nsec = [RR(inside, NSEC, nsec_rdata(child.zone, [A, RRSIG, NSEC]))]
+    emit("cw_child_www_ds", inside, "DS", message(inside, DS, [], inside_nsec + [sign(inside_nsec, child)]))
+
+
 if __name__ == "__main__":
     wanted = sys.argv[1:] or list(SCENARIOS)
     for name in wanted:
