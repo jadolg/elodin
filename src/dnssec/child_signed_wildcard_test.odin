@@ -136,8 +136,8 @@ CW_FIXTURES := []Fixture{
 		type  = .A,
 		wire  = "1234858000010002000400000676696374696d0663777465737400000100010676696374696d06637774657374000001" +
 			"000100000e100004cb0071420676696374696d0663777465737400002e000100000e10005a00010f0100000e107d3b18" +
-			"206a478820edd406637774657374009414db31ce3a65bb1722f756129589018c392bee5989ddd0319309a7c2ab0fdf6c" +
-			"261396668c24ab6e9bceb435d33a6e103a975d784f6443fd708daddde9540f047265616c0663777465737400002f0001" +
+			"206a478820cdfa066377746573740083ce5bb31895d0e1abd7ac248264202b5498fceba31abf334b6cd0ed6a82b5cf17" +
+			"2791946ddf0d6118badb3a5d8dd57010e1a5cacda9e54ecc1d04d2748b8e04047265616c0663777465737400002f0001" +
 			"00000e10001006637774657374000006400000000003047265616c0663777465737400002e000100000e10005a002f0f" +
 			"0200000e107d3b18206a478820cdfa0663777465737400e39e192b0037091b0a842bce3d44f22faacf4cddba50099f83" +
 			"c653582a81ae95735340105fe576afc2157add4dcac3cf8a50951963073f536b47046d06da350e066377746573740000" +
@@ -214,8 +214,9 @@ test_a_child_signature_is_no_parent_wildcard :: proc(t: ^testing.T) {
 
 @(test)
 test_a_child_key_naming_the_parent_as_signer_is_bogus :: proc(t: ^testing.T) {
-	// The signer field names `cwtest.` and the signature is consistent with it,
-	// but it was made with the child's key, which `cwtest.` does not publish.
+	// The signer field and key tag name `cwtest.`'s key and the signature is
+	// consistent with both, but it was made with the child's key, so only
+	// verifying it tells.
 	result := scenario_validate(&CW_FIXTURES, "victim.cwtest.", .A, scenario_fixture(CW_FIXTURES, "cw_child_key_parent_signer"), CW_ANCHOR)
 	testing.expectf(t, result.status == .Bogus, "the child's key under the parent's name should be bogus, got %v (%q)", result.status, result.reason)
 	free_all(context.temp_allocator)
@@ -228,8 +229,11 @@ test_a_child_signature_cannot_claim_a_parent_encloser :: proc(t: ^testing.T) {
 	one: an expansion of `*.cwtest.`, an encloser one label above the zone that
 	signed it. RFC 4035 section 5.3.1 has the Labels field no smaller than the
 	signer's own count, and the parent's proof beside it is no proof of this.
+
+	The reason is part of the test: without that rule the signature verifies,
+	and the answer is still bogus, but as an unproven wildcard expansion.
 	*/
 	result := scenario_validate(&CW_FIXTURES, "www.evil.cwtest.", .A, scenario_fixture(CW_FIXTURES, "cw_child_claims_parent_encloser"), CW_ANCHOR)
-	testing.expectf(t, result.status == .Bogus, "a child signature claiming the parent's wildcard should be bogus, got %v (%q)", result.status, result.reason)
+	testing.expectf(t, result.status == .Bogus && result.reason == "no valid signature", "a child signature claiming the parent's wildcard should be bogus, got %v (%q)", result.status, result.reason)
 	free_all(context.temp_allocator)
 }

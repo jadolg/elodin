@@ -230,7 +230,7 @@ def signing_owner(owner, labels):
     return "*." + ".".join(parts[len(parts) - labels:]) + "."
 
 
-def sign(rrset, key, signer=None, labels=None, covered=None, window=None):
+def sign(rrset, key, signer=None, labels=None, covered=None, window=None, tag=None):
     """Build an RRSIG over `rrset`, which is one owner name and one type."""
     # The validity window comes from the module constants unless `window` names
     # an (inception, expiration) pair. Moving the clock lapses every signature
@@ -242,7 +242,8 @@ def sign(rrset, key, signer=None, labels=None, covered=None, window=None):
     # because two tests need a signature that is internally consistent with an
     # untruthful one - see `check_signature_test.odin`. `covered` signs the
     # set's RDATA as if it were that type, which is what its key holder can
-    # make of any RDATA it likes.
+    # make of any RDATA it likes. `tag` names a key other than the one signing,
+    # which a forger does to have its signature tried at all.
     signer = signer if signer is not None else key.zone
     owner = rrset[0].name
     rtype = covered if covered is not None else rrset[0].type
@@ -251,7 +252,7 @@ def sign(rrset, key, signer=None, labels=None, covered=None, window=None):
     prefix = (
         struct.pack("!HBBI", rtype, key.algorithm, labels, TTL)
         + struct.pack("!II", *(reversed(window) if window else (EXPIRATION, INCEPTION)))
-        + struct.pack("!H", key.tag)
+        + struct.pack("!H", tag if tag is not None else key.tag)
         + canonical_name(signer)
     )
 
@@ -2242,11 +2243,12 @@ def child_signs_parent_wildcard():
          message(victim, A, forged + [sign(forged, child, labels=1)],
                  real_nsec + [real_sig] + soa + [soa_sig]))
 
-    # The same, with the signer field naming the parent: the signature is
-    # computed over that field, so this one is consistent, and only the key it
-    # was made with gives it away.
+    # The same, with the signer field and the key tag naming the parent's: the
+    # signature is computed over both, so this one is consistent, and only the
+    # key it was made with gives it away. Under the child's own tag it would be
+    # dropped as naming no key of the parent's, before any cryptography.
     emit("cw_child_key_parent_signer", victim, "A",
-         message(victim, A, forged + [sign(forged, child, signer=parent.zone, labels=1)],
+         message(victim, A, forged + [sign(forged, child, signer=parent.zone, labels=1, tag=parent.tag)],
                  real_nsec + [real_sig] + soa + [soa_sig]))
 
     # The same signature placed on a name inside the child, whose Labels field
