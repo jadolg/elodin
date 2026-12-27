@@ -84,7 +84,7 @@ RUN mise exec -- sh -c 'odin build src/itest -out:bin/itest -collection:elodin=s
 # SSL_CERT_FILE to its CA bundle, where upstream TLS and list downloads are
 # checked: Debian's OpenSSL would otherwise look under /usr/lib/ssl, which the
 # base does not have.
-FROM gcr.io/distroless/base-debian13:nonroot@sha256:b829eafe301110cc1d4e506c54a34d3bec972934911e26c10cbd2900f85ab252 AS image
+FROM gcr.io/distroless/base-debian13:nonroot@sha256:90ec1ffea069bc956aefca8e868eaf22db7126950e25fc63913c07a5c518ec75 AS image
 COPY --from=build /src/bin/elodin /usr/bin/elodin
 COPY examples/docker.yaml /etc/elodin/elodin.yaml
 # The blocklist cache (`blocking.cache_dir`), the account's, so a named volume
