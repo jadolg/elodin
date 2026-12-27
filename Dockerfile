@@ -24,7 +24,7 @@
 # that the binary runs on them; CI builds it), `itest` (the integration suite
 # beside the same binary; `mise run itest-image` runs it).
 
-FROM jdxcode/mise:2026.12.11@sha256:53d2c010d0adade3ffe053b1260c06e2718b151a8a36aacf3c1c85d46210d515 AS mise
+FROM jdxcode/mise:2026.12.17@sha256:67dbf366674a60a3a900688b805de204aff41f6ed6ef87420889092b4e6a7a91 AS mise
 
 # The compiler and the libraries elodin links against: what `build` and
 # `itest` share, and nothing a commit's source changes.
