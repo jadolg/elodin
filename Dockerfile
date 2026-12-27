@@ -28,7 +28,7 @@ FROM jdxcode/mise:2026.12.11@sha256:53d2c010d0adade3ffe053b1260c06e2718b151a8a36
 
 # The compiler and the libraries elodin links against: what `build` and
 # `itest` share, and nothing a commit's source changes.
-FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS toolchain
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS toolchain
 # Unversioned on purpose (DL3008). The release is fixed by the digest above,
 # and within it Debian keeps only the current version of a package: a version
 # pinned here would vanish from the archive with the next security update and
@@ -120,7 +120,7 @@ LABEL org.opencontainers.image.title="elodin" \
 #     `--version`: a build step has no /proc to give the chroot, which reading
 #     a configuration needs. scripts/image-smoke.sh runs the image itself on
 #     its default configuration.
-FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS verify
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS verify
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 COPY --from=image / /rootfs/
 WORKDIR /rootfs
