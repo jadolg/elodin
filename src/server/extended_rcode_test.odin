@@ -114,6 +114,7 @@ false where a mock's thread could not be started.
 */
 @(private = "file")
 rcode_ask :: proc(
+	t: ^testing.T,
 	f: ^Mocks,
 	query: []u8,
 	replies: ..[]u8,
@@ -134,7 +135,7 @@ rcode_ask :: proc(
 			reply  = reply,
 		}
 		threads[i] = thread.create_and_start_with_poly_data(&mocks[i], serve_canned)
-		if threads[i] == nil {
+		if !testing.expect(t, threads[i] != nil, "cannot start a mock upstream") {
 			started = false
 		}
 	}
@@ -172,7 +173,7 @@ test_an_extended_rcode_is_not_forwarded_to_the_client :: proc(t: ^testing.T) {
 		return
 	}
 
-	out, outcome, ok, mocks := rcode_ask(&f, tlsa_query(), reply)
+	out, outcome, ok, mocks := rcode_ask(t, &f, tlsa_query(), reply)
 	testing.expect(t, mocks[0].got, "the upstream was never asked")
 	if !testing.expect(t, ok, "nothing came back at all") {
 		return
@@ -258,7 +259,7 @@ test_an_extended_rcode_with_a_nonzero_nibble_is_not_forwarded_either :: proc(t: 
 	// Asked without EDNS, which is the other half of this case: there is no OPT
 	// record in the response to carry an extended error, and the refusal has to
 	// go out as a plain SERVFAIL rather than not at all.
-	out, outcome, ok, mocks := rcode_ask(&f, tlsa_query(edns = false), reply)
+	out, outcome, ok, mocks := rcode_ask(t, &f, tlsa_query(edns = false), reply)
 	testing.expect(t, mocks[0].got, "the upstream was never asked")
 	if !testing.expect(t, ok, "nothing came back at all") {
 		return
@@ -308,7 +309,7 @@ test_a_broken_upstream_is_asked_past_for_an_extended_rcode :: proc(t: ^testing.T
 		return
 	}
 
-	out, outcome, ok, mocks := rcode_ask(&f, tlsa_query(), reply, tlsa_reply(answer = true))
+	out, outcome, ok, mocks := rcode_ask(t, &f, tlsa_query(), reply, tlsa_reply(answer = true))
 	testing.expect(t, mocks[0].got, "the first upstream was never asked")
 	testing.expect(t, mocks[1].got, "the second upstream was never asked, so the group was not swept")
 	if !testing.expect(t, ok, "nothing came back at all") {
@@ -364,7 +365,7 @@ test_a_readable_rcode_is_still_the_clients_answer :: proc(t: ^testing.T) {
 	defer mocks_stop(&f)
 
 	query := tlsa_query()
-	out, outcome, ok, mocks := rcode_ask(&f, query, tlsa_reply(nibble = u8(dns.Rcode.NX_Domain)))
+	out, outcome, ok, mocks := rcode_ask(t, &f, query, tlsa_reply(nibble = u8(dns.Rcode.NX_Domain)))
 	testing.expect(t, mocks[0].got, "the first upstream was never asked")
 	if !testing.expect(t, ok, "nothing came back at all") {
 		return
@@ -404,7 +405,7 @@ asked_past :: proc(t: ^testing.T, rcode: dns.Rcode) {
 	}
 	defer mocks_stop(&f)
 
-	out, outcome, ok, mocks := rcode_ask(&f, tlsa_query(), tlsa_reply(nibble = u8(rcode)), tlsa_reply(answer = true))
+	out, outcome, ok, mocks := rcode_ask(t, &f, tlsa_query(), tlsa_reply(nibble = u8(rcode)), tlsa_reply(answer = true))
 	testing.expectf(t, mocks[0].got, "%v: the first upstream was never asked", rcode)
 	testing.expectf(t, mocks[1].got, "a %v ended the search with a spare upstream standing by", rcode)
 	if !testing.expectf(t, ok, "%v: nothing came back at all", rcode) {
@@ -460,7 +461,7 @@ test_an_unnamed_extended_rcode_is_reported_as_a_number :: proc(t: ^testing.T) {
 		return
 	}
 
-	out, outcome, ok, mocks := rcode_ask(&f, tlsa_query(), reply)
+	out, outcome, ok, mocks := rcode_ask(t, &f, tlsa_query(), reply)
 	testing.expect(t, mocks[0].got, "the upstream was never asked")
 	if !testing.expect(t, ok, "nothing came back at all") {
 		return
@@ -508,7 +509,7 @@ test_a_clients_extended_rcode_byte_is_not_forwarded :: proc(t: ^testing.T) {
 	testing.expect_value(t, u16(dns.peek_rcode(query)), u16(64))
 	testing.expect_value(t, dns.peek_udp_size(query), u16(dns.MAX_EDNS_UDP_SIZE))
 
-	out, outcome, ok, mocks := rcode_ask(&f, query, tlsa_reply(answer = true))
+	out, outcome, ok, mocks := rcode_ask(t, &f, query, tlsa_reply(answer = true))
 	x := &mocks[0]
 	if !testing.expect(t, x.got, "the upstream was never asked") {
 		return

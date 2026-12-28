@@ -1083,6 +1083,7 @@ test_a_follower_still_takes_an_answer_landing_just_past_its_deadline :: proc(t: 
 	late := Late_Leader{srv = srv, flight = &leader, answer = answer, at = time.tick_add(time.tick_now(), 7 * TIMEOUT / 2)}
 	lander := thread.create_and_start_with_poly_data(&late, land_late)
 	if !testing.expect(t, lander != nil, "cannot start the lander") {
+		flight_land(srv, &leader)
 		return
 	}
 

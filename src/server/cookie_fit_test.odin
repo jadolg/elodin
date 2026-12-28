@@ -44,18 +44,8 @@ and fourteen TXT records, which is the shape the ticket measured.
 */
 @(private = "file")
 big_answer :: proc() -> (wire: []u8, records: int) {
-	question := make([]dns.Question, 1, context.temp_allocator)
-	question[0] = dns.Question {
-		name  = QNAME,
-		type  = .A,
-		class = .IN,
-	}
-
 	answer := make([dynamic]dns.Record, 0, 15, context.temp_allocator)
-	append(
-		&answer,
-		dns.Record{name = QNAME, type = .A, class = .IN, ttl = 300, data = dns.Rdata_A{addr = {192, 0, 2, 1}}},
-	)
+	append(&answer, a_record(QNAME, {192, 0, 2, 1}, ttl = 300))
 	for i in 0 ..< 14 {
 		text := make([]u8, 48, context.temp_allocator)
 		for j in 0 ..< len(text) {
@@ -75,23 +65,7 @@ big_answer :: proc() -> (wire: []u8, records: int) {
 		)
 	}
 
-	additional := make([]dns.Record, 1, context.temp_allocator)
-	additional[0] = opt_record()
-
-	m := dns.Message {
-		id         = 0x4242,
-		question   = question,
-		answer     = answer[:],
-		additional = additional,
-	}
-	m.flags.qr = true
-	m.flags.ra = true
-
-	encoded, _, err := dns.encode_message(m, context.temp_allocator)
-	if err != .None {
-		return nil, 0
-	}
-	return encoded, len(answer)
+	return test_reply(QNAME, .A, ..answer[:], additional = []dns.Record{opt_record()}), len(answer)
 }
 
 /*
