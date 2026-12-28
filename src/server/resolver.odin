@@ -1,6 +1,5 @@
 package server
 
-import "core:encoding/endian"
 import "core:fmt"
 import "core:mem"
 import "core:slice"
@@ -2041,7 +2040,7 @@ key_tag_options :: proc(
 	own := key_tags[:min(len(key_tags), dnssec.MAX_KEY_TAGS)]
 	if len(own) > 0 {
 		for tag, i in own {
-			endian.unchecked_put_u16be(tags[2 * i:], tag)
+			dns.put_be16(tags[:], 2 * i, tag)
 		}
 		options[0] = {code = u16(dns.EDNS_Option_Code.Key_Tag), data = tags[:2 * len(own)]}
 		count = 1
@@ -2087,14 +2086,14 @@ same_key_tags :: proc(data: []u8, own: []u16) -> bool {
 	}
 	holds :: proc(data: []u8, tag: u16) -> bool {
 		for i := 0; i < len(data); i += 2 {
-			if endian.unchecked_get_u16be(data[i:]) == tag {
+			if dns.be16(data, i) == tag {
 				return true
 			}
 		}
 		return false
 	}
 	for i := 0; i < len(data); i += 2 {
-		if !slice.contains(own, endian.unchecked_get_u16be(data[i:])) {
+		if !slice.contains(own, dns.be16(data, i)) {
 			return false
 		}
 	}
@@ -2907,7 +2906,7 @@ nodata_over_rewrite :: proc(st: ^Query_State) {
 	if st.proven {
 		return
 	}
-	if int(endian.unchecked_get_u16be(resp[6:])) > dns.MAX_ALIAS_REFERRAL_RECORDS {
+	if int(dns.be16(resp, 6)) > dns.MAX_ALIAS_REFERRAL_RECORDS {
 		return
 	}
 	m, err := dns.decode_message(resp, st.allocator, st.spent)

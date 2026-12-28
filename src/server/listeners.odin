@@ -1,6 +1,5 @@
 package server
 
-import "core:encoding/endian"
 import "core:fmt"
 import "core:mem"
 import "core:net"
@@ -2214,7 +2213,7 @@ stream_wind_down :: proc(session: ^Stream_Session) {
 @(private)
 stream_frame :: proc(response: []u8, allocator: mem.Allocator) -> (framed: []u8, ok: bool) {
 	framed = dns.alloc_slice([]u8, 2 + len(response), allocator) or_return
-	endian.unchecked_put_u16be(framed, u16(len(response)))
+	dns.put_be16(framed, 0, u16(len(response)))
 	copy(framed[2:], response)
 	return framed, true
 }
@@ -2551,7 +2550,7 @@ stream_read_message :: proc(c: Conn, r: ^Stream_Reader, b: ^Read_Budget) -> (msg
 			return nil, false
 		}
 	}
-	length := int(endian.unchecked_get_u16be(r.buf[r.start:]))
+	length := int(dns.be16(r.buf[:], r.start))
 	if length < dns.HEADER_SIZE || length > dns.MAX_MESSAGE {
 		return nil, false
 	}

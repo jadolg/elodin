@@ -261,8 +261,8 @@ Accept_Action :: struct {
 	The flags are one line per listener for the life of the process otherwise: a
 	shortage met and survived on the first day would leave an unrelated one on
 	the thirtieth logged at `debug` and nowhere else. Set when the decay
-	`accept_action` describes reaches zero rather than on any success, which is the same distinction that
-	rule is about.
+	`accept_action` describes reaches zero rather than on any success, the same
+	distinction its repayment rule draws.
 	*/
 	recovered: bool,
 }

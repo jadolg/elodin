@@ -1,6 +1,5 @@
 package server
 
-import "core:encoding/endian"
 import "core:mem"
 import "elodin:config"
 import "elodin:dns"
@@ -177,8 +176,7 @@ ends_in_soa_name :: proc(wire: []u8) -> bool {
 
 @(private)
 wire_u16 :: proc(buf: []u8, p: ^int, v: u16) {
-	// `[:2]` keeps the bounds check the unchecked store does not make.
-	endian.unchecked_put_u16be(buf[p^:][:2], v)
+	dns.put_be16(buf, p^, v)
 	p^ += 2
 }
 

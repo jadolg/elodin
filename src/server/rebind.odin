@@ -1,6 +1,5 @@
 package server
 
-import "core:encoding/endian"
 import "core:mem"
 import "core:net"
 import "elodin:config"
@@ -588,8 +587,8 @@ A client that reads past a declared length has a bug this could not have fixed.
 private_svcb_hint :: proc(params: []u8, loopback_ok: bool) -> (addr: [16]u8, v6: bool, found: bool) {
 	i := 0
 	for i + 4 <= len(params) {
-		key := int(endian.unchecked_get_u16be(params[i:]))
-		size := int(endian.unchecked_get_u16be(params[i + 2:]))
+		key := int(dns.be16(params, i))
+		size := int(dns.be16(params, i + 2))
 		i += 4
 		if i + size > len(params) {
 			return {}, false, false
