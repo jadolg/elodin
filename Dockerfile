@@ -28,7 +28,7 @@ FROM jdxcode/mise:2026.12.17@sha256:67dbf366674a60a3a900688b805de204aff41f6ed6ef
 
 # The compiler and the libraries elodin links against: what `build` and
 # `itest` share, and nothing a commit's source changes.
-FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS toolchain
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS toolchain
 # Unversioned on purpose (DL3008). The release is fixed by the digest above,
 # and within it Debian keeps only the current version of a package: a version
 # pinned here would vanish from the archive with the next security update and
@@ -84,7 +84,7 @@ RUN mise exec -- sh -c 'odin build src/itest -out:bin/itest -collection:elodin=s
 # SSL_CERT_FILE to its CA bundle, where upstream TLS and list downloads are
 # checked: Debian's OpenSSL would otherwise look under /usr/lib/ssl, which the
 # base does not have.
-FROM gcr.io/distroless/base-debian13:nonroot@sha256:b829eafe301110cc1d4e506c54a34d3bec972934911e26c10cbd2900f85ab252 AS image
+FROM gcr.io/distroless/base-debian13:nonroot@sha256:90ec1ffea069bc956aefca8e868eaf22db7126950e25fc63913c07a5c518ec75 AS image
 COPY --from=build /src/bin/elodin /usr/bin/elodin
 COPY examples/docker.yaml /etc/elodin/elodin.yaml
 # The blocklist cache (`blocking.cache_dir`), the account's, so a named volume
@@ -120,7 +120,7 @@ LABEL org.opencontainers.image.title="elodin" \
 #     `--version`: a build step has no /proc to give the chroot, which reading
 #     a configuration needs. scripts/image-smoke.sh runs the image itself on
 #     its default configuration.
-FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS verify
+FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS verify
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 COPY --from=image / /rootfs/
 WORKDIR /rootfs
