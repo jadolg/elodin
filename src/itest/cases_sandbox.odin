@@ -5,6 +5,7 @@ import "core:os"
 import "core:strings"
 import "core:slice"
 import "elodin:dns"
+import "elodin:sandbox"
 import "elodin:testkit"
 
 /*
@@ -25,7 +26,7 @@ run_sandbox_cases :: proc(r: ^Runner) {
 		skip_case(r, "server.sandbox", "this kernel reports no Seccomp_filters in /proc")
 		return
 	}
-	abi := testkit.landlock_abi()
+	abi := max(sandbox.landlock_abi(), 0)
 	mdwe := testkit.mdwe_available()
 
 	Case :: struct {

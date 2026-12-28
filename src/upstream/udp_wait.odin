@@ -28,18 +28,24 @@ Noted_Wait :: struct {
 @(private, thread_local)
 udp_waits: [16]Noted_Wait
 
-// How many waits there were since the test reset it, past the 16 kept too.
+// How many waits there were since the test reset it, past those kept too.
 @(private, thread_local)
 udp_wait_count: int
 
+// Record a wait that began `at` with `deadline` in `waits`, and count it.
+@(private)
+note_wait :: #force_inline proc(waits: ^[16]Noted_Wait, count: ^int, at, deadline: time.Tick) {
+	when ODIN_TEST {
+		if count^ < len(waits) {
+			waits[count^] = {at, deadline}
+		}
+		count^ += 1
+	}
+}
+
 @(private)
 note_udp_wait :: #force_inline proc(deadline: time.Tick) {
-	when ODIN_TEST {
-		if udp_wait_count < len(udp_waits) {
-			udp_waits[udp_wait_count] = {loop.tick_now(), deadline}
-		}
-		udp_wait_count += 1
-	}
+	note_wait(&udp_waits, &udp_wait_count, loop.tick_now(), deadline)
 }
 
 @(private)

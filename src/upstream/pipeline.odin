@@ -1311,7 +1311,7 @@ pipe_read_one :: proc(c: ^Pipe_Conn, mine: time.Tick) -> Error {
 	leave the stream unreadable for everyone on it.
 	*/
 	if _, rerr := pipe_read_full(c, length_buf[:1], mine); rerr != .None {
-		return .Timeout if rerr == .Timeout else rerr
+		return rerr
 	}
 	/*
 	One clock from here, shared by everything left of this message.
@@ -1345,7 +1345,7 @@ pipe_read_one :: proc(c: ^Pipe_Conn, mine: time.Tick) -> Error {
 	if _, rerr := pipe_read_full(c, length_buf[1:], framing); rerr != .None {
 		return .IO_Error
 	}
-	length := int(length_buf[0]) << 8 | int(length_buf[1])
+	length := int(dns.be16(length_buf[:], 0))
 	if length < dns.HEADER_SIZE {
 		return .Bad_Response
 	}
@@ -1500,7 +1500,7 @@ pipe_write :: proc(c: ^Pipe_Conn, query: []u8, deadline: time.Tick, behind: []u8
 		if msg == nil {
 			continue
 		}
-		framed[at], framed[at + 1] = u8(len(msg) >> 8), u8(len(msg))
+		dns.put_be16(framed, at, u16(len(msg)))
 		at += 2 + copy(framed[at + 2:], msg)
 	}
 

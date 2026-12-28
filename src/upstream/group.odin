@@ -1018,7 +1018,7 @@ a group - AdGuard Home in its REFUSED blocking mode, Blocky, an RPZ rule - besid
 a public resolver for everything else. A blocked name is re-asked of the member
 beside it and answered, and where the filtering member
 says why it refused (`POLICY_EDE_FIRST`) that does not happen; where it says
-nothing, which is most of them today, it does. An operator's first sign would
+nothing, which is the default in most of them, it does. An operator's first sign would
 otherwise be the ads coming back.
 
 Once a window per upstream at warn and at debug between, the shape
@@ -1065,7 +1065,7 @@ extended_error_within :: proc(response: []u8, first, last: u16) -> bool {
 	if !found || len(data) < 2 {
 		return false
 	}
-	info := u16(data[0]) << 8 | u16(data[1])
+	info := dns.be16(data, 0)
 	return first <= info && info <= last
 }
 

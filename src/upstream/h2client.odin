@@ -139,7 +139,7 @@ get_h2_conn :: proc(
 			if u.h2_draining == nil {
 				u.h2_draining = make([dynamic]^H2_Conn, u.allocator)
 			}
-			// With no room it is retired, as it was before moves were let finish.
+			// With no room it is retired at once.
 			if _, aerr := append(&u.h2_draining, stale); aerr == nil {
 				stale = nil
 			}

@@ -78,6 +78,7 @@ stream_write :: proc(s: ^Stream, buf: []u8, deadline := time.Tick{}, idle := tim
 }
 
 // The least a stream wait is handed: see `stream_set_read_deadline`.
+@(private)
 MIN_SOCKET_WAIT :: time.Millisecond
 
 /*

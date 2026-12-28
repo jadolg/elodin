@@ -14,6 +14,7 @@ import "core:math/rand"
 import "core:mem"
 import "core:net"
 import "core:os"
+import "core:path/filepath"
 import "core:strings"
 import "core:sys/linux"
 import "core:sys/posix"
@@ -263,6 +264,32 @@ private_dir :: proc(prefix: string) -> (dir: string, ok: bool) {
 	return "", false
 }
 
+/*
+A `private_dir` under the temporary directory, named for `name`. The directory
+is resolved first: a guarded open refuses a symlink anywhere on the path, and
+$TMPDIR may hold one. A failure fails the test.
+*/
+scratch_dir :: proc(t: ^testing.T, name: string, loc := #caller_location) -> (dir: string, ok: bool) {
+	tmp, terr := os.temp_directory(context.temp_allocator)
+	if terr != nil {
+		testing.expectf(t, false, "no temporary directory: %v", terr, loc = loc)
+		return
+	}
+	if real, rerr := os.get_absolute_path(tmp, context.temp_allocator); rerr == nil {
+		tmp = real
+	}
+	dir, ok = private_dir(fmt.tprintf("%s/%s-", tmp, name))
+	testing.expectf(t, ok, "cannot make a directory under %s", tmp, loc = loc)
+	return
+}
+
+// `name` under `dir`; a join that cannot allocate fails the test.
+path_in :: proc(t: ^testing.T, dir, name: string, loc := #caller_location) -> (string, bool) {
+	path, err := filepath.join({dir, name}, context.temp_allocator)
+	testing.expectf(t, err == nil, "cannot join %s and %s: %v", dir, name, err, loc = loc)
+	return path, err == nil
+}
+
 // How long an ended run's private directory is left before a sweep takes it.
 @(private)
 PRIVATE_DIR_STALE :: time.Hour
@@ -321,16 +348,8 @@ expect_no_leaks :: proc(t: ^testing.T, track: ^mem.Tracking_Allocator, what := "
 	testing.expectf(t, len(track.bad_free_array) == 0, "%s%s%d bad frees", what, sep, len(track.bad_free_array), loc = loc)
 }
 
-// `LANDLOCK_CREATE_RULESET_VERSION`, the flag that asks `landlock_create_ruleset`
-// for the kernel's ABI. `sandbox` names it too; this package cannot import it.
-LANDLOCK_CREATE_RULESET_VERSION :: 1
-
-// The Landlock ABI this kernel offers to this process, 0 where it offers none.
-landlock_abi :: proc() -> int {
-	return max(int(linux.syscall(linux.SYS_landlock_create_ruleset, uintptr(0), uintptr(0), uintptr(LANDLOCK_CREATE_RULESET_VERSION))), 0)
-}
-
 // `prctl`'s `PR_GET_MDWE`, which is EINVAL before Linux 6.3.
+@(private)
 PR_GET_MDWE :: 66
 
 // Whether the kernel has MDWE (`PR_SET_MDWE`) to set.

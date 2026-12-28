@@ -449,14 +449,8 @@ client_context :: proc(
 		SSL_CTX_set_verify(ptr, SSL_VERIFY_NONE, nil)
 	}
 
-	if len(alpn) > 0 {
-		if !alpn_encodable(alpn) {
-			return nil, .Alpn_Failed
-		}
-		wire := encode_alpn(alpn, context.temp_allocator)
-		if SSL_CTX_set_alpn_protos(ptr, raw_data(wire), c.uint(len(wire))) != 0 {
-			return nil, .Alpn_Failed
-		}
+	if len(alpn) > 0 && !offer_alpn(ptr, alpn) {
+		return nil, .Alpn_Failed
 	}
 
 	ctx = new(Context, allocator)
@@ -468,6 +462,17 @@ client_context :: proc(
 	ctx.allocator = allocator
 	ctx.verify = verify
 	return ctx, .None
+}
+
+// Offer `alpn` from a client context; false where the list cannot be encoded or
+// OpenSSL refuses it.
+@(private)
+offer_alpn :: proc(ptr: ^SSL_CTX, alpn: []string) -> bool {
+	if !alpn_encodable(alpn) {
+		return false
+	}
+	wire := encode_alpn(alpn, context.temp_allocator)
+	return SSL_CTX_set_alpn_protos(ptr, raw_data(wire), c.uint(len(wire))) == 0
 }
 
 /*
