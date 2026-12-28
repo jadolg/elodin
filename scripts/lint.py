@@ -82,15 +82,19 @@ ADDED = [
     ("strconv-int-test", STRCONV_INT, is_test,
      "strconv's integer parsers take + and _ and wrap on overflow; read digits-only (netx.parse_decimal)"),
     # The high and low byte of one value side by side, a high byte stored alone
-    # at index 0 or a named offset, or two bytes read back into one. A line that
-    # shifts by 16 or 24 is a 24- or 32-bit field's and is left alone.
+    # at any index but a fixed non-zero one, or two bytes read back into one.
+    # Left alone: a line whose code shifts by 16 or 24, a 24- or 32-bit field's,
+    # and an IPv4 address built from a counter. Only where elodin:dns is the
+    # package's to use.
     ("be16-by-hand",
-     r"^(?!.*(>>|<<)\s*(16|24)\b)(?:"
+     r"^(?![^/]*(>>|<<)\s*(16|24)\b)(?!.*\b(addr|a_record|IP4_Address)\b)(?:"
      r".*\bu8\((?P<v>[^()]+(\([^()]*\))?)\s*>>\s*8\)\s*,\s*u8\((?P=v)\)"
-     r"|.*\[(0|[A-Za-z_]\w*)\]\s*=\s*u8\([^()]*(\([^()]*\))?\s*>>\s*8\)\s*(//.*)?$"
-     r"|.*\b(int|u16)\([^()]*\]\)\s*<<\s*8\s*\|\s*(int|u16)\()",
-     lambda p: p != "src/dns/util.odin",
-     "a big-endian u16 by hand; use dns.be16/dns.put_be16, dns.append_u16 or a dns.peek_*"),
+     r"|.*\[(?![1-9]\])[^\]]+\]\s*=\s*u8\([^()]*(\([^()]*\))?\s*>>\s*8\)\s*(//.*)?$"
+     r"|.*\b(int|u16|u32)\([^()]*\]\)\s*<<\s*8\s*\)?\s*[|+]\s*(int|u16|u32)\()",
+     lambda p: re.match(r"src/(dns|server|upstream|cache|dnssec|filter|itest|fuzz|main)/", p) is not None
+     and p != "src/dns/util.odin",
+     "a big-endian u16 by hand; read a message's fields with a dns.peek_*, or use dns.be16/dns.put_be16 "
+     "(or dns.append_u16) where the length is checked, as they panic past the end"),
     ("narration", r"\b(before this (change|fix|PR)|the fix\b|this (change|PR)\b|today\b|there is now\b|the finding\b)",
      lambda p: True,
      "describe the code as it is, not its history or this PR"),
