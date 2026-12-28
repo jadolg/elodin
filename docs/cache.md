@@ -60,6 +60,9 @@ rewritten in place on each hit.
   than the first of them stays valid, and no copy, fresh, stale or forwarded, is
   told a longer TTL. `min_ttl` extends neither. One whose signature has already
   expired is not kept (RFC 4034 section 3.1.5).
+- **Replies with an unreadable name.** A reply holding a name elodin
+  [does not read](protocol-support.md) because of where its compression pointer
+  leads is not kept, whether the name owns a record or is in its data.
 - **Replies too costly to read.** A reply whose names, written out, come to more
   than 640 KiB (a few kilobytes of compression pointers at long binary names
   reach that) can't be stored. With the cache on it is refused rather than

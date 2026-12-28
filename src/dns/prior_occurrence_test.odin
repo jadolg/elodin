@@ -103,12 +103,13 @@ test_a_pointer_target_reads_no_further_than_the_name_s_start :: proc(t: ^testing
 	// label and the root, and the pointer at H + 3 that leads to them is not that
 	// name: `wire_names_equal` holds each side to its own bound, as `decode_name`
 	// does, and not to the other's when the two meet.
+	fields: Fixed_Fields
 	msg := make([dynamic]u8, H, context.temp_allocator)
 	append(&msg, 4, 1, 'x', 0xc0, H, 0)
 	_, _, err := decode_name(msg[:], H, context.temp_allocator)
 	testing.expect_value(t, err, Decode_Error.None)
-	testing.expect(t, !wire_names_equal(msg[:], H + 3, H), "a pointer whose labels run through it read as the name at its target")
-	testing.expect(t, !wire_names_equal(msg[:], H, H + 3), "a pointer whose labels run through it read as the name at its target, as the second name")
+	testing.expect(t, !wire_names_equal(msg[:], H + 3, H, &fields), "a pointer whose labels run through it read as the name at its target")
+	testing.expect(t, !wire_names_equal(msg[:], H, H + 3, &fields), "a pointer whose labels run through it read as the name at its target, as the second name")
 	free_all(context.temp_allocator)
 }
 
@@ -121,6 +122,7 @@ it as `decode_name` does, so what the walkers pass is what the decoder reads.
 @(test)
 test_the_name_walkers_follow_the_decoder_s_pointer_rule :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
+	fields: Fixed_Fields
 	// No question; one answer of a private-use type whose RDATA holds the chain,
 	// then an OPT record owned by its first pointer.
 	msg := make([dynamic]u8, context.temp_allocator)
@@ -138,7 +140,7 @@ test_the_name_walkers_follow_the_decoder_s_pointer_rule :: proc(t: ^testing.T) {
 	_, _, err := decode_name(msg[:], first, context.temp_allocator)
 	testing.expect_value(t, err, Decode_Error.Bad_Pointer)
 	testing.expect(t, !name_is_root(msg[:], first), "name_is_root read the root where decode_name refuses")
-	testing.expect(t, !wire_names_equal(msg[:], first, 192), "wire_names_equal read one name where decode_name refuses")
+	testing.expect(t, !wire_names_equal(msg[:], first, 192, &fields), "wire_names_equal read one name where decode_name refuses")
 	testing.expect(t, peek_opt_unreadable(msg[:]), "peek_opt_unreadable passed an OPT owner decode_name refuses")
 
 	// The control: the first pointer straight at the zero octet.
@@ -146,6 +148,6 @@ test_the_name_walkers_follow_the_decoder_s_pointer_rule :: proc(t: ^testing.T) {
 	_, _, err = decode_name(msg[:], first, context.temp_allocator)
 	testing.expect_value(t, err, Decode_Error.None)
 	testing.expect(t, name_is_root(msg[:], first), "a pointer to the root is not root")
-	testing.expect(t, wire_names_equal(msg[:], first, 192), "a pointer to the root is not the root")
+	testing.expect(t, wire_names_equal(msg[:], first, 192, &fields), "a pointer to the root is not the root")
 	testing.expect(t, !peek_opt_unreadable(msg[:]), "an OPT owned by a pointer to the root is unreadable")
 }

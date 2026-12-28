@@ -1312,6 +1312,11 @@ put :: proc(
 	if msg.flags.tc {
 		return false
 	}
+	// A name the decoder refused may be read out of a TTL, which every hit
+	// rewrites, so each client would be sent a different one (issue #892).
+	if dns.holds_unread_name(msg) {
+		return false
+	}
 
 	rcode := dns.rcode_of(msg)
 	/*

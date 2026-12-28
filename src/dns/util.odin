@@ -332,14 +332,18 @@ skip_name :: proc(msg: []u8, pos: int, pointers := true) -> (next: int, ok: bool
 /*
 Whether the name at `pos` is the root: a zero octet, or a compression pointer
 that leads to one (RFC 1035 section 4.1.4), which is the name the decoder reads
-as ".". A pointer `follow_pointer` refuses, or one past the jumps `decode_name`
-follows, is not root, so the two agree on every owner.
+as ".". A pointer `decode_name` refuses, or one past the jumps it follows, is not
+root, so the two agree on every owner.
 */
 @(private)
 name_is_root :: proc(msg: []u8, pos: int) -> bool {
+	if pos < len(msg) && msg[pos] == 0 {
+		return true
+	}
+	fixed: Fixed_Fields
 	p, start, limit := pos, pos, len(msg)
 	for jumps := 0; p < len(msg) && msg[p] & 0xc0 == 0xc0; jumps += 1 {
-		target, err := follow_pointer(msg, p, &start, &limit)
+		target, err := follow_pointer(msg, p, &start, &limit, &fixed)
 		if err != .None || jumps == MAX_NAME_WIRE / 2 {
 			return false
 		}
@@ -650,6 +654,7 @@ referred_past_alias :: proc(msg: []u8, authority_at, nscount: int) -> bool {
 		return false
 	}
 	pos := authority_at
+	fields: Fixed_Fields
 	for _ in 0 ..< nscount {
 		type, _, next, ok := skip_record(msg, pos)
 		// A record that does not walk leaves the rest unread: "cannot tell".
@@ -657,7 +662,7 @@ referred_past_alias :: proc(msg: []u8, authority_at, nscount: int) -> bool {
 			return true
 		}
 		if type == .NS {
-			zone, _, nerr := decode_name(msg, pos, context.temp_allocator)
+			zone, _, nerr := decode_name(msg, pos, context.temp_allocator, &fields)
 			// Unread for want of memory is "cannot tell", as above.
 			if nerr == .Out_Of_Memory {
 				return true
@@ -876,6 +881,8 @@ cap_ttls :: proc(msg: []u8, ceiling: u32) {
 	// The run the RRSIGs being walked follow, settled when the first of them
 	// ended it; empty once any other record comes.
 	signed := Ttl_Run{}
+	fields: Fixed_Fields = ---
+	fields.next = 0
 	for i in 0 ..< total {
 		type, fixed, next, rec_ok := skip_record(msg, pos)
 		if fixed == 0 {
@@ -896,7 +903,7 @@ cap_ttls :: proc(msg: []u8, ceiling: u32) {
 				// covers nothing (`key_at` in `cut_to_fit` reads it the same way).
 				if rec_ok && next - (fixed + 10) >= 2 && signed.count > 0 && class == signed.class && section == signed.section {
 					covered := Type(be16(msg, fixed + 10))
-					if covered == signed.type && wire_names_equal(msg, pos, signed.owner) {
+					if covered == signed.type && wire_names_equal(msg, pos, signed.owner, &fields) {
 						ttl = min(ttl, signed.lowest)
 					}
 				}
@@ -909,7 +916,7 @@ cap_ttls :: proc(msg: []u8, ceiling: u32) {
 			}
 			signed = Ttl_Run{}
 			write_ttl_at(msg, fixed + 4, ttl)
-			if run.count > 0 && type == run.type && class == run.class && section == run.section && wire_names_equal(msg, pos, run.owner) {
+			if run.count > 0 && type == run.type && class == run.class && section == run.section && wire_names_equal(msg, pos, run.owner, &fields) {
 				run.count += 1
 				run.lowest = min(run.lowest, ttl)
 			} else {
@@ -962,12 +969,12 @@ ttl_run_settle :: proc(msg: []u8, run: Ttl_Run) {
 /*
 Whether the names at `a` and `b` in `msg` are one name, compression pointers
 followed and letters compared without regard to ASCII case (RFC 4343). False
-for any that cannot be read, or holds a pointer `follow_pointer` refuses, as
-`decode_name` refuses them too. Bounded by `2 * MAX_NAME_WIRE` steps besides, as a
+for any that cannot be read, or holds a pointer `decode_name` refuses, by the
+message's `fixed` fields too. Bounded by `2 * MAX_NAME_WIRE` steps besides, as a
 name holds at most `MAX_NAME_WIRE` bytes.
 */
 @(private)
-wire_names_equal :: proc(msg: []u8, a, b: int) -> bool {
+wire_names_equal :: proc(msg: []u8, a, b: int, fixed: ^Fixed_Fields) -> bool {
 	pa, pb := a, b
 	// Where each side's labels since its last hop began, and must end by.
 	start_a, limit_a, start_b, limit_b := a, len(msg), b, len(msg)
@@ -982,7 +989,7 @@ wire_names_equal :: proc(msg: []u8, a, b: int) -> bool {
 		// Each hop lands before the last, so a loop cannot form and the walk is
 		// bounded by the bytes.
 		if msg[pa] & 0xC0 == 0xC0 {
-			target, err := follow_pointer(msg, pa, &start_a, &limit_a)
+			target, err := follow_pointer(msg, pa, &start_a, &limit_a, fixed)
 			if err != .None {
 				return false
 			}
@@ -990,7 +997,7 @@ wire_names_equal :: proc(msg: []u8, a, b: int) -> bool {
 			continue
 		}
 		if msg[pb] & 0xC0 == 0xC0 {
-			target, err := follow_pointer(msg, pb, &start_b, &limit_b)
+			target, err := follow_pointer(msg, pb, &start_b, &limit_b, fixed)
 			if err != .None {
 				return false
 			}

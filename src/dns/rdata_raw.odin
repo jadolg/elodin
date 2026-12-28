@@ -245,7 +245,7 @@ expand_rdata_names :: proc(
 		// aims outside the record - but the name's own bytes have to lie inside
 		// it. `next` is the first byte after the name in the record being
 		// walked, so a name that overran the RDATA shows up as an end past it.
-		name, next, derr := decode_name(msg, pos, allocator)
+		name, next, derr := decode_name(msg, pos, allocator, r.fixed)
 		if derr != .None {
 			r.dry |= derr == .Out_Of_Memory
 			return nil, false
@@ -358,6 +358,29 @@ raw_rdata_holds_pointer :: proc "contextless" (layout: Raw_Layout, rdata: []u8) 
 			return pointer
 		}
 		pos = end
+	}
+	return false
+}
+
+/*
+Whether a record of `msg` holds a name the decoder left unread: one kept as
+`Rdata_Raw` with a compression pointer where a name belongs. What a client reads
+there is not known here.
+*/
+holds_unread_name :: proc(msg: Message) -> bool {
+	for section in ([3][]Record{msg.answer, msg.authority, msg.additional}) {
+		for rec in section {
+			raw := rec.data.(Rdata_Raw) or_continue
+			layout, known := raw_rdata_layout(rec.type, raw.data)
+			if rec.type == .SVCB || rec.type == .HTTPS {
+				// Not in the table: SvcPriority, then TargetName (RFC 9460
+				// section 2.2).
+				layout, known = Raw_Layout{2, 0, 1}, true
+			}
+			if known && raw_rdata_holds_pointer(layout, raw.data) {
+				return true
+			}
+		}
 	}
 	return false
 }

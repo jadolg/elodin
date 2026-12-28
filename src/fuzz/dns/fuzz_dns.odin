@@ -308,12 +308,47 @@ edit_in_place :: proc(raw: []u8) {
 		dns.patch_ttls(copy_of(raw), offsets, ttls, 60, 5)
 	}
 	dns.cap_ttls(copy_of(raw), 300)
+	ttls_alone_change(raw)
 	// Against the input itself, so the question names match and the copy runs,
 	// and against its second half, a different query as the cache meets one.
 	dns.copy_question_case(copy_of(raw), raw)
 	dns.copy_question_case(copy_of(raw), raw[len(raw) / 2:])
 	_ = dns.set_edns_udp_size(copy_of(raw), dns.EDNS_UDP_SIZE) // lint:allow the edit has to run, whatever it finds
 	_ = dns.set_edns_version_and_flags(copy_of(raw), 0, true) // lint:allow the edit has to run, whatever it finds
+}
+
+/*
+A message the cache would keep says the same after its TTLs are written, TTLs
+aside: no name in it is read out of one (issue #892).
+*/
+ttls_alone_change :: proc(raw: []u8) {
+	before, err := dns.decode_message(raw)
+	offsets, scanned := dns.scan_ttl_offsets(raw)
+	if err != .None || !scanned || dns.holds_unread_name(before) {
+		return
+	}
+	aged := copy_of(raw)
+	for off in offsets {
+		dns.write_ttl_at(aged, int(off), 0x01610161)
+	}
+	after, aerr := dns.decode_message(aged)
+	if aerr != .None {
+		panic("a message that decoded does not once its TTLs are written")
+	}
+	for m in ([2]dns.Message{before, after}) {
+		for section in ([3][]dns.Record{m.answer, m.authority, m.additional}) {
+			for &rec in section {
+				if rec.type != .OPT {
+					rec.ttl = 0
+				}
+			}
+		}
+	}
+	was, was_cut, werr := dns.encode_message(before)
+	is, is_cut, ierr := dns.encode_message(after)
+	if werr != ierr || was_cut != is_cut || string(was) != string(is) {
+		panic("writing a message's TTLs changed more than its TTLs")
+	}
 }
 
 // A copy of `raw` for an editor that writes in place. A fuzz run that cannot

@@ -25,7 +25,9 @@ MAX_EDNS_UDP_SIZE :: 4096
 // The least a question (a root name, TYPE and CLASS) and a resource record (a
 // root name, TYPE, CLASS, TTL and RDLENGTH) take on the wire.
 MIN_QUESTION_WIRE :: 1 + 2 + 2
-MIN_RECORD_WIRE :: 1 + 2 + 2 + 4 + 2
+MIN_RECORD_WIRE :: 1 + RECORD_FIXED_WIRE
+// TYPE, CLASS, TTL and RDLENGTH (RFC 1035 section 4.1.3).
+RECORD_FIXED_WIRE :: 2 + 2 + 4 + 2
 
 // The DO bit in an OPT record's TTL: the top bit of its flags, the low sixteen
 // bits (RFC 3225 section 3, RFC 6891 section 6.1.3).
