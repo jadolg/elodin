@@ -62,7 +62,6 @@ twice its budget - four times, with a dial slow to connect in front of each.
 */
 @(test)
 test_open_stream_spends_one_deadline_across_the_retry :: proc(t: ^testing.T) {
-
 	listener, bound, listening := testkit.listen_loopback(t)
 	if !listening {
 		return

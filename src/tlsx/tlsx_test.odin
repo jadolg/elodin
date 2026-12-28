@@ -564,7 +564,6 @@ at the point of failure and carried out.
 */
 @(test)
 test_handshake_reset_by_peer_reports_the_transport_error :: proc(t: ^testing.T) {
-
 	listener, bound, listening := testkit.listen_loopback(t)
 	if !listening {
 		return
@@ -629,7 +628,6 @@ literal leaves the hostname empty while `verify` defaults on.
 */
 @(test)
 test_verifying_context_refuses_a_nameless_peer :: proc(t: ^testing.T) {
-
 	// A name the certificate does not carry is refused, which is what shows the
 	// checking is on at all. OpenSSL fails the handshake itself over it, so the
 	// error names that rather than the verification behind it.
@@ -668,7 +666,6 @@ tied to a name and is not.
 */
 @(test)
 test_verifying_context_refuses_a_name_it_cannot_bind :: proc(t: ^testing.T) {
-
 	long := strings.repeat("a", 300, context.temp_allocator)
 	defer free_all(context.temp_allocator)
 
@@ -830,7 +827,6 @@ own order - nothing a scribbled-over buffer could produce.
 */
 @(test)
 test_alpn_outlives_the_context_that_installed_it :: proc(t: ^testing.T) {
-
 	cert, key, have := ensure_certs()
 	if !have {
 		testing.expect(t, false, "no certificate available and openssl could not make one")
@@ -1365,7 +1361,6 @@ never reached the cache.
 */
 @(test)
 test_the_server_keeps_no_session_and_clients_still_resume :: proc(t: ^testing.T) {
-
 	for version in ([]c.long{TLS1_2_VERSION, TLS1_3_VERSION}) {
 		cached, reused, ok := resume_twice(t, version, false, nil)
 		if !ok {
@@ -1418,7 +1413,6 @@ a clock moved ahead, as an idle listener's would be.
 */
 @(test)
 test_ticket_keys_rotate_and_old_tickets_stop_resuming :: proc(t: ^testing.T) {
-
 	for version in ([]c.long{TLS1_2_VERSION, TLS1_3_VERSION}) {
 		f: Resume_Fixture
 		if !resume_fixture(t, &f, version, 4) {
@@ -1522,7 +1516,6 @@ answers a callback that seals nothing, in TLS 1.2 and 1.3 alike.
 */
 @(test)
 test_retired_ticket_keys_are_erased_and_never_redrawn :: proc(t: ^testing.T) {
-
 	for version in ([]c.long{TLS1_2_VERSION, TLS1_3_VERSION}) {
 		f: Resume_Fixture
 		if !resume_fixture(t, &f, version, 3) {

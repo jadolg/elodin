@@ -103,7 +103,11 @@ serve_udp_mock :: proc(
 		socket, bound = bind_loopback_udp(t) or_return
 	}
 	m.socket = socket
-	set_or_fail(t, socket, .Receive_Timeout, 50 * time.Millisecond)
+	if serr := net.set_option(socket, .Receive_Timeout, 50 * time.Millisecond); !testing.expectf(t, serr == nil, "cannot bound the responder's reads: %v", serr) {
+		net.close(socket)
+		m.socket = {}
+		return {}, nil, false
+	}
 	worker = thread.create_and_start_with_poly_data(m, serve)
 	if !testing.expect(t, worker != nil, "cannot start the responder") {
 		net.close(socket)

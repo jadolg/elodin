@@ -122,7 +122,7 @@ LINES = [
     (lint.TREE, PROD, 'switch strings.to_lower(s, a) { // lint:allow names are ASCII', None),
     (lint.TREE, PROD, 'switch strings.to_lower(s, a) { // lint:allow', "case-map"),
     (lint.ADDED, TEST, "l, err := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})", "loopback-listener"),
-    (lint.ADDED, "src/testkit/testkit.odin", "l, err := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})", None),
+    (lint.ADDED, "src/testkit/testkit_test.odin", "l, err := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})", None),
     (lint.ADDED, PROD, "l, err := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})", None),
     (lint.ADDED, TEST, "x, _ := f()", "discard"),
     (lint.ADDED, TEST, "_ = f()", "discard"),
