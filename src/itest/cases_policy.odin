@@ -1236,12 +1236,6 @@ run_cache_bytes_cases :: proc(r: ^Runner) {
 	end_case(r)
 }
 
-// The stale cases' upstream timeout, in seconds: past `CLIENT_TIMEOUT`.
-@(private = "file")
-STALE_UPSTREAM_TIMEOUT_S :: 10
-
-#assert(STALE_UPSTREAM_TIMEOUT_S * time.Second > CLIENT_TIMEOUT)
-
 /*
 `cache.serve_stale` against an upstream that has gone away, which is the outage
 the setting exists for (#164).
@@ -1257,7 +1251,7 @@ held bytes go out once `cache.stale_timeout` has run, and the refresh carries
 on without the client. The upstream here is silenced rather than stopped,
 because a stopped one is a closed port and a closed port answers ICMP - the
 fast failure, which is not this case. One attempt and a timeout past the
-client's own (`STALE_UPSTREAM_TIMEOUT_S`), so a client answered at all was
+client's own (`UPSTREAM_PAST_CLIENT_S`), so a client answered at all was
 answered before the upstream gave up, the refresh is still running while the
 second case runs, and every datagram counted is a refresh of its own.
 */
@@ -1280,7 +1274,7 @@ run_serve_stale_cases :: proc(r: ^Runner) {
 	cfg := base_config(
 		udp_port,
 		upstream_at(upstream_port),
-		timeout = fmt.tprintf("%ds", STALE_UPSTREAM_TIMEOUT_S),
+		timeout = fmt.tprintf("%ds", UPSTREAM_PAST_CLIENT_S),
 		upstream_extra = "  attempts: 1",
 		cache = "{ enabled: true, max_entries: 100, serve_stale: true, stale_timeout: 300ms }",
 	)
@@ -1373,7 +1367,7 @@ run_stale_refresh_cases :: proc(r: ^Runner) {
 	cfg := base_config(
 		udp_port,
 		upstream_at(upstream_port),
-		timeout = fmt.tprintf("%ds", STALE_UPSTREAM_TIMEOUT_S),
+		timeout = fmt.tprintf("%ds", UPSTREAM_PAST_CLIENT_S),
 		upstream_extra = "  attempts: 1",
 		cache = "{ enabled: true, max_entries: 100, max_ttl: 4, serve_stale: true, stale_timeout: 300ms }",
 	)

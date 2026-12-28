@@ -72,11 +72,14 @@ run_strategy_cases :: proc(r: ^Runner) {
 		mock_stop(m)
 	}
 
-	strategy_config :: proc(udp_port: int, strategy: string, ports: []int) -> string {
+	// `timeout` past the client's own (`UPSTREAM_PAST_CLIENT_S`) for a case where
+	// waiting on a member that does not answer must leave the client unanswered.
+	strategy_config :: proc(udp_port: int, strategy: string, ports: []int, timeout := "2s") -> string {
 		return base_config(
 			udp_port,
 			upstreams_at(ports),
 			log = "{ level: debug, queries: true }",
+			timeout = timeout,
 			upstream_extra = fmt.tprintf("  strategy: %s\n  attempts: 1", strategy),
 		)
 	}
@@ -154,7 +157,7 @@ run_strategy_cases :: proc(r: ^Runner) {
 			srv, ok := start_server(
 				r,
 				Server_Options {
-					config = strategy_config(udp_port, "race", {slow_port, fast_port}),
+					config = strategy_config(udp_port, "race", {slow_port, fast_port}, timeout = fmt.tprintf("%ds", UPSTREAM_PAST_CLIENT_S)),
 					udp_port = udp_port,
 				},
 			)
@@ -163,7 +166,9 @@ run_strategy_cases :: proc(r: ^Runner) {
 				{
 					// Held until a second query comes, so the only answer there
 					// is to wait for is the fast one's; the release below lets
-					// the held answer arrive behind it.
+					// the held answer arrive behind it. The upstream timeout is
+					// past the client's, so a race that waited on the slow member
+					// would leave the client unanswered.
 					mock_hold_until(slow, 2)
 					res := query_udp(udp_port, build_query(QNAME, u16(dns.Type.A)))
 					if check(r, res.ok, "no response") {
@@ -253,7 +258,8 @@ run_strategy_cases :: proc(r: ^Runner) {
 
 	A port nothing listens on, on UDP or TCP: the kernel answers the datagram
 	with ICMP port unreachable, and the TCP check that follows with a RST. The
-	failover is in a syscall, not at the 2 s timeout.
+	failover is in a syscall, not at the timeout, which is past the client's own:
+	a failover that waited it out would leave the client unanswered.
 	*/
 	{
 		closed_port := next_port(r)
@@ -266,7 +272,7 @@ run_strategy_cases :: proc(r: ^Runner) {
 			srv, ok := start_server(
 				r,
 				Server_Options {
-					config = strategy_config(udp_port, "failover", {closed_port, live_port}),
+					config = strategy_config(udp_port, "failover", {closed_port, live_port}, timeout = fmt.tprintf("%ds", UPSTREAM_PAST_CLIENT_S)),
 					udp_port = udp_port,
 				},
 			)

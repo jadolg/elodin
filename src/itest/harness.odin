@@ -1481,7 +1481,7 @@ keepalive_units :: proc(timeout: []u8) -> (units: u16, ok: bool) {
 // Whether `msg` is a whole header with TC set.
 truncated :: proc(msg: []u8) -> bool {
 	f, ok := dns.peek_flags(msg)
-	return ok && f.tc
+	return ok && len(msg) >= dns.HEADER_SIZE && f.tc
 }
 
 Header :: struct {

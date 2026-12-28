@@ -153,13 +153,17 @@ overlapped_burst :: proc(
 	no_error: int,
 	held: bool,
 ) {
-	for m in mocks {
-		mock_hold_until(m, upstream)
+	// From what each mock has held already: `held` counts every hold it has
+	// made, and a case before this one may have used the same mock.
+	base := make([]int, len(mocks), context.temp_allocator)
+	for m, i in mocks {
+		base[i] = mock_held(m)
+		mock_hold_until(m, base[i] + upstream)
 	}
 	b := burst_send(udp_port, queries)
 	held = true
-	for m in mocks {
-		held = wait_held(m, upstream, srv) && held
+	for m, i in mocks {
+		held = wait_held(m, base[i] + upstream, srv) && held
 	}
 	for m in mocks {
 		mock_release_hold(m)
