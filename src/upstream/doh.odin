@@ -544,7 +544,7 @@ config refuses before this runs, names no port. Built once, by `make_upstream`,
 into `allocator`; false when it has no room.
 */
 @(private)
-doh_authority :: proc(hostname, url: string, allocator := context.temp_allocator) -> (authority: string, ok: bool) #optional_ok {
+doh_authority :: proc(hostname, url: string, allocator: mem.Allocator) -> (authority: string, ok: bool) {
 	_, is6 := netx.parse_ip6_address(hostname)
 	_, url_host, _, split := netx.split_url(url)
 	_, port, ported := netx.split_port(url_host)

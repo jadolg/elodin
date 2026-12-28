@@ -116,6 +116,12 @@ PR_SET_MDWE :: 65
 @(private)
 PR_MDWE_REFUSE_EXEC_GAIN :: 1
 
+// The Landlock ABI this kernel offers to this process, or minus the errno that
+// says why it offers none.
+landlock_abi :: proc() -> int {
+	return int(linux.syscall(linux.SYS_landlock_create_ruleset, uintptr(0), uintptr(0), uintptr(CREATE_RULESET_VERSION)))
+}
+
 /*
 Apply the plan's `PR_SET_NO_NEW_PRIVS` and Landlock layers to this thread and
 every thread it starts after, and `PR_SET_MDWE` to the whole process.
@@ -140,7 +146,7 @@ confine :: proc(plan: Plan, allocator := context.allocator) -> (report: Report, 
 	// the same and more.
 	report.mdwe = linux.prctl(PR_SET_MDWE, PR_MDWE_REFUSE_EXEC_GAIN, 0, 0, 0) == .NONE
 
-	abi := linux.syscall(linux.SYS_landlock_create_ruleset, uintptr(0), uintptr(0), uintptr(CREATE_RULESET_VERSION))
+	abi := landlock_abi()
 	if abi <= 0 {
 		report.landlock = .Unavailable
 		report.errno = i32(-abi)

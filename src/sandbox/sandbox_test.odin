@@ -374,15 +374,14 @@ i386_getpid_page :: proc() -> (call: proc "c" (), ok: bool) {
 @(private = "file")
 I386_GETPID :: 20
 
-// A `testkit.private_dir` with a file in it, for the Landlock tests.
+// A `testkit.scratch_dir` with a file in it, for the Landlock tests.
 @(private = "file")
 scratch_dir :: proc(t: ^testing.T, name: string, loc := #caller_location) -> (dir: string, ok: bool) {
-	dir, ok = testkit.private_dir(fmt.tprintf("/tmp/elodin-sandbox-test-%s-", name))
-	if !ok {
-		testing.expectf(t, false, "cannot make a directory for %s", name, loc = loc)
-		return "", false
+	dir = testkit.scratch_dir(t, fmt.tprintf("elodin-sandbox-test-%s", name), loc) or_return
+	path, joined := testkit.path_in(t, dir, "existing", loc)
+	if !joined {
+		return dir, false
 	}
-	path := strings.concatenate({dir, "/existing"}, context.temp_allocator)
 	if err := os.write_entire_file(path, transmute([]u8)string("x")); err != nil {
 		testing.expectf(t, false, "cannot write %s: %v", path, err, loc = loc)
 		return dir, false
@@ -507,7 +506,7 @@ test_landlock_confines_writes_and_under_strict_reads :: proc(t: ^testing.T) {
 		}
 		if out.exited && out.status == SKIP_STATUS {
 			// Only where this process sees no Landlock either.
-			abi := testkit.landlock_abi()
+			abi := max(landlock_abi(), 0)
 			if !testing.expectf(t, abi == 0, "the child found no Landlock where this process finds ABI %d", abi) {
 				continue
 			}

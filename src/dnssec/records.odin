@@ -104,7 +104,7 @@ rd_u16 :: proc(r: ^Rd) -> (v: u16, err: Parse_Error) {
 	if r.pos + 2 > len(r.buf) {
 		return 0, .Short_Rdata
 	}
-	v = u16(r.buf[r.pos]) << 8 | u16(r.buf[r.pos + 1])
+	v = dns.be16(r.buf, r.pos)
 	r.pos += 2
 	return
 }

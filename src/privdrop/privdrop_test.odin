@@ -3,7 +3,6 @@ package privdrop
 import "core:fmt"
 import "core:log"
 import "core:os"
-import "core:path/filepath"
 import "core:strings"
 import "core:sys/posix"
 import "core:testing"
@@ -155,13 +154,13 @@ test_apply_refuses_what_it_cannot_do :: proc(t: ^testing.T) {
 
 @(test)
 test_hand_over_to_its_own_owner_and_not_to_root :: proc(t: ^testing.T) {
-	dir, ok := scratch_dir(t, "elodin-privdrop-test")
+	dir, ok := testkit.scratch_dir(t, "elodin-privdrop-test")
 	if !ok {
 		return
 	}
 	defer os.remove_all(dir)
 
-	entry, eok := path_in(t, dir, "some.list")
+	entry, eok := testkit.path_in(t, dir, "some.list")
 	if !eok {
 		return
 	}
@@ -204,30 +203,18 @@ test_hand_over_as_root_takes_the_directory_alone :: proc(t: ^testing.T) {
 		log.info("skipped: handing a file to another account needs root")
 		return
 	}
-	dir, ok := scratch_dir(t, "elodin-privdrop-root")
+	dir, ok := testkit.scratch_dir(t, "elodin-privdrop-root")
 	if !ok {
 		return
 	}
 	defer os.remove_all(dir)
-	elsewhere, eok := scratch_dir(t, "elodin-privdrop-root-elsewhere")
+	elsewhere, eok := testkit.scratch_dir(t, "elodin-privdrop-root-elsewhere")
 	if !eok {
 		return
 	}
 	defer os.remove_all(elsewhere)
-
-	outside := fmt.ctprintf("%s/outside", elsewhere)
-	plain := fmt.ctprintf("%s/plain.list", dir)
-	for p in ([]cstring{outside, plain}) {
-		if !testing.expectf(t, os.write_entire_file(string(p), []u8{'x'}) == nil, "cannot write %s", p) {
-			return
-		}
-	}
-	if !testing.expect(t, posix.link(outside, fmt.ctprintf("%s/hardlink.list", dir)) == .OK, "cannot make hardlink.list") {
-		return
-	}
-	// The other name replaced, as `passwd` replaces /etc/shadow: the link in
-	// the directory is now the inode's only one.
-	if !testing.expect(t, os.remove(string(outside)) == nil, "cannot remove the other name") {
+	plain, staged := stage_root_hand_over(t, dir, elsewhere)
+	if !staged {
 		return
 	}
 
@@ -246,13 +233,6 @@ test_hand_over_as_root_takes_the_directory_alone :: proc(t: ^testing.T) {
 		return
 	}
 	testing.expect(t, hand_over(dir, nobody), "handing the directory over failed")
-	owner := proc(p: cstring) -> posix.uid_t {
-		st: posix.stat_t
-		if posix.stat(p, &st) != .OK {
-			return max(posix.uid_t)
-		}
-		return st.st_uid
-	}
 	// The positive half: the directory itself was handed over.
 	testing.expectf(t, owner(fmt.ctprintf("%s", dir)) == nobody.uid, "the directory is uid %d's", owner(fmt.ctprintf("%s", dir)))
 	for name in ([]string{"plain.list", "hardlink.list"}) {
@@ -262,13 +242,46 @@ test_hand_over_as_root_takes_the_directory_alone :: proc(t: ^testing.T) {
 }
 
 /*
+`plain.list` in `dir`, and `hardlink.list` there, the only name left of a file
+first made in `elsewhere` - as `passwd` replaces /etc/shadow. False, with the
+test failed, where either could not be made.
+*/
+@(private = "file")
+stage_root_hand_over :: proc(t: ^testing.T, dir, elsewhere: string) -> (plain: cstring, ok: bool) {
+	outside := fmt.ctprintf("%s/outside", elsewhere)
+	plain = fmt.ctprintf("%s/plain.list", dir)
+	for p in ([]cstring{outside, plain}) {
+		if !testing.expectf(t, os.write_entire_file(string(p), []u8{'x'}) == nil, "cannot write %s", p) {
+			return
+		}
+	}
+	if !testing.expect(t, posix.link(outside, fmt.ctprintf("%s/hardlink.list", dir)) == .OK, "cannot make hardlink.list") {
+		return
+	}
+	if !testing.expect(t, os.remove(string(outside)) == nil, "cannot remove the other name") {
+		return
+	}
+	return plain, true
+}
+
+// The uid that owns `p`, or the largest where it cannot be read.
+@(private = "file")
+owner :: proc(p: cstring) -> posix.uid_t {
+	st: posix.stat_t
+	if posix.stat(p, &st) != .OK {
+		return max(posix.uid_t)
+	}
+	return st.st_uid
+}
+
+/*
 A cache directory that is itself a symlink is not followed, with or without a
 trailing slash: a slash would have the kernel resolve the link before
 O_NOFOLLOW looks at it.
 */
 @(test)
 test_hand_over_follows_no_symlinked_directory :: proc(t: ^testing.T) {
-	real, ok := scratch_dir(t, "elodin-privdrop-real")
+	real, ok := testkit.scratch_dir(t, "elodin-privdrop-real")
 	if !ok {
 		return
 	}
@@ -338,16 +351,16 @@ test_can_reopen :: proc(t: ^testing.T) {
 	if skip_when_root() {
 		return
 	}
-	dir, ok := scratch_dir(t, "elodin-privdrop-reopen")
+	dir, ok := testkit.scratch_dir(t, "elodin-privdrop-reopen")
 	if !ok {
 		return
 	}
 	defer os.remove_all(dir)
 
-	open_one, o_ok := path_in(t, dir, "open")
-	shut, s_ok := path_in(t, dir, "shut")
-	read_only, r_ok := path_in(t, dir, "read-only")
-	missing, m_ok := path_in(t, dir, "missing")
+	open_one, o_ok := testkit.path_in(t, dir, "open")
+	shut, s_ok := testkit.path_in(t, dir, "shut")
+	read_only, r_ok := testkit.path_in(t, dir, "read-only")
+	missing, m_ok := testkit.path_in(t, dir, "missing")
 	if !o_ok || !s_ok || !r_ok || !m_ok {
 		return
 	}
@@ -365,23 +378,3 @@ test_can_reopen :: proc(t: ^testing.T) {
 	testing.expect(t, !os.exists(missing), "checking a missing file created it")
 }
 
-// A `testkit.private_dir` under the temporary directory, named for `name`.
-@(private = "file")
-scratch_dir :: proc(t: ^testing.T, name: string) -> (dir: string, ok: bool) {
-	tmp, terr := os.temp_directory(context.temp_allocator)
-	if terr != nil {
-		testing.expectf(t, false, "no temporary directory: %v", terr)
-		return
-	}
-	dir, ok = testkit.private_dir(fmt.tprintf("%s/%s-", tmp, name))
-	testing.expectf(t, ok, "cannot make a directory under %s", tmp)
-	return
-}
-
-// `name` under `dir`; a join that cannot allocate fails the test.
-@(private = "file")
-path_in :: proc(t: ^testing.T, dir, name: string, loc := #caller_location) -> (string, bool) {
-	path, err := filepath.join({dir, name}, context.temp_allocator)
-	testing.expectf(t, err == nil, "cannot join %s and %s: %v", dir, name, err, loc = loc)
-	return path, err == nil
-}

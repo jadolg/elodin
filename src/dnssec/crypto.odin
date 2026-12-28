@@ -296,7 +296,7 @@ rsa_spki :: proc(key: []u8, allocator: mem.Allocator, min_modulus_bits := MIN_MO
 		if len(key) < 3 {
 			return nil, false
 		}
-		explen = int(key[1]) << 8 | int(key[2])
+		explen = int(dns.be16(key, 1))
 		off = 3
 	}
 	if explen == 0 || explen > MAX_EXPONENT_BYTES || off + explen >= len(key) {

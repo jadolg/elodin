@@ -27,10 +27,5 @@ stream_wait_count: int
 
 @(private)
 note_stream_wait :: #force_inline proc(at, deadline: time.Tick) {
-	when ODIN_TEST {
-		if stream_wait_count < len(stream_waits) {
-			stream_waits[stream_wait_count] = {at, deadline}
-		}
-		stream_wait_count += 1
-	}
+	note_wait(&stream_waits, &stream_wait_count, at, deadline)
 }

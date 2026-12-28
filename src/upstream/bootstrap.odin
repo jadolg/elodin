@@ -306,7 +306,7 @@ bootstrap_query :: proc(
 		return nil, 0, false, .Not_Resolved
 	}
 	if endpoint.port == 0 {
-		endpoint.port = 53
+		endpoint.port = dns.DEFAULT_PORT
 	}
 
 	wire, name, werr := bootstrap_wire(hostname, qtype)
@@ -314,7 +314,7 @@ bootstrap_query :: proc(
 		return nil, 0, false, werr
 	}
 	// Taken before the query is sent, as `exchange_udp` takes its own.
-	buf, built := dns.alloc_slice([]u8, 4096, context.temp_allocator)
+	buf, built := dns.alloc_slice([]u8, dns.MAX_EDNS_UDP_SIZE, context.temp_allocator)
 	if !built {
 		return nil, 0, false, .Out_Of_Memory
 	}

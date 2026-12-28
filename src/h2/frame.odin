@@ -139,7 +139,7 @@ read_u16 :: proc(b: []u8) -> u16 {
 	if len(b) < 2 {
 		return 0
 	}
-	return u16(b[0]) << 8 | u16(b[1])
+	return dns.be16(b, 0)
 }
 
 /*
