@@ -311,12 +311,15 @@ hit_after_the_idle_wait :: proc(r: ^Runner, c: ^Test_Conn) {
 	}
 }
 
+// The upstream timeout is past any wait a case's hold makes: a miss held until
+// the case's next query reaches the mock is answered, not timed out, however long
+// a loaded box takes to send that query.
 @(private = "file")
 pipeline_config :: proc(r: ^Runner, udp_port, tcp_port, dot_port, upstream_port: int, extra := "") -> string {
 	return base_config(
 		udp_port,
 		upstream_at(upstream_port),
-		timeout = "5s",
+		timeout = "60s",
 		upstream_extra = "  attempts: 1",
 		tcp = tcp_at(tcp_port),
 		cache = "{ enabled: true }",
