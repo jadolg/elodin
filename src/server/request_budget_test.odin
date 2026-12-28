@@ -28,6 +28,7 @@ here is that the request's own procedures charge the one counter.
 // `fit_response`, and `dnssec.MAX_LOOKUPS_PER_QUERY` chain lookups.
 @(private = "file")
 READINGS :: 2 + 1 + dnssec.MAX_LOOKUPS_PER_QUERY
+#assert(READINGS == 35, "dns/request_budget_test.odin's READINGS is written by hand: change it with this")
 
 /*
 A reply that spends a whole reading's budget out of a few kilobytes of wire.
