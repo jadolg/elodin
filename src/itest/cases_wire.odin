@@ -147,8 +147,8 @@ flat_answer :: proc(allocator := context.allocator) -> []u8 {
 	m.flags.qr = true
 	m.flags.rd = true
 	m.flags.ra = true
-	wire, _, err := dns.encode_message(m, allocator, compress = false)
-	if err != .None {
+	wire, truncated, err := dns.encode_message(m, allocator, compress = false)
+	if err != .None || truncated {
 		return nil
 	}
 	return wire
@@ -479,7 +479,7 @@ run_wire_cases :: proc(r: ^Runner) {
 					)
 					check(
 						r,
-						res.wire[3] & 0x20 == 0,
+						!h.ad,
 						"the upstream's AD bit was forwarded by a server that validates nothing",
 					)
 				}
@@ -846,8 +846,9 @@ run_wire_cases :: proc(r: ^Runner) {
 		if check(r, res.ok, "no response to a truncated question") {
 			h := parse_header(r, res.wire)
 			check(r, h.rcode == int(dns.Rcode.Form_Err), "rcode %d, want FORMERR", h.rcode)
-			check(r, res.wire[2] & 0x04 == 0, "AA echoed: flags %02x%02x", res.wire[2], res.wire[3])
-			check(r, res.wire[3] & 0x40 == 0, "Z echoed: flags %02x%02x", res.wire[2], res.wire[3])
+			check(r, !h.aa, "AA echoed")
+			f, _ := dns.peek_flags(res.wire) // lint:allow parse_header has failed the case on a short reply
+			check(r, !f.z, "Z echoed")
 		}
 	}
 	end_case(r)

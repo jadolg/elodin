@@ -55,8 +55,8 @@ reply_with_key_tag :: proc(name: string) -> (wire: []u8, ok: bool) {
 		additional = additional,
 	}
 	m.flags.qr, m.flags.rd, m.flags.ra = true, true, true
-	out, _, err := dns.encode_message(m, context.allocator)
-	return out, err == .None
+	out, truncated, err := dns.encode_message(m, context.allocator)
+	return out, err == .None && !truncated
 }
 
 // That `wire`'s edns-key-tag options are `want`, in order.

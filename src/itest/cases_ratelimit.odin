@@ -159,8 +159,9 @@ run_rate_limit_cases :: proc(r: ^Runner) {
 			edns[3] |= 0x40 // Z
 			tc, found := first_slipped_reply(udp_port, edns, QUERIES)
 			if check(r, found, "no truncated reply to %d queries over a budget of one a second", QUERIES) {
-				check(r, tc[2] & 0x04 == 0, "AA echoed on the slipped reply: flags %02x%02x", tc[2], tc[3])
-				check(r, tc[3] & 0x40 == 0, "Z echoed on the slipped reply: flags %02x%02x", tc[2], tc[3])
+				f, _ := dns.peek_flags(tc) // lint:allow first_slipped_reply hands back whole headers only
+				check(r, !f.aa, "AA echoed on the slipped reply")
+				check(r, !f.z, "Z echoed on the slipped reply")
 				msg, derr := dns.decode_message(tc, context.temp_allocator)
 				if check(r, derr == .None, "the slipped reply does not decode: %v", derr) {
 					check_eq_int(r, len(msg.question), 1, "questions echoed")
@@ -331,7 +332,7 @@ run_rate_limit_cases :: proc(r: ^Runner) {
 			"large.example.",
 			u16(dns.Type.TXT),
 			id = 2,
-			edns_size = 4096,
+			edns_size = dns.MAX_EDNS_UDP_SIZE,
 			allocator = context.allocator,
 		)
 		defer delete(big_query)
@@ -607,8 +608,8 @@ run_rate_limit_cases :: proc(r: ^Runner) {
 	connection is answered out of its own, which the flood never touched.
 
 	One a second is also two *arrivals* banked, since the connection budget is
-	denominated in the same figure - and that is why this is the one stream case in
-	the suite that does not pass `tcp_port` to `start_server`. The TCP readiness
+	denominated in the same figure - and that is why this case does not pass
+	`tcp_port` to `start_server`. The TCP readiness
 	probe is a connection, so it spends an arrival; a probe that is accepted and
 	then has to be retried spends both, and the query below is then refused on
 	*accept* with nothing wrong with the pools at all. This case would report that
@@ -852,10 +853,10 @@ into a case that waits out its deadline. So the loop asks again only while the
 dial itself failed, and the first socket it gets carries the one query it came to
 ask.
 
-Here rather than in `client.odin` because it exists for the one case that cannot
-afford the readiness probe - see the note on the datagram-flood case above. Every
-other stream case passes `tcp_port` to `start_server` and lets its TCP probe
-establish the same precondition.
+Here rather than in `client.odin` because it exists for a case that cannot
+afford the readiness probe - see the note on the datagram-flood case above. A
+stream case that can afford it passes `tcp_port` to `start_server` and lets its
+TCP probe establish the same precondition.
 
 The bind gap is waited out with no deadline of its own, as for `wait_started`; the socket
 gets `CLIENT_TIMEOUT` for the answer, as `query_tcp` gives it.
@@ -903,7 +904,7 @@ first_slipped_reply :: proc(udp_port: int, query: []u8, count: int) -> (reply: [
 		if rerr != nil {
 			return nil, false
 		}
-		if n >= dns.HEADER_SIZE && buf[2] & 0x02 != 0 {
+		if truncated(buf[:n]) {
 			return buf[:n], true
 		}
 	}

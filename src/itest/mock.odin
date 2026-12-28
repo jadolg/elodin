@@ -1282,6 +1282,9 @@ send_framed :: proc(conn: ^Mock_Conn, tls: ^tlsx.Conn, framed: []u8) -> bool {
 DRIP_HANDSHAKE_INTERVAL :: 200 * time.Millisecond
 @(private = "file")
 DRIP_HANDSHAKE_BYTES :: 60
+// The drip case reads an answer inside the client's timeout as one given up on
+// before the trickle ended.
+#assert(DRIP_HANDSHAKE_BYTES * DRIP_HANDSHAKE_INTERVAL > CLIENT_TIMEOUT)
 
 @(private = "file")
 drip_handshake :: proc(conn: ^Mock_Conn) {

@@ -2,25 +2,6 @@ package itest
 
 import "elodin:dns"
 
-// An upstream's NXDOMAIN for `name` A, with the zone's SOA.
-@(private = "file")
-nx_with_soa :: proc(name: string, allocator := context.allocator) -> []u8 {
-	soa := [1]dns.Record {
-		{
-			name = "mock.test.",
-			type = .SOA,
-			class = .IN,
-			ttl = 3600,
-			data = dns.Rdata_SOA{ns = "ns.mock.test.", mbox = "h.mock.test.", serial = 1, refresh = 2, retry = 3, expire = 4, minimum = 3600},
-		},
-	}
-	m := dns.Message {
-		authority = soa[:],
-	}
-	m.flags.rcode = u8(dns.Rcode.NX_Domain)
-	return encode_reply(name, .A, m, allocator)
-}
-
 /*
 RFC 8020 and RFC 1034 section 3.1: a name above a rewrite, a wildcard rule's own
 domain and an additive rule's name exist here, so an upstream NXDOMAIN for one
@@ -46,7 +27,7 @@ run_rewrite_ent_cases :: proc(r: ^Runner) {
 		delete(p)
 	}
 	for row, i in rows {
-		payloads[i] = nx_with_soa(row.name)
+		payloads[i] = denial_reply(row.name, .NX_Domain, "mock.test.")
 		if payloads[i] == nil {
 			// The codec's failure or the fixture's, not a busy port: failed.
 			fail(r, "%s: cannot build the NXDOMAIN reply", GROUP)

@@ -180,7 +180,7 @@ sandbox_hashed_ca_case :: proc(r: ^Runner) {
 	for c in cert_dirs {
 		start_case(r, c.name)
 		defer end_case(r)
-		env, env_ok := environ_without(r, NAME, {"SSL_CERT_FILE=", "SSL_CERT_DIR="}, extra = 2)
+		env, env_ok := environ_without(r, c.name, {"SSL_CERT_FILE=", "SSL_CERT_DIR="}, extra = 2)
 		if !env_ok {
 			continue
 		}

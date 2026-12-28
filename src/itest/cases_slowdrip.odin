@@ -60,7 +60,7 @@ config_drip :: proc(r: ^Runner, udp_port, tcp_port, doh_port, upstream_port: int
 		timeout = "3s",
 		tcp = tcp_at(tcp_port),
 		listeners_extra = doh_listener(r, doh_port),
-		extra = "server:\n  client_timeout: 1s",
+		extra = fmt.tprintf("server:\n  client_timeout: %ds", int(BUDGET / time.Second)),
 	)
 }
 
@@ -189,21 +189,17 @@ run_upstream_drip_case :: proc(r: ^Runner) {
 
 	start_case(r, "drip: a DoT upstream trickling its ServerHello is given up on at the timeout")
 	{
-		start := time.tick_now()
-		// Waits past the whole trickle, so a server held by it is seen answering
-		// late rather than not at all.
-		res := query_udp(udp_port, build_query("drip.example.", u16(dns.Type.A)), timeout = 15 * time.Second)
-		spent := time.tick_since(start)
+		// The trickle outlasts the client's own timeout, so a server held by it
+		// leaves the query unanswered: an answer at all is one given up on
+		// first, and no ceiling is read off a clock.
+		res := query_udp(udp_port, build_query("drip.example.", u16(dns.Type.A)))
 		dripped := sync.atomic_load(&mock.dripped)
 		// The premise: the upstream was reached over TLS and was trickling.
 		check(r, dripped >= 2, "the upstream trickled %d bytes before the answer", dripped)
-		if check(r, res.ok, "no response") {
+		if check(r, res.ok, "no response inside the client's timeout: the trickle held the query") {
 			h := parse_header(r, res.wire)
 			check(r, h.rcode == int(dns.Rcode.Serv_Fail), "rcode %d, want SERVFAIL", h.rcode)
 		}
-		// A one-second timeout and one attempt; the room above it is for a loaded
-		// box. The trickle runs twelve seconds.
-		check(r, spent < 3 * time.Second, "a 1s upstream timeout held the query for %v", spent)
 	}
 	end_case(r)
 }

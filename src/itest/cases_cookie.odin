@@ -59,8 +59,8 @@ priming_query :: proc(cookie: []u8, id: u16 = 0x5151) -> []u8 {
 	additional[0] = opt
 	m := dns.Message{id = id, additional = additional}
 	m.flags.rd = true
-	wire, _, err := dns.encode_message(m, context.temp_allocator)
-	if err != .None {
+	wire, truncated, err := dns.encode_message(m, context.temp_allocator)
+	if err != .None || truncated {
 		// Nil fails the caller's query, and the case with it, not the run.
 		return nil
 	}

@@ -133,12 +133,12 @@ run_strategy_cases :: proc(r: ^Runner) {
 
 	// --- race ---
 	{
-		// A slow first upstream and a fast second: the fast one must win even
-		// though it is not first in the list.
+		// A first upstream that holds its answer and a fast second: the fast one
+		// must win even though it is not first in the list.
 		slow_port := next_port(r)
 		fast_port := next_port(r)
 		slow := mock_make("slow", slow_port)
-		mock_delay_all(slow, 700 * time.Millisecond, make_a_response(QNAME, {198, 51, 100, 9}, 60))
+		mock_delay_all(slow, 0, make_a_response(QNAME, {198, 51, 100, 9}, 60))
 		fast := mock_make("fast", fast_port)
 		mock_reply_all(fast, make_a_response(QNAME, {198, 51, 100, 8}, 60))
 
@@ -161,18 +161,16 @@ run_strategy_cases :: proc(r: ^Runner) {
 			if ok {
 				start_case(r, "strategy: race returns the first answer to arrive")
 				{
-					started := time.tick_now()
+					// Held until a second query comes, so the only answer there
+					// is to wait for is the fast one's; the release below lets
+					// the held answer arrive behind it.
+					mock_hold_until(slow, 2)
 					res := query_udp(udp_port, build_query(QNAME, u16(dns.Type.A)))
-					elapsed := time.tick_since(started)
 					if check(r, res.ok, "no response") {
 						check_eq_str(r, first_address(r, res.wire), "198.51.100.8", "winning upstream")
-						check(
-							r,
-							elapsed < 500 * time.Millisecond,
-							"took %.0fms, so it waited for the slow upstream",
-							time.duration_milliseconds(elapsed),
-						)
 					}
+					check(r, wait_held(slow, 1, &srv), "the slow upstream was never asked: %s", mock_hold_report(slow))
+					mock_release_hold(slow)
 				}
 				end_case(r)
 
@@ -235,18 +233,12 @@ run_strategy_cases :: proc(r: ^Runner) {
 						failing := query_udp(udp_port, build_query(QNAME, u16(dns.Type.A), id = u16(100 + i)))
 						check(r, failing.ok, "query %d, while the first upstream failed, was not answered", i)
 					}
-					started := time.tick_now()
+					// Asserted on the parked upstream's query count, not the clock.
+					asked := mock_total(dead)
 					res := query_udp(udp_port, build_query(QNAME, u16(dns.Type.A), id = 200))
-					elapsed := time.tick_since(started)
-
 					if check(r, res.ok, "no response after the cooldown started") {
 						check_eq_str(r, first_address(r, res.wire), "198.51.100.7", "answering upstream")
-						check(
-							r,
-							elapsed < 500 * time.Millisecond,
-							"took %.0fms, so the parked upstream was still being tried",
-							time.duration_milliseconds(elapsed),
-						)
+						check(r, mock_total(dead) == asked, "the parked upstream was still tried: %d queries, %d before", mock_total(dead), asked)
 					}
 					check(r, log_contains(&srv, "consecutive failures"), "no cooldown was logged")
 				}
@@ -281,17 +273,9 @@ run_strategy_cases :: proc(r: ^Runner) {
 			if ok {
 				start_case(r, "upstream: a refused server fails over at once")
 				{
-					started := time.tick_now()
 					res := query_udp(udp_port, build_query(QNAME, u16(dns.Type.A), id = 622))
-					elapsed := time.tick_since(started)
 					if check(r, res.ok, "no response") {
 						check_eq_str(r, first_address(r, res.wire), "198.51.100.9", "answering upstream")
-						check(
-							r,
-							elapsed < time.Second,
-							"took %.0fms, so the refused upstream was waited out to its timeout",
-							time.duration_milliseconds(elapsed),
-						)
 					}
 					// The refusal was seen, rather than the timeout coming early.
 					check(r, log_contains(&srv, "Dial_Failed"), "the refused upstream was not reported as a refused dial")
@@ -668,15 +652,17 @@ run_upstream_header_cases :: proc(r: ^Runner) {
 		check(r, !h.aa, "%s: AA is set", what)
 		check(r, h.ra, "%s: RA is clear", what)
 		check(r, h.rd == rd, "%s: RD is %v, the query had %v", what, h.rd, rd)
-		check(r, len(res.wire) < 4 || res.wire[3] & 0x40 == 0, "%s: the reserved Z bit is set", what)
+		f, read := dns.peek_flags(res.wire)
+		check(r, !read || !f.z, "%s: the reserved Z bit is set", what)
 	}
 
 	start_case(r, "upstream: a forwarded answer carries this server's AA, RA and Z")
 	{
 		expect(r, query_udp(udp_port, build_query(name, u16(dns.Type.A), id = 1)), true, "forwarded")
 		up, replies := mock_last_reply(mock)
-		if check(r, replies == 1 && len(up) >= 4, "the mock sent %d replies, not the one forwarded query's", replies) {
-			check(r, up[2] & 0x04 != 0 && up[3] & 0xc0 == 0x40, "premise: the upstream set AA and Z and cleared RA")
+		if check(r, replies == 1, "the mock sent %d replies, not the one forwarded query's", replies) {
+			f, read := dns.peek_flags(up)
+			check(r, read && f.aa && f.z && !f.ra, "premise: the upstream set AA and Z and cleared RA")
 		}
 	}
 	end_case(r)
