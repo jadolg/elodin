@@ -692,7 +692,7 @@ test_a_refusal_outlives_the_close_that_follows_it :: proc(t: ^testing.T) {
 	// What `serve_doh` does with a refused request, in the order it does it: the
 	// answer, the drain, the close. Its return value is `keep_alive`, which is
 	// false here; whether the write landed is what the read below is about.
-	_ = send_http_error(conn, "doh", status, http_refusal_message(status), false)
+	_ = send_http_error(conn, "doh", status, http_refusal_message(status), keep_alive = false) // lint:allow the result is `keep_alive`, false here
 	http_linger(conn, HTTP_LINGER_BODY_IDLE)
 	net.close(accepted)
 
@@ -830,7 +830,7 @@ test_a_refusal_outlives_a_body_that_is_still_arriving :: proc(t: ^testing.T) {
 	status := expect_junk_refused_alone(t, conn, len(head))
 
 	// `serve_doh`'s refusal path, in its order: the answer, then the drain.
-	_ = send_http_error(conn, "doh", status, http_refusal_message(status), false)
+	_ = send_http_error(conn, "doh", status, http_refusal_message(status), keep_alive = false) // lint:allow the result is `keep_alive`, false here
 
 	/*
 	And now the body is allowed onto the wire - after the refusal was read and

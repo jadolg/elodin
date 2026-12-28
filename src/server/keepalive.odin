@@ -1,5 +1,6 @@
 package server
 
+import "core:encoding/endian"
 import "core:mem"
 import "core:time"
 import "elodin:dns"
@@ -155,7 +156,8 @@ attach_u16_option :: proc(
 	spent: ^int,
 	allocator: mem.Allocator,
 ) -> []u8 {
-	data := [2]u8{u8(value >> 8), u8(value)}
+	data: [2]u8
+	endian.unchecked_put_u16be(data[:], value)
 	out, ok := dns.ensure_edns_option(wire, code, data[:], advertise, allocator, spent)
 	if !ok || len(out) > limit {
 		return wire

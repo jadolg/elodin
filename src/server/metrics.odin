@@ -289,11 +289,11 @@ serve_metrics :: proc(s: ^Server, l: ^Listeners, socket: net.TCP_Socket, client:
 	file.
 	*/
 	if req.path != startup_config(s).metrics.path {
-		_ = send_http_error(conn, "metrics", 404, "not found", false, head = req.method == "HEAD")
+		_ = send_http_error(conn, "metrics", 404, "not found", keep_alive = false, head = req.method == "HEAD")
 		return
 	}
 	if req.method != "GET" && req.method != "HEAD" {
-		_ = send_http_error(conn, "metrics", 405, "method not allowed", false, METRICS_METHODS)
+		_ = send_http_error(conn, "metrics", 405, "method not allowed", keep_alive = false, allow = METRICS_METHODS)
 		return
 	}
 

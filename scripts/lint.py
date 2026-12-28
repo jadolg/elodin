@@ -81,6 +81,9 @@ ADDED = [
     # signed or underscored number is a bug the test would miss.
     ("strconv-int-test", STRCONV_INT, is_test,
      "strconv's integer parsers take + and _ and wrap on overflow; read digits-only (netx.parse_decimal)"),
+    ("be16-by-hand", r"\bu8\([^,;]*>>\s*8\)|\]\)\s*<<\s*8\s*\|\s*(int|u16)\(",
+     lambda p: p != "src/dns/util.odin",
+     "a big-endian u16 by hand; use endian.unchecked_get_u16be/put_u16be, dns.append_u16 or a dns.peek_*"),
     ("narration", r"\b(before this (change|fix|PR)|the fix\b|this (change|PR)\b|today\b|there is now\b|the finding\b)",
      lambda p: True,
      "describe the code as it is, not its history or this PR"),

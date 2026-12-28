@@ -111,7 +111,7 @@ asking for those names to be validated; `covered_by_local_anchor` sees that and
 leaves validation on, so the deliberate configuration wins over the default.
 */
 @(private)
-LOCALLY_SERVED_ZONES := [?]string {
+LOCALLY_SERVED_ZONES :: [?]string {
 	// RFC 1918 private IPv4 space.
 	"10.in-addr.arpa.",
 	"16.172.in-addr.arpa.",

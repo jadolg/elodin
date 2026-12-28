@@ -12,6 +12,13 @@ PROD, TEST, HTTP = "src/dns/x.odin", "src/dns/x_test.odin", "src/h2/x.odin"
 # (rules, path, line, rule expected to fire or None)
 LINES = [
     (lint.TREE, PROD, 'if strings.equal_fold(a, "DS") {', "equal-fold"),
+    (lint.ADDED, "src/server/x.odin", 'data := [2]u8{u8(value >> 8), u8(value)}', "be16-by-hand"),
+    (lint.ADDED, "src/server/x.odin", 'framed[0] = u8(len(response) >> 8)', "be16-by-hand"),
+    (lint.ADDED, TEST, 'n := int(b[0]) << 8 | int(b[1])', "be16-by-hand"),
+    (lint.ADDED, PROD, 'if u16(data[i]) << 8 | u16(data[i + 1]) == tag {', "be16-by-hand"),
+    (lint.ADDED, "src/dns/util.odin", 'return u16(msg[at]) << 8 | u16(msg[at + 1])', None),
+    (lint.ADDED, PROD, 'endian.unchecked_put_u16be(data[:], value)', None),
+    (lint.ADDED, PROD, 'flags := u8(f >> 4)', None),
     (lint.TREE, TEST, 'testing.expect(t, strings.equal_fold(a, b))', None),
     (lint.TREE, HTTP, "v := strings.trim_space(raw)", "trim-space-http"),
     (lint.TREE, "src/yaml/x.odin", "v := strings.trim_space(raw)", None),

@@ -63,8 +63,8 @@ What outcome a verdict is reported under.
 
 `Unreadable` is a failure rather than a refusal - see `refuse_cloaked` - so the
 counters and the query log have to agree with the rcode that goes out. Written
-once here rather than at each of the four places a verdict is turned into a
-return, which is how the two would drift.
+once here rather than at each place a verdict is turned into a return, which
+is how the two would drift.
 */
 @(private)
 cloak_outcome :: proc(verdict: Cloak_Verdict) -> Outcome {
