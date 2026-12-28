@@ -155,9 +155,9 @@ run = "packaging/build-deb.sh"
 description = "Type-check every package without emitting a binary"
 run = [
   "odin check src/main -collection:elodin=src -vet -strict-style",
-  # Checking src/main never compiles another package's tests, and `odin test`
-  # compiles them without -vet, so each package is checked on its own as well,
-  # its *_test.odin files included.
+  # Checking src/main reaches only the packages it imports (their *_test.odin
+  # files included), and `odin test` compiles tests without -vet, so each
+  # package is checked on its own as well, its *_test.odin files included.
   """
   for p in $(find src -name '*.odin' -printf '%h\\n' | sort -u) scripts/re2diff/elodin; do
     odin check "$p" -collection:elodin=src -vet -strict-style -no-entry-point || exit 1

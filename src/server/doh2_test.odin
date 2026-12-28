@@ -138,32 +138,40 @@ wrote_a_body :: proc(out: []u8) -> bool {
 	}
 }
 
+// The next whole frame in `rest`, with `rest` moved past it; false at the end
+// or at a frame cut short.
+@(private = "file")
+next_frame :: proc(rest: ^[]u8) -> (h: h2.Frame_Header, payload: []u8, ok: bool) {
+	h = h2.parse_frame_header(rest^) or_return
+	if h2.FRAME_HEADER_SIZE + h.length > len(rest^) {
+		return h, nil, false
+	}
+	payload = rest[h2.FRAME_HEADER_SIZE:][:h.length]
+	rest^ = rest[h2.FRAME_HEADER_SIZE + h.length:]
+	return h, payload, true
+}
+
 // How many frames of `type` the connection wrote, and the payload of the first.
 @(private = "file")
 frames_of :: proc(out: []u8, type: h2.Frame_Type) -> (count: int, first: []u8) {
 	rest := out
-	for {
-		h, ok := h2.parse_frame_header(rest)
-		if !ok || h2.FRAME_HEADER_SIZE + h.length > len(rest) {
-			return
-		}
+	for h, payload in next_frame(&rest) {
 		if h.type == type {
 			if count == 0 {
-				first = rest[h2.FRAME_HEADER_SIZE:][:h.length]
+				first = payload
 			}
 			count += 1
 		}
-		rest = rest[h2.FRAME_HEADER_SIZE + h.length:]
 	}
+	return
 }
 
-// The `:status` in a HEADERS block, decoded: HPACK sends the common codes (200,
-// 404, 500 among them) as a static table index, not as digits.
+// The `:status` in a HEADERS block, decoded through `table`: HPACK sends the
+// common codes (200, 404, 500 among them) as a static table index, not as
+// digits. "" where the block does not decode or has none.
 @(private = "file")
-response_status :: proc(block: []u8) -> string {
-	table: h2.Dynamic_Table
-	h2.dynamic_table_init(&table, 4096, context.temp_allocator)
-	fields, err := h2.decode(&table, block, context.temp_allocator)
+decode_status :: proc(table: ^h2.Dynamic_Table, block: []u8) -> string {
+	fields, err := h2.decode(table, block, context.temp_allocator)
 	if err != .None {
 		return ""
 	}
@@ -173,6 +181,14 @@ response_status :: proc(block: []u8) -> string {
 		}
 	}
 	return ""
+}
+
+// `decode_status` for a block decoded on its own.
+@(private = "file")
+response_status :: proc(block: []u8) -> string {
+	table: h2.Dynamic_Table
+	h2.dynamic_table_init(&table, h2.DEFAULT_HEADER_TABLE_SIZE, context.temp_allocator)
+	return decode_status(&table, block)
 }
 
 // The `:status` of the first response in `out`, decoded; "" when there is none.
@@ -851,23 +867,14 @@ Stall_Probe :: struct {
 @(private = "file")
 statuses_of :: proc(out: []u8, status: string) -> (count: int) {
 	table: h2.Dynamic_Table
-	h2.dynamic_table_init(&table, 4096, context.temp_allocator)
+	h2.dynamic_table_init(&table, h2.DEFAULT_HEADER_TABLE_SIZE, context.temp_allocator)
 	rest := out
-	for {
-		h, ok := h2.parse_frame_header(rest)
-		if !ok || h2.FRAME_HEADER_SIZE + h.length > len(rest) {
-			return
+	for h, payload in next_frame(&rest) {
+		if h.type == .Headers && decode_status(&table, payload) == status {
+			count += 1
 		}
-		if h.type == .Headers {
-			fields, err := h2.decode(&table, rest[h2.FRAME_HEADER_SIZE:][:h.length], context.temp_allocator)
-			for f in fields {
-				if err == .None && f.name == ":status" && f.value == status {
-					count += 1
-				}
-			}
-		}
-		rest = rest[h2.FRAME_HEADER_SIZE + h.length:]
 	}
+	return
 }
 
 // Waits, on the reader with every request dispatched, for `want_headers`
@@ -1157,16 +1164,12 @@ refused_answer :: proc(t: ^testing.T, charged: int, pool_full := false, refuse :
 @(private = "file")
 headers_end_stream :: proc(out: []u8) -> bool {
 	rest := out
-	for {
-		h, ok := h2.parse_frame_header(rest)
-		if !ok || h2.FRAME_HEADER_SIZE + h.length > len(rest) {
-			return false
-		}
+	for h in next_frame(&rest) {
 		if h.type == .Headers {
 			return h.flags & h2.FLAG_END_STREAM != 0
 		}
-		rest = rest[h2.FRAME_HEADER_SIZE + h.length:]
 	}
+	return false
 }
 
 /*

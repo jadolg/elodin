@@ -28,7 +28,7 @@ designating_server :: proc(cfg: ^config.Config) -> Server {
 @(private = "file")
 DOH_PARAMS :: "\x00\x01\x00\x0c\x02h2\x08http/1.1" + "\x00\x03\x00\x02\x20\xfb" + "\x00\x07\x00\x10/dns-query{?dns}"
 
-// `n` AAAA answers for the designated name, more than a 512-byte answer holds.
+// `n` AAAA answers for the designated name.
 @(private = "file")
 rewrite_many_addresses :: proc(cfg: ^config.Config, n: int) {
 	many := make([]config.Rewrite_Answer, n, context.temp_allocator)

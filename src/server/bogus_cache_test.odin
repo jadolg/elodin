@@ -56,7 +56,7 @@ Counting_Mock :: struct {
 	socket:      net.UDP_Socket,
 	// A copy of its own, not a slice of the test's arena: each test resets the
 	// temp arena before its deferred `fixture_stop` joins this loop.
-	reply:       [512]u8,
+	reply:       [dns.MAX_UDP_SIZE]u8,
 	length:      int,
 	answer_keys: bool,
 	seen:        u64,
@@ -95,13 +95,7 @@ counting_mock_serve :: proc(m: ^Counting_Mock) {
 		// no keys, which is a chain that fails rather than one that could not be
 		// read.
 		defer free_all(context.temp_allocator)
-		// Not a question this mock can read, so there is nothing to answer.
-		query, derr := dns.decode_message(buf[:n], context.temp_allocator)
-		if derr != .None {
-			continue
-		}
-		empty, _, eerr := dns.encode_message(dns.make_response(query, .No_Error, context.temp_allocator), context.temp_allocator)
-		if eerr != .None || !send_reply_as(m.socket, empty, buf[:n], remote) {
+		if !send_empty_reply(m.socket, buf[:n], remote) {
 			sync.atomic_add(&m.unsent, 1)
 		}
 	}
@@ -186,6 +180,10 @@ fixture_start :: proc(t: ^testing.T, f: ^Fixture, answer_keys: bool, serve_stale
 	f.vkey = cache.make_key(f.vkey_buf[:], BOGUS_NAME, .A, .IN, false, checking_disabled = false, kind = .Bogus)
 
 	f.worker = thread.create_and_start_with_poly_data(&f.mock, counting_mock_serve)
+	if !testing.expect(t, f.worker != nil, "cannot start the mock") {
+		harness_stop(&f.h)
+		return false
+	}
 	return true
 }
 

@@ -216,22 +216,8 @@ roundtrip :: proc(t: ^testing.T, c: Roundtrip) -> (out: []u8, ok: bool) {
 		class = .IN,
 	}
 
-	answer := make([]dns.Record, 1, context.temp_allocator)
-	answer[0] = a_record("example.com.", {192, 0, 2, 1}, ttl = 300)
-	stored_opt := make([]dns.Record, 1, context.temp_allocator)
-	stored_opt[0] = opt_record()
-	stored := dns.Message {
-		id         = 0x4242,
-		question   = question,
-		answer     = answer,
-		additional = stored_opt,
-	}
-	stored.flags.qr = true
-	stored.flags.ra = true
-	stored_wire, _, senc := dns.encode_message(stored, context.temp_allocator)
-	if !testing.expect_value(t, senc, dns.Encode_Error.None) {
-		return nil, false
-	}
+	stored_opt := [1]dns.Record{opt_record()}
+	stored_wire := test_reply("example.com.", .A, a_record("example.com.", {192, 0, 2, 1}, ttl = 300), additional = stored_opt[:])
 
 	query := query_with_cookie(c.cookie)
 	query.flags.rd = true

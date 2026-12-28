@@ -40,7 +40,7 @@ must leave at zero - so a non-zero one is a client doing something it may not,
 which is the point of the case that passes one.
 */
 @(private = "file")
-tlsa_query :: proc(edns := true, ext: u8 = 0, advertised: u16 = 1232) -> []u8 {
+tlsa_query :: proc(edns := true, ext: u8 = 0, advertised: u16 = config.DEFAULT_MAX_UDP_RESPONSE) -> []u8 {
 	opt: Maybe(dns.Record)
 	if edns {
 		opt = dns.make_opt(advertised, false, ext)
@@ -109,7 +109,8 @@ expect_reads_as_noerror :: proc(t: ^testing.T, reply: []u8) -> bool {
 /*
 One query through the fixture, the mock at each position answering the reply at
 the same position. A nil reply starts no mock there, for a member that must be
-left alone: it is read with `mock_untouched` once this has returned.
+left alone: it is read with `mock_untouched` once this has returned. `served` is
+false where a mock's thread could not be started.
 */
 @(private = "file")
 rcode_ask :: proc(
@@ -123,6 +124,7 @@ rcode_ask :: proc(
 	mocks: [2]Canned_Mock,
 ) {
 	threads: [2]^thread.Thread
+	started := true
 	for reply, i in replies {
 		if reply == nil {
 			continue
@@ -132,8 +134,13 @@ rcode_ask :: proc(
 			reply  = reply,
 		}
 		threads[i] = thread.create_and_start_with_poly_data(&mocks[i], serve_canned)
+		if threads[i] == nil {
+			started = false
+		}
 	}
-	out, outcome, served = handle_query(&f.srv, query, .UDP, TEST_CLIENT, context.temp_allocator)
+	if started {
+		out, outcome, served = handle_query(&f.srv, query, .UDP, TEST_CLIENT, context.temp_allocator)
+	}
 	for th in threads {
 		if th != nil {
 			thread.join(th)
@@ -240,7 +247,7 @@ test_an_extended_rcode_with_a_nonzero_nibble_is_not_forwarded_either :: proc(t: 
 
 	// 16 | 7: an extended rcode this server has no reading for either, and one
 	// whose header half is a rcode in its own right.
-	reply := tlsa_reply(u8(dns.Rcode.YX_RRSet), ext = 1)
+	reply := tlsa_reply(nibble = u8(dns.Rcode.YX_RRSet), ext = 1)
 	testing.expectf(
 		t,
 		u16(dns.peek_rcode(reply)) == u16(dns.Rcode.Bad_Vers) | u16(dns.Rcode.YX_RRSet),
@@ -357,7 +364,7 @@ test_a_readable_rcode_is_still_the_clients_answer :: proc(t: ^testing.T) {
 	defer mocks_stop(&f)
 
 	query := tlsa_query()
-	out, outcome, ok, mocks := rcode_ask(&f, query, tlsa_reply(u8(dns.Rcode.NX_Domain)))
+	out, outcome, ok, mocks := rcode_ask(&f, query, tlsa_reply(nibble = u8(dns.Rcode.NX_Domain)))
 	testing.expect(t, mocks[0].got, "the first upstream was never asked")
 	if !testing.expect(t, ok, "nothing came back at all") {
 		return
@@ -397,7 +404,7 @@ asked_past :: proc(t: ^testing.T, rcode: dns.Rcode) {
 	}
 	defer mocks_stop(&f)
 
-	out, outcome, ok, mocks := rcode_ask(&f, tlsa_query(), tlsa_reply(u8(rcode)), tlsa_reply(answer = true))
+	out, outcome, ok, mocks := rcode_ask(&f, tlsa_query(), tlsa_reply(nibble = u8(rcode)), tlsa_reply(answer = true))
 	testing.expectf(t, mocks[0].got, "%v: the first upstream was never asked", rcode)
 	testing.expectf(t, mocks[1].got, "a %v ended the search with a spare upstream standing by", rcode)
 	if !testing.expectf(t, ok, "%v: nothing came back at all", rcode) {
@@ -494,12 +501,12 @@ test_a_clients_extended_rcode_byte_is_not_forwarded :: proc(t: ^testing.T) {
 	// Extended byte 4 on the client's own query: composed rcode 64 to anything
 	// that reads the OPT record, and nothing at all to the version gate. And a
 	// payload size of its own, so the forwarded figure below can only be ours.
-	query := tlsa_query(ext = 4, advertised = 4096)
+	query := tlsa_query(ext = 4, advertised = dns.MAX_EDNS_UDP_SIZE)
 	if !testing.expect(t, len(query) > dns.HEADER_SIZE, "the query did not encode") {
 		return
 	}
 	testing.expect_value(t, u16(dns.peek_rcode(query)), u16(64))
-	testing.expect_value(t, dns.peek_udp_size(query), u16(4096))
+	testing.expect_value(t, dns.peek_udp_size(query), u16(dns.MAX_EDNS_UDP_SIZE))
 
 	out, outcome, ok, mocks := rcode_ask(&f, query, tlsa_reply(answer = true))
 	x := &mocks[0]

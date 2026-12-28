@@ -44,13 +44,17 @@ ANSWER_ADDR :: [4]u8{192, 0, 2, 7}
 // Larger than the shipped ceiling, so the client's figure and this server's are
 // never the same number.
 @(private = "file")
-CLIENT_ADVERTISED :: u16(4096)
+CLIENT_ADVERTISED :: u16(dns.MAX_EDNS_UDP_SIZE)
+
+// The upstream's own figure, neither the client's nor this server's ceiling.
+@(private = "file")
+UPSTREAM_ADVERTISED :: u16(1400)
 
 @(private = "file")
 client_query :: proc(edns: bool, advertised := CLIENT_ADVERTISED) -> []u8 {
 	opt: Maybe(dns.Record)
 	if edns {
-		opt = dns.make_opt(advertised, false)
+		opt = opt_record(udp_size = advertised)
 	}
 	return test_query(QNAME, id = CLIENT_ID, opt = opt)
 }
@@ -84,10 +88,8 @@ mock_reply :: proc(edns := false, fillers := 0) -> []u8 {
 	}
 	additional: []dns.Record
 	if edns {
-		// The upstream's own figure, which is neither the client's nor this
-		// server's ceiling.
 		additional = make([]dns.Record, 1, context.temp_allocator)
-		additional[0] = opt_record(4096)
+		additional[0] = opt_record(udp_size = UPSTREAM_ADVERTISED)
 	}
 	return test_reply(QNAME, .A, ..answer, additional = additional)
 }
@@ -251,7 +253,7 @@ test_an_opt_record_that_will_not_fit_is_not_minted :: proc(t: ^testing.T) {
 		return
 	}
 
-	out, ok := forward_once(t, &h, client_query(true, advertised), reply)
+	out, ok := forward_once(t, &h, client_query(true, advertised = advertised), reply)
 	if !ok {
 		return
 	}
@@ -314,20 +316,20 @@ test_an_upstream_opt_this_server_cannot_account_for_is_refused :: proc(t: ^testi
 	in_answer := reply
 	in_answer.answer = make([]dns.Record, 2, context.temp_allocator)
 	in_answer.answer[0] = reply.answer[0]
-	in_answer.answer[1] = dns.make_opt(4096, false)
+	in_answer.answer[1] = opt_record(udp_size = dns.MAX_EDNS_UDP_SIZE)
 
 	in_authority := reply
 	in_authority.authority = make([]dns.Record, 1, context.temp_allocator)
-	in_authority.authority[0] = dns.make_opt(4096, false)
+	in_authority.authority[0] = opt_record(udp_size = dns.MAX_EDNS_UDP_SIZE)
 
 	doubled := reply
 	doubled.additional = make([]dns.Record, 2, context.temp_allocator)
-	doubled.additional[0] = dns.make_opt(4096, false)
+	doubled.additional[0] = opt_record(udp_size = dns.MAX_EDNS_UDP_SIZE)
 	doubled.additional[1] = opt_record()
 
 	owned := reply
 	owned.additional = make([]dns.Record, 1, context.temp_allocator)
-	owned.additional[0] = dns.make_opt(4096, false)
+	owned.additional[0] = opt_record(udp_size = dns.MAX_EDNS_UDP_SIZE)
 	owned.additional[0].name = "example.com."
 
 	unparsed := with_one_option(reply)
@@ -369,7 +371,7 @@ with_one_option :: proc(reply: dns.Message) -> dns.Message {
 		data = {1, 2, 3, 4},
 	}
 	unparsed.additional = make([]dns.Record, 1, context.temp_allocator)
-	unparsed.additional[0] = opt_record(4096, options = options)
+	unparsed.additional[0] = opt_record(udp_size = UPSTREAM_ADVERTISED, options = options)
 	return unparsed
 }
 

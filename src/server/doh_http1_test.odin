@@ -55,10 +55,7 @@ read_request_over_loopback :: proc(
 		return
 	}
 
-	r := Http_Reader {
-		conn = Conn{socket = accepted, peer = net.Endpoint{address = net.IP4_Loopback, port = 1}},
-		buf  = make([dynamic]u8, 0, HTTP_BUF_SIZE, context.temp_allocator),
-	}
+	r := test_reader(loopback_conn(accepted), allocator = context.temp_allocator)
 	req, status, parsed = read_http_request(&r)
 	return req, status, parsed, true
 }
@@ -893,7 +890,7 @@ test_the_close_after_a_chunked_request_keeps_its_answer :: proc(t: ^testing.T) {
 	s := Server {
 		cfg = &cfg,
 	}
-	serve_doh(&s, Conn{socket = accepted, peer = net.Endpoint{address = net.IP4_Loopback, port = 1}}, "test")
+	serve_doh(&s, loopback_conn(accepted), "test")
 	// The listener's close, which is what an RST would come from.
 	net.close(accepted)
 
@@ -1035,10 +1032,7 @@ expect_continue :: proc(t: ^testing.T, c: Continue_Case) -> bool {
 	}
 
 	cr := Continue_Reader {
-		r = Http_Reader {
-			conn = Conn{socket = accepted, peer = net.Endpoint{address = net.IP4_Loopback, port = 1}},
-			buf = make([dynamic]u8, 0, HTTP_BUF_SIZE),
-		},
+		r = test_reader(loopback_conn(accepted)),
 	}
 	reader := thread.create_and_start_with_poly_data(&cr, proc(cr: ^Continue_Reader) {
 		cr.req, cr.status, cr.parsed = read_http_request(&cr.r)
@@ -1099,10 +1093,7 @@ expect_no_continue_on_1_0 :: proc(t: ^testing.T) {
 		net.close(accepted)
 		return
 	}
-	r := Http_Reader {
-		conn = Conn{socket = accepted, peer = net.Endpoint{address = net.IP4_Loopback, port = 1}},
-		buf = make([dynamic]u8, 0, HTTP_BUF_SIZE),
-	}
+	r := test_reader(loopback_conn(accepted))
 	defer delete(r.buf)
 	_, status, parsed := read_http_request(&r)
 	// The premise: it read the header block and then waited for the body.
@@ -1166,10 +1157,7 @@ test_an_absolute_form_host_survives_the_buffer_growing :: proc(t: ^testing.T) {
 	context.temp_allocator = poisoning_allocator(&poison)
 	defer context.temp_allocator = saved
 
-	r := Http_Reader {
-		conn = Conn{socket = accepted, peer = net.Endpoint{address = net.IP4_Loopback, port = 1}},
-		buf  = make([dynamic]u8, 0, HTTP_BUF_SIZE, context.temp_allocator),
-	}
+	r := test_reader(loopback_conn(accepted), allocator = context.temp_allocator)
 	req, status, parsed := read_http_request(&r)
 	// The premise: the buffer did grow past its first block.
 	testing.expectf(t, cap(r.buf) > HTTP_BUF_SIZE, "the buffer never grew (cap %d)", cap(r.buf))

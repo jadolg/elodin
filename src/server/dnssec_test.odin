@@ -2,6 +2,7 @@ package server
 
 import "core:testing"
 import "elodin:cache"
+import "elodin:config"
 import "elodin:dns"
 import "elodin:dnssec"
 import "elodin:testkit"
@@ -50,13 +51,7 @@ auth_set :: proc(name: string, type: dns.Type) -> dnssec.Authenticated_Set {
 @(private = "file")
 signed_response :: proc() -> dns.Message {
 	answer := make([]dns.Record, 2, context.temp_allocator)
-	answer[0] = dns.Record {
-		name = "www.example.com.",
-		type = .A,
-		class = .IN,
-		ttl = 300,
-		data = dns.Rdata_A{addr = {93, 184, 216, 34}},
-	}
+	answer[0] = a_record("www.example.com.", {93, 184, 216, 34}, ttl = 300)
 	answer[1] = dns.Record {
 		name = "www.example.com.",
 		type = .RRSIG,
@@ -73,7 +68,7 @@ signed_response :: proc() -> dns.Message {
 		data = dns.Rdata_Raw{data = make([]u8, 12, context.temp_allocator)},
 	}
 	additional := make([]dns.Record, 1, context.temp_allocator)
-	additional[0] = dns.make_opt(4096, true)
+	additional[0] = opt_record(udp_size = dns.MAX_EDNS_UDP_SIZE, do_bit = true)
 
 	msg := dns.Message {
 		id         = 0x2b2b,
@@ -139,7 +134,7 @@ test_strip_removes_dnssec_records :: proc(t: ^testing.T) {
 	// never asked for the records that bit requests.
 	testing.expect(t, dns.edns_present(msg), "the OPT record should survive")
 	testing.expect(t, !dns.edns_do(msg), "DO should be clear for a client that did not set it")
-	testing.expect_value(t, dns.edns_udp_size(msg), u16(1232))
+	testing.expect_value(t, dns.edns_udp_size(msg), u16(config.DEFAULT_MAX_UDP_RESPONSE))
 	free_all(context.temp_allocator)
 }
 
@@ -410,7 +405,7 @@ test_a_pruned_answer_survives_the_strip_for_a_client_without_do :: proc(t: ^test
 	// DO clear because it never asked.
 	testing.expect(t, dns.edns_present(decoded), "the OPT record should survive")
 	testing.expect(t, !dns.edns_do(decoded), "DO should be clear for a client that did not set it")
-	testing.expect_value(t, dns.edns_udp_size(decoded), u16(1232))
+	testing.expect_value(t, dns.edns_udp_size(decoded), u16(config.DEFAULT_MAX_UDP_RESPONSE))
 	free_all(context.temp_allocator)
 }
 
@@ -423,13 +418,7 @@ that proof and the SOA beside it go out with the rest of what nobody checked.
 @(private = "file")
 cname_nodata_response :: proc() -> dns.Message {
 	answer := make([]dns.Record, 2, context.temp_allocator)
-	answer[0] = dns.Record {
-		name = "www.example.com.",
-		type = .CNAME,
-		class = .IN,
-		ttl = 600,
-		data = dns.Rdata_Name{name = "cdn.example.net."},
-	}
+	answer[0] = cname_record("www.example.com.", "cdn.example.net.", ttl = 600)
 	answer[1] = dns.Record {
 		name = "www.example.com.",
 		type = .RRSIG,
@@ -438,7 +427,7 @@ cname_nodata_response :: proc() -> dns.Message {
 		data = rrsig_over(.CNAME),
 	}
 	additional := make([]dns.Record, 1, context.temp_allocator)
-	additional[0] = dns.make_opt(4096, true)
+	additional[0] = opt_record(udp_size = dns.MAX_EDNS_UDP_SIZE, do_bit = true)
 
 	msg := dns.Message {
 		id         = 0x2b2b,
