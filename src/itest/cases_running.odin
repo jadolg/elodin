@@ -2,6 +2,7 @@ package itest
 
 import "core:fmt"
 import "core:net"
+import "core:slice"
 import "core:time"
 import "elodin:dns"
 
@@ -25,8 +26,7 @@ SERVFAIL; nothing is read off a clock.
 @(private = "file")
 DELAY :: 600 * time.Millisecond
 
-// The stale case's `stale_timeout`, in seconds: past `CLIENT_TIMEOUT` and inside
-// the upstream budget of two of `config_running`'s five-second timeouts.
+// The stale case's `stale_timeout`, in seconds: past `CLIENT_TIMEOUT`.
 @(private = "file")
 STALE_WAIT_S :: 9
 
@@ -161,9 +161,10 @@ overlapped_burst :: proc(
 		mock_hold_until(m, base[i] + upstream)
 	}
 	b := burst_send(udp_port, queries)
-	held = true
+	// A query never sent can never be held, so the count is not waited for.
+	held = !slice.contains(b.opened, false)
 	for m, i in mocks {
-		held = wait_held(m, base[i] + upstream, srv) && held
+		held = held && wait_held(m, base[i] + upstream, srv)
 	}
 	for m in mocks {
 		mock_release_hold(m)
@@ -211,7 +212,7 @@ run_one_loop_cases :: proc(r: ^Runner, cert_ok: bool) {
 				udp_port,
 				doh_port,
 				upstream_port,
-				server_extra = "  client_timeout: 5s",
+				server_extra = fmt.tprintf("  client_timeout: %ds", UPSTREAM_PAST_CLIENT_S),
 			),
 			udp_port = udp_port,
 			doh_port = doh_port,
@@ -263,7 +264,8 @@ run_one_loop_cases :: proc(r: ^Runner, cert_ok: bool) {
 		{
 			// A one-byte window: the reply's first DATA frame carries one byte
 			// and the rest waits on credit this client never gives, up to the
-			// write timeout (`client_timeout`, 5 s here).
+			// write timeout (`client_timeout`), which is past the burst's own
+			// wait: a loop held on the parked write leaves the burst unanswered.
 			c, cok := h2_connect(doh_port, H2_Settings{initial_window = 1})
 			if check(r, cok, "cannot open an h2 connection") {
 				defer h2_close(c)

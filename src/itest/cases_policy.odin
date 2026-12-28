@@ -1255,7 +1255,6 @@ client's own (`UPSTREAM_PAST_CLIENT_S`), so a client answered at all was
 answered before the upstream gave up, the refresh is still running while the
 second case runs, and every datagram counted is a refresh of its own.
 */
-
 run_serve_stale_cases :: proc(r: ^Runner) {
 	qname := "stale.example."
 	upstream_port := next_port(r)
