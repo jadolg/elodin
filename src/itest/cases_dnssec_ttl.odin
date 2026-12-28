@@ -187,8 +187,8 @@ raised_answer :: proc(wire: []u8) -> (out: []u8, original: u32, ok: bool) {
 			original = min(original, pw_u32(raw.data, 4))
 		}
 	}
-	encoded, _, eerr := dns.encode_message(msg, context.allocator)
-	return encoded, original, eerr == .None && original < TTL_RAISED
+	encoded, truncated, eerr := dns.encode_message(msg, context.allocator)
+	return encoded, original, eerr == .None && !truncated && original < TTL_RAISED
 }
 
 // The mock serving the chain, with the answer's ttls raised; not started.
@@ -350,6 +350,6 @@ lowered_rrsig :: proc(wire: []u8, ttl: u32) -> (out: []u8, ok: bool) {
 			rec.ttl = ttl
 		}
 	}
-	encoded, _, eerr := dns.encode_message(msg, context.temp_allocator)
-	return encoded, eerr == .None
+	encoded, truncated, eerr := dns.encode_message(msg, context.temp_allocator)
+	return encoded, eerr == .None && !truncated
 }

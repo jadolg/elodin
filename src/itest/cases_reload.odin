@@ -33,6 +33,10 @@ run_reload_cases :: proc(r: ^Runner) {
 	key_a := fmt.aprintf("%s/reload-a-key.pem", r.work_dir)
 	cert_b := fmt.aprintf("%s/reload-b-cert.pem", r.work_dir)
 	key_b := fmt.aprintf("%s/reload-b-key.pem", r.work_dir)
+	defer delete(cert_a)
+	defer delete(key_a)
+	defer delete(cert_b)
+	defer delete(key_b)
 	if !generate_named_cert(cert_a, key_a, "reload-a.test") || !generate_named_cert(cert_b, key_b, "reload-b.test") {
 		skip_case(r, "tls reload", "openssl could not produce the test certificates")
 		return
@@ -43,6 +47,8 @@ run_reload_cases :: proc(r: ^Runner) {
 	// serving from moment to moment.
 	active_cert := fmt.aprintf("%s/reload-active-cert.pem", r.work_dir)
 	active_key := fmt.aprintf("%s/reload-active-key.pem", r.work_dir)
+	defer delete(active_cert)
+	defer delete(active_key)
 	if !install_cert(active_cert, cert_a) || !install_cert(active_key, key_a) {
 		skip_case(r, "tls reload", "cannot stage the initial certificate")
 		return

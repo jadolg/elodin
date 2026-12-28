@@ -24,8 +24,8 @@ downstream caches the negative answer against that owner name, so the apex being
 is where it should be checked.
 
 The third is the defaults, which are the whole argument of the feature: `.local`,
-`.test` and `example.com` are forwarded by a shipped configuration and the two
-keys turn them off. This is the case that fails loudest if the table ever grows
+`.test`, `home.arpa` and `example.com` are forwarded by a shipped configuration,
+and `special_use`'s `local`, `test` and `home_arpa` take the first three over. This is the case that fails loudest if the table ever grows
 past what was argued for it.
 
 The fourth is the counter on the metrics endpoint, since it and `special_use=`
@@ -85,10 +85,6 @@ run_special_use_answered_cases :: proc(r: ^Runner) {
 		return
 	}
 	defer stop_server(&srv)
-
-	// The readiness probe is a CHAOS query, so anything the mock has seen by now
-	// would be this server forwarding something it should not have.
-	before := mock_total(mock)
 
 	start_case(r, "special_use: localhost. resolves to loopback, both families")
 	{
@@ -215,7 +211,9 @@ run_special_use_answered_cases :: proc(r: ^Runner) {
 
 	start_case(r, "special_use: none of that reached the upstream")
 	{
-		check_eq_int(r, mock_total(mock) - before, 0, "queries the upstream was sent")
+		// Counted from the start: the readiness probe is a CHAOS query, so
+		// anything the mock saw during startup is a query forwarded too.
+		check_eq_int(r, mock_total(mock), 0, "queries the upstream was sent")
 		check(r, log_contains(&srv, "outcome=local detail=special-use"), "no special-use line in the query log")
 		check(r, log_contains(&srv, "outcome=local detail=private-reverse"), "no private-reverse line in the query log")
 	}

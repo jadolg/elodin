@@ -283,8 +283,8 @@ with_unsigned_answer :: proc(wire: []u8) -> ([]u8, bool) {
 	append(&answer, ..msg.answer)
 	append(&answer, dns.Record{name = "x.cdun.", type = .A, class = .IN, ttl = 300, data = dns.Rdata_A{addr = {192, 0, 2, 1}}})
 	msg.answer = answer[:]
-	out, _, eerr := dns.encode_message(msg, context.allocator)
-	return out, eerr == .None
+	out, truncated, eerr := dns.encode_message(msg, context.allocator)
+	return out, eerr == .None && !truncated
 }
 
 run_dnssec_cname_denial_cases :: proc(r: ^Runner) {

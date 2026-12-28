@@ -382,14 +382,14 @@ run_zone_route_cases :: proc(r: ^Runner) {
 		with the threads reading them.
 		*/
 		denied_port := next_port(r)
-		config := routed_config(
+		cfg := routed_config(
 			denied_port,
 			{public_port},
 			zone_route("denied.example", internal_port),
 			dnssec = DNSSEC_OFF,
 			rebind = false,
 		)
-		denied, started := start_server(r, Server_Options{config = config, udp_port = denied_port})
+		denied, started := start_server(r, Server_Options{config = cfg, udp_port = denied_port})
 		if started {
 			defer stop_server(&denied)
 			mock_reset_counts(internal)
@@ -420,14 +420,14 @@ run_zone_route_cases :: proc(r: ^Runner) {
 		delegation, only a NODATA keeps the question there.
 		*/
 		signed_port := next_port(r)
-		config := routed_config(
+		cfg := routed_config(
 			signed_port,
 			{public_port},
 			zone_route("signed.example", internal_port),
 			dnssec = DNSSEC_OFF,
 			rebind = false,
 		)
-		signed, started := start_server(r, Server_Options{config = config, udp_port = signed_port})
+		signed, started := start_server(r, Server_Options{config = cfg, udp_port = signed_port})
 		if started {
 			defer stop_server(&signed)
 			mock_reset_counts(internal)
@@ -469,7 +469,7 @@ run_zone_route_cases :: proc(r: ^Runner) {
 			defer mock_stop(dissent)
 			start_case(r, name)
 			split_port := next_port(r)
-			config := routed_config(
+			cfg := routed_config(
 				split_port,
 				{dissent_port, public_port},
 				zone_route("split.example, split-signed.example", internal_port),
@@ -477,7 +477,7 @@ run_zone_route_cases :: proc(r: ^Runner) {
 				rebind = false,
 				strategy = "round_robin",
 			)
-			split, started := start_server(r, Server_Options{config = config, udp_port = split_port})
+			split, started := start_server(r, Server_Options{config = cfg, udp_port = split_port})
 			if started {
 				defer stop_server(&split)
 				// One query starting at each member: the dissent's fallback
@@ -526,7 +526,7 @@ run_zone_route_cases :: proc(r: ^Runner) {
 			defer mock_stop(silent)
 			start_case(r, name)
 			spare_port := next_port(r)
-			config := routed_config(
+			cfg := routed_config(
 				spare_port,
 				{public_port, silent_port},
 				zone_route("denied.example", internal_port),
@@ -534,7 +534,7 @@ run_zone_route_cases :: proc(r: ^Runner) {
 				rebind = false,
 				strategy = "failover",
 			)
-			spare, started := start_server(r, Server_Options{config = config, udp_port = spare_port})
+			spare, started := start_server(r, Server_Options{config = cfg, udp_port = spare_port})
 			if started {
 				defer stop_server(&spare)
 				mock_reset_counts(public)
@@ -562,8 +562,8 @@ run_zone_route_cases :: proc(r: ^Runner) {
 		at the parent.
 		*/
 		held_port := next_port(r)
-		config := routed_config(held_port, {public_port}, zone_route("held.example", internal_port), dnssec = DNSSEC_OFF)
-		held, started := start_server(r, Server_Options{config = config, udp_port = held_port})
+		cfg := routed_config(held_port, {public_port}, zone_route("held.example", internal_port), dnssec = DNSSEC_OFF)
+		held, started := start_server(r, Server_Options{config = cfg, udp_port = held_port})
 		if started {
 			defer stop_server(&held)
 			mock_reset_counts(public)
@@ -677,14 +677,14 @@ run_zone_route_cases :: proc(r: ^Runner) {
 		routing table.
 		*/
 		nested_port := next_port(r)
-		config := routed_config(
+		cfg := routed_config(
 			nested_port,
 			{public_port},
 			strings.concatenate({zone_route("corp.example", internal_port), zone_route("dev.corp.example", public_port)}, context.temp_allocator),
 			dnssec = DNSSEC_OFF,
 			rebind = false,
 		)
-		nested, started := start_server(r, Server_Options{config = config, udp_port = nested_port})
+		nested, started := start_server(r, Server_Options{config = cfg, udp_port = nested_port})
 		if started {
 			defer stop_server(&nested)
 

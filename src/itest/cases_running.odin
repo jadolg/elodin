@@ -2,6 +2,7 @@ package itest
 
 import "core:fmt"
 import "core:net"
+import "core:slice"
 import "core:time"
 import "elodin:dns"
 
@@ -14,25 +15,30 @@ that one loop - one thread - still overlaps queries that each wait on a slow
 upstream, and the cases here run a single loop while something waits in each of
 the places a query waits: an upstream round trip, a coalesced follower, a DoH
 reply parked on the client's flow-control window, its racers, a stale refresh. A
-wait that blocked the loop thread instead of parking would show as the other
-queries arriving one round trip, or one write timeout, late.
-
-The upstream answers after `DELAY`, and each bound sits half a delay past one
-round trip: what a blocked wait costs is a whole round trip more, at least.
+wait that blocked the loop thread instead of parking would keep the other
+queries from the upstream. So the upstream holds every reply until all the
+queries a case sends are waiting at it (`overlapped_burst`), which a blocked
+loop reaches only once its upstream timeout has answered the first with
+SERVFAIL; nothing is read off a clock.
 */
 
+// How long the upstream takes over a reply nothing holds.
 @(private = "file")
 DELAY :: 600 * time.Millisecond
 
+// The stale case's `stale_timeout`, in seconds: past `CLIENT_TIMEOUT`.
 @(private = "file")
-WITHIN :: DELAY + DELAY / 2
+STALE_WAIT_S :: 9
+
+#assert(STALE_WAIT_S * time.Second > CLIENT_TIMEOUT)
 
 @(private = "file")
 config_running :: proc(
 	r: ^Runner,
 	udp_port, doh_port, upstream_port: int,
-	server: string,
-	readers := 1,
+	// More `server:` keys beside the rate limit, which is off: these cases
+	// send bursts from one address.
+	server_extra := "",
 	// More `upstream:` keys, and the `servers:` value in place of the one
 	// loopback upstream at `upstream_port`.
 	upstream_extra := "",
@@ -47,47 +53,61 @@ config_running :: proc(
 		upstream_extra = fmt.tprintf("  attempts: 1\n%s", upstream_extra),
 		listeners_extra = doh_listener(r, doh_port) if doh_port > 0 else "",
 		cache = cache,
-		extra = fmt.tprintf("server:\n%s", server),
-		readers = readers,
+		extra = fmt.tprintf("server:\n  rate_limit: {{ enabled: false }}\n%s", server_extra),
+		readers = 1,
 	)
 }
 
-/*
-Send every query at once, each from a socket of its own, and wait for them all.
-How many were answered, how long the last one took, and the answers by rcode.
-*/
+// Queries sent at once, each from a socket of its own, for `burst_collect`.
 @(private = "file")
-udp_burst :: proc(udp_port: int, queries: [][]u8) -> (answered: int, elapsed: time.Duration, rcodes: map[dns.Rcode]int) {
-	rcodes = make(map[dns.Rcode]int, context.temp_allocator)
-	sockets := make([]net.UDP_Socket, len(queries), context.temp_allocator)
-	opened := make([]bool, len(queries), context.temp_allocator)
-	defer for s, i in sockets {
-		if opened[i] {
-			net.close(s)
-		}
-	}
+Burst :: struct {
+	sockets: []net.UDP_Socket,
+	opened:  []bool,
+	start:   time.Tick,
+}
+
+@(private = "file")
+burst_send :: proc(udp_port: int, queries: [][]u8) -> (b: Burst) {
+	b.sockets = make([]net.UDP_Socket, len(queries), context.temp_allocator)
+	b.opened = make([]bool, len(queries), context.temp_allocator)
 	endpoint := net.Endpoint {
 		address = net.IP4_Loopback,
 		port    = udp_port,
 	}
-	start := time.tick_now()
+	b.start = time.tick_now()
 	for q, i in queries {
 		s, err := net.make_unbound_udp_socket(.IP4)
 		if err != nil {
 			continue
 		}
-		sockets[i] = s
-		opened[i] = true
+		b.sockets[i] = s
+		b.opened[i] = true
 		if _, serr := net.send_udp(s, q, endpoint); serr != nil {
 			// Never sent, so never answered: counted as unanswered, not waited on.
-			opened[i] = false
+			b.opened[i] = false
 			net.close(s)
 		}
 	}
-	deadline := time.tick_add(start, CLIENT_TIMEOUT)
+	return
+}
+
+/*
+Wait for the answers to `b`'s queries, up to `CLIENT_TIMEOUT` from the send, and
+close its sockets. How many were answered, how long the last one took, and the
+answers by rcode.
+*/
+@(private = "file")
+burst_collect :: proc(b: ^Burst) -> (answered: int, elapsed: time.Duration, rcodes: map[dns.Rcode]int) {
+	rcodes = make(map[dns.Rcode]int, context.temp_allocator)
+	defer for s, i in b.sockets {
+		if b.opened[i] {
+			net.close(s)
+		}
+	}
+	deadline := time.tick_add(b.start, CLIENT_TIMEOUT)
 	buf := make([]u8, dns.MAX_MESSAGE, context.temp_allocator)
-	for s, i in sockets {
-		if !opened[i] {
+	for s, i in b.sockets {
+		if !b.opened[i] {
 			continue
 		}
 		left := time.tick_diff(time.tick_now(), deadline)
@@ -101,10 +121,56 @@ udp_burst :: proc(udp_port: int, queries: [][]u8) -> (answered: int, elapsed: ti
 		n, _, rerr := net.recv_udp(s, buf)
 		if rerr == nil && n >= dns.HEADER_SIZE {
 			answered += 1
-			rcodes[dns.Rcode(buf[3] & 0xf)] += 1
+			rcodes[dns.peek_rcode(buf[:n])] += 1
 		}
 	}
-	return answered, time.tick_since(start), rcodes
+	return answered, time.tick_since(b.start), rcodes
+}
+
+// Send every query at once and wait for them all; see `burst_collect`.
+@(private = "file")
+udp_burst :: proc(udp_port: int, queries: [][]u8) -> (answered: int, elapsed: time.Duration, rcodes: map[dns.Rcode]int) {
+	b := burst_send(udp_port, queries)
+	return burst_collect(&b)
+}
+
+/*
+Whether `queries` were waiting on the upstream at once: each mock in `mocks`
+holds every reply until `upstream` of them are waiting, which a loop that takes
+them in turn never reaches before the server's own upstream timeout answers the
+first with SERVFAIL. So all of them answered NOERROR is the overlap; no ceiling
+is read off a clock. The holds are released either way, and `held` says whether
+they were reached.
+*/
+@(private = "file")
+overlapped_burst :: proc(
+	srv: ^Server,
+	udp_port: int,
+	mocks: []^Mock,
+	queries: [][]u8,
+	upstream: int,
+) -> (
+	no_error: int,
+	held: bool,
+) {
+	// From what each mock has held already: `held` counts every hold it has
+	// made, and a case before this one may have used the same mock.
+	base := make([]int, len(mocks), context.temp_allocator)
+	for m, i in mocks {
+		base[i] = mock_held(m)
+		mock_hold_until(m, base[i] + upstream)
+	}
+	b := burst_send(udp_port, queries)
+	// A query never sent can never be held, so the count is not waited for.
+	held = !slice.contains(b.opened, false)
+	for m, i in mocks {
+		held = held && wait_held(m, base[i] + upstream, srv)
+	}
+	for m in mocks {
+		mock_release_hold(m)
+	}
+	_, _, rcodes := burst_collect(&b)
+	return rcodes[.No_Error], held
 }
 
 // The misses one burst sends at once, which the mock must hold whole.
@@ -146,7 +212,7 @@ run_one_loop_cases :: proc(r: ^Runner, cert_ok: bool) {
 				udp_port,
 				doh_port,
 				upstream_port,
-				"  client_timeout: 5s\n  rate_limit: { enabled: false }",
+				server_extra = fmt.tprintf("  client_timeout: %ds", UPSTREAM_PAST_CLIENT_S),
 			),
 			udp_port = udp_port,
 			doh_port = doh_port,
@@ -165,16 +231,9 @@ run_one_loop_cases :: proc(r: ^Runner, cert_ok: bool) {
 			"the sizing line does not report the one loop; log:\n%s",
 			read_log(&srv),
 		)
-		answered, elapsed, _ := udp_burst(udp_port, burst_queries("overlap", 8, 0x5100))
-		check_eq_int(r, answered, 8, "queries answered")
-		// One at a time would be eight round trips.
-		check(
-			r,
-			elapsed < WITHIN,
-			"8 queries against a %v upstream took %v on one loop: the round trips did not overlap",
-			DELAY,
-			elapsed,
-		)
+		no_error, held := overlapped_burst(&srv, udp_port, {mock}, burst_queries("overlap", 8, 0x5100), 8)
+		check(r, held, "the 8 queries never all waited on the upstream at once: %s", mock_hold_report(mock))
+		check_eq_int(r, no_error, 8, "queries answered NOERROR, the round trips overlapping on one loop")
 	}
 	end_case(r)
 
@@ -192,15 +251,11 @@ run_one_loop_cases :: proc(r: ^Runner, cert_ok: bool) {
 			append(&queries, same)
 		}
 		append(&queries, ..burst_queries("beside", 4, 0x5210))
-		answered, elapsed, _ := udp_burst(udp_port, queries[:])
-		check_eq_int(r, answered, 7, "queries answered")
-		check(
-			r,
-			elapsed < WITHIN,
-			"took %v against a %v upstream: the queries behind the followers waited for the leader",
-			elapsed,
-			DELAY,
-		)
+		// The leader and the four beside it reach the upstream; the followers
+		// wait on the leader.
+		no_error, held := overlapped_burst(&srv, udp_port, {mock}, queries[:], 5)
+		check(r, held, "the queries behind the followers never reached the upstream beside the leader: %s", mock_hold_report(mock))
+		check_eq_int(r, no_error, 7, "queries answered NOERROR")
 	}
 	end_case(r)
 
@@ -209,7 +264,8 @@ run_one_loop_cases :: proc(r: ^Runner, cert_ok: bool) {
 		{
 			// A one-byte window: the reply's first DATA frame carries one byte
 			// and the rest waits on credit this client never gives, up to the
-			// write timeout (`client_timeout`, 5 s here).
+			// write timeout (`client_timeout`), which is past the burst's own
+			// wait: a loop held on the parked write leaves the burst unanswered.
 			c, cok := h2_connect(doh_port, H2_Settings{initial_window = 1})
 			if check(r, cok, "cannot open an h2 connection") {
 				defer h2_close(c)
@@ -227,15 +283,9 @@ run_one_loop_cases :: proc(r: ^Runner, cert_ok: bool) {
 					}
 				}
 				if check(r, stalled, "the reply never started, so nothing is parked on the window") {
-					answered, elapsed, _ := udp_burst(udp_port, burst_queries("past-parked", 2, 0x5310))
-					check_eq_int(r, answered, 2, "queries answered")
-					check(
-						r,
-						elapsed < WITHIN,
-						"took %v against a %v upstream while a DoH reply waited on flow control",
-						elapsed,
-						DELAY,
-					)
+					no_error, held := overlapped_burst(&srv, udp_port, {mock}, burst_queries("past-parked", 2, 0x5310), 2)
+					check(r, held, "the queries never both waited on the upstream while a DoH reply waited on flow control: %s", mock_hold_report(mock))
+					check_eq_int(r, no_error, 2, "queries answered NOERROR")
 				}
 			}
 		}
@@ -260,22 +310,17 @@ run_one_loop_cases :: proc(r: ^Runner, cert_ok: bool) {
 				race_port,
 				0,
 				upstream_port,
-				"  rate_limit: { enabled: false }",
 				upstream_extra = "  strategy: race",
-				servers = fmt.tprintf(`["127.0.0.1:%d", "127.0.0.1:%d"]`, upstream_port, second_port),
+				servers = upstreams_at({upstream_port, second_port}),
 			)
 			rsrv, rok := start_server(r, Server_Options{config = race_config, udp_port = race_port})
 			if rok {
 				defer stop_server(&rsrv)
-				answered, elapsed, _ := udp_burst(race_port, burst_queries("raced", 4, 0x5500))
-				check_eq_int(r, answered, 4, "queries answered")
-				check(
-					r,
-					elapsed < WITHIN,
-					"4 raced queries against %v upstreams took %v on one loop",
-					DELAY,
-					elapsed,
-				)
+				// Both racers hold, so neither can answer a query before all
+				// four are out.
+				no_error, held := overlapped_burst(&rsrv, race_port, {mock, second}, burst_queries("raced", 4, 0x5500), 4)
+				check(r, held, "the 4 raced queries never all waited at once: %s / %s", mock_hold_report(mock), mock_hold_report(second))
+				check_eq_int(r, no_error, 4, "raced queries answered NOERROR")
 			}
 		}
 	}
@@ -284,9 +329,10 @@ run_one_loop_cases :: proc(r: ^Runner, cert_ok: bool) {
 	/*
 	A client served from an expired entry waits up to `stale_timeout` for the
 	refresh it started, and the refresh runs on this same loop. Blocking, the
-	wait would leave the refresh unrun behind the very query waiting for it, and
-	the client would get the stale answer at the timer rather than the fresh one
-	a round trip in.
+	wait would leave the refresh unrun behind the very query waiting for it
+	until the timer let it go. The timer here outlasts the client's own
+	`CLIENT_TIMEOUT`, so that client would have no answer at all, where the
+	refresh answers it a round trip in.
 	*/
 	start_case(r, "one loop: a client waiting on its stale refresh does not hold the loop")
 	{
@@ -303,8 +349,7 @@ run_one_loop_cases :: proc(r: ^Runner, cert_ok: bool) {
 				udp,
 				0,
 				stale_port,
-				"  rate_limit: { enabled: false }",
-				cache = "{ enabled: true, max_entries: 100, max_ttl: 1, serve_stale: true, stale_timeout: 2s }",
+				cache = fmt.tprintf("{{ enabled: true, max_entries: 100, max_ttl: 1, serve_stale: true, stale_timeout: %ds }}", STALE_WAIT_S),
 			)
 			ssrv, sok := start_server(r, Server_Options{config = stale_config, udp_port = udp})
 			if sok {
@@ -312,17 +357,9 @@ run_one_loop_cases :: proc(r: ^Runner, cert_ok: bool) {
 				first := query_udp(udp, build_query(qname, u16(dns.Type.A), id = 0x5600), context.temp_allocator)
 				if check(r, first.ok, "no answer to fill the cache") {
 					// Past `max_ttl`, which the entry was stored under.
-					time.sleep(1300 * time.Millisecond)
-					begun := time.tick_now()
+					time.sleep(1300 * time.Millisecond) // lint:allow waits out a one-second TTL; nothing signals an entry expiring
 					second := query_udp(udp, build_query(qname, u16(dns.Type.A), id = 0x5601), context.temp_allocator)
-					waited := time.tick_since(begun)
-					check(r, second.ok, "no answer from the expired entry")
-					check(
-						r,
-						waited < time.Second,
-						"waited %v for a 200ms refresh: it ran only once the 2s stale timer let the slot go",
-						waited,
-					)
+					check(r, second.ok, "no answer inside the client's timeout: the refresh ran only once the %ds stale timer let the slot go", STALE_WAIT_S)
 				}
 			}
 		}
@@ -340,8 +377,7 @@ run_one_loop_cases :: proc(r: ^Runner, cert_ok: bool) {
 	datagram on the queue: below that a busy machine drops some whatever the mock
 	does. CI raises `net.core.rmem_max` so the case always runs there.
 	*/
-	held_name := fmt.aprintf("mock: holds a burst of %d sent back to back", HELD_BURST)
-	defer delete(held_name)
+	held_name := fmt.tprintf("mock: holds a burst of %d sent back to back", HELD_BURST)
 	if room := mock_udp_room(); room < HELD_BURST * 1024 {
 		skip_case(
 			r,
@@ -396,7 +432,7 @@ run_one_loop_cases :: proc(r: ^Runner, cert_ok: bool) {
 			dsrv, dok := start_server(
 				r,
 				Server_Options {
-					config = config_running(r, derived_port, 0, derived_mock.port, "  max_pending: 1024\n  rate_limit: { enabled: false }"),
+					config = config_running(r, derived_port, 0, derived_mock.port, server_extra = "  max_pending: 1024"),
 					udp_port = derived_port,
 				},
 			)

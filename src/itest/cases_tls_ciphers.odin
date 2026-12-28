@@ -16,6 +16,8 @@ checks that h2 was what DoH agreed.
 run_tls_cipher_cases :: proc(r: ^Runner) {
 	cert := fmt.aprintf("%s/cipher-rsa-cert.pem", r.work_dir)
 	key := fmt.aprintf("%s/cipher-rsa-key.pem", r.work_dir)
+	defer delete(cert)
+	defer delete(key)
 	if !generate_named_cert(cert, key, "elodin.local", rsa = true) {
 		skip_case(r, "tls 1.2 ciphers", "openssl could not produce an RSA test certificate")
 		return

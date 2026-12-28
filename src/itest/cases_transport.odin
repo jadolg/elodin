@@ -974,7 +974,7 @@ anything else naming another type is a 415. The long s (U+017F) folds to `s`
 under Unicode rules, which HTTP's ASCII case-insensitivity does not include,
 and a non-breaking space is not OWS, so it is part of the value.
 */
-DOH_CONTENT_TYPE_CASES := [?]struct {
+DOH_CONTENT_TYPE_CASES :: [?]struct {
 	content_type: string,
 	status:       int,
 }{

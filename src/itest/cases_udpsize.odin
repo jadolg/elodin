@@ -46,9 +46,6 @@ BIG_RECORDS :: 10
 
 // A response of roughly `count * 260` bytes, built as TXT records so it is the
 // answer section rather than anything the server would strip that makes it big.
-//
-// Package-visible so every case that needs a large answer builds this one: two
-// builders of large answers would be two sizes to keep in step.
 @(private)
 big_txt_answer :: proc(name: string, count: int, allocator := context.allocator) -> []u8 {
 	answers := make([]dns.Record, count, context.temp_allocator)
@@ -88,19 +85,21 @@ empty_txt_answer :: proc(name: string, allocator := context.allocator) -> []u8 {
 	return encode_reply(name, .TXT, {answer = answer, additional = fm.answer}, allocator)
 }
 
-// A-record answers in `many_a_answer`: about 64 KB, as large as a message is.
+// A-record answers in the large answer: about 64 KB, as large as a message is.
 @(private = "file")
 MANY_A :: 4000
 
-// MANY_A A records at `name`, the i-th at 10.0.i/256.i%256, so a reply's order
-// can be read back off its addresses.
-@(private = "file")
-many_a_answer :: proc(name: string, allocator := context.allocator) -> []u8 {
-	answers := make([]dns.Record, MANY_A, context.temp_allocator)
-	for i in 0 ..< MANY_A {
-		answers[i] = {name = name, type = .A, class = .IN, ttl = 300, data = dns.Rdata_A{addr = {10, 0, u8(i >> 8), u8(i)}}}
+// `count` A records at `name`, the i-th at `prefix`.i/256.i%256, so a reply's
+// order can be read back off its addresses. With `edns` the reply carries an OPT
+// record advertising `EDNS_ASKED`.
+@(private)
+a_records_answer :: proc(name: string, count: int, prefix: [2]u8, edns := false, allocator := context.allocator) -> []u8 {
+	answers := make([]dns.Record, count, context.temp_allocator)
+	for i in 0 ..< count {
+		answers[i] = {name = name, type = .A, class = .IN, ttl = 300, data = dns.Rdata_A{addr = {prefix[0], prefix[1], u8(i >> 8), u8(i)}}}
 	}
-	return encode_reply(name, .A, {answer = answers, additional = []dns.Record{dns.make_opt(EDNS_ASKED, false)}}, allocator)
+	opt := []dns.Record{dns.make_opt(EDNS_ASKED, false)}
+	return encode_reply(name, .A, {answer = answers, additional = opt if edns else nil}, allocator)
 }
 
 // One address, over `config.DEFAULT_MAX_UDP_RESPONSE` only by the padding in the
@@ -128,7 +127,7 @@ run_udp_size_cases :: proc(r: ^Runner) {
 	empty_txt := empty_txt_answer("empty-txt.example.", context.allocator)
 	defer delete(empty_txt)
 	mock_reply(mock, "empty-txt.example.", u16(dns.Type.TXT), empty_txt)
-	many := many_a_answer("many.example.", context.allocator)
+	many := a_records_answer("many.example.", MANY_A, {10, 0}, edns = true)
 	defer delete(many)
 	mock_reply(mock, "many.example.", u16(dns.Type.A), many)
 	padded := padded_answer("padded.example.", context.allocator)

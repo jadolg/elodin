@@ -1364,6 +1364,38 @@ append_name :: proc(buf: ^[dynamic]u8, name: string) {
 }
 
 /*
+An upstream's denial of `name` A with `zone`'s SOA in authority, as a genuine
+one carries: without it the cache turns the reply away for that alone. A NODATA
+or NXDOMAIN by `rcode`, over an A record at `name` when `data` is set. On the
+heap: a mock keeps its payloads past `end_case`, which empties the temp arena.
+*/
+denial_reply :: proc(name: string, rcode: dns.Rcode, zone: string, data := false) -> []u8 {
+	answer := make([]dns.Record, 1 if data else 0, context.temp_allocator)
+	if data {
+		answer[0] = dns.Record{name = name, type = .A, class = .IN, ttl = 300, data = dns.Rdata_A{addr = {203, 0, 113, 9}}}
+	}
+	authority := make([]dns.Record, 1, context.temp_allocator)
+	authority[0] = dns.Record {
+		name  = zone,
+		type  = .SOA,
+		class = .IN,
+		ttl   = 3600,
+		data  = dns.Rdata_SOA {
+			ns = strings.concatenate({"ns.", zone}, context.temp_allocator),
+			mbox = strings.concatenate({"hostmaster.", zone}, context.temp_allocator),
+			serial = 1,
+			minimum = 600,
+		},
+	}
+	msg := dns.Message {
+		answer    = answer,
+		authority = authority,
+	}
+	msg.flags.rcode = u8(rcode)
+	return encode_reply(name, .A, msg)
+}
+
+/*
 Encode `msg` as the reply to one `name`/`qtype` question: the question is set
 and QR, RD and RA are on, whatever else `msg` carries. Nil when it cannot be
 encoded whole, which a mock serves as no reply at all.
@@ -1444,6 +1476,12 @@ keepalive_units :: proc(timeout: []u8) -> (units: u16, ok: bool) {
 		return 0, false
 	}
 	return u16(timeout[0]) << 8 | u16(timeout[1]), true
+}
+
+// Whether `msg` is a whole header with TC set.
+truncated :: proc(msg: []u8) -> bool {
+	f, ok := dns.peek_flags(msg)
+	return ok && len(msg) >= dns.HEADER_SIZE && f.tc
 }
 
 Header :: struct {

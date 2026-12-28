@@ -4,6 +4,7 @@ import "core:fmt"
 import "core:slice"
 import "core:strings"
 import "core:time"
+import "elodin:cache"
 import "elodin:config"
 import "elodin:dns"
 import "elodin:testkit"
@@ -79,21 +80,20 @@ subtree.test
 
 	// Each response mode gets its own server; they differ only in that setting.
 	Mode :: struct {
-		name:     string,
 		response: string,
 		extra:    string,
 	}
 	modes := []Mode {
-		{"nxdomain", "nxdomain", ""},
-		{"nodata", "nodata", ""},
-		{"zeroip", "zeroip", ""},
-		{"custom", "custom", "custom_ipv4: 10.1.2.3, custom_ipv6: \"fd00::abcd\", "},
-		{"refused", "refused", ""},
+		{"nxdomain", ""},
+		{"nodata", ""},
+		{"zeroip", ""},
+		{"custom", "custom_ipv4: 10.1.2.3, custom_ipv6: \"fd00::abcd\", "},
+		{"refused", ""},
 	}
 
 	for mode in modes {
 		udp_port := next_port(r)
-		config := base_config(
+		cfg := base_config(
 			udp_port,
 			upstream_at(upstream_port),
 			timeout = "3s",
@@ -110,12 +110,12 @@ subtree.test
 			),
 		)
 
-		srv, ok := start_server(r, Server_Options{config = config, udp_port = udp_port})
+		srv, ok := start_server(r, Server_Options{config = cfg, udp_port = udp_port})
 		if !ok {
 			continue
 		}
 
-		start_case(r, fmt.tprintf("blocking: response mode %s", mode.name))
+		start_case(r, fmt.tprintf("blocking: response mode %s", mode.response))
 		{
 			if res, h, answered := ask(r, udp_port, "ads.tracker.test.", u16(dns.Type.A)); answered {
 				switch mode.response {
@@ -366,13 +366,13 @@ run_regex_bomb_case :: proc(r: ^Runner, upstream_port: int) {
 `,
 	)
 	udp_port := next_port(r)
-	config := base_config(
+	cfg := base_config(
 		udp_port,
 		upstream_at(upstream_port),
 		timeout = "3s",
 		blocking = fmt.tprintf("{{ enabled: true, lists: [{{ name: bombs, file: %s, format: adblock }}] }}", list),
 	)
-	srv, ok := start_server(r, Server_Options{config = config, udp_port = udp_port})
+	srv, ok := start_server(r, Server_Options{config = cfg, udp_port = udp_port})
 	if !ok {
 		return
 	}
@@ -413,7 +413,7 @@ run_list_allow_case :: proc(r: ^Runner) {
 	good := write_list(r, "malware-list.txt", "||other-bad.test^\n")
 	evil := write_list(r, "thirdparty.txt", "@@||malware.test^\n@@/./\n")
 	udp_port := next_port(r)
-	config := base_config(
+	cfg := base_config(
 		udp_port,
 		upstream_at(mock.port),
 		log = "{ level: info }",
@@ -424,7 +424,7 @@ run_list_allow_case :: proc(r: ^Runner) {
 			evil,
 		),
 	)
-	srv, ok := start_server(r, Server_Options{config = config, udp_port = udp_port})
+	srv, ok := start_server(r, Server_Options{config = cfg, udp_port = udp_port})
 	if !ok {
 		return
 	}
@@ -466,7 +466,7 @@ run_rewrite_cases :: proc(r: ^Runner) {
 	defer mock_stop(mock)
 
 	udp_port := next_port(r)
-	config := base_config(
+	cfg := base_config(
 		udp_port,
 		upstream_at(upstream_port),
 		timeout = "3s",
@@ -491,7 +491,7 @@ rewrites:
 `,
 	)
 
-	srv, ok := start_server(r, Server_Options{config = config, udp_port = udp_port})
+	srv, ok := start_server(r, Server_Options{config = cfg, udp_port = udp_port})
 	if !ok {
 		return
 	}
@@ -821,8 +821,8 @@ run_cache_cases :: proc(r: ^Runner) {
 	upstream_port := next_port(r)
 	mock := mock_make("cache", upstream_port)
 	mock_reply(mock, fix.qname, fix.qtype, testkit.unhex(fix.response, context.allocator))
-	mock_reply(mock, "nx.example.com.", u16(dns.Type.A), denial_reply("nx.example.com.", .No_Error, data = false))
-	mock_reply(mock, POISONED_NAME, u16(dns.Type.A), denial_reply(POISONED_NAME, .NX_Domain, data = true))
+	mock_reply(mock, "nx.example.com.", u16(dns.Type.A), denial_reply("nx.example.com.", .No_Error, "example.com."))
+	mock_reply(mock, POISONED_NAME, u16(dns.Type.A), denial_reply(POISONED_NAME, .NX_Domain, "example.com.", data = true))
 	mock_reply(mock, "nosoa.example.com.", u16(dns.Type.A), nil)
 	mock_reply(mock, "referral.example.com.", u16(dns.Type.A), referral_reply("referral.example.com."))
 	mock_reply(mock, "cname-nosoa.example.com.", u16(dns.Type.A), bare_cname_reply("cname-nosoa.example.com."))
@@ -876,7 +876,7 @@ run_cache_cases :: proc(r: ^Runner) {
 			end_case(r)
 			return
 		}
-		time.sleep(1100 * time.Millisecond)
+		time.sleep(1100 * time.Millisecond) // lint:allow a cached TTL counts down in whole seconds; nothing signals one passing
 		after, has_after := min_answer_ttl(r, query_udp(udp_port, build_query(fix.qname, fix.qtype, id = 4)).wire)
 		if check(r, has_after, "no TTL in the second answer") {
 			check(r, after < before, "TTL did not decrease: %d then %d", before, after)
@@ -1140,65 +1140,6 @@ has_opt_record :: proc(r: ^Runner, wire: []u8) -> bool {
 POISONED_NAME :: "poisoned.example.com."
 
 /*
-A canned denial with the zone's SOA beside it - a NODATA, or an NXDOMAIN over an
-A record at the denied name when `data` is set - built once and left on the heap.
-
-The mock keeps the slice for the whole run and `end_case` empties the temp arena
-long before the case that asks for it, which is why every other canned payload
-in the suite is allocated the same way.
-*/
-@(private = "file")
-denial_reply :: proc(name: string, rcode: dns.Rcode, data: bool) -> []u8 {
-	answer := make([]dns.Record, 1 if data else 0, context.temp_allocator)
-	if data {
-		answer[0] = dns.Record {
-			name  = name,
-			type  = .A,
-			class = .IN,
-			ttl   = 300,
-			data  = dns.Rdata_A{addr = {203, 0, 113, 9}},
-		}
-	}
-	// The zone's SOA beside it, as the genuine denial the attacker could lift
-	// it from carries: without one the cache would turn the reply away for
-	// that alone, and the case would pass without the data ever being read.
-	authority := make([]dns.Record, 1, context.temp_allocator)
-	authority[0] = dns.Record {
-		name = "example.com.",
-		type = .SOA,
-		class = .IN,
-		ttl = 3600,
-		data = dns.Rdata_SOA{ns = "ns.example.com.", mbox = "hostmaster.example.com.", serial = 1, minimum = 600},
-	}
-	msg := dns.Message {
-		answer    = answer,
-		authority = authority,
-	}
-	msg.flags.rcode = u8(rcode)
-	return encode_reply(name, .A, msg)
-}
-
-// An answer with `records` A records under one owner name: the shape of a
-// response whose size the party answering the query chose.
-@(private = "file")
-bulk_answer :: proc(name: string, records: int, allocator := context.allocator) -> []u8 {
-	answers := make([]dns.Record, records, context.temp_allocator)
-	for i in 0 ..< records {
-		answers[i] = dns.Record {
-			name  = name,
-			type  = .A,
-			class = .IN,
-			ttl   = 3600,
-			// Not RFC 1918, though these are only filler: with the rebinding
-			// guard on, a private address would refuse the whole answer and the
-			// cache would never see it.
-			data  = dns.Rdata_A{addr = {198, 51, u8(i >> 8), u8(i)}},
-		}
-	}
-	return encode_reply(name, .A, {id = 0x4242, answer = answers}, allocator)
-}
-
-/*
 The cache has to be bounded by what it holds, not only by how many things it
 holds.
 
@@ -1212,7 +1153,7 @@ there.
 
 The server below is told it may hold a hundred thousand entries and one mebibyte.
 Four hundred names are walked through it, each answered with about 3 KB, which is
-nowhere near the entry count and several times the budget. Whether the first of
+nowhere near the entry count and past the budget on the wire bytes alone. Whether the first of
 them is still cached afterwards is the whole question.
 */
 run_cache_bytes_cases :: proc(r: ^Runner) {
@@ -1233,7 +1174,10 @@ run_cache_bytes_cases :: proc(r: ^Runner) {
 	}
 	for i in 0 ..< NAMES {
 		names[i] = fmt.aprintf("bulk%d.example.com.", i)
-		mock_reply(mock, names[i], u16(dns.Type.A), bulk_answer(names[i], RECORDS, context.allocator))
+		// Not RFC 1918, though these are only filler: with the rebinding guard
+		// on, a private address would refuse the whole answer and the cache
+		// would never see it.
+		mock_reply(mock, names[i], u16(dns.Type.A), a_records_answer(names[i], RECORDS, {198, 51}))
 	}
 	if !mock_start_or_skip(r, mock, "cache bytes") {
 		return
@@ -1241,7 +1185,7 @@ run_cache_bytes_cases :: proc(r: ^Runner) {
 	defer mock_stop(mock)
 
 	udp_port := next_port(r)
-	config := base_config(
+	cfg := base_config(
 		udp_port,
 		upstream_at(upstream_port),
 		timeout = "3s",
@@ -1249,7 +1193,7 @@ run_cache_bytes_cases :: proc(r: ^Runner) {
 		cache = "{ enabled: true, max_entries: 100000, max_bytes: 1MiB }",
 	)
 
-	srv, ok := start_server(r, Server_Options{config = config, udp_port = udp_port})
+	srv, ok := start_server(r, Server_Options{config = cfg, udp_port = udp_port})
 	if !ok {
 		return
 	}
@@ -1257,11 +1201,9 @@ run_cache_bytes_cases :: proc(r: ^Runner) {
 
 	start_case(r, "cache: a byte budget evicts long before the entry count does")
 	{
-		// 4096 advertised, so a 3 KB answer comes back over UDP as it is rather
-		// than driving a retry over TCP.
 		answered := 0
 		for i in 0 ..< NAMES {
-			res := query_udp(udp_port, build_query(names[i], u16(dns.Type.A), id = u16(i), edns_size = 4096))
+			res := query_udp(udp_port, build_query(names[i], u16(dns.Type.A), id = u16(i)))
 			if res.ok {
 				answered += 1
 			}
@@ -1274,7 +1216,7 @@ run_cache_bytes_cases :: proc(r: ^Runner) {
 		// The most recent is still held, so the cache is working and the check
 		// below is about the bound rather than about caching being off.
 		mock_reset_counts(mock)
-		recent := query_udp(udp_port, build_query(names[NAMES - 1], u16(dns.Type.A), id = 1000, edns_size = 4096))
+		recent := query_udp(udp_port, build_query(names[NAMES - 1], u16(dns.Type.A), id = 1000))
 		// Answered, or a server that stopped answering would pass the count.
 		check(r, recent.ok, "the most recently cached name was not answered")
 		check_eq_int(r, mock_total(mock), 0, "upstream queries for the most recently cached name")
@@ -1282,7 +1224,7 @@ run_cache_bytes_cases :: proc(r: ^Runner) {
 		// The oldest is not, and only the byte bound can have taken it: four
 		// hundred entries is a fraction of the hundred thousand allowed.
 		mock_reset_counts(mock)
-		oldest := query_udp(udp_port, build_query(names[0], u16(dns.Type.A), id = 1001, edns_size = 4096))
+		oldest := query_udp(udp_port, build_query(names[0], u16(dns.Type.A), id = 1001))
 		check(r, oldest.ok, "the oldest name was not answered")
 		check(
 			r,
@@ -1308,9 +1250,10 @@ RFC 8767 section 5's client response timer is what these cases are about: the
 held bytes go out once `cache.stale_timeout` has run, and the refresh carries
 on without the client. The upstream here is silenced rather than stopped,
 because a stopped one is a closed port and a closed port answers ICMP - the
-fast failure, which is not this case. One attempt and a five-second timeout, so
-the refresh is certainly still running while the second case runs and every
-datagram counted is a refresh of its own.
+fast failure, which is not this case. One attempt and a timeout past the
+client's own (`UPSTREAM_PAST_CLIENT_S`), so a client answered at all was
+answered before the upstream gave up, the refresh is still running while the
+second case runs, and every datagram counted is a refresh of its own.
 */
 run_serve_stale_cases :: proc(r: ^Runner) {
 	qname := "stale.example."
@@ -1325,15 +1268,17 @@ run_serve_stale_cases :: proc(r: ^Runner) {
 	defer mock_stop(mock)
 
 	udp_port := next_port(r)
-	config := base_config(
+	// An upstream timeout past the client's own: an answer the client gets at
+	// all came before the upstream gave up, so no ceiling is read off a clock.
+	cfg := base_config(
 		udp_port,
 		upstream_at(upstream_port),
-		timeout = "5s",
+		timeout = fmt.tprintf("%ds", UPSTREAM_PAST_CLIENT_S),
 		upstream_extra = "  attempts: 1",
 		cache = "{ enabled: true, max_entries: 100, serve_stale: true, stale_timeout: 300ms }",
 	)
 
-	srv, ok := start_server(r, Server_Options{config = config, udp_port = udp_port})
+	srv, ok := start_server(r, Server_Options{config = cfg, udp_port = udp_port})
 	if !ok {
 		return
 	}
@@ -1350,27 +1295,19 @@ run_serve_stale_cases :: proc(r: ^Runner) {
 
 		// Past the one-second TTL, so the entry is expired and `serve_stale` is
 		// all that is keeping it.
-		time.sleep(1200 * time.Millisecond)
+		time.sleep(1200 * time.Millisecond) // lint:allow waits out a one-second TTL; nothing signals an entry expiring
 		mock_go_silent(mock)
 		mock_reset_counts(mock)
 
-		begun := time.tick_now()
 		res := query_udp(udp_port, build_query(qname, u16(dns.Type.A), id = 2))
-		waited := time.tick_since(begun)
-		if check(r, res.ok, "the expired entry was never served") {
+		if check(r, res.ok, "the expired entry was not served inside the client's timeout, so the silent upstream was waited out") {
 			check_eq_str(r, first_address(r, res.wire), "203.0.113.9", "the expired answer")
 			ttl, has_ttl := min_answer_ttl(r, res.wire)
 			if check(r, has_ttl, "no TTL in the stale answer") {
 				// The short fixed TTL a stale answer goes out with, so the
 				// client comes back for a fresh one rather than holding this.
-				check(r, ttl <= 30, "the stale answer went out with a TTL of %d", ttl)
+				check(r, ttl <= cache.STALE_TTL, "the stale answer went out with a TTL of %d", ttl)
 			}
-			check(
-				r,
-				waited < 2 * time.Second,
-				"the client waited %v for an expired entry; the upstream budget is 5s",
-				waited,
-			)
 		}
 		// And the refresh really went out, rather than the entry being served
 		// without anything being asked of the upstream.
@@ -1381,12 +1318,11 @@ run_serve_stale_cases :: proc(r: ^Runner) {
 	start_case(r, "serve_stale: a second client does not put a second refresh on the wire")
 	{
 		mock_reset_counts(mock)
-		begun := time.tick_now()
+		// The first refresh still waits on the silent upstream, past this
+		// client's timeout.
 		res := query_udp(udp_port, build_query(qname, u16(dns.Type.A), id = 3))
-		waited := time.tick_since(begun)
-		if check(r, res.ok, "the second client went unanswered") {
+		if check(r, res.ok, "the second client went unanswered, so it waited on the refresh already running") {
 			check_eq_str(r, first_address(r, res.wire), "203.0.113.9", "the expired answer")
-			check(r, waited < 2 * time.Second, "the second client waited %v", waited)
 		}
 		check_eq_int(r, mock_total(mock), 0, "upstream queries while a refresh is already running")
 	}
@@ -1407,39 +1343,35 @@ What says which of the two happened is the upstream's own query count. A third
 query that finds the entry refreshed is a cache hit and asks nobody; one that
 finds it still expired starts another refresh, and the count goes up. Neither
 the address nor the TTL can tell them apart here - the mock answers the same
-bytes every time, and `cache.max_ttl` of 4 bounds the stale answer's 30-second
-TTL to the same figure as a fresh one's.
+bytes every time, and `cache.max_ttl` of 4 bounds the stale answer's TTL
+(`cache.STALE_TTL`) to the same figure as a fresh one's.
 
-The upstream answers 1.2 seconds after it is asked, against a 300 ms timer, so
-the client is certainly served from the entry and the refresh certainly succeeds
-behind it. The gap is what makes the middle assertion discriminating as well: a
-build without the timer waits the upstream out and answers in 1.2 seconds, which
-is not under the 700 ms allowed here.
+The upstream holds the refresh's answer until the case lets it go, against a
+300 ms timer, so the client can only be answered from the entry; the release
+then lets the refresh succeed behind it. The upstream timeout is past the
+client's own, so a build without the timer leaves the client unanswered rather
+than served late, and the middle assertion reads no clock.
 */
 run_stale_refresh_cases :: proc(r: ^Runner) {
 	qname := "slow.example."
 	upstream_port := next_port(r)
 	mock := mock_make("stale-refresh", upstream_port)
-	mock_delay_all(
-		mock,
-		1200 * time.Millisecond,
-		make_a_response(qname, {203, 0, 113, 8}, 60, context.allocator),
-	)
+	mock_delay_all(mock, 0, make_a_response(qname, {203, 0, 113, 8}, 60, context.allocator))
 	if !mock_start_or_skip(r, mock, "serve_stale refresh") {
 		return
 	}
 	defer mock_stop(mock)
 
 	udp_port := next_port(r)
-	config := base_config(
+	cfg := base_config(
 		udp_port,
 		upstream_at(upstream_port),
-		timeout = "5s",
+		timeout = fmt.tprintf("%ds", UPSTREAM_PAST_CLIENT_S),
 		upstream_extra = "  attempts: 1",
 		cache = "{ enabled: true, max_entries: 100, max_ttl: 4, serve_stale: true, stale_timeout: 300ms }",
 	)
 
-	srv, ok := start_server(r, Server_Options{config = config, udp_port = udp_port})
+	srv, ok := start_server(r, Server_Options{config = cfg, udp_port = udp_port})
 	if !ok {
 		return
 	}
@@ -1455,27 +1387,24 @@ run_stale_refresh_cases :: proc(r: ^Runner) {
 		check_eq_str(r, first_address(r, first.wire), "203.0.113.8", "the answer that was cached")
 
 		// Past `max_ttl`, which is what the entry was stored under.
-		time.sleep(4300 * time.Millisecond)
+		time.sleep(4300 * time.Millisecond) // lint:allow waits out a four-second TTL; nothing signals an entry expiring
 		mock_reset_counts(mock)
+		mock_hold_until(mock, 2)
 
-		begun := time.tick_now()
 		second := query_udp(udp_port, build_query(qname, u16(dns.Type.A), id = 12))
-		waited := time.tick_since(begun)
-		if !check(r, second.ok, "the expired entry was never served") {
+		held := wait_held(mock, 1, &srv)
+		mock_release_hold(mock)
+		// Before the client's verdict, so a failure says whether the refresh went out.
+		check(r, held, "the refresh never reached the upstream: %s", mock_hold_report(mock))
+		if !check(r, second.ok, "the client was not served from the entry at the 300ms timer") {
 			end_case(r)
 			return
 		}
-		check(
-			r,
-			waited < 700 * time.Millisecond,
-			"the client waited %v rather than being served from the entry at the 300ms timer",
-			waited,
-		)
 		check_eq_int(r, mock_total(mock), 1, "upstream queries for the refresh")
 
-		// Long enough for a 1.2-second upstream to have answered and the
-		// refresh to have stored it, and well short of the four seconds the
-		// entry it stored is then good for.
+		// Long enough for the released answer to reach the refresh and be
+		// stored, and well short of the four seconds the entry it stored is
+		// then good for.
 		time.sleep(2 * time.Second) // lint:allow the store has no outside signal: the bytes and the cache's gauges are the same either side of it
 
 		third := query_udp(udp_port, build_query(qname, u16(dns.Type.A), id = 13))
@@ -1525,8 +1454,8 @@ referral_reply :: proc(name: string) -> []u8 {
 		authority = authority,
 	}
 	msg.flags.qr = true
-	wire, _, err := dns.encode_message(msg, context.allocator)
-	if err != .None {
+	wire, truncated, err := dns.encode_message(msg, context.allocator)
+	if err != .None || truncated {
 		return nil
 	}
 	return wire

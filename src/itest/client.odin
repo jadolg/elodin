@@ -20,6 +20,13 @@ to speak to the server the way an outside client would, from raw bytes upwards.
 
 CLIENT_TIMEOUT :: 8 * time.Second
 
+// An upstream timeout, in seconds, past `CLIENT_TIMEOUT`: a client answered at
+// all was answered before the upstream gave up, so a case reads no ceiling off
+// a clock.
+UPSTREAM_PAST_CLIENT_S :: 10
+
+#assert(UPSTREAM_PAST_CLIENT_S * time.Second > CLIENT_TIMEOUT)
+
 Query_Result :: struct {
 	wire: []u8,
 	ok:   bool,
@@ -372,7 +379,7 @@ drain_answers :: proc(socket: net.UDP_Socket, drain: time.Duration, want := 0) -
 		}
 		res.answered += 1
 		res.bytes += n
-		if buf[2] & 0x02 != 0 {
+		if truncated(buf[:n]) {
 			res.truncated += 1
 		}
 	}
@@ -435,7 +442,7 @@ tcp_pipeline_flood :: proc(tcp_port: int, query: []u8, count: int, drain := 700 
 		}
 		res.answered += 1
 		res.bytes += 2 + length
-		if buf[2] & 0x02 != 0 {
+		if truncated(buf[:length]) {
 			res.truncated += 1
 		}
 	}
