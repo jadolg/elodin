@@ -733,8 +733,8 @@ write_ttl_at :: proc(msg: []u8, off: int, v: u32) {
 
 // The two-byte and four-byte network-order (big-endian) fields at `at`, as the
 // wire writes every count, length, type and TTL (RFC 1035 section 2.3.2). The
-// caller has bounds-checked `at`; Odin's own checks stay on in release builds.
-@(private)
+// caller has bounds-checked `at`; Odin's own checks stay on in release builds,
+// so a field past the end panics rather than reading or writing beside it.
 be16 :: #force_inline proc "contextless" (b: []u8, at: int) -> u16 {
 	return u16(b[at]) << 8 | u16(b[at + 1])
 }
@@ -749,7 +749,6 @@ append_u16 :: proc(out: ^[dynamic]u8, v: u16) {
 	append(out, u8(v >> 8), u8(v))
 }
 
-@(private)
 put_be16 :: #force_inline proc "contextless" (b: []u8, at: int, v: u16) {
 	b[at] = u8(v >> 8)
 	b[at + 1] = u8(v)

@@ -420,9 +420,9 @@ warn_rule_adds_nothing :: proc(rule: string) {
 	}
 }
 
-@(private)
 // Load `list` into the sets, saying how it fared. `again` is a list an earlier
 // build of the rebuild read and said so of, which this does not say again.
+@(private)
 load_one_list :: proc(
 	cfg: ^config.Config,
 	list: config.Block_List,

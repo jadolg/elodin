@@ -1,6 +1,5 @@
 package server
 
-import "core:net"
 import "core:strings"
 import "core:sync"
 import "core:time"
@@ -44,12 +43,8 @@ built and waiting their turn in the order they were built, holding no fiber.
 @(private)
 H2_Context :: struct {
 	server:        ^Server,
-	conn:          ^tlsx.Conn,
+	conn:          Conn,
 	client:        string,
-	// The endpoint `client` was formatted from, which is what the rate limiter
-	// needs: a prefix cannot be hashed back out of the printed form. See `Conn`,
-	// where the other stream transports carry the same thing.
-	peer:          net.Endpoint,
 	path:          string,
 	/*
 	What the frame being read may take, reset by `h2_begin` where each one starts.
@@ -137,13 +132,13 @@ h2_begin :: proc(user: rawptr, starts_frame: bool) {
 @(private)
 h2_read :: proc(user: rawptr, buf: []u8) -> (n: int, ok: bool) {
 	ctx := cast(^H2_Context)user
-	return conn_read_budgeted(Conn{tls = ctx.conn, peer = ctx.peer}, buf, &ctx.budget)
+	return conn_read_budgeted(ctx.conn, buf, &ctx.budget)
 }
 
 @(private)
 h2_write :: proc(user: rawptr, buf: []u8) -> bool {
 	ctx := cast(^H2_Context)user
-	_, err := tlsx.write(ctx.conn, buf)
+	_, err := tlsx.write(ctx.conn.tls, buf)
 	return err == .None
 }
 
@@ -151,9 +146,8 @@ h2_write :: proc(user: rawptr, buf: []u8) -> bool {
 serve_doh2 :: proc(s: ^Server, conn: Conn, client: string) {
 	ctx := H2_Context {
 		server        = s,
-		conn          = conn.tls,
+		conn          = conn,
 		client        = client,
-		peer          = conn.peer,
 		path          = startup_config(s).listeners.doh.path,
 		last_question = loop.tick_now(),
 	}
@@ -195,7 +189,7 @@ h2_handler :: proc(hc: ^h2.Conn, req: ^h2.Request) {
 
 	// The access list in effect, which a reload may have narrowed since this
 	// connection was accepted; see `stream_source_allowed`.
-	if !stream_source_allowed(ctx.server, ctx.peer, .DoH) {
+	if !stream_source_allowed(ctx.server, ctx.conn.peer, .DoH) {
 		h2_respond(ctx, hc, req.stream_id, h2.Response{status = 403})
 		h2.request_destroy(hc, req)
 		// Then closed, as over HTTP/1.1 and as the accept loop would have: a
@@ -245,7 +239,7 @@ h2_handler :: proc(hc: ^h2.Conn, req: ^h2.Request) {
 		if asked {
 			sync.atomic_store(&ctx.last_question._nsec, now._nsec)
 		}
-		limited = limiter != nil && asked && !stream_rate_check(limiter, ctx.peer, now)
+		limited = limiter != nil && asked && !stream_rate_check(limiter, ctx.conn.peer, now)
 		max_pending = live(ctx.server).cfg.server.max_pending
 	}
 	if limited {

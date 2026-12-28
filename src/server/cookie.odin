@@ -47,6 +47,9 @@ COOKIE_VERSION :: 1
 COOKIE_TIME_AT :: dns.COOKIE_CLIENT_LEN + 4
 COOKIE_HEAD_LEN :: COOKIE_TIME_AT + 4
 
+// The longest client address a cookie is bound to: an IPv6 one.
+COOKIE_IP_MAX :: size_of(net.IP6_Address)
+
 // Shortest and longest a COOKIE option may legally be with a server cookie in
 // it (RFC 7873 section 5.2.2).
 COOKIE_MIN_LEN :: dns.COOKIE_CLIENT_LEN + dns.COOKIE_SERVER_MIN
@@ -144,7 +147,7 @@ Cookie_Request :: struct {
 	verdict: Cookie_Verdict,
 	client:  [dns.COOKIE_CLIENT_LEN]u8,
 	// The client address, in the 4 or 16 bytes the hash is taken over.
-	ip:      [16]u8,
+	ip:      [COOKIE_IP_MAX]u8,
 	ip_len:  int,
 }
 
@@ -239,7 +242,7 @@ take_over_cookie_secrets :: proc(sec, old: ^Cookie_Secrets) {
 	sync.atomic_store(&old.rolling, false)
 }
 
-// The moment a drawn secret drawn at `at` is next replaced.
+// The moment a secret drawn at `at` is next replaced.
 @(private)
 cookie_roll_after :: proc(at: loop.Moment) -> loop.Moment {
 	return loop.moment_add(at, time.Duration(dns.cookie_secret_lifetime()) * time.Second)
@@ -593,12 +596,12 @@ cookie_signed_by :: proc(secret: [COOKIE_SECRET_LEN]u8, raw: []u8, ip: []u8) -> 
 /*
 SipHash-2-4 over the client cookie, the server cookie's header and the client's
 address, keyed by the server secret (RFC 9018 section 4.4). `head` is the first
-sixteen bytes of the cookie: the client cookie, the version, the reserved bytes
-and the timestamp.
+`COOKIE_HEAD_LEN` bytes of the cookie: the client cookie, the version, the
+reserved bytes and the timestamp.
 */
 @(private)
-cookie_hash :: proc(secret: [COOKIE_SECRET_LEN]u8, head: []u8, ip: []u8) -> (out: [8]u8) {
-	buf: [16 + 16]u8
+cookie_hash :: proc(secret: [COOKIE_SECRET_LEN]u8, head: []u8, ip: []u8) -> (out: [siphash.DIGEST_SIZE]u8) {
+	buf: [COOKIE_HEAD_LEN + COOKIE_IP_MAX]u8
 	n := copy(buf[:], head)
 	n += copy(buf[n:], ip)
 

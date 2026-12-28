@@ -155,7 +155,8 @@ attach_u16_option :: proc(
 	spent: ^int,
 	allocator: mem.Allocator,
 ) -> []u8 {
-	data := [2]u8{u8(value >> 8), u8(value)}
+	data: [2]u8
+	dns.put_be16(data[:], 0, value)
 	out, ok := dns.ensure_edns_option(wire, code, data[:], advertise, allocator, spent)
 	if !ok || len(out) > limit {
 		return wire

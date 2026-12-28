@@ -137,7 +137,7 @@ same UUID on every machine, so a device that reinstalls the profile updates the
 one it had.
 */
 @(private)
-MOBILECONFIG_UUID_KEY := [16]u8 {
+MOBILECONFIG_UUID_KEY :: [16]u8 {
 	0x65,
 	0x6c,
 	0x6f,

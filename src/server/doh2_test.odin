@@ -347,8 +347,8 @@ serve_script :: proc(
 	// caller's, set before the call.
 	ctx^ = H2_Context {
 		server       = s,
+		conn         = Conn{peer = peer},
 		client       = "127.0.0.1",
-		peer         = peer,
 		path         = s.cfg.listeners.doh.path,
 		answer_bytes = ctx.answer_bytes,
 		writing      = ctx.writing,

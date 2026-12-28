@@ -80,8 +80,9 @@ is why it is a quarter of a second rather than a second, that being the bound
 `stream_linger` accepts against the same abuse.
 
 Passed by the caller rather than defaulted, so that a path added later has to
-answer where its unread bytes are rather than inherit an answer. The close
-after a chunked request that was answered, and the allow-list 403, pass
+answer where its unread bytes are rather than inherit an answer. The close after
+a chunked request that was answered, the allow-list 403, and a connection closed
+for a shutdown over either HTTP version (`doh_wind_down`, `serve_doh2`), pass
 `STREAM_LINGER_IDLE`: the body was read whole, and what is unread is what the
 client had already pipelined behind it. `serve_doh_request`'s other refusals
 drain nothing: each follows a request read in full and keeps the connection
@@ -1035,7 +1036,7 @@ serve_doh_request :: proc(
 	// answer, as the accept loop would have.
 	head := req.method == "HEAD"
 	if !stream_source_allowed(s, conn.peer, .DoH) {
-		send_http_error(conn, "doh", 403, "forbidden", false, head = head)
+		_ = send_http_error(conn, "doh", 403, "forbidden", keep_alive = false, head = head)
 		// What the client pipelined behind this request is unread, and the close
 		// would take the 403 back with it - see `http_linger`.
 		http_linger(conn, STREAM_LINGER_IDLE)
@@ -1367,8 +1368,9 @@ http_refusal_message :: proc(status: int) -> string {
 }
 
 /*
-Read and throw away what the client had already sent, so that the refusal just
-written to it is not lost to the close that follows.
+Read and throw away what the client had already sent, so that the refusal, or
+the last answer before a shutdown, just written to it is not lost to the close
+that follows.
 
 A refused request is answered and the connection then closes, and the request that
 earned the refusal may carry bytes this server never read: `read_http_request`
@@ -1381,19 +1383,20 @@ the status this endpoint went to the trouble of writing is thrown away and the
 client sees a connection reset, which is the bare closed connection the status
 was there to replace.
 
-Discarded rather than parsed: `keep_alive` is false on every path that gets here,
-so nothing further on this connection is answered and what these bytes say does
-not matter. A client that stops short of what it declared, that keeps sending past
+Discarded rather than parsed: the connection closes after every path that gets
+here, so nothing further on it is answered and what these bytes say does not
+matter. A client that stops short of what it declared, that keeps sending past
 `HTTP_LINGER_BYTES`, or that trickles for longer than `HTTP_LINGER_TIMEOUT`, ends
 the drain on the idle wait, the limit or the deadline rather than holding the
 connection's fiber.
 
-`idle` is the per-read wait, and the caller chooses it because the caller is what
-knows whether the bytes that are left are already here or still arriving. A
+`idle` is the per-read wait, and the caller chooses it because the caller is
+what knows whether the bytes that are left are already here or still arriving. A
 refused request whose body may still be arriving passes `HTTP_LINGER_BODY_IDLE`;
-the allow-list refusal, behind which there is only what the client had already
-pipelined, passes `STREAM_LINGER_IDLE`. It is passed rather than defaulted so
-that a path added later has to answer the question rather than inherit an answer.
+the allow-list refusal and the shutdown drains, behind which there is only what
+the client had already pipelined, pass `STREAM_LINGER_IDLE`. It is passed rather
+than defaulted so that a path added later has to answer the question rather than
+inherit an answer.
 */
 @(private)
 http_linger :: proc(conn: Conn, idle: time.Duration) {
@@ -1417,7 +1420,7 @@ refuse_http_request :: proc(conn: Conn, who: string, status: int, method: string
 	if status == 0 {
 		return
 	}
-	_ = send_http_error(conn, who, status, http_refusal_message(status), false, head = method == "HEAD")
+	_ = send_http_error(conn, who, status, http_refusal_message(status), keep_alive = false, head = method == "HEAD")
 	http_linger(conn, HTTP_LINGER_BODY_IDLE)
 }
 

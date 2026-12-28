@@ -1056,15 +1056,15 @@ report_refusal :: proc(client: net.Endpoint, proto: Protocol) {
 	/*
 	The line itself is what has to be paid for, and it is paid for here.
 
-	`logx` formats through `fmt.tprintf`, so a line costs a few hundred bytes of
-	the calling fiber's scratch - and the two callers are the UDP read loop and
-	the accept loops, neither of which resets one. The read loop's scratch is not
-	the one a query is answered from; that belongs to the fiber the query is
-	started on. The accept loop's is untouched from start to shutdown. At
-	`debug`, where every refusal is logged, that would be scratch a refused source
-	grows for as long as it keeps sending - which is the level an operator turns
-	on to find out why their clients are being refused, so it is the level this
-	must not misbehave at.
+	`logx` renders a line on the stack, and one too long for its buffer through
+	`fmt.tprintf`, out of the calling fiber's scratch - and the two callers are the
+	UDP read loop and the accept loops, neither of which resets one. The read
+	loop's scratch is not the one a query is answered from; that belongs to the
+	fiber the query is started on. The accept loop's is untouched from start to
+	shutdown. At `debug`, where every refusal is logged, that would be scratch a
+	refused source grows for as long as it keeps sending - which is the level an
+	operator turns on to find out why their clients are being refused, so it is the
+	level this must not misbehave at.
 
 	Released where the garbage is made rather than at the call sites, and safe
 	because both of them hold nothing in the temp allocator across this: the
@@ -1113,10 +1113,11 @@ figure that a flood cannot make them miss. This is for the question that figure
 raises next - which clients are being turned away - and it is asked by turning
 debug on.
 
-The line is formatted out of the read loop's scratch, which that loop resets
-only where it has something to reset, so it is released here as `report_refusal`
-does. Safe for the same reason: both call sites are about to `continue`, and
-neither holds anything in the temp allocator across this.
+A line too long for `logx`'s stack buffer is rendered out of the read loop's
+scratch, which that loop resets only where it has something to reset, so it is
+released here as `report_refusal` does. Safe for the same reason: both call
+sites are about to `continue`, and neither holds anything in the temp allocator
+across this.
 */
 @(private)
 report_shed :: proc(client: net.Endpoint, limit: int) {
@@ -1359,7 +1360,7 @@ report_conn_rate_limit :: proc(client: net.Endpoint, proto: Protocol, rate: int)
 		return
 	}
 	// As in `report_refusal`: the accept loop never resets its own scratch,
-	// and the line was formatted out of it.
+	// which a line too long for `logx`'s stack buffer is rendered out of.
 	defer free_all(context.temp_allocator)
 
 	transport := proto_name(proto)
@@ -1971,8 +1972,8 @@ accept_loop :: proc(data: rawptr) {
 			fiber's stack is not a limit doing its job at all - it happens below both, and it is counted
 			apart as `conn_failed=` so that raising nothing is the advice.
 
-			`report_spawn_failure` releases the scratch the line was formatted out
-			of: this loop is the one place that never resets it, and nothing here
+			`report_spawn_failure` releases the scratch a long line is rendered
+			out of: this loop is the one place that never resets it, and nothing here
 			outlives the iteration.
 			*/
 			// `.Stopped` is a connection accepted as shutdown began: not this
@@ -2213,8 +2214,7 @@ stream_wind_down :: proc(session: ^Stream_Session) {
 @(private)
 stream_frame :: proc(response: []u8, allocator: mem.Allocator) -> (framed: []u8, ok: bool) {
 	framed = dns.alloc_slice([]u8, 2 + len(response), allocator) or_return
-	framed[0] = u8(len(response) >> 8)
-	framed[1] = u8(len(response))
+	dns.put_be16(framed, 0, u16(len(response)))
 	copy(framed[2:], response)
 	return framed, true
 }
@@ -2551,7 +2551,7 @@ stream_read_message :: proc(c: Conn, r: ^Stream_Reader, b: ^Read_Budget) -> (msg
 			return nil, false
 		}
 	}
-	length := int(r.buf[r.start]) << 8 | int(r.buf[r.start + 1])
+	length := int(dns.be16(r.buf[:], r.start))
 	if length < dns.HEADER_SIZE || length > dns.MAX_MESSAGE {
 		return nil, false
 	}

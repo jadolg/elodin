@@ -176,7 +176,7 @@ ends_in_soa_name :: proc(wire: []u8) -> bool {
 
 @(private)
 wire_u16 :: proc(buf: []u8, p: ^int, v: u16) {
-	buf[p^], buf[p^ + 1] = u8(v >> 8), u8(v)
+	dns.put_be16(buf, p^, v)
 	p^ += 2
 }
 

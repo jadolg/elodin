@@ -195,33 +195,6 @@ long this listener has not been taking connections.
 ACCEPT_REPORT_AFTER :: time.Second
 
 /*
-What one accepted connection pays back, and why it is not everything.
-
-The obvious reading of "a second of not accepting" is a second since the last
-success, and it is the wrong one, because the likeliest descriptor shortage is
-not a solid one. `max_connections` above `RLIMIT_NOFILE` gives the oscillating
-shape: the table accepts until descriptors run out, then a client disconnects,
-one descriptor frees, one accept succeeds, and `EMFILE` resumes. A rule that
-zeroed the run on any success never accumulates its second there - so the one
-line that names `RLIMIT_NOFILE`, on the one failure whose remedy is not in
-elodin's configuration at all, would never be said, for an outage of any length.
-
-So a success pays back a fixed `ACCEPT_FIRST_WAIT` rather than the lot. A burst
-that really has cleared is worth about a hundred of those and is gone within a
-hundred accepts, which a working listener does immediately; a shortage letting
-one connection through per ten failures adds far more per cycle than it takes
-back, climbs to the second, and says so. Halving would decay too fast to notice
-that second shape at all.
-
-Between them is a band - roughly one success in five - where the accumulation and
-the repayment balance below the threshold and no `warn` is said. That is
-deliberate rather than missed: the listener there is still accepting several
-connections a second, and `accept_backoff=` is climbing the whole time, which is
-the signal that is always on. The `warn` is the one that adds *which limit*, and
-it is spent on the listener that has genuinely stopped.
-*/
-
-/*
 A run of consecutive failures, carried by the loop between iterations.
 
 `waited` alongside `failures` because the report is decided on the time and the
@@ -287,13 +260,41 @@ Accept_Action :: struct {
 
 	The flags are one line per listener for the life of the process otherwise: a
 	shortage met and survived on the first day would leave an unrelated one on
-	the thirtieth logged at `debug` and nowhere else. Set when the decay above
-	reaches zero rather than on any success, which is the same distinction that
-	rule is about.
+	the thirtieth logged at `debug` and nowhere else. Set when the decay
+	`accept_action` describes reaches zero rather than on any success, the same
+	distinction its repayment rule draws.
 	*/
 	recovered: bool,
 }
 
+/*
+The loop's next step after an accept that returned `err`, given the run so far.
+
+What one accepted connection pays back, and why it is not everything:
+
+The obvious reading of "a second of not accepting" is a second since the last
+success, and it is the wrong one, because the likeliest descriptor shortage is
+not a solid one. `max_connections` above `RLIMIT_NOFILE` gives the oscillating
+shape: the table accepts until descriptors run out, then a client disconnects,
+one descriptor frees, one accept succeeds, and `EMFILE` resumes. A rule that
+zeroed the run on any success never accumulates its second there - so the one
+line that names `RLIMIT_NOFILE`, on the one failure whose remedy is not in
+elodin's configuration at all, would never be said, for an outage of any length.
+
+So a success pays back a fixed `ACCEPT_FIRST_WAIT` rather than the lot. A burst
+that really has cleared is worth about a hundred of those and is gone within a
+hundred accepts, which a working listener does immediately; a shortage letting
+one connection through per ten failures adds far more per cycle than it takes
+back, climbs to the second, and says so. Halving would decay too fast to notice
+that second shape at all.
+
+Between them is a band - roughly one success in five - where the accumulation and
+the repayment balance below the threshold and no `warn` is said. That is
+deliberate rather than missed: the listener there is still accepting several
+connections a second, and `accept_backoff=` is climbing the whole time, which is
+the signal that is always on. The `warn` is the one that adds *which limit*, and
+it is spent on the listener that has genuinely stopped.
+*/
 accept_action :: proc(err: net.Accept_Error, run: Accept_Run) -> Accept_Action {
 	if !accept_failed(err) {
 		healed := max(0, run.waited - ACCEPT_FIRST_WAIT)
@@ -456,8 +457,8 @@ that an operator-facing edit will touch, and the day one gains a percent sign it
 would print `%!s(MISSING)` in the one line this design allots.
 
 The scratch is released after: the accept loops, which both callers run on, are
-the one place that never resets their own temp arena, and the line was formatted
-out of it.
+the one place that never resets their own temp arena, and a line too long for
+`logx`'s stack buffer is rendered out of it.
 */
 @(private)
 report_failure_words :: proc(words: Failure_Words, args: ..any) {

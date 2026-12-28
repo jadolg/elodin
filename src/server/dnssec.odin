@@ -1081,8 +1081,7 @@ attach_extended_error :: proc(resp: ^dns.Message, code: u16, text: string, alloc
 		if !payload_built || !options_built {
 			return
 		}
-		payload[0] = u8(code >> 8)
-		payload[1] = u8(code)
+		dns.put_be16(payload, 0, code)
 		copy(payload[2:], transmute([]u8)text)
 
 		options[0] = dns.EDNS_Option {
