@@ -12,7 +12,7 @@ the copy holds and nowhere else.
 */
 
 @(private = "file")
-FIT :: 1232
+FIT :: dns.EDNS_UDP_SIZE
 
 @(private = "file")
 RECORDS :: 4000
@@ -34,7 +34,7 @@ large_entry :: proc(c: ^Cache, kb: []u8, ttl: u32, cname := false) -> (key: stri
 		id         = 1,
 		question   = []dns.Question{{name = "www.example.com.", type = .A, class = .IN}},
 		answer     = answer,
-		additional = []dns.Record{dns.make_opt(4096, true)},
+		additional = []dns.Record{dns.make_opt(dns.MAX_EDNS_UDP_SIZE, true)},
 	}
 	m.flags.qr = true
 	m.flags.ra = true
@@ -100,7 +100,7 @@ test_get_copies_a_large_entry_cut_to_fit :: proc(t: ^testing.T) {
 			break
 		}
 	}
-	testing.expectf(t, opt_ttl == 0x8000, "the OPT record's flags and extended rcode read %x, not DO alone", opt_ttl)
+	testing.expectf(t, opt_ttl == dns.EDNS_DO, "the OPT record's flags and extended rcode read %x, not DO alone", opt_ttl)
 }
 
 @(test)
@@ -129,7 +129,7 @@ test_get_copies_a_stale_large_entry_cut_to_fit :: proc(t: ^testing.T) {
 			break
 		}
 	}
-	testing.expectf(t, opt_ttl == 0x8000, "the OPT record's flags and extended rcode read %x, not DO alone", opt_ttl)
+	testing.expectf(t, opt_ttl == dns.EDNS_DO, "the OPT record's flags and extended rcode read %x, not DO alone", opt_ttl)
 }
 
 // The caller of a `recheck` reads the whole answer against its rules, so that

@@ -275,7 +275,7 @@ conn_read_full :: proc(c: ^Test_Conn, buf: []u8) -> bool {
 frame_all :: proc(queries: [][]u8) -> []u8 {
 	out := make([dynamic]u8, 0, 64 * len(queries), context.temp_allocator)
 	for q in queries {
-		append(&out, u8(len(q) >> 8), u8(len(q)))
+		dns.append_u16(&out, u16(len(q)))
 		append(&out, ..q)
 	}
 	return out[:]
@@ -354,7 +354,7 @@ send_burst :: proc(socket: net.UDP_Socket, query: []u8, count: int, to: net.Endp
 	out := make([]u8, len(query), context.temp_allocator)
 	copy(out, query)
 	for i in 0 ..< count {
-		out[0], out[1] = u8(i >> 8), u8(i)
+		dns.set_id_in_place(out, u16(i))
 		if _, serr := net.send_udp(socket, out, to); serr != nil {
 			break
 		}

@@ -362,6 +362,14 @@ raw_rdata_holds_pointer :: proc "contextless" (layout: Raw_Layout, rdata: []u8) 
 	return false
 }
 
+// Whether `rdata`, as `type` lays it out, holds a compression pointer where a
+// name belongs; false for a type whose layout is not known here.
+@(private)
+raw_rdata_points :: proc "contextless" (type: Type, rdata: []u8) -> bool {
+	layout, known := raw_rdata_layout(type, rdata)
+	return known && raw_rdata_holds_pointer(layout, rdata)
+}
+
 /*
 Whether a record of `msg` holds a name the decoder left unread: one kept as
 `Rdata_Raw` with a compression pointer where a name belongs. What a client reads
@@ -371,8 +379,7 @@ holds_unread_name :: proc(msg: Message) -> bool {
 	for section in ([3][]Record{msg.answer, msg.authority, msg.additional}) {
 		for rec in section {
 			raw := rec.data.(Rdata_Raw) or_continue
-			layout, known := raw_rdata_layout(rec.type, raw.data)
-			if known && raw_rdata_holds_pointer(layout, raw.data) {
+			if raw_rdata_points(rec.type, raw.data) {
 				return true
 			}
 		}

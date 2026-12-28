@@ -103,7 +103,7 @@ cookie_mock_reply :: proc(m: ^Cookie_Mock, query: []u8, count: int) -> (reply: [
 	sent, has_cookie := dns.find_edns_option(msg, .Cookie)
 
 	rcode := dns.Rcode.No_Error
-	if (m.demand && len(sent) < dns.COOKIE_CLIENT_LEN + dns.COOKIE_SERVER_MIN) || m.always_bad {
+	if (m.demand && len(sent) < dns.COOKIE_MIN_LEN) || m.always_bad {
 		rcode = .Bad_Cookie
 	}
 	if !has_cookie {
@@ -205,7 +205,7 @@ test_upstream_cookie_is_sent_and_learned :: proc(t: ^testing.T) {
 
 	again, had_again := seen_cookie(&m)
 	if testing.expect(t, had_again, "the second query carried no cookie") {
-		testing.expect_value(t, len(again), dns.COOKIE_CLIENT_LEN + dns.COOKIE_SERVER_MIN)
+		testing.expect_value(t, len(again), dns.COOKIE_MIN_LEN)
 		testing.expect(t, mem.compare(again[dns.COOKIE_CLIENT_LEN:], m.server[:]) == 0, "the server cookie was not sent back")
 		testing.expect(t, mem.compare(again[:dns.COOKIE_CLIENT_LEN], asked) == 0, "the client cookie changed between queries")
 	}
@@ -575,7 +575,7 @@ tcp_answerer_serve :: proc(m: ^Tcp_Answerer) {
 		if derr != .None {
 			return
 		}
-		if sent, found := dns.find_edns_option(msg, .Cookie); found && len(sent) == dns.COOKIE_CLIENT_LEN + dns.COOKIE_SERVER_MIN {
+		if sent, found := dns.find_edns_option(msg, .Cookie); found && len(sent) == dns.COOKIE_MIN_LEN {
 			sync.mutex_lock(&m.mu)
 			copy(m.seen[:], sent[dns.COOKIE_CLIENT_LEN:])
 			sync.mutex_unlock(&m.mu)
@@ -738,7 +738,7 @@ test_the_client_cookie_rolls_over :: proc(t: ^testing.T) {
 		testing.expectf(t, err == .None, "exchange for %s failed: %v", name, err)
 	}
 	before, had := seen_cookie(&m)
-	if !testing.expect(t, had && len(before) == dns.COOKIE_CLIENT_LEN + dns.COOKIE_SERVER_MIN, "the premise: a server cookie was learned and sent") {
+	if !testing.expect(t, had && len(before) == dns.COOKIE_MIN_LEN, "the premise: a server cookie was learned and sent") {
 		return
 	}
 	old: [dns.COOKIE_CLIENT_LEN]u8

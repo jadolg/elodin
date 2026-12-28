@@ -624,7 +624,7 @@ cookied_reply :: proc(t: ^testing.T, query: []u8, client: [dns.COOKIE_CLIENT_LEN
 	if !testing.expectf(t, derr == .None, "cannot decode the query: %v", derr) {
 		return nil, false
 	}
-	option: [dns.COOKIE_CLIENT_LEN + dns.COOKIE_SERVER_MIN]u8
+	option: [dns.COOKIE_MIN_LEN]u8
 	echoed := client
 	copy(option[:dns.COOKIE_CLIENT_LEN], echoed[:])
 	option[dns.COOKIE_CLIENT_LEN], option[len(option) - 1] = 0x5e, 0x5e

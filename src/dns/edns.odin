@@ -402,10 +402,10 @@ remove_opt :: proc(
 	Nothing follows the record, so it is the tail of the message and dropping it
 	is a shorter copy plus a smaller ARCOUNT.
 
-	Which is the whole of it: no name in an OPT record is a compression target -
-	the owner is the root and the RDATA is an option list - so no pointer
-	anywhere in the message is aimed into the bytes being dropped, and every
-	offset before them is where it was. A record in the middle has records
+	Which is the whole of it: a compression pointer aims backwards
+	(`decode_name` refuses any other), and no record follows this one, so no
+	pointer anywhere in the message is aimed into the bytes being dropped, and
+	every offset before them is where it was. A record in the middle has records
 	behind it whose names may well be pointed at, and those offsets do move,
 	which is why that case is rebuilt instead.
 	*/
@@ -521,8 +521,8 @@ peek_rcode :: proc(msg: []u8) -> Rcode {
 
 @(private)
 Opt_Span :: struct {
-	// Offset of the record's own start - its owner name, which is the root - so
-	// that the whole of it can be dropped. See `remove_opt`.
+	// Offset of the record's own start, its owner name, so that the whole of it
+	// can be dropped. See `remove_opt`.
 	rec_start: int,
 	// Offset of the OPT record's RDLENGTH field, which has to be corrected
 	// whenever the options behind it change size.
@@ -829,16 +829,15 @@ strip_edns_options :: proc(
 	Nothing follows the record, so its RDATA is the tail of the message and
 	dropping the options is a shorter copy plus a zeroed RDLENGTH.
 
-	The same argument `remove_opt` makes for cutting the whole record: an OPT
-	record's RDATA is an option list with no name in it, so no compression
+	The same argument `remove_opt` makes for cutting the whole record: the RDATA
+	is the last of the message and a compression pointer aims backwards, so no
 	pointer anywhere in the message is aimed into the bytes being dropped, and
 	every offset before them is where it was. RDLENGTH itself sits ahead of
 	`rd_start` and so is inside the copy.
 	*/
 	out = alloc_slice([]u8, span.rd_start, allocator) or_return
 	copy(out, msg[:span.rd_start])
-	out[span.rdlen_pos] = 0
-	out[span.rdlen_pos + 1] = 0
+	put_be16(out, span.rdlen_pos, 0)
 	return out, true
 }
 
@@ -1051,7 +1050,6 @@ EDE_NSEC_MISSING :: 12
 // is. 17 ("Filtered") is the one for filtering the client itself asked for, and
 // nobody asked for this.
 EDE_BLOCKED :: 15
-EDE_CENSORED :: 16
 EDE_FILTERED :: 17
 EDE_NO_REACHABLE_AUTHORITY :: 22
 EDE_UNSUPPORTED_NSEC3_ITERATIONS :: 27

@@ -88,7 +88,7 @@ build_answer :: proc(name: string, ttl: u32) -> ([]u8, dns.Message) {
 
 @(private)
 build_nxdomain :: proc(name: string, soa_min: u32, edns := false) -> ([]u8, dns.Message) {
-	opt := []dns.Record{dns.make_opt(1232, false)}
+	opt := []dns.Record{dns.make_opt(dns.EDNS_UDP_SIZE, false)}
 	m := dns.Message {
 		id        = 0x2222,
 		question  = []dns.Question{{name = name, type = .A, class = .IN}},
@@ -156,7 +156,7 @@ test_ttl_clamping :: proc(t: ^testing.T) {
 	got, _, ok := get(c, key, context.temp_allocator)
 	testing.expect(t, ok, "expected a hit")
 	decoded, derr := dns.decode_message(got, context.temp_allocator)
-	if !testing.expect_value(t, derr, dns.Decode_Error.None) {
+	if !testing.expect_value(t, derr, dns.Decode_Error.None) || !testing.expect_value(t, len(decoded.answer), 1) {
 		return
 	}
 	// And handed out no longer either: the stored figure is clamped with the
@@ -330,7 +330,7 @@ test_serve_stale :: proc(t: ^testing.T) {
 	testing.expect(t, ok, "stale serving should still hit")
 	testing.expect(t, hit.stale, "hit should be flagged stale")
 	decoded, derr := dns.decode_message(got, context.temp_allocator)
-	if !testing.expect_value(t, derr, dns.Decode_Error.None) {
+	if !testing.expect_value(t, derr, dns.Decode_Error.None) || !testing.expect_value(t, len(decoded.answer), 1) {
 		return
 	}
 	testing.expect_value(t, decoded.answer[0].ttl, u32(STALE_TTL))

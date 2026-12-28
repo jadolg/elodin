@@ -169,8 +169,8 @@ prefix of the message reads each name in it as the whole message does
 (`cut_to_fit`, issue #886).
 
 `fixed` is the message's `Fixed_Fields`, and a pointer that leads a name to or
-through a record's fixed fields is refused (`pointer_limit`). Nil is for bytes that are a name on their own and no message,
-where no pointer is followed.
+through a record's fixed fields is refused (`pointer_limit`). Nil is for bytes
+that are a name on their own and no message, where no pointer is followed.
 */
 decode_name :: proc(msg: []u8, offset: int, allocator := context.allocator, fixed: ^Fixed_Fields = nil) -> (name: string, next: int, err: Decode_Error) {
 	buf: [MAX_NAME_PRESENTATION]u8
