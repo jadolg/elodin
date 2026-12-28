@@ -3291,10 +3291,11 @@ refuse_cloaked_answer :: proc(st: ^Query_State, walk_answer: []dns.Record, decod
 		return false
 	}
 	/*
-	`decoded.full`, not `walkable`. The two part company for an answer
-	whose sections past the answer would not parse: the walk runs on the
-	partial reading, and `decoded.msg` is then the answer section alone
-	rather than the whole message these bytes hold.
+	`decoded.full`, not whether the answer was walkable (`finish_answer`'s
+	`walkable`). The two part company for an answer whose sections past the
+	answer would not parse: the walk runs on the partial reading, and
+	`decoded.msg` is then the answer section alone rather than the whole
+	message these bytes hold.
 
 	Storing from that puts an entry in whose account of itself came from
 	sections that were never read. `cache.put` takes the decode as the

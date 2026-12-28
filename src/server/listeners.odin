@@ -688,9 +688,9 @@ bind_udp_reader :: proc(
 	// it clamps this to `net.core.rmem_max`, which is 208 KiB by default.
 	granted = set_receive_buffer(socket, buffer)
 	// So the read loop wakes up now and then and can see `stop`.
-	if net.set_option(socket, .Receive_Timeout, LISTENER_POLL) != nil {
+	if serr := net.set_option(socket, .Receive_Timeout, LISTENER_POLL); serr != nil {
 		net.close(socket)
-		logx.errorf("listeners.udp: cannot set the socket's poll timeout")
+		logx.errorf("listeners.udp: cannot set the socket's poll timeout (%v)", serr)
 		return {}, 0, net.Bind_Error.Unknown
 	}
 	// Read on a loop, which a blocking socket would put to sleep.
@@ -1586,9 +1586,9 @@ start_stream_listener :: proc(
 		return false
 	}
 	// So the accept loop wakes up now and then and can see `stop`.
-	if net.set_option(sock, .Receive_Timeout, LISTENER_POLL) != nil {
+	if serr := net.set_option(sock, .Receive_Timeout, LISTENER_POLL); serr != nil {
 		net.close(sock)
-		logx.errorf("listeners.%s: cannot set the listening socket's poll timeout", name)
+		logx.errorf("listeners.%s: cannot set the listening socket's poll timeout (%v)", name, serr)
 		return false
 	}
 	socket^ = sock
