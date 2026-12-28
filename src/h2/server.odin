@@ -401,8 +401,7 @@ serve :: proc(c: ^Conn) {
 		deadline := time.tick_add(loop.tick_now(), c.write_timeout)
 		for c.goaway_writing && loop.cond_wait_until(&c.cond, &c.mu, deadline) {
 		}
-		c.closed = true
-		loop.cond_broadcast(&c.cond)
+		close_locked(c)
 		loop.unlock(&c.mu)
 	}
 

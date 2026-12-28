@@ -1508,7 +1508,8 @@ test_data_after_end_stream_wakes_a_parked_responder :: proc(t: ^testing.T) {
 	// No room for the body, ever - so `respond` parks in `write_body` waiting
 	// on credit that this test, not the peer, is what ends the wait for.
 	c.peer_initial_window = 0
-	c.write_timeout = 2 * time.Second
+	// Past the wait below, so only the wake can end `respond` inside it.
+	c.write_timeout = 2 * testkit.ASLEEP_WAIT
 
 	if !open_request(t, c, 1, flags = FLAG_END_HEADERS | FLAG_END_STREAM) {
 		return
@@ -1524,17 +1525,14 @@ test_data_after_end_stream_wakes_a_parked_responder :: proc(t: ^testing.T) {
 	body := []u8{'x'}
 	testing.expect(t, handle_data(c, Frame_Header{length = len(body), type = .Data, stream_id = 1}, body), "a frame the case builds on was refused")
 
-	// Well short of write_timeout: a broadcast wakes it in microseconds, so
-	// anything past a few hundred milliseconds means nothing woke it at all.
-	finished := sync.sema_wait_with_timeout(&r.done, 1 * time.Second)
-	testing.expect(t, finished, "the parked responder was not woken by the violation that cancelled its stream")
-
-	if !finished {
+	woken := sync.sema_wait_with_timeout(&r.done, testkit.ASLEEP_WAIT)
+	testing.expect(t, woken, "the parked responder was not woken by the violation that cancelled its stream")
+	if !woken {
 		close_conn(c)
 	}
 	thread.join(worker)
 	thread.destroy(worker)
-	if finished {
+	if woken {
 		// A cancelled stream's answer is dropped, not refused.
 		testing.expect(t, r.responded, "the answer to the cancelled stream was refused")
 	}
@@ -1632,37 +1630,49 @@ connection error of type FLOW_CONTROL_ERROR. `handle_window_update` checks for
 exactly that, and this path checks the window its delta produces as well, so
 the two routes to the same window agree about the same limit. Refusing a
 settings *value* over the maximum alone does not stop the accumulated window
-from getting there a byte at a time.
+from getting there a byte at a time. Both ends share the two handlers, and both
+are run.
 */
 @(test)
 test_settings_window_change_is_bounded :: proc(t: ^testing.T) {
+	{
+		track: mem.Tracking_Allocator
+		allocator := track_allocations(&track)
+		log: Frame_Log
+		c := logged_conn(&log, ignore_request, allocator)
+		if open_request(t, c, 1) {
+			expect_window_bounded(t, "server", c, &log)
+		}
+		conn_done(t, c, &track, "server settings window overflow", &log)
+	}
 	track: mem.Tracking_Allocator
 	allocator := track_allocations(&track)
-
 	log: Frame_Log
-	c := logged_conn(&log, ignore_request, allocator)
-	defer conn_done(t, c, &track, "settings window overflow", &log)
+	c := logged_client(&log, allocator)
+	open_test_stream(c, 1, allocator)
+	expect_window_bounded(t, "client", c, &log)
+	client_done(t, c, &track, "client settings window overflow", &log)
+}
 
-	if !open_request(t, c, 1) {
-		return
-	}
-
-	// Exactly the maximum is allowed, and is where a peer parks a stream before
-	// nudging it over with a settings change.
-	grant := []u8{0x7f, 0xff, 0x00, 0x00} // MAX_WINDOW - DEFAULT_WINDOW
-	granted := handle_window_update(c, Frame_Header{length = len(grant), type = .Window_Update, stream_id = 1}, grant)
-	testing.expect(t, granted, "a window update to exactly the maximum was refused")
-	if s, found := c.streams[1]; found {
+/*
+Stream 1's window granted to exactly the maximum, which is allowed and is where
+a peer parks a stream before nudging it over; then one byte more of initial
+window, which is one byte too many and ends the connection.
+*/
+@(private = "file")
+expect_window_bounded :: proc(t: ^testing.T, end: string, c: ^$C, log: ^Frame_Log) {
+	grant := [WINDOW_UPDATE_SIZE]u8{0x7f, 0xff, 0x00, 0x00} // MAX_WINDOW - DEFAULT_WINDOW
+	granted := handle_window_update(c, Frame_Header{length = WINDOW_UPDATE_SIZE, type = .Window_Update, stream_id = 1}, grant[:])
+	testing.expectf(t, granted, "%s: a window update to exactly the maximum was refused", end)
+	if s, found := c.streams[1]; testing.expectf(t, found, "%s: no stream 1", end) {
 		testing.expect_value(t, s.send_window, MAX_WINDOW)
 	}
 
 	clear(&log.frames)
-	// One byte more of initial window is one byte too many.
-	settings := []u8{0, u8(Setting.Initial_Window_Size), 0, 1, 0, 0} // 65536
-	accepted := handle_settings(c, Frame_Header{length = len(settings), type = .Settings, stream_id = 0}, settings)
-	testing.expect(t, !accepted, "a settings change past the maximum window was accepted")
-
-	testing.expect(t, saw_frame(&log, .Goaway), "no GOAWAY was sent for a flow-control violation")
+	settings := [SETTING_SIZE]u8{0, u8(Setting.Initial_Window_Size), 0, 1, 0, 0} // 65536
+	accepted := handle_settings(c, Frame_Header{length = SETTING_SIZE, type = .Settings}, settings[:])
+	testing.expectf(t, !accepted, "%s: a settings change past the maximum window was accepted", end)
+	testing.expectf(t, saw_frame(log, .Goaway), "%s: no GOAWAY was sent for a flow-control violation", end)
 }
 
 // ---------------------------------------------------------------------------
@@ -1833,11 +1843,13 @@ test_data_on_a_refused_stream_returns_connection_credit :: proc(t: ^testing.T) {
 
 	refused_id := u32(1 + 2 * MAX_CONCURRENT)
 	block := []u8{0x40, 0x01, 'x', 0x01, 'y'}
-	handle_headers(
-		c,
-		Frame_Header{length = len(block), type = .Headers, flags = FLAG_END_HEADERS, stream_id = refused_id},
-		block,
-	)
+	if !testing.expect(
+		t,
+		handle_headers(c, Frame_Header{length = len(block), type = .Headers, flags = FLAG_END_HEADERS, stream_id = refused_id}, block),
+		"a frame the case builds on was refused",
+	) {
+		return
+	}
 	_, held := c.streams[refused_id]
 	testing.expect(t, !held, "a refused stream was left in the table")
 
@@ -2450,7 +2462,7 @@ expect_control_flood_refused :: proc(t: ^testing.T, h: Frame_Header, payload: []
 	c := logged_conn(&log, ignore_request, allocator)
 	// A window that opens in the future cannot roll over mid-burst, so a slow
 	// box cannot hand the flood a fresh budget and move the refusal.
-	c.control.window = time.tick_add(time.tick_now(), time.Hour)
+	c.control.window = deadline_in(time.Hour)
 	if fill {
 		fill_concurrency(c, allocator)
 	}
@@ -2479,7 +2491,7 @@ expect_control_flood_refused :: proc(t: ^testing.T, h: Frame_Header, payload: []
 
 @(test)
 test_ping_flood_is_refused :: proc(t: ^testing.T) {
-	expect_control_flood_refused(t, Frame_Header{length = 8, type = .Ping}, make([]u8, 8, context.temp_allocator), "ping flood")
+	expect_control_flood_refused(t, Frame_Header{length = PING_SIZE, type = .Ping}, make([]u8, PING_SIZE, context.temp_allocator), "ping flood")
 }
 
 @(test)
@@ -2496,13 +2508,13 @@ are not charged.
 test_control_frame_budget_refills_each_second :: proc(t: ^testing.T) {
 	c := make_conn(IO{read = no_read, write = discard_write}, ignore_request, nil)
 	defer conn_unref(c)
-	ping := Frame_Header{length = 8, type = .Ping}
-	payload := make([]u8, 8, context.temp_allocator)
+	ping := Frame_Header{length = PING_SIZE, type = .Ping}
+	payload := make([]u8, PING_SIZE, context.temp_allocator)
 
 	for _ in 0 ..< MAX_CONTROL_FRAMES_PER_SECOND {
 		testing.expect(t, handle_frame(c, ping, payload), "a PING within the budget was refused")
 	}
-	ack := Frame_Header{length = 8, type = .Ping, flags = FLAG_ACK}
+	ack := Frame_Header{length = PING_SIZE, type = .Ping, flags = FLAG_ACK}
 	testing.expect(t, handle_frame(c, ack, payload), "a PING ACK was charged against the budget")
 
 	c.control.window = time.tick_add(c.control.window, -time.Second)
@@ -2590,7 +2602,7 @@ test_refused_body_spends_the_control_budget :: proc(t: ^testing.T) {
 		return
 	}
 
-	c.control.window = time.tick_add(time.tick_now(), time.Hour)
+	c.control.window = deadline_in(time.Hour)
 	c.control.frames = MAX_CONTROL_FRAMES_PER_SECOND
 	c.request_bytes = MAX_CONN_REQUEST
 	body := []u8{'x'}
@@ -2616,7 +2628,7 @@ test_reset_streams_free_their_slot_for_the_peer :: proc(t: ^testing.T) {
 	log: Frame_Log
 	c := logged_conn(&log, destroying_handler, allocator)
 	defer conn_done(t, c, &track, "reset stream slots", &log)
-	c.control.window = time.tick_add(time.tick_now(), time.Hour)
+	c.control.window = deadline_in(time.Hour)
 
 	// Dispatched to a handler that never answers, then reset by the peer.
 	block := request_block()
@@ -2720,7 +2732,7 @@ test_data_after_end_stream_spends_the_control_budget :: proc(t: ^testing.T) {
 		return
 	}
 
-	c.control.window = time.tick_add(time.tick_now(), time.Hour)
+	c.control.window = deadline_in(time.Hour)
 	c.control.frames = MAX_CONTROL_FRAMES_PER_SECOND
 	body := []u8{'x'}
 	dok := handle_data(c, Frame_Header{length = len(body), type = .Data, stream_id = 1}, body)
@@ -2873,58 +2885,83 @@ test_http1_version_is_eight_bytes :: proc(t: ^testing.T) {
 }
 
 /*
-RFC 9113 6.5.2 makes an ENABLE_PUSH other than 0 or 1 a PROTOCOL_ERROR, and 5.1
-makes any frame but HEADERS or PRIORITY on an idle stream one too. Idle here is
-past `last_stream_id`, or even: this server never opens an even id. The
-accepted rows pin what must still pass: both legal ENABLE_PUSH values, and
-WINDOW_UPDATE or RST_STREAM on a stream that was opened and has closed, which
-RFC 9113 5.1 has tolerated as in flight.
+RFC 9113 6.5.2 makes an ENABLE_PUSH other than 0 or 1 a PROTOCOL_ERROR, and has
+a client treat 1 as one too, since a server is held to 0; 5.1 makes any frame
+but HEADERS or PRIORITY on an idle stream one. Idle is past the last stream
+opened, or even: the server never sees an odd client id there and the client
+never allocates an even one. The accepted rows pin what must still pass,
+WINDOW_UPDATE or RST_STREAM on a stream that was opened and has closed among
+them, which RFC 9113 5.1 has tolerated as in flight. Both ends, stream 3
+finished on each.
 */
 @(test)
 test_idle_stream_and_enable_push_protocol_errors :: proc(t: ^testing.T) {
+	PUSH :: u8(Setting.Enable_Push)
+	grant := [WINDOW_UPDATE_SIZE]u8{0, 0, 0x10, 0}
+	settings := Frame_Header{length = SETTING_SIZE, type = .Settings}
+	window := Frame_Header{length = WINDOW_UPDATE_SIZE, type = .Window_Update}
+	reset := Frame_Header{length = RST_STREAM_SIZE, type = .Rst_Stream}
+	at :: proc(h: Frame_Header, id: u32) -> Frame_Header {
+		h := h
+		h.stream_id = id
+		return h
+	}
+	cancel := RST_CANCEL
 	cases := []struct {
-		what:     string,
-		h:        Frame_Header,
-		payload:  []u8,
-		accepted: bool,
+		what:      string,
+		h:         Frame_Header,
+		payload:   []u8,
+		server_ok: bool,
+		client_ok: bool,
 	} {
-		{"ENABLE_PUSH=2", {length = 6, type = .Settings}, {0, u8(Setting.Enable_Push), 0, 0, 0, 2}, false},
-		{"ENABLE_PUSH=2^32-1", {length = 6, type = .Settings}, {0, u8(Setting.Enable_Push), 0xff, 0xff, 0xff, 0xff}, false},
-		{"WINDOW_UPDATE on idle stream 5", {length = 4, type = .Window_Update, stream_id = 5}, {0, 0, 0x10, 0}, false},
-		{"WINDOW_UPDATE on even stream 2", {length = 4, type = .Window_Update, stream_id = 2}, {0, 0, 0x10, 0}, false},
-		{"RST_STREAM on idle stream 5", {length = 4, type = .Rst_Stream, stream_id = 5}, {0, 0, 0, 8}, false},
-		{"RST_STREAM on even stream 2", {length = 4, type = .Rst_Stream, stream_id = 2}, {0, 0, 0, 8}, false},
-		{"ENABLE_PUSH=0", {length = 6, type = .Settings}, {0, u8(Setting.Enable_Push), 0, 0, 0, 0}, true},
-		{"ENABLE_PUSH=1", {length = 6, type = .Settings}, {0, u8(Setting.Enable_Push), 0, 0, 0, 1}, true},
-		{"WINDOW_UPDATE on closed stream 3", {length = 4, type = .Window_Update, stream_id = 3}, {0, 0, 0x10, 0}, true},
-		{"RST_STREAM on closed stream 3", {length = 4, type = .Rst_Stream, stream_id = 3}, {0, 0, 0, 8}, true},
-		{"WINDOW_UPDATE on the connection", {length = 4, type = .Window_Update}, {0, 0, 0x10, 0}, true},
+		{"ENABLE_PUSH=0", settings, {0, PUSH, 0, 0, 0, 0}, true, true},
+		{"ENABLE_PUSH=1", settings, {0, PUSH, 0, 0, 0, 1}, true, false},
+		{"ENABLE_PUSH=2", settings, {0, PUSH, 0, 0, 0, 2}, false, false},
+		{"ENABLE_PUSH=2^32-1", settings, {0, PUSH, 0xff, 0xff, 0xff, 0xff}, false, false},
+		{"WINDOW_UPDATE on idle stream 5", at(window, 5), grant[:], false, false},
+		{"WINDOW_UPDATE on even stream 2", at(window, 2), grant[:], false, false},
+		{"RST_STREAM on idle stream 5", at(reset, 5), cancel[:], false, false},
+		{"RST_STREAM on even stream 2", at(reset, 2), cancel[:], false, false},
+		{"WINDOW_UPDATE on closed stream 3", at(window, 3), grant[:], true, true},
+		{"RST_STREAM on closed stream 3", at(reset, 3), cancel[:], true, true},
+		{"WINDOW_UPDATE on the connection", window, grant[:], true, true},
 	}
 	for tc in cases {
-		log := Frame_Log {
-			frames = make([dynamic]Frame_Header, 0, 8),
-		}
-		c := make_conn(IO{user = &log, read = no_read, write = log_write}, ignore_request, nil)
-		// Stream 3 was opened and has closed.
+		log: Frame_Log
+		c := logged_conn(&log, ignore_request, context.allocator)
 		c.last_stream_id = 3
-		ok := handle_frame(c, tc.h, tc.payload)
-		saw_goaway := saw_frame(&log, .Goaway)
-		if tc.accepted {
-			testing.expectf(t, ok && !saw_goaway, "%s: accepted=%v goaway=%v, want accepted", tc.what, ok, saw_goaway)
-		} else {
-			testing.expectf(
-				t,
-				!ok && saw_goaway && log.goaway_code == .Protocol_Error,
-				"%s: accepted=%v goaway=%v (%v), want PROTOCOL_ERROR",
-				tc.what,
-				ok,
-				saw_goaway,
-				log.goaway_code,
-			)
-		}
+		expect_protocol_error(t, "server", tc.what, handle_frame(c, tc.h, tc.payload), &log, tc.server_ok)
 		delete(log.frames)
 		conn_unref(c)
+
+		clog: Frame_Log
+		cc := logged_client(&clog)
+		cc.next_stream_id = 5
+		expect_protocol_error(t, "client", tc.what, client_handle_frame(cc, tc.h, tc.payload), &clog, tc.client_ok)
+		delete(clog.frames)
+		client_unref(cc)
 		free_all(context.temp_allocator)
+	}
+}
+
+// That a frame was carried with no GOAWAY where `accepted`, and otherwise ended
+// the connection with a GOAWAY(PROTOCOL_ERROR).
+@(private = "file")
+expect_protocol_error :: proc(t: ^testing.T, end, what: string, carried: bool, log: ^Frame_Log, accepted: bool) {
+	saw_goaway := saw_frame(log, .Goaway)
+	if accepted {
+		testing.expectf(t, carried && !saw_goaway, "%s, %s: carried=%v goaway=%v, want carried", end, what, carried, saw_goaway)
+	} else {
+		testing.expectf(
+			t,
+			!carried && saw_goaway && log.goaway_code == .Protocol_Error,
+			"%s, %s: carried=%v goaway=%v (%v), want PROTOCOL_ERROR",
+			end,
+			what,
+			carried,
+			saw_goaway,
+			log.goaway_code,
+		)
 	}
 }
 
@@ -3185,7 +3222,7 @@ test_repeated_headers_on_a_held_stream_are_budgeted :: proc(t: ^testing.T) {
 
 	// One frame left in a window that cannot roll over mid-test: the next
 	// repeat spends it.
-	c.control.window = time.tick_add(time.tick_now(), time.Hour)
+	c.control.window = deadline_in(time.Hour)
 	c.control.frames = MAX_CONTROL_FRAMES_PER_SECOND - 1
 	testing.expect(t, handle_headers(c, repeat, []u8{0x82}), "a repeat within the budget dropped the connection")
 	testing.expect_value(t, log.rsts, 1)
@@ -3267,6 +3304,12 @@ test_an_expected_continue_is_sent_before_the_body :: proc(t: ^testing.T) {
 			fields[0].name == ":status" &&
 			fields[0].value == "100"
 		testing.expectf(t, interim == row.continue_, "%s: a 100 sent: %v, want %v", row.what, interim, row.continue_)
+		// The request was taken either way: parked for its body, not refused.
+		testing.expectf(t, count_frames(&h, .Rst_Stream) == 0, "%s: the request was reset", row.what)
+		if row.flags & FLAG_END_STREAM == 0 {
+			s, found := c.streams[1]
+			testing.expectf(t, found && s.pending != nil, "%s: the request is not parked for its body", row.what)
+		}
 	}
 }
 
@@ -3340,9 +3383,9 @@ test_a_refused_write_ends_the_server_read :: proc(t: ^testing.T) {
 	track: mem.Tracking_Allocator
 	allocator := track_allocations(&track)
 	input := serve_input(
-		frame_bytes(.Settings, 0, 0, nil),
-		frame_bytes(.Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 1, request_block()),
-		frame_bytes(.Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 3, request_block()),
+		build_frame(.Settings, 0, 0, nil),
+		build_frame(.Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 1, request_block()),
+		build_frame(.Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 3, request_block()),
 	)
 	defer delete(input)
 	refused := 0

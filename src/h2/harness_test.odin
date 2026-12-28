@@ -150,9 +150,6 @@ log_frames :: proc(log: ^Frame_Log, buf: []u8, pos: ^int) {
 @(private)
 log_write :: proc(user: rawptr, buf: []u8) -> bool {
 	log := cast(^Frame_Log)user
-	if log == nil {
-		return true
-	}
 	pos := 0
 	log_frames(log, buf, &pos)
 	return true
@@ -297,25 +294,25 @@ client_done :: proc(t: ^testing.T, c: ^Client, track: ^mem.Tracking_Allocator, w
 
 /*
 Waits for `n` waiters to be parked on `c`: a thread in `cond_wait` is on its
-list from before it lets its lock go until it is woken. False after five
-seconds.
+list from before it lets its lock go until it is woken. False after
+`testkit.ASLEEP_WAIT`.
 */
 @(private)
 wait_for_waiter :: proc(c: ^loop.Cond, n := 1) -> bool {
-	deadline := time.tick_add(time.tick_now(), 5 * time.Second)
-	for time.tick_diff(time.tick_now(), deadline) > 0 {
-		sync.mutex_lock(&c.mu)
+	Parked :: struct {
+		c: ^loop.Cond,
+		n: int,
+	}
+	p := Parked{c, n}
+	return testkit.wait_until(&p, proc(p: ^Parked) -> bool {
+		sync.mutex_lock(&p.c.mu)
+		defer sync.mutex_unlock(&p.c.mu)
 		parked := 0
-		for w := c.waiters.head; w != nil; w = w.next {
+		for w := p.c.waiters.head; w != nil; w = w.next {
 			parked += 1
 		}
-		sync.mutex_unlock(&c.mu)
-		if parked >= n {
-			return true
-		}
-		time.sleep(time.Millisecond) // lint:allow the poll's interval; the deadline above bounds it, and a waiter parking posts nothing
-	}
-	return false
+		return parked >= p.n
+	}, testkit.ASLEEP_WAIT)
 }
 
 // Bytes for a reader to read, as the wire would hand them over.
@@ -403,9 +400,6 @@ Request_Log :: struct {
 @(private)
 request_log_write :: proc(user: rawptr, buf: []u8) -> bool {
 	log := cast(^Request_Log)user
-	if log == nil {
-		return true
-	}
 	pos := 0
 	for h, body in next_frame(buf, &pos) {
 		#partial switch h.type {
@@ -505,22 +499,19 @@ gate_proc :: proc(
 	return g.backing.procedure(g.backing.data, mode, size, alignment, old_memory, old_size, loc)
 }
 
-// One frame, header and payload, in the temp allocator.
+// The deadline `d` from now.
 @(private)
-frame_bytes :: proc(type: Frame_Type, flags: u8, stream_id: u32, payload: []u8) -> []u8 {
-	out := make([dynamic]u8, 0, FRAME_HEADER_SIZE + len(payload), context.temp_allocator)
-	write_frame_header(&out, len(payload), type, flags, stream_id)
-	append(&out, ..payload)
-	return out[:]
+deadline_in :: proc(d: time.Duration) -> time.Tick {
+	return time.tick_add(time.tick_now(), d)
 }
 
-// Marks `c` closed and wakes every response parked on it, as a connection going
-// away does, so a test's join cannot hang on a wait it already failed.
+// Marks `c`, server or client, closed and wakes every wait on it, as a
+// connection going away does, so a test's join cannot hang on a wait it already
+// failed.
 @(private)
-close_conn :: proc(c: ^Conn) {
+close_conn :: proc(c: ^$C) {
 	loop.lock(&c.mu)
-	c.closed = true
-	loop.cond_broadcast(&c.cond)
+	close_locked(c)
 	loop.unlock(&c.mu)
 }
 

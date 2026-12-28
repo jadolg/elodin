@@ -40,6 +40,10 @@ RUNS :: [?]int{1, 2, 8}
 @(private)
 MAX_SWEEP :: 64
 
+// A run of refusals with no end: every allocation from the armed one on.
+@(private = "file")
+REFUSE_ALL :: max(int)
+
 @(private = "file")
 read_with :: proc(wire: []u8, temp: mem.Allocator) -> (h: Frame_Header, payload: []u8, refuse: Maybe(Error_Code), ok: bool, unread: int) {
 	w := Wire {
@@ -58,7 +62,7 @@ be parsed out of. INTERNAL_ERROR, since the peer did nothing wrong (RFC 9113 7).
 @(test)
 test_a_frame_with_no_room_for_its_payload_is_not_read :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
-	wire := [FRAME_HEADER_SIZE + 8]u8{0, 0, 8, u8(Frame_Type.Ping), 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8}
+	wire := [FRAME_HEADER_SIZE + PING_SIZE]u8{0, 0, PING_SIZE, u8(Frame_Type.Ping), 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8}
 
 	f := testkit.Fail_Nth {
 		backing = context.temp_allocator,
@@ -84,7 +88,7 @@ The rest need no memory; see `test_control_frames_need_no_room`.
 @(test)
 test_a_frame_with_no_room_is_not_built :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
-	ping := [8]u8{1, 2, 3, 4, 5, 6, 7, 8}
+	ping := [PING_SIZE]u8{1, 2, 3, 4, 5, 6, 7, 8}
 	chunk := []u8{'a', 'b', 'c'}
 	settings := [?]Setting_Value{{.Enable_Push, 0}}
 	rst := rst_stream_frame(5, .Cancel)
@@ -92,7 +96,7 @@ test_a_frame_with_no_room_is_not_built :: proc(t: ^testing.T) {
 	ack := ping_ack_frame(ping[:])
 	settings_ack := settings_ack_frame()
 	window := window_update_frame(0x10000)
-	opening_buf: [len("PRI ") + 2 * FRAME_HEADER_SIZE + SETTING_SIZE * len(settings) + 4]u8
+	opening_buf: [len("PRI ") + 2 * FRAME_HEADER_SIZE + SETTING_SIZE * len(settings) + WINDOW_UPDATE_SIZE]u8
 	opening := opening_frames(opening_buf[:], "PRI ", settings[:])
 	// RFC 9113 4.1: length (3), type, flags, stream (4), then the payload.
 	fixed := []struct {
@@ -574,7 +578,7 @@ test_a_response_needs_nothing_from_the_scratch :: proc(t: ^testing.T) {
 	f := testkit.Fail_Nth {
 		backing = context.temp_allocator,
 	}
-	arm(&f, 1, MAX_SWEEP)
+	arm(&f, 1, REFUSE_ALL)
 	sent: bool
 	{
 		context.temp_allocator = testkit.fail_nth(&f)
@@ -698,8 +702,6 @@ test_a_response_without_room_fails_as_this_ends :: proc(t: ^testing.T) {
 					testing.expectf(t, !headers_ok || !s.done, "run %d at %d: refused, and answered all the same", run, at)
 					refusals[int(sweep_temp)] += 1
 				}
-				client_stream_destroy(c, s)
-				delete_key(&c.streams, u32(1))
 				client_unref(c)
 				delete(log.frames)
 				if !refused {
@@ -885,14 +887,12 @@ test_hpack_state_without_room_ends_the_connection_as_this_ends :: proc(t: ^testi
 		}
 		clog: Frame_Log
 		cc := logged_client(&clog, allocator)
-		s := open_test_stream(cc, 1, allocator)
+		open_test_stream(cc, 1, allocator)
 		cc.decoder.allocator = testkit.fail_nth(&f)
 		testing.expectf(t, !client_handle_headers(cc, h, c.block), "client: %v kept the connection", c.want)
 		testing.expect_value(t, clog.goaway_code, c.want)
 		testing.expect_value(t, cc.dry, c.dry)
 		cc.decoder.allocator = allocator
-		client_stream_destroy(cc, s)
-		delete_key(&cc.streams, u32(1))
 		client_done(t, cc, &track, "client HPACK", &clog)
 	}
 }
@@ -909,11 +909,11 @@ test_control_frames_need_no_room :: proc(t: ^testing.T) {
 	track: mem.Tracking_Allocator
 	allocator := track_allocations(&track)
 	defer free_all(context.temp_allocator)
-	ping := [8]u8{1, 2, 3, 4, 5, 6, 7, 8}
+	ping := [PING_SIZE]u8{1, 2, 3, 4, 5, 6, 7, 8}
 	f := testkit.Fail_Nth {
 		backing  = context.temp_allocator,
 		fail_at  = 1,
-		fail_for = max(int) / 2,
+		fail_for = REFUSE_ALL,
 	}
 	slog, clog: Frame_Log
 	slog.frames = make([dynamic]Frame_Header, 0, 8, allocator)
@@ -925,7 +925,7 @@ test_control_frames_need_no_room :: proc(t: ^testing.T) {
 		context.temp_allocator = testkit.fail_nth(&f)
 		server_ok = {
 			send_initial_settings(sc),
-			handle_frame(sc, Frame_Header{length = 8, type = .Ping}, ping[:]),
+			handle_frame(sc, Frame_Header{length = PING_SIZE, type = .Ping}, ping[:]),
 			handle_frame(sc, Frame_Header{type = .Settings}, nil),
 			give_connection_credit(sc, CREDIT_BATCH),
 			rst_stream(sc, 1, .Internal_Error),
@@ -935,7 +935,7 @@ test_control_frames_need_no_room :: proc(t: ^testing.T) {
 		clog.credit = 0
 		client_ok = {
 			!client_closed(cc),
-			client_handle_frame(cc, Frame_Header{length = 8, type = .Ping}, ping[:]),
+			client_handle_frame(cc, Frame_Header{length = PING_SIZE, type = .Ping}, ping[:]),
 			client_handle_frame(cc, Frame_Header{type = .Settings}, nil),
 			give_connection_credit(cc, CREDIT_BATCH),
 			rst_stream(cc, 1, .Internal_Error),
@@ -1027,9 +1027,9 @@ test_a_frame_the_server_has_no_room_to_read_leaves_its_request_retryable :: proc
 	half := len(block) / 2
 	input := serve_input(
 		// The preface ends with the client's SETTINGS (RFC 9113 3.4).
-		frame_bytes(.Settings, 0, 0, nil),
-		frame_bytes(.Headers, FLAG_END_STREAM, 1, block[:half]),
-		frame_bytes(.Continuation, FLAG_END_HEADERS, 1, block[half:]),
+		build_frame(.Settings, 0, 0, nil),
+		build_frame(.Headers, FLAG_END_STREAM, 1, block[:half]),
+		build_frame(.Continuation, FLAG_END_HEADERS, 1, block[half:]),
 	)
 	defer delete(input)
 
@@ -1194,11 +1194,12 @@ test_a_continue_with_no_room_is_skipped :: proc(t: ^testing.T) {
 	f := testkit.Fail_Nth {
 		backing = context.temp_allocator,
 	}
-	arm(&f, 1, 1 << 20)
-	saved := context.temp_allocator
-	context.temp_allocator = testkit.fail_nth(&f)
-	carried := send_continue(c, 1)
-	context.temp_allocator = saved
+	arm(&f, 1, REFUSE_ALL)
+	carried: bool
+	{
+		context.temp_allocator = testkit.fail_nth(&f)
+		carried = send_continue(c, 1)
+	}
 	testing.expect(t, refused_any(&f), "the premise: an allocation was refused")
 	testing.expect(t, carried, "the connection was given up for a 100 there was no room for")
 	testing.expect(t, !saw_frame(&log, .Goaway), "a GOAWAY for a 100 there was no room for")

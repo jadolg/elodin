@@ -287,9 +287,7 @@ close this performs on its way out.
 client_serve :: proc(c: ^Client) {
 	defer {
 		loop.lock(&c.mu)
-		sync.atomic_store(&c.closed, true)
-		loop.cond_broadcast(&c.cond)
-		loop.cond_broadcast(&c.slot_cond)
+		close_locked(c)
 		loop.unlock(&c.mu)
 	}
 

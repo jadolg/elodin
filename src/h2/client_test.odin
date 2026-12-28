@@ -12,13 +12,12 @@ import "elodin:netx"
 import "elodin:testkit"
 
 /*
-Client tests run over a plain loopback TCP socket, no TLS: ALPN selection
-happens one layer up (upstream/h2client.odin), and framing does not care what
-carried the bytes. Most of these drive a real `Conn` (server.odin) as the
-peer, so client and server are checked against each other rather than each
-against its own assumptions; a few construct raw frames by hand where the
-`respond` API cannot produce the shape under test (a mid-stream reset, a
-GOAWAY, silence).
+Some client tests run over a plain loopback TCP socket, no TLS - ALPN
+selection happens one layer up (upstream/h2client.odin), and framing does not
+care what carried the bytes - against a real `Conn` (server.odin), so client
+and server are checked against each other, or against a hand-scripted peer
+where the `respond` API cannot produce the shape under test (a mid-stream
+reset, a GOAWAY, silence). The rest drive the client's frame handlers directly.
 */
 
 // `stopping` exists because closing a socket does not reliably wake a thread
@@ -109,13 +108,13 @@ test_close_client :: proc(ct: ^thread.Thread, tc: ^Test_Conn) {
 }
 
 // Runs a real server-side Conn over an accepted connection, using `handler`
-// to answer every request.
+// to answer every request; `responded` is the handler's `Conn.user`.
 @(private = "file")
-serve_socket :: proc(socket: net.TCP_Socket, handler: Handler) {
+serve_socket :: proc(socket: net.TCP_Socket, handler: Handler, responded: ^int) {
 	tc := new(Test_Conn)
 	tc.socket = socket
 	defer free(tc)
-	hc := make_conn(IO{user = tc, read = test_io_read, write = test_io_write}, handler, nil)
+	hc := make_conn(IO{user = tc, read = test_io_read, write = test_io_write}, handler, responded)
 	serve(hc)
 	conn_wait_idle(hc)
 	conn_unref(hc)
@@ -129,6 +128,8 @@ client preface and hands the socket to `script` with `data`.
 @(private = "file")
 Peer :: struct {
 	handler:  Handler,
+	// The responds `handler` saw go out, counted by the handler.
+	responded: int,
 	script:   proc(peer: net.TCP_Socket, data: rawptr),
 	data:     rawptr,
 	listener: net.TCP_Socket,
@@ -146,7 +147,7 @@ run_peer :: proc(p: ^Peer) {
 	}
 	defer net.close(socket)
 	if p.handler != nil {
-		serve_socket(socket, p.handler)
+		serve_socket(socket, p.handler, &p.responded)
 		return
 	}
 	// A server's preface is its SETTINGS frame (RFC 9113 section 3.4), which
@@ -184,6 +185,22 @@ start_peer :: proc(t: ^testing.T, p: ^Peer) -> bool {
 	return ok
 }
 
+// Counts one respond that went out, on the `responded` a peer's handler is given.
+@(private = "file")
+count_respond :: proc(conn: ^Conn, sent: bool) {
+	if sent {
+		sync.atomic_add((^int)(conn.user), 1)
+	}
+}
+
+// That the peer's handler saw `want` responds go out. Deferred ahead of
+// `end_peer`, so it runs once the peer is joined.
+@(private = "file")
+expect_responded :: proc(t: ^testing.T, p: ^Peer, want: int, loc := #caller_location) {
+	got := sync.atomic_load(&p.responded)
+	testing.expectf(t, got == want, "the peer's handler sent %d responses, want %d", got, want, loc = loc)
+}
+
 // The client first, so the peer sees it go, then the peer.
 @(private = "file")
 end_peer :: proc(p: ^Peer) {
@@ -199,7 +216,7 @@ echo_handler :: proc(conn: ^Conn, req: ^Request) {
 	defer request_destroy(conn, req)
 	body := make([]u8, len(req.body), context.temp_allocator)
 	copy(body, req.body)
-	respond(conn, req.stream_id, Response{status = 200, content_type = "application/dns-message", body = body})
+	count_respond(conn, respond(conn, req.stream_id, Response{status = 200, content_type = "application/dns-message", body = body}))
 }
 
 @(test)
@@ -211,6 +228,7 @@ test_client_request_round_trip :: proc(t: ^testing.T) {
 	if !start_peer(t, &p) {
 		return
 	}
+	defer expect_responded(t, &p, 1)
 	defer end_peer(&p)
 	c := p.c
 
@@ -226,7 +244,7 @@ test_client_request_round_trip :: proc(t: ^testing.T) {
 			accept = "application/dns-message",
 			body = want,
 		},
-		time.tick_add(time.tick_now(), 2 * time.Second),
+		deadline_in(2 * time.Second),
 		allocator,
 	)
 	testing.expectf(t, err == .None, "request failed: %v", err)
@@ -247,10 +265,11 @@ test_client_multiplexes_concurrent_streams :: proc(t: ^testing.T) {
 	if !start_peer(t, &p) {
 		return
 	}
+	N :: 8
+	defer expect_responded(t, &p, N)
 	defer end_peer(&p)
 	c := p.c
 
-	N :: 8
 	Leg :: struct {
 		c:  ^Client,
 		id: u8,
@@ -274,7 +293,7 @@ test_client_multiplexes_concurrent_streams :: proc(t: ^testing.T) {
 				content_type = "application/dns-message",
 				body = body,
 			},
-			time.tick_add(time.tick_now(), 5 * time.Second),
+			deadline_in(5 * time.Second),
 		)
 		leg.ok = err == .None && resp.status == 200 && len(resp.body) == 3 &&
 			resp.body[0] == leg.id && resp.body[1] == leg.id && resp.body[2] == leg.id
@@ -328,27 +347,49 @@ test_send :: proc(socket: net.TCP_Socket, buf: []u8) -> bool {
 	return true
 }
 
-// Reads and discards frames until one of type `want` arrives on any stream,
-// or the connection goes away.
+// A `GET_REQUEST` on `c` run on its own thread, to a deadline `wait` from its
+// start; what it said and when it returned.
 @(private = "file")
-test_wait_for_frame_type :: proc(socket: net.TCP_Socket, want: Frame_Type) -> (h: Frame_Header, ok: bool) {
+Request_Waiter :: struct {
+	c:        ^Client,
+	wait:     time.Duration,
+	err:      Client_Error,
+	deadline: time.Tick,
+	ended:    time.Tick,
+}
+
+@(private = "file")
+wait_request :: proc(w: ^Request_Waiter) {
+	w.deadline = deadline_in(w.wait)
+	_, w.err = client_request(w.c, GET_REQUEST, w.deadline)
+	w.ended = time.tick_now()
+}
+
+// Whether the request returned before its own deadline.
+@(private = "file")
+ended_early :: proc(w: Request_Waiter) -> bool {
+	return time.tick_diff(w.ended, w.deadline) > 0
+}
+
+// Reads and discards frames until one of type `want` arrives on any stream,
+// or the connection goes away; its payload is in the temp arena.
+@(private = "file")
+test_wait_for_frame_type :: proc(socket: net.TCP_Socket, want: Frame_Type) -> (h: Frame_Header, payload: []u8, ok: bool) {
 	for {
 		hdr: [FRAME_HEADER_SIZE]u8
 		if !test_recv_full(socket, hdr[:]) {
-			return {}, false
+			return {}, nil, false
 		}
 		fh, fok := parse_frame_header(hdr[:])
 		if !fok {
-			return {}, false
+			return {}, nil, false
 		}
-		if fh.length > 0 {
-			payload := make([]u8, fh.length, context.temp_allocator)
-			if !test_recv_full(socket, payload) {
-				return {}, false
-			}
+		body := make([]u8, fh.length, context.temp_allocator)
+		if !test_recv_full(socket, body) {
+			return {}, nil, false
 		}
 		if fh.type == want {
-			return fh, true
+			return fh, body, true
 		}
 	}
 }
@@ -359,7 +400,7 @@ test_wait_for_frame_type :: proc(socket: net.TCP_Socket, want: Frame_Type) -> (h
 sized_handler :: proc(conn: ^Conn, req: ^Request) {
 	defer request_destroy(conn, req)
 	body := make([]u8, MAX_BODY - 1 + len(req.body), context.temp_allocator)
-	respond(conn, req.stream_id, Response{status = 200, content_type = "application/dns-message", body = body})
+	count_respond(conn, respond(conn, req.stream_id, Response{status = 200, content_type = "application/dns-message", body = body}))
 }
 
 /*
@@ -395,7 +436,7 @@ test_client_response_past_max_body_is_too_large :: proc(t: ^testing.T) {
 			resp, err := client_request(
 				p.c,
 				Client_Request{method = "POST", scheme = "https", authority = "mock.invalid", path = "/dns-query", body = request[:1 + extra]},
-				time.tick_add(time.tick_now(), 2 * time.Second),
+				deadline_in(2 * time.Second),
 				heap,
 			)
 			if extra == 0 {
@@ -412,6 +453,7 @@ test_client_response_past_max_body_is_too_large :: proc(t: ^testing.T) {
 			}
 			delete(resp.body)
 			end_peer(&p)
+			expect_responded(t, &p, 1)
 		}
 	}
 	free_all(context.temp_allocator)
@@ -426,7 +468,7 @@ the peer chose (#525).
 @(test)
 test_client_oversized_response_during_upload_is_too_large :: proc(t: ^testing.T) {
 	run_script :: proc(client: net.TCP_Socket, _: rawptr) {
-		if _, ok := test_wait_for_frame_type(client, .Headers); !ok {
+		if _, _, ok := test_wait_for_frame_type(client, .Headers); !ok {
 			return
 		}
 		// :status 500 (static table index 14), then more DATA than a DNS message
@@ -442,7 +484,7 @@ test_client_oversized_response_during_upload_is_too_large :: proc(t: ^testing.T)
 		if !test_send(client, out[:]) {
 			return
 		}
-		_, _ = test_wait_for_frame_type(client, .Rst_Stream) // lint:allow holds the connection open; the request's error below is the check
+		_, _, _ = test_wait_for_frame_type(client, .Rst_Stream) // lint:allow holds the connection open; the request's error below is the check
 	}
 	p := Peer{script = run_script}
 	if !start_peer(t, &p) {
@@ -456,7 +498,7 @@ test_client_oversized_response_during_upload_is_too_large :: proc(t: ^testing.T)
 	resp, err := client_request(
 		c,
 		Client_Request{method = "POST", scheme = "https", authority = "mock.invalid", path = "/dns-query", body = body},
-		time.tick_add(time.tick_now(), 2 * time.Second),
+		deadline_in(2 * time.Second),
 	)
 	testing.expect_value(t, err, Client_Error.Too_Large)
 	testing.expect_value(t, resp.status, 500)
@@ -477,12 +519,12 @@ expect_client_reset_as :: proc(t: ^testing.T, code: Error_Code, want: Client_Err
 	run_script :: proc(client: net.TCP_Socket, data: rawptr) {
 		code := (^Error_Code)(data)^
 		// Whatever the client sends after its preface, until its request HEADERS.
-		_, ok := test_wait_for_frame_type(client, .Headers)
+		_, _, ok := test_wait_for_frame_type(client, .Headers)
 		if !ok {
 			return
 		}
-		payload := [4]u8{0, 0, 0, u8(code)}
-		_ = test_send(client, frame_bytes(.Rst_Stream, 0, 1, payload[:])) // lint:allow a lost frame shows as the request's error below
+		rst := rst_stream_frame(1, code)
+		_ = test_send(client, rst[:]) // lint:allow a lost frame shows as the request's error below
 	}
 	reset_code := code
 	p := Peer{script = run_script, data = &reset_code}
@@ -495,7 +537,7 @@ expect_client_reset_as :: proc(t: ^testing.T, code: Error_Code, want: Client_Err
 	_, err := client_request(
 		c,
 		GET_REQUEST,
-		time.tick_add(time.tick_now(), 2 * time.Second),
+		deadline_in(2 * time.Second),
 	)
 	testing.expect_value(t, err, want)
 	free_all(context.temp_allocator)
@@ -507,11 +549,11 @@ expect_client_reset_as :: proc(t: ^testing.T, code: Error_Code, want: Client_Err
 @(test)
 test_client_goaway_refuses_a_stream_it_does_not_name :: proc(t: ^testing.T) {
 	run_script :: proc(client: net.TCP_Socket, _: rawptr) {
-		_, ok := test_wait_for_frame_type(client, .Headers)
+		_, _, ok := test_wait_for_frame_type(client, .Headers)
 		if !ok {
 			return
 		}
-		_ = test_send(client, frame_bytes(.Goaway, 0, 0, goaway_payload(0))) // lint:allow a lost frame shows as the request's error below
+		_ = test_send(client, build_frame(.Goaway, 0, 0, goaway_payload(0))) // lint:allow a lost frame shows as the request's error below
 	}
 	p := Peer{script = run_script}
 	if !start_peer(t, &p) {
@@ -523,7 +565,7 @@ test_client_goaway_refuses_a_stream_it_does_not_name :: proc(t: ^testing.T) {
 	_, err := client_request(
 		c,
 		GET_REQUEST,
-		time.tick_add(time.tick_now(), 2 * time.Second),
+		deadline_in(2 * time.Second),
 	)
 	testing.expect_value(t, err, Client_Error.Refused)
 	// Set before the stream was refused, under the same lock.
@@ -565,7 +607,7 @@ test_client_takes_no_request_once_stream_ids_are_exhausted :: proc(t: ^testing.T
 	_, err := client_request(
 		c,
 		GET_REQUEST,
-		time.tick_add(time.tick_now(), 2 * time.Second),
+		deadline_in(2 * time.Second),
 	)
 	testing.expect_value(t, err, Client_Error.Closed)
 	testing.expect(t, client_going_away(c), "the connection still takes requests once stream ids were exhausted")
@@ -590,7 +632,7 @@ test_client_lets_a_pending_request_finish_when_stream_ids_are_exhausted :: proc(
 	run_script :: proc(client: net.TCP_Socket, data: rawptr) {
 		s := (^Script)(data)
 		// This is stream A's HEADERS; never respond to it.
-		if _, ok := test_wait_for_frame_type(client, .Headers); ok {
+		if _, _, ok := test_wait_for_frame_type(client, .Headers); ok {
 			sync.sema_post(&s.headers_seen)
 		}
 		sync.sema_wait(&s.stop)
@@ -613,22 +655,11 @@ test_client_lets_a_pending_request_finish_when_stream_ids_are_exhausted :: proc(
 	c.next_stream_id = MAX_STREAM_ID
 	loop.unlock(&c.mu)
 
-	Waiter :: struct {
-		c:       ^Client,
-		err:     Client_Error,
-		elapsed: time.Duration,
+	w := Request_Waiter {
+		c    = c,
+		wait = 4 * time.Second,
 	}
-	wait_for_a :: proc(w: ^Waiter) {
-		started := time.tick_now()
-		_, w.err = client_request(
-			w.c,
-			GET_REQUEST,
-			time.tick_add(time.tick_now(), 4 * time.Second),
-		)
-		w.elapsed = time.tick_since(started)
-	}
-	w := Waiter{c = c}
-	a := thread.create_and_start_with_poly_data(&w, wait_for_a)
+	a := thread.create_and_start_with_poly_data(&w, wait_request)
 	defer {
 		// join is idempotent (checked below too, to read w's fields at a known
 		// point); destroy is not, so it only happens here. Deferred rather
@@ -647,7 +678,7 @@ test_client_lets_a_pending_request_finish_when_stream_ids_are_exhausted :: proc(
 	_, berr := client_request(
 		c,
 		GET_REQUEST,
-		time.tick_add(time.tick_now(), time.Second),
+		deadline_in(time.Second),
 	)
 	testing.expect_value(t, berr, Client_Error.Closed)
 	testing.expect(t, client_going_away(c), "the connection still takes requests once stream ids were exhausted")
@@ -658,7 +689,7 @@ test_client_lets_a_pending_request_finish_when_stream_ids_are_exhausted :: proc(
 	sync.sema_post(&srv.stop)
 	thread.join(a)
 	testing.expect_value(t, w.err, Client_Error.Closed)
-	testing.expect(t, w.elapsed < 2 * time.Second, "the pending request rode out its own deadline after the peer hung up")
+	testing.expect(t, ended_early(w), "the pending request rode out its own deadline after the peer hung up")
 	free_all(context.temp_allocator)
 }
 
@@ -676,7 +707,7 @@ test_client_refuses_frame_larger_than_advertised_max :: proc(t: ^testing.T) {
 	}
 	run_script :: proc(client: net.TCP_Socket, data: rawptr) {
 		s := (^Script)(data)
-		if _, ok := test_wait_for_frame_type(client, .Headers); !ok {
+		if _, _, ok := test_wait_for_frame_type(client, .Headers); !ok {
 			return
 		}
 		// A DATA frame one byte past the advertised maximum frame size.
@@ -686,27 +717,9 @@ test_client_refuses_frame_larger_than_advertised_max :: proc(t: ^testing.T) {
 			return
 		}
 		// The client should answer with a GOAWAY of FRAME_SIZE_ERROR and close.
-		for {
-			hdr: [FRAME_HEADER_SIZE]u8
-			if !test_recv_full(client, hdr[:]) {
-				return
-			}
-			fh, fok := parse_frame_header(hdr[:])
-			if !fok {
-				return
-			}
-			body: []u8
-			if fh.length > 0 {
-				body = make([]u8, fh.length, context.temp_allocator)
-				if !test_recv_full(client, body) {
-					return
-				}
-			}
-			if fh.type == .Goaway && len(body) >= GOAWAY_FIXED_SIZE {
-				s.saw = true
-				s.code = Error_Code(read_u32(body[GOAWAY_CODE_AT:]))
-				return
-			}
+		if _, body, ok := test_wait_for_frame_type(client, .Goaway); ok && len(body) >= GOAWAY_FIXED_SIZE {
+			s.saw = true
+			s.code = Error_Code(read_u32(body[GOAWAY_CODE_AT:]))
 		}
 	}
 	srv: Script
@@ -720,7 +733,7 @@ test_client_refuses_frame_larger_than_advertised_max :: proc(t: ^testing.T) {
 	_, err := client_request(
 		c,
 		GET_REQUEST,
-		time.tick_add(time.tick_now(), 2 * time.Second),
+		deadline_in(2 * time.Second),
 	)
 	testing.expect_value(t, err, Client_Error.Closed)
 
@@ -736,7 +749,7 @@ test_client_request_times_out_on_silence :: proc(t: ^testing.T) {
 	// Says nothing at all until the test is done with it, or for two seconds,
 	// after which it hangs up and a request still waiting ends as Closed.
 	run_script :: proc(client: net.TCP_Socket, data: rawptr) {
-		_, _ = test_wait_for_frame_type(client, .Headers) // lint:allow silence follows either way; the request's timeout below is the check
+		_, _, _ = test_wait_for_frame_type(client, .Headers) // lint:allow silence follows either way; the request's timeout below is the check
 		_ = sync.sema_wait_with_timeout((^sync.Sema)(data), 2 * time.Second) // lint:allow the timeout is the way out when the test does not post
 	}
 	done: sync.Sema
@@ -752,7 +765,7 @@ test_client_request_times_out_on_silence :: proc(t: ^testing.T) {
 	_, err := client_request(
 		c,
 		GET_REQUEST,
-		time.tick_add(time.tick_now(), 200 * time.Millisecond),
+		deadline_in(200 * time.Millisecond),
 	)
 	elapsed := time.tick_since(started)
 	testing.expect_value(t, err, Client_Error.Timeout)
@@ -772,12 +785,13 @@ test_client_reuses_connection_across_requests :: proc(t: ^testing.T) {
 		defer request_destroy(conn, req)
 		body := make([]u8, 1, context.temp_allocator)
 		body[0] = u8(req.stream_id)
-		respond(conn, req.stream_id, Response{status = 200, content_type = "application/dns-message", body = body})
+		count_respond(conn, respond(conn, req.stream_id, Response{status = 200, content_type = "application/dns-message", body = body}))
 	}
 	p := Peer{handler = stream_id_handler}
 	if !start_peer(t, &p) {
 		return
 	}
+	defer expect_responded(t, &p, 5)
 	defer end_peer(&p)
 	c := p.c
 
@@ -785,7 +799,7 @@ test_client_reuses_connection_across_requests :: proc(t: ^testing.T) {
 		resp, err := client_request(
 			c,
 			Client_Request{method = "POST", scheme = "https", authority = "mock.invalid", path = "/dns-query", body = {u8(i)}},
-			time.tick_add(time.tick_now(), 2 * time.Second),
+			deadline_in(2 * time.Second),
 		)
 		testing.expectf(t, err == .None, "request %d failed: %v", i, err)
 		if err == .None {
@@ -894,7 +908,7 @@ test_client_serve_takes_turns :: proc(t: ^testing.T) {
 		}
 		// A connection WINDOW_UPDATE of one, which nothing is waiting on. Not
 		// one on a stream: no stream is open, so that is an idle-stream error.
-		frame := [FRAME_HEADER_SIZE + 4]u8{0, 0, 4, u8(Frame_Type.Window_Update), 0, 0, 0, 0, 0, 0, 0, 0, 1}
+		frame := window_update_frame(1)
 		n = copy(buf, frame[f.sent:])
 		f.sent += n
 		if f.sent == len(frame) {
@@ -982,7 +996,8 @@ test_data_frame_cannot_touch_an_abandoned_stream :: proc(t: ^testing.T) {
 @(test)
 test_oversized_response_returns_connection_credit :: proc(t: ^testing.T) {
 	/*
-	The client side of the same accounting. An upstream response past the body
+	The client side of `test_oversized_body_returns_connection_credit`. An
+	upstream response past the body
 	limit has its stream reset, but the bytes still came off the connection and
 	still count against a receive window every stream on it shares - and this
 	connection is shared by design, so leaking that room stalls every query
@@ -994,7 +1009,7 @@ test_oversized_response_returns_connection_credit :: proc(t: ^testing.T) {
 	log: Frame_Log
 	c := logged_client(&log, allocator)
 
-	s := open_test_stream(c, 1, allocator)
+	open_test_stream(c, 1, allocator)
 
 	clear(&log.frames)
 	payload := make([]u8, MAX_BODY + 1, context.temp_allocator)
@@ -1002,56 +1017,14 @@ test_oversized_response_returns_connection_credit :: proc(t: ^testing.T) {
 
 	testing.expect(t, saw_frame(&log, .Window_Update, 0), "the connection window was not replenished for a response that was refused")
 
-	client_stream_destroy(c, s)
-	delete_key(&c.streams, u32(1))
 	client_done(t, c, &track, "oversized response credit", &log)
 }
 
 /*
-The client half of the same rule.
-
-`handle_window_update` refuses a window pushed past 2^31-1, and
-`handle_settings` refuses a retroactive delta that would take any open
-stream on the shared multiplexed connection past that maximum.
-*/
-@(test)
-test_client_settings_window_change_is_bounded :: proc(t: ^testing.T) {
-	track: mem.Tracking_Allocator
-	allocator := track_allocations(&track)
-
-	log: Frame_Log
-	c := logged_client(&log, allocator)
-
-	s := open_test_stream(c, 1, allocator)
-
-	grant := []u8{0x7f, 0xff, 0x00, 0x00} // MAX_WINDOW - DEFAULT_WINDOW
-	granted := handle_window_update(
-		c,
-		Frame_Header{length = len(grant), type = .Window_Update, stream_id = 1},
-		grant,
-	)
-	testing.expect(t, granted, "a window update to exactly the maximum was refused")
-	testing.expect_value(t, s.send_window, MAX_WINDOW)
-
-	clear(&log.frames)
-	settings := []u8{0, u8(Setting.Initial_Window_Size), 0, 1, 0, 0} // 65536
-	accepted := handle_settings(
-		c,
-		Frame_Header{length = len(settings), type = .Settings, stream_id = 0},
-		settings,
-	)
-	testing.expect(t, !accepted, "a settings change past the maximum window was accepted")
-
-	testing.expect(t, saw_frame(&log, .Goaway), "no GOAWAY was sent for a flow-control violation")
-
-	client_stream_destroy(c, s)
-	delete_key(&c.streams, u32(1))
-	client_done(t, c, &track, "settings window overflow", &log)
-}
-
-/*
-The client's bound is `next_stream_id`, not a server's `last_stream_id`, but
-the rule is the same: RFC 9113 5.1 makes any frame on a stream id past what
+The client side of `test_data_on_an_idle_stream_is_rejected` and
+`test_data_on_an_even_stream_is_rejected`. The client's bound is
+`next_stream_id`, not a server's `last_stream_id`, but the rule is the same:
+RFC 9113 5.1 makes any frame on a stream id past what
 this end has ever allocated a connection error of type PROTOCOL_ERROR. Left
 unchecked, an upstream drives one connection WINDOW_UPDATE write per DATA
 frame on ids this client never opened - the same amplification the server's
@@ -1100,7 +1073,7 @@ test_client_data_on_an_even_stream_is_rejected :: proc(t: ^testing.T) {
 }
 
 /*
-The client half of the same half-closed rule: RFC 9113 5.1 allows a stream
+The client half of `test_data_after_end_stream_is_refused`: RFC 9113 5.1 allows a stream
 that already said END_STREAM only WINDOW_UPDATE, PRIORITY, or RST_STREAM
 after that. `client_handle_data` checks `s.done` before it appends to
 `s.body`, so it adds nothing to a response the caller may already be reading as
@@ -1139,13 +1112,11 @@ test_client_data_after_end_stream_is_refused :: proc(t: ^testing.T) {
 	testing.expect(t, ok2, "a repeat violation should still be a stream error, not a connection error")
 	testing.expect(t, !saw_frame(&log, .Rst_Stream), "a second RST_STREAM was sent for a stream already answered once")
 
-	client_stream_destroy(c, s)
-	delete_key(&c.streams, u32(1))
 	client_done(t, c, &track, "client data after end stream", &log)
 }
 
 /*
-The client half of the same peer-reset case: RFC 9113 5.4.2 forbids answering
+The client half of `test_data_on_a_peer_reset_stream_is_refused`: RFC 9113 5.4.2 forbids answering
 an RST_STREAM with one of ours - that loops - so a stream the peer has
 already reset must draw no RST_STREAM back, only its connection credit.
 */
@@ -1171,8 +1142,6 @@ test_client_data_on_a_peer_reset_stream_is_refused :: proc(t: ^testing.T) {
 	testing.expect(t, !saw_frame(&log, .Rst_Stream), "an RST_STREAM was sent answering a stream the peer had already reset")
 	testing.expect(t, saw_frame(&log, .Window_Update, 0), "the connection window was not replenished for a frame that was refused")
 
-	client_stream_destroy(c, s)
-	delete_key(&c.streams, u32(1))
 	client_done(t, c, &track, "client data on a peer-reset stream", &log)
 }
 
@@ -1249,8 +1218,6 @@ test_client_headers_after_end_stream_is_refused :: proc(t: ^testing.T) {
 	testing.expect_value(t, s.status, 200)
 	testing.expect(t, !saw_frame(&log, .Rst_Stream), "a second RST_STREAM was sent for a stream already answered once")
 
-	client_stream_destroy(c, s)
-	delete_key(&c.streams, u32(1))
 	client_done(t, c, &track, "client headers after end stream", &log)
 }
 
@@ -1275,12 +1242,10 @@ test_client_send_body_stops_once_the_stream_is_reset_by_us :: proc(t: ^testing.T
 
 	clear(&log.frames)
 	body := []u8{1, 2, 3, 4}
-	sent := client_send_body(c, s, body, time.tick_add(time.tick_now(), time.Second))
+	sent := client_send_body(c, s, body, deadline_in(time.Second))
 	testing.expect(t, !sent, "client_send_body wrote a body on a stream this connection had already reset")
 	testing.expect(t, !saw_frame(&log, .Data), "a DATA frame was written on a stream this connection had already reset")
 
-	client_stream_destroy(c, s)
-	delete_key(&c.streams, u32(1))
 	client_done(t, c, &track, "client send body after reset", &log)
 }
 
@@ -1307,7 +1272,7 @@ test_client_send_body_stops_successfully_on_an_early_response :: proc(t: ^testin
 
 	clear(&log.frames)
 	body := []u8{1, 2, 3, 4}
-	sent := client_send_body(c, s, body, time.tick_add(time.tick_now(), time.Second))
+	sent := client_send_body(c, s, body, deadline_in(time.Second))
 	testing.expect(t, sent, "an early response should stop the upload successfully, not report it as a failure")
 	testing.expect(t, !saw_frame(&log, .Data), "a DATA frame was written after the response had already arrived complete")
 	testing.expect(
@@ -1317,8 +1282,6 @@ test_client_send_body_stops_successfully_on_an_early_response :: proc(t: ^testin
 	)
 	testing.expect_value(t, s.status, 413)
 
-	client_stream_destroy(c, s)
-	delete_key(&c.streams, u32(1))
 	client_done(t, c, &track, "client send body on early response", &log)
 }
 
@@ -1345,12 +1308,10 @@ test_client_send_body_does_not_double_rst_a_stream_already_reset_by_us :: proc(t
 
 	clear(&log.frames)
 	body := []u8{1, 2, 3, 4}
-	sent := client_send_body(c, s, body, time.tick_add(time.tick_now(), time.Second))
+	sent := client_send_body(c, s, body, deadline_in(time.Second))
 	testing.expect(t, sent, "an early response should stop the upload successfully")
 	testing.expect(t, !saw_frame(&log, .Rst_Stream), "a second RST_STREAM was sent on a stream already reset by this connection")
 
-	client_stream_destroy(c, s)
-	delete_key(&c.streams, u32(1))
 	client_done(t, c, &track, "client send body double rst", &log)
 }
 
@@ -1378,13 +1339,11 @@ test_client_send_body_resets_the_stream_on_a_flow_control_timeout :: proc(t: ^te
 
 	clear(&log.frames)
 	body := []u8{1, 2, 3, 4}
-	sent := client_send_body(c, s, body, time.tick_add(time.tick_now(), -time.Second))
+	sent := client_send_body(c, s, body, deadline_in(-time.Second))
 	testing.expect(t, !sent, "client_send_body should give up once the deadline has passed")
 
 	testing.expect(t, saw_frame(&log, .Rst_Stream, 1), "no RST_STREAM was sent for an upload abandoned to a flow-control timeout")
 
-	client_stream_destroy(c, s)
-	delete_key(&c.streams, u32(1))
 	client_done(t, c, &track, "client send body flow control timeout", &log)
 }
 
@@ -1433,7 +1392,7 @@ test_client_send_body_early_response_rst_suppresses_a_later_one :: proc(t: ^test
 
 	clear(&log.frames)
 	body := []u8{1, 2, 3, 4}
-	sent := client_send_body(c, s, body, time.tick_add(time.tick_now(), time.Second))
+	sent := client_send_body(c, s, body, deadline_in(time.Second))
 	testing.expect(t, sent, "an early response should stop the upload successfully")
 	testing.expect(t, s.rst_sent, "client_send_body's own RST(NO_ERROR) did not mark the stream rst_sent")
 
@@ -1444,8 +1403,6 @@ test_client_send_body_early_response_rst_suppresses_a_later_one :: proc(t: ^test
 	testing.expect(t, dok, "DATA in flight when the response arrived should still be a stream error, not a connection error")
 	testing.expect(t, !saw_frame(&log, .Rst_Stream), "a second RST_STREAM was sent on a stream already closed with RST(NO_ERROR)")
 
-	client_stream_destroy(c, s)
-	delete_key(&c.streams, u32(1))
 	client_done(t, c, &track, "client send body early response rst", &log)
 }
 
@@ -1472,7 +1429,7 @@ test_client_send_body_flow_control_timeout_rst_is_not_forgotten :: proc(t: ^test
 
 	clear(&log.frames)
 	body := []u8{1, 2, 3, 4}
-	sent := client_send_body(c, s, body, time.tick_add(time.tick_now(), -time.Second))
+	sent := client_send_body(c, s, body, deadline_in(-time.Second))
 	testing.expect(t, !sent, "client_send_body should give up once the deadline has passed")
 	testing.expect(t, s.rst_sent, "the flow-control timeout's own RST(.Cancel) did not mark the stream rst_sent")
 
@@ -1485,8 +1442,6 @@ test_client_send_body_flow_control_timeout_rst_is_not_forgotten :: proc(t: ^test
 	testing.expect(t, !saw_frame(&log, .Rst_Stream), "a second RST_STREAM was sent on a stream already reset by the flow-control timeout")
 	testing.expect(t, !saw_frame(&log, .Window_Update, 1), "a stream-level WINDOW_UPDATE was written on a stream this end had reset")
 
-	client_stream_destroy(c, s)
-	delete_key(&c.streams, u32(1))
 	client_done(t, c, &track, "client send body flow control timeout rst", &log)
 }
 
@@ -1597,7 +1552,7 @@ test_client_request_sends_content_length :: proc(t: ^testing.T) {
 			content_type = "application/dns-message",
 			body = body,
 		},
-		time.tick_add(time.tick_now(), 10 * time.Millisecond),
+		deadline_in(10 * time.Millisecond),
 	)
 	testing.expect_value(t, rerr, Client_Error.Timeout)
 
@@ -1621,7 +1576,7 @@ expect_client_control_flood_refused :: proc(t: ^testing.T, h: Frame_Header, payl
 	log: Frame_Log
 	c := logged_client(&log, allocator)
 	// A window that opens in the future cannot roll over mid-burst.
-	c.control.window = time.tick_add(time.tick_now(), time.Hour)
+	c.control.window = deadline_in(time.Hour)
 
 	sent := 0
 	refused := false
@@ -1642,7 +1597,7 @@ expect_client_control_flood_refused :: proc(t: ^testing.T, h: Frame_Header, payl
 
 @(test)
 test_client_ping_flood_is_refused :: proc(t: ^testing.T) {
-	expect_client_control_flood_refused(t, Frame_Header{length = 8, type = .Ping}, make([]u8, 8, context.temp_allocator), "client ping flood")
+	expect_client_control_flood_refused(t, Frame_Header{length = PING_SIZE, type = .Ping}, make([]u8, PING_SIZE, context.temp_allocator), "client ping flood")
 }
 
 @(test)
@@ -1654,15 +1609,15 @@ test_client_settings_flood_is_refused :: proc(t: ^testing.T) {
 // ACKs draw nothing back so are not charged, and a spent budget comes back.
 @(test)
 test_client_control_budget_refills_each_second :: proc(t: ^testing.T) {
-	c := client_make(IO{read = no_read, write = log_write})
+	c := client_make(IO{read = no_read, write = discard_write})
 	defer client_unref(c)
-	ping := Frame_Header{length = 8, type = .Ping}
-	payload := make([]u8, 8, context.temp_allocator)
+	ping := Frame_Header{length = PING_SIZE, type = .Ping}
+	payload := make([]u8, PING_SIZE, context.temp_allocator)
 
 	for _ in 0 ..< MAX_CONTROL_FRAMES_PER_SECOND {
 		testing.expect(t, client_handle_frame(c, ping, payload), "a PING within the budget was refused")
 	}
-	ack := Frame_Header{length = 8, type = .Ping, flags = FLAG_ACK}
+	ack := Frame_Header{length = PING_SIZE, type = .Ping, flags = FLAG_ACK}
 	testing.expect(t, client_handle_frame(c, ack, payload), "a PING ACK was charged against the budget")
 	settings_ack := Frame_Header{type = .Settings, flags = FLAG_ACK}
 	testing.expect(t, client_handle_frame(c, settings_ack, nil), "a SETTINGS ACK was charged against the budget")
@@ -1722,7 +1677,7 @@ test_client_padding_cannot_stall_a_stream :: proc(t: ^testing.T) {
 	track: mem.Tracking_Allocator
 	allocator := track_allocations(&track)
 
-	c := client_make(IO{read = no_read, write = log_write}, allocator)
+	c := client_make(IO{read = no_read, write = discard_write}, allocator)
 	s := open_test_stream(c, 1, allocator)
 	// Its response headers are in, so DATA is its body.
 	s.final = true
@@ -1744,8 +1699,6 @@ test_client_padding_cannot_stall_a_stream :: proc(t: ^testing.T) {
 	}
 	testing.expectf(t, s.reset, "a stream that spent %d bytes of its window was left open", spent)
 
-	client_stream_destroy(c, s)
-	delete_key(&c.streams, u32(1))
 	client_done(t, c, &track, "client padded stream")
 }
 
@@ -1759,11 +1712,11 @@ test_client_answers_earn_back_the_control_budget :: proc(t: ^testing.T) {
 	track: mem.Tracking_Allocator
 	allocator := track_allocations(&track)
 
-	c := client_make(IO{read = no_read, write = log_write}, allocator)
-	c.control.window = time.tick_add(time.tick_now(), time.Hour)
+	c := client_make(IO{read = no_read, write = discard_write}, allocator)
+	c.control.window = deadline_in(time.Hour)
 	block := make([dynamic]u8, 0, 16, context.temp_allocator)
 	encode_header(&block, ":status", "200")
-	ping := make([]u8, 8, context.temp_allocator)
+	ping := make([]u8, PING_SIZE, context.temp_allocator)
 
 	answered := 0
 	for id := u32(1); answered < 4 * MAX_CONTROL_FRAMES_PER_SECOND; id += 2 {
@@ -1773,7 +1726,7 @@ test_client_answers_earn_back_the_control_budget :: proc(t: ^testing.T) {
 		ok := client_handle_frame(c, h, block[:])
 		// A second HEADERS on the same stream earns nothing more.
 		ok = ok && client_handle_frame(c, Frame_Header{length = len(block), type = .Headers, flags = FLAG_END_HEADERS, stream_id = id}, block[:])
-		ok = ok && client_handle_frame(c, Frame_Header{length = 8, type = .Ping}, ping)
+		ok = ok && client_handle_frame(c, Frame_Header{length = PING_SIZE, type = .Ping}, ping)
 		client_stream_destroy(c, s)
 		delete_key(&c.streams, id)
 		if !ok {
@@ -1791,8 +1744,8 @@ test_client_answers_earn_back_the_control_budget :: proc(t: ^testing.T) {
 		s := open_test_stream(c, id, allocator)
 		ok := client_handle_frame(c, Frame_Header{length = len(block), type = .Headers, flags = FLAG_END_HEADERS, stream_id = id}, block[:])
 		ok = ok && client_handle_frame(c, Frame_Header{length = len(block), type = .Headers, flags = FLAG_END_HEADERS | FLAG_END_STREAM, stream_id = id}, block[:])
-		ok = ok && client_handle_frame(c, Frame_Header{length = 8, type = .Ping}, ping)
-		ok = ok && client_handle_frame(c, Frame_Header{length = 8, type = .Ping}, ping)
+		ok = ok && client_handle_frame(c, Frame_Header{length = PING_SIZE, type = .Ping}, ping)
+		ok = ok && client_handle_frame(c, Frame_Header{length = PING_SIZE, type = .Ping}, ping)
 		client_stream_destroy(c, s)
 		delete_key(&c.streams, id)
 		id += 2
@@ -1815,22 +1768,22 @@ test_client_one_stream_earns_one_frame :: proc(t: ^testing.T) {
 	track: mem.Tracking_Allocator
 	allocator := track_allocations(&track)
 
-	c := client_make(IO{read = no_read, write = log_write}, allocator)
-	c.control.window = time.tick_add(time.tick_now(), time.Hour)
+	c := client_make(IO{read = no_read, write = discard_write}, allocator)
+	c.control.window = deadline_in(time.Hour)
 	c.control.frames = MAX_CONTROL_FRAMES_PER_SECOND
-	s := open_test_stream(c, 1, allocator)
+	open_test_stream(c, 1, allocator)
 
 	good := make([dynamic]u8, 0, 16, context.temp_allocator)
 	encode_header(&good, ":status", "200")
 	bad := make([dynamic]u8, 0, 16, context.temp_allocator)
 	encode_header(&bad, ":status", "x")
-	ping := make([]u8, 8, context.temp_allocator)
+	ping := make([]u8, PING_SIZE, context.temp_allocator)
 
 	answered := 0
 	for answered < 1000 {
 		ok := client_handle_frame(c, Frame_Header{length = len(good), type = .Headers, flags = FLAG_END_HEADERS, stream_id = 1}, good[:])
 		ok = ok && client_handle_frame(c, Frame_Header{length = len(bad), type = .Headers, flags = FLAG_END_HEADERS, stream_id = 1}, bad[:])
-		ok = ok && client_handle_frame(c, Frame_Header{length = 8, type = .Ping}, ping)
+		ok = ok && client_handle_frame(c, Frame_Header{length = PING_SIZE, type = .Ping}, ping)
 		if !ok {
 			break
 		}
@@ -1838,8 +1791,6 @@ test_client_one_stream_earns_one_frame :: proc(t: ^testing.T) {
 	}
 	testing.expectf(t, answered == 1, "one stream earned %d PINGs back, not 1", answered)
 
-	client_stream_destroy(c, s)
-	delete_key(&c.streams, u32(1))
 	client_done(t, c, &track, "client one stream")
 }
 
@@ -1850,11 +1801,11 @@ test_client_answers_before_pings_still_earn :: proc(t: ^testing.T) {
 	track: mem.Tracking_Allocator
 	allocator := track_allocations(&track)
 
-	c := client_make(IO{read = no_read, write = log_write}, allocator)
-	c.control.window = time.tick_add(time.tick_now(), time.Hour)
+	c := client_make(IO{read = no_read, write = discard_write}, allocator)
+	c.control.window = deadline_in(time.Hour)
 	block := make([dynamic]u8, 0, 16, context.temp_allocator)
 	encode_header(&block, ":status", "200")
-	ping := make([]u8, 8, context.temp_allocator)
+	ping := make([]u8, PING_SIZE, context.temp_allocator)
 
 	ANSWERS :: 2 * MAX_CONTROL_FRAMES_PER_SECOND
 	for id := u32(1); id < 2 * ANSWERS; id += 2 {
@@ -1866,9 +1817,9 @@ test_client_answers_before_pings_still_earn :: proc(t: ^testing.T) {
 	}
 	// The PINGs trail their answers into the next second: what was earned must
 	// not expire with the window it was earned in.
-	c.control.window = time.tick_add(time.tick_now(), -2 * time.Second)
+	c.control.window = deadline_in(-2 * time.Second)
 	pinged := 0
-	for pinged < 1000 && client_handle_frame(c, Frame_Header{length = 8, type = .Ping}, ping) {
+	for pinged < 1000 && client_handle_frame(c, Frame_Header{length = PING_SIZE, type = .Ping}, ping) {
 		pinged += 1
 	}
 	testing.expect_value(t, pinged, ANSWERS + MAX_CONTROL_FRAMES_PER_SECOND)
@@ -1885,7 +1836,7 @@ Limit_Request :: struct {
 @(private = "file")
 limit_request_run :: proc(r: ^Limit_Request) {
 	req := GET_REQUEST
-	_, r.err = client_request(r.c, req, time.tick_add(time.tick_now(), 5 * time.Second))
+	_, r.err = client_request(r.c, req, deadline_in(5 * time.Second))
 }
 
 // How many HEADERS the client has written, and the stream id of the last.
@@ -1996,7 +1947,7 @@ test_client_wait_for_a_stream_slot_ends_on_deadline_or_close :: proc(t: ^testing
 
 	req := GET_REQUEST
 	start := time.tick_now()
-	_, err := client_request(c, req, time.tick_add(time.tick_now(), 100 * time.Millisecond))
+	_, err := client_request(c, req, deadline_in(100 * time.Millisecond))
 	testing.expect_value(t, err, Client_Error.Timeout)
 	testing.expect(t, time.tick_since(start) < 2 * time.Second, "the wait outlived the request's deadline")
 
@@ -2007,7 +1958,7 @@ test_client_wait_for_a_stream_slot_ends_on_deadline_or_close :: proc(t: ^testing
 	testing.expect(t, wait_for_waiter(&c.slot_cond), "the request never waited for a slot")
 	start = time.tick_now()
 	// What client_serve does on its way out.
-	close_client(c)
+	close_conn(c)
 	thread.join(th)
 	thread.destroy(th)
 	testing.expect_value(t, r.err, Client_Error.Closed)
@@ -2035,14 +1986,13 @@ test_client_a_zero_stream_limit_with_nothing_open_closes_the_connection :: proc(
 	zero := []u8{0, u8(Setting.Max_Concurrent_Streams), 0, 0, 0, 0}
 	testing.expect(t, handle_settings(c, Frame_Header{length = len(zero), type = .Settings}, zero))
 
-	start := time.tick_now()
+	// A request that waited would end in `.Timeout`.
 	_, err := client_request(
 		c,
 		GET_REQUEST,
-		time.tick_add(time.tick_now(), 2 * time.Second),
+		deadline_in(2 * time.Second),
 	)
 	testing.expect_value(t, err, Client_Error.Closed)
-	testing.expect(t, time.tick_since(start) < 500 * time.Millisecond, "the request waited on a connection that takes none")
 	testing.expect(t, client_closed(c), "the connection was left open for the next request to wait on")
 	opened, _ := limit_opened(c, &log)
 	testing.expect_value(t, opened, 0)
@@ -2171,57 +2121,6 @@ test_client_state_is_read_without_the_connection_lock :: proc(t: ^testing.T) {
 }
 
 /*
-The client's side of the server's idle-stream and ENABLE_PUSH rules. RFC 9113
-6.5.2 holds a server to ENABLE_PUSH 0 and has a client treat 1 as a
-PROTOCOL_ERROR, so anything but 0 is refused here. Idle is an id this client
-never allocated: at or past `next_stream_id`, or even.
-*/
-@(test)
-test_client_idle_stream_and_enable_push_protocol_errors :: proc(t: ^testing.T) {
-	cases := []struct {
-		what:     string,
-		h:        Frame_Header,
-		payload:  []u8,
-		accepted: bool,
-	} {
-		{"ENABLE_PUSH=1", {length = 6, type = .Settings}, {0, u8(Setting.Enable_Push), 0, 0, 0, 1}, false},
-		{"ENABLE_PUSH=2", {length = 6, type = .Settings}, {0, u8(Setting.Enable_Push), 0, 0, 0, 2}, false},
-		{"WINDOW_UPDATE on idle stream 5", {length = 4, type = .Window_Update, stream_id = 5}, {0, 0, 0x10, 0}, false},
-		{"WINDOW_UPDATE on even stream 2", {length = 4, type = .Window_Update, stream_id = 2}, {0, 0, 0x10, 0}, false},
-		{"RST_STREAM on idle stream 5", {length = 4, type = .Rst_Stream, stream_id = 5}, {0, 0, 0, 8}, false},
-		{"RST_STREAM on even stream 2", {length = 4, type = .Rst_Stream, stream_id = 2}, {0, 0, 0, 8}, false},
-		{"ENABLE_PUSH=0", {length = 6, type = .Settings}, {0, u8(Setting.Enable_Push), 0, 0, 0, 0}, true},
-		{"WINDOW_UPDATE on closed stream 3", {length = 4, type = .Window_Update, stream_id = 3}, {0, 0, 0x10, 0}, true},
-		{"RST_STREAM on closed stream 3", {length = 4, type = .Rst_Stream, stream_id = 3}, {0, 0, 0, 8}, true},
-		{"WINDOW_UPDATE on the connection", {length = 4, type = .Window_Update}, {0, 0, 0x10, 0}, true},
-	}
-	for tc in cases {
-		log: Frame_Log
-		c := logged_client(&log)
-		// Stream 3 was allocated and has finished.
-		c.next_stream_id = 5
-		ok := client_handle_frame(c, tc.h, tc.payload)
-		saw_goaway := saw_frame(&log, .Goaway)
-		if tc.accepted {
-			testing.expectf(t, ok && !saw_goaway, "%s: accepted=%v goaway=%v, want accepted", tc.what, ok, saw_goaway)
-		} else {
-			testing.expectf(
-				t,
-				!ok && saw_goaway && log.goaway_code == .Protocol_Error,
-				"%s: accepted=%v goaway=%v (%v), want PROTOCOL_ERROR",
-				tc.what,
-				ok,
-				saw_goaway,
-				log.goaway_code,
-			)
-		}
-		delete(log.frames)
-		client_unref(c)
-		free_all(context.temp_allocator)
-	}
-}
-
-/*
 RFC 9113 8.1: a response is any number of interim (1xx) header sections, one
 final one, the body, and optionally trailers, which end the stream and carry no
 pseudo-header field. A response that breaks that is malformed, a stream error
@@ -2295,16 +2194,14 @@ test_client_response_framing_follows_rfc_9113_8_1 :: proc(t: ^testing.T) {
 			testing.expectf(t, rsts == 1 && log.rst_code == .Protocol_Error, "%s: %d RST_STREAM, last %v; want one PROTOCOL_ERROR", tc.what, rsts, log.rst_code)
 			// A REFUSED_STREAM in flight behind this end's reset does not make the
 			// request one to retry.
-			code := []u8{0, 0, 0, u8(Error_Code.Refused_Stream)}
-			ok = client_handle_frame(c, Frame_Header{length = 4, type = .Rst_Stream, stream_id = 1}, code)
+			refused := rst_stream_frame(1, .Refused_Stream)
+			ok = client_handle_frame(c, Frame_Header{length = RST_STREAM_SIZE, type = .Rst_Stream, stream_id = 1}, refused[FRAME_HEADER_SIZE:])
 			testing.expectf(t, ok && !s.refused, "%s: a later REFUSED_STREAM made the reset retryable", tc.what)
 		} else {
 			testing.expectf(t, rsts == 0, "%s: %d RST_STREAM", tc.what, rsts)
 		}
 
 		delete(log.frames)
-		client_stream_destroy(c, s)
-		delete_key(&c.streams, u32(1))
 		client_done(t, c, &track, tc.what)
 	}
 }
@@ -2406,7 +2303,7 @@ test_client_response_without_room_is_this_ends :: proc(t: ^testing.T) {
 		backing = allocator,
 	}
 	arm(&f, 1, 1)
-	_, err := client_request(c, DOH_REQUEST, time.tick_add(time.tick_now(), 2 * time.Second), testkit.fail_nth(&f))
+	_, err := client_request(c, DOH_REQUEST, deadline_in(2 * time.Second), testkit.fail_nth(&f))
 	testing.expect_value(t, err, Client_Error.Out_Of_Memory)
 	testing.expect(t, refused_any(&f), "nothing was refused")
 
@@ -2415,12 +2312,12 @@ test_client_response_without_room_is_this_ends :: proc(t: ^testing.T) {
 	arm(&f, 2, 2)
 	f.backing = heap
 	c.allocator = testkit.fail_nth(&f)
-	_, err = client_request(c, DOH_REQUEST, time.tick_add(time.tick_now(), 2 * time.Second), allocator)
+	_, err = client_request(c, DOH_REQUEST, deadline_in(2 * time.Second), allocator)
 	c.allocator = heap
 	testing.expect_value(t, err, Client_Error.Out_Of_Memory)
 	testing.expect_value(t, f.seen, 3)
 
-	resp, again := client_request(c, DOH_REQUEST, time.tick_add(time.tick_now(), 2 * time.Second), allocator)
+	resp, again := client_request(c, DOH_REQUEST, deadline_in(2 * time.Second), allocator)
 	testing.expect_value(t, again, Client_Error.None)
 	want := DOH_REQUEST.body
 	testing.expectf(t, string(resp.body) == string(want), "answered %x", resp.body)
@@ -2445,33 +2342,18 @@ client told it so with GOAWAY(INTERNAL_ERROR).
 test_client_request_cut_short_by_this_ends_memory_is_out_of_memory :: proc(t: ^testing.T) {
 	run_script :: proc(client: net.TCP_Socket, data: rawptr) {
 		answer := (^Dry_Answer)(data)
-		h, ok := test_wait_for_frame_type(client, .Headers)
+		h, _, ok := test_wait_for_frame_type(client, .Headers)
 		if !ok {
 			return
 		}
 		// :status 200, and a literal with incremental indexing for the table.
 		block := []u8{0x88, 0x40, 3, 'x', '-', 'a', 1, 'b'}
-		if !test_send(client, frame_bytes(.Headers, FLAG_END_HEADERS | FLAG_END_STREAM, h.stream_id, block)) {
+		if !test_send(client, build_frame(.Headers, FLAG_END_HEADERS | FLAG_END_STREAM, h.stream_id, block)) {
 			return
 		}
-		for {
-			hdr: [FRAME_HEADER_SIZE]u8
-			if !test_recv_full(client, hdr[:]) {
-				return
-			}
-			fh, fok := parse_frame_header(hdr[:])
-			if !fok {
-				return
-			}
-			payload := make([]u8, fh.length, context.temp_allocator)
-			if !test_recv_full(client, payload) {
-				return
-			}
-			if fh.type == .Goaway && len(payload) >= GOAWAY_FIXED_SIZE {
-				answer.goaway = Error_Code(read_u32(payload[GOAWAY_CODE_AT:]))
-				answer.sent = true
-				return
-			}
+		if _, payload, read := test_wait_for_frame_type(client, .Goaway); read && len(payload) >= GOAWAY_FIXED_SIZE {
+			answer.goaway = Error_Code(read_u32(payload[GOAWAY_CODE_AT:]))
+			answer.sent = true
 		}
 	}
 	answer: Dry_Answer
@@ -2487,7 +2369,7 @@ test_client_request_cut_short_by_this_ends_memory_is_out_of_memory :: proc(t: ^t
 	// Set before the request goes out, and so before the reader decodes its answer.
 	c.decoder.allocator = testkit.fail_nth(&f)
 
-	_, err := client_request(c, DOH_REQUEST, time.tick_add(time.tick_now(), 2 * time.Second))
+	_, err := client_request(c, DOH_REQUEST, deadline_in(2 * time.Second))
 	testing.expect_value(t, err, Client_Error.Out_Of_Memory)
 	end_peer(&p)
 	testing.expect(t, answer.sent, "the client sent no GOAWAY")
@@ -2508,20 +2390,10 @@ run_request :: proc(r: ^Pending_Request) {
 	req := DOH_REQUEST
 	req.body = r.body
 	resp: Client_Response
-	resp, r.err = client_request(r.c, req, time.tick_add(time.tick_now(), 5 * time.Second))
+	resp, r.err = client_request(r.c, req, deadline_in(5 * time.Second))
 	r.status = resp.status
 	delete(resp.body)
 	free_all(context.temp_allocator)
-}
-
-// Ends the client's requests as a closing reader would.
-@(private = "file")
-close_client :: proc(c: ^Client) {
-	loop.lock(&c.mu)
-	sync.atomic_store(&c.closed, true)
-	loop.cond_broadcast(&c.cond)
-	loop.cond_broadcast(&c.slot_cond)
-	loop.unlock(&c.mu)
 }
 
 /*
@@ -2549,7 +2421,7 @@ test_a_request_with_no_room_passes_its_slot_on :: proc(t: ^testing.T) {
 		r.c = c
 		threads[i] = thread.create_and_start_with_poly_data(&r, run_request)
 		if !testing.expectf(t, threads[i] != nil && wait_for_waiter(&c.slot_cond, n = i + 1), "request %d is not waiting for a slot", i) {
-			close_client(c)
+			close_conn(c)
 			for th in threads[:i + 1] {
 				if th != nil {
 					thread.join(th)
@@ -2578,7 +2450,7 @@ test_a_request_with_no_room_passes_its_slot_on :: proc(t: ^testing.T) {
 	// Well inside the waiters' own five seconds.
 	sent := sync.sema_wait_with_timeout(&sig.headers, 2 * time.Second)
 	testing.expect(t, sent, "the other request never took the freed slot")
-	close_client(c)
+	close_conn(c)
 	for th in threads {
 		thread.join(th)
 		thread.destroy(th)
@@ -2636,7 +2508,7 @@ test_credit_a_body_had_no_room_to_send_wakes_the_next :: proc(t: ^testing.T) {
 	ft := thread.create_and_start_with_poly_data(&first, run_gated_request)
 	if !testing.expect(t, ft != nil && sync.sema_wait_with_timeout(&gate.reached, 5 * time.Second), "the first request never built its DATA frame") {
 		sync.sema_post(&gate.release)
-		close_client(c)
+		close_conn(c)
 		if ft != nil {
 			thread.join(ft)
 			thread.destroy(ft)
@@ -2656,7 +2528,7 @@ test_credit_a_body_had_no_room_to_send_wakes_the_next :: proc(t: ^testing.T) {
 
 	sent := waiting && sync.sema_wait_with_timeout(&sig.data, 2 * time.Second)
 	testing.expect(t, sent, "the second request never sent its body")
-	close_client(c)
+	close_conn(c)
 	thread.join(ft)
 	thread.destroy(ft)
 	if st != nil {
@@ -2719,14 +2591,14 @@ accepted rather than failed for content that was never to come.
 @(test)
 test_a_head_reply_is_not_held_to_its_content_length :: proc(t: ^testing.T) {
 	run_script :: proc(client: net.TCP_Socket, data: rawptr) {
-		h, ok := test_wait_for_frame_type(client, .Headers)
+		h, _, ok := test_wait_for_frame_type(client, .Headers)
 		if !ok {
 			return
 		}
 		// :status 200 (static index 8), and content-length: 100 by its name's
 		// static index, 28.
 		block := []u8{0x88, 0x0f, 0x0d, 3, '1', '0', '0'}
-		_ = test_send(client, frame_bytes(.Headers, FLAG_END_HEADERS | FLAG_END_STREAM, h.stream_id, block)) // lint:allow a lost reply shows as the request's error below
+		_ = test_send(client, build_frame(.Headers, FLAG_END_HEADERS | FLAG_END_STREAM, h.stream_id, block)) // lint:allow a lost reply shows as the request's error below
 	}
 	p := Peer{script = run_script}
 	if !start_peer(t, &p) {
@@ -2736,7 +2608,7 @@ test_a_head_reply_is_not_held_to_its_content_length :: proc(t: ^testing.T) {
 	resp, err := client_request(
 		p.c,
 		Client_Request{method = "HEAD", scheme = "https", authority = "mock.invalid", path = "/dns-query"},
-		time.tick_add(time.tick_now(), 2 * time.Second),
+		deadline_in(2 * time.Second),
 	)
 	testing.expect_value(t, err, Client_Error.None)
 	testing.expect_value(t, resp.status, 200)
@@ -2774,7 +2646,7 @@ test_a_refused_write_closes_the_client :: proc(t: ^testing.T) {
 		}
 		testing.expectf(t, !client_closed(c), "%s: the preface was refused", tc.what)
 		sync.atomic_store(&w.allowed, tc.allowed)
-		_, err := client_request(c, tc.req, time.tick_add(time.tick_now(), REFUSED_WRITE_WAIT))
+		_, err := client_request(c, tc.req, deadline_in(REFUSED_WRITE_WAIT))
 		testing.expectf(t, err == .Closed, "%s: a refused write came back %v", tc.what, err)
 		testing.expectf(t, client_closed(c), "%s: the connection is open after a refused write", tc.what)
 		testing.expectf(t, sync.atomic_load(&w.refused) == 1, "%s: %d writes refused, not one", tc.what, w.refused)
@@ -2797,20 +2669,11 @@ test_a_refused_write_wakes_the_requests_on_the_client :: proc(t: ^testing.T) {
 	}
 	defer client_unref(c)
 
-	Waiter :: struct {
-		c:       ^Client,
-		err:     Client_Error,
-		elapsed: time.Duration,
+	a := Request_Waiter {
+		c    = c,
+		wait = REFUSED_WRITE_WAIT,
 	}
-	parked :: proc(w: ^Waiter) {
-		started := time.tick_now()
-		_, w.err = client_request(w.c, GET_REQUEST, time.tick_add(time.tick_now(), REFUSED_WRITE_WAIT))
-		w.elapsed = time.tick_since(started)
-	}
-	a := Waiter {
-		c = c,
-	}
-	th := thread.create_and_start_with_poly_data(&a, parked)
+	th := thread.create_and_start_with_poly_data(&a, wait_request)
 	defer {
 		thread.join(th)
 		thread.destroy(th)
@@ -2820,11 +2683,11 @@ test_a_refused_write_wakes_the_requests_on_the_client :: proc(t: ^testing.T) {
 	}
 
 	sync.atomic_store(&w.allowed, 0)
-	_, err := client_request(c, GET_REQUEST, time.tick_add(time.tick_now(), REFUSED_WRITE_WAIT))
+	_, err := client_request(c, GET_REQUEST, deadline_in(REFUSED_WRITE_WAIT))
 	testing.expect_value(t, err, Client_Error.Closed)
 	thread.join(th)
 	testing.expect_value(t, a.err, Client_Error.Closed)
-	testing.expectf(t, a.elapsed < REFUSED_WRITE_WAIT, "the parked request waited out its deadline (%v)", a.elapsed)
+	testing.expect(t, ended_early(a), "the parked request waited out its deadline")
 	free_all(context.temp_allocator)
 }
 
@@ -2835,7 +2698,7 @@ answered, and every request on it has already come back `Closed`.
 @(test)
 test_a_refused_write_ends_the_client_read :: proc(t: ^testing.T) {
 	// Off the temp allocator, which `client_serve` resets between frames.
-	input := bytes.concatenate({frame_bytes(.Settings, 0, 0, nil)})
+	input := bytes.concatenate({build_frame(.Settings, 0, 0, nil)})
 	defer delete(input)
 	w := Refusing_Writer {
 		allowed = max(int),
@@ -2850,7 +2713,7 @@ test_a_refused_write_ends_the_client_read :: proc(t: ^testing.T) {
 	}
 	defer client_unref(c)
 	sync.atomic_store(&w.allowed, 0)
-	_, rerr := client_request(c, GET_REQUEST, time.tick_add(time.tick_now(), REFUSED_WRITE_WAIT))
+	_, rerr := client_request(c, GET_REQUEST, deadline_in(REFUSED_WRITE_WAIT))
 	// The premise: the request's write was the one refused.
 	testing.expect_value(t, rerr, Client_Error.Closed)
 

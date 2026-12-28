@@ -11,17 +11,17 @@ handler would notice.
 */
 @(test)
 test_an_open_header_block_takes_only_its_continuation :: proc(t: ^testing.T) {
-	ping := [8]u8{}
+	ping := [PING_SIZE]u8{}
 	cases := []struct {
 		name:  string,
 		frame: []u8,
 		ok:    bool,
 	}{
-		{"its CONTINUATION", frame_bytes(.Continuation, 0, 1, nil), true},
-		{"a CONTINUATION on another stream", frame_bytes(.Continuation, 0, 3, nil), false},
-		{"a PING", frame_bytes(.Ping, 0, 0, ping[:]), false},
-		{"HEADERS on another stream", frame_bytes(.Headers, FLAG_END_HEADERS, 3, nil), false},
-		{"DATA on its stream", frame_bytes(.Data, 0, 1, nil), false},
+		{"its CONTINUATION", build_frame(.Continuation, 0, 1, nil), true},
+		{"a CONTINUATION on another stream", build_frame(.Continuation, 0, 3, nil), false},
+		{"a PING", build_frame(.Ping, 0, 0, ping[:]), false},
+		{"HEADERS on another stream", build_frame(.Headers, FLAG_END_HEADERS, 3, nil), false},
+		{"DATA on its stream", build_frame(.Data, 0, 1, nil), false},
 	}
 	for c in cases {
 		w := Wire {

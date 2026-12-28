@@ -91,7 +91,7 @@ test_a_body_with_no_window_is_left_on_its_stream :: proc(t: ^testing.T) {
 
 	// Credit for part of it: that part goes out, the stream stays.
 	clear(&log.frames)
-	testing.expect(t, handle_window_update(c, Frame_Header{length = 4, type = .Window_Update, stream_id = 1}, []u8{0, 0, 0, 4}), "a frame the case builds on was refused")
+	testing.expect(t, handle_window_update(c, Frame_Header{length = WINDOW_UPDATE_SIZE, type = .Window_Update, stream_id = 1}, []u8{0, 0, 0, 4}), "a frame the case builds on was refused")
 	testing.expect(t, send_deferred(c, credit = true), "send_deferred failed")
 	bytes, ended := data_written(&log, 1)
 	testing.expect_value(t, bytes, 4)
@@ -100,7 +100,7 @@ test_a_body_with_no_window_is_left_on_its_stream :: proc(t: ^testing.T) {
 
 	// The rest: the body is through, the stream retired and its block released.
 	clear(&log.frames)
-	testing.expect(t, handle_window_update(c, Frame_Header{length = 4, type = .Window_Update, stream_id = 1}, []u8{0, 0, 1, 0}), "a frame the case builds on was refused")
+	testing.expect(t, handle_window_update(c, Frame_Header{length = WINDOW_UPDATE_SIZE, type = .Window_Update, stream_id = 1}, []u8{0, 0, 1, 0}), "a frame the case builds on was refused")
 	testing.expect(t, send_deferred(c, credit = true), "send_deferred failed")
 	bytes, ended = data_written(&log, 1)
 	testing.expect_value(t, bytes, 6)
@@ -121,9 +121,7 @@ connection's is the frame that lets the body out.
 */
 @(test)
 test_a_left_body_goes_out_as_serve_reads_credit :: proc(t: ^testing.T) {
-	increment := [4]u8{0, 0, 1, 0}
-	shut := [6]u8{0, u8(Setting.Initial_Window_Size), 0, 0, 0, 0}
-	opened := [6]u8{0, u8(Setting.Initial_Window_Size), 0, 0, 1, 0}
+	opened := [SETTING_SIZE]u8{0, u8(Setting.Initial_Window_Size), 0, 0, 1, 0}
 	Row :: struct {
 		name:        string,
 		// The connection's send window when `serve` starts.
@@ -135,20 +133,18 @@ test_a_left_body_goes_out_as_serve_reads_credit :: proc(t: ^testing.T) {
 		allocator := track_allocations(&track)
 		released: Released
 		// Built here: each row's `conn_done` resets the temp allocator.
-		credit := frame_bytes(.Settings, 0, 0, opened[:])
+		credit := build_frame(.Settings, 0, 0, opened[:])
 		if row.conn_window == 0 {
-			credit = bytes.concatenate({frame_bytes(.Window_Update, 0, 1, increment[:]), frame_bytes(.Window_Update, 0, 0, increment[:])}, context.temp_allocator)
+			credit = bytes.concatenate({one_more_credit(1), one_more_credit(0)}, context.temp_allocator)
 		}
 
-		input := serve_input(frame_bytes(.Settings, 0, 0, shut[:]), frame_bytes(.Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 1, request_block()), credit)
+		input := serve_input(shut_window(), build_frame(.Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 1, request_block()), credit)
 		defer delete(input)
 		harness := serve_harness(input)
 		defer serve_harness_destroy(&harness)
-		c := make_conn(IO{user = &harness, read = wire_read, write = serve_harness_write}, answer_owned, &released, allocator)
+		c := owned_conn(IO{user = &harness, read = wire_read, write = serve_harness_write}, &released, allocator)
 		defer conn_done(t, c, &track, row.name)
-		c.release = count_release
 		c.send_window = row.conn_window
-		c.write_timeout = REGRESSION_WAIT
 
 		serve(c)
 
@@ -170,24 +166,20 @@ test_a_drain_ended_by_a_left_body_reads_no_further :: proc(t: ^testing.T) {
 	track: mem.Tracking_Allocator
 	allocator := track_allocations(&track)
 	released: Released
-	shut := [6]u8{0, u8(Setting.Initial_Window_Size), 0, 0, 0, 0}
-	increment := [4]u8{0, 0, 1, 0}
 	ping := [PING_SIZE]u8{}
-	trailing := frame_bytes(.Ping, 0, 0, ping[:])
+	trailing := build_frame(.Ping, 0, 0, ping[:])
 	input := serve_input(
-		frame_bytes(.Settings, 0, 0, shut[:]),
-		frame_bytes(.Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 1, request_block()),
-		frame_bytes(.Goaway, 0, 0, goaway_payload(1)),
-		frame_bytes(.Window_Update, 0, 1, increment[:]),
+		shut_window(),
+		build_frame(.Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 1, request_block()),
+		build_frame(.Goaway, 0, 0, goaway_payload(1)),
+		one_more_credit(1),
 		trailing,
 	)
 	defer delete(input)
 	harness := serve_harness(input)
 	defer serve_harness_destroy(&harness)
-	c := make_conn(IO{user = &harness, read = wire_read, write = serve_harness_write}, answer_owned, &released, allocator)
+	c := owned_conn(IO{user = &harness, read = wire_read, write = serve_harness_write}, &released, allocator)
 	defer conn_done(t, c, &track, "drain ended by a left body")
-	c.release = count_release
-	c.write_timeout = REGRESSION_WAIT
 
 	serve(c)
 
@@ -249,28 +241,24 @@ test_a_drain_writes_a_left_body_as_credit_comes :: proc(t: ^testing.T) {
 	track: mem.Tracking_Allocator
 	allocator := track_allocations(&track)
 	released: Released
-	shut := [6]u8{0, u8(Setting.Initial_Window_Size), 0, 0, 0, 0}
-	increment := [4]u8{0, 0, 1, 0}
 	ping := [PING_SIZE]u8{}
 	head := serve_input(
-		frame_bytes(.Settings, 0, 0, shut[:]),
-		frame_bytes(.Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 1, request_block()),
+		shut_window(),
+		build_frame(.Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 1, request_block()),
 		allocator = context.temp_allocator,
 	)
-	past := frame_bytes(.Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 3, request_block())
-	trailing := frame_bytes(.Ping, 0, 0, ping[:])
+	past := build_frame(.Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 3, request_block())
+	trailing := build_frame(.Ping, 0, 0, ping[:])
 	// Off the temp allocator, which `serve` resets between frames.
-	input := bytes.concatenate({head, past, frame_bytes(.Window_Update, 0, 1, increment[:]), trailing})
+	input := bytes.concatenate({head, past, one_more_credit(1), trailing})
 	defer delete(input)
 	sh := Stopping_Harness {
 		h       = serve_harness(input),
 		stop_at = len(head),
 	}
 	defer serve_harness_destroy(&sh.h)
-	c := make_conn(IO{user = &sh, read = stopping_read, write = serve_harness_write}, answer_owned, &released, allocator)
+	c := owned_conn(IO{user = &sh, read = stopping_read, write = serve_harness_write}, &released, allocator)
 	defer conn_done(t, c, &track, "drain writing a left body")
-	c.release = count_release
-	c.write_timeout = REGRESSION_WAIT
 	c.stop = &sh.stop
 
 	serve(c)
@@ -312,21 +300,19 @@ test_a_drain_reads_on_only_from_a_frames_start :: proc(t: ^testing.T) {
 		{name = "partway through a frame header", cut_into = 4},
 		{name = "partway through a payload", cut_into = FRAME_HEADER_SIZE + 2},
 	}
-	shut := [6]u8{0, u8(Setting.Initial_Window_Size), 0, 0, 0, 0}
-	increment := [4]u8{0, 0, 1, 0}
 	ping := [PING_SIZE]u8{}
 	for row in rows {
 		track: mem.Tracking_Allocator
 		allocator := track_allocations(&track)
 		released: Released
 		head := serve_input(
-			frame_bytes(.Settings, 0, 0, shut[:]),
-			frame_bytes(.Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 1, request_block()),
+			shut_window(),
+			build_frame(.Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 1, request_block()),
 			allocator = context.temp_allocator,
 		)
 		trailing_len := FRAME_HEADER_SIZE + len(ping)
 		// Off the temp allocator, which `serve` resets between frames.
-		input := bytes.concatenate({head, frame_bytes(.Window_Update, 0, 1, increment[:]), frame_bytes(.Ping, 0, 0, ping[:])})
+		input := bytes.concatenate({head, one_more_credit(1), build_frame(.Ping, 0, 0, ping[:])})
 		defer delete(input)
 		sh := Stopping_Harness {
 			h       = serve_harness(input),
@@ -334,11 +320,9 @@ test_a_drain_reads_on_only_from_a_frames_start :: proc(t: ^testing.T) {
 			fail_at = len(head) + row.cut_into,
 		}
 		defer serve_harness_destroy(&sh.h)
-		c := make_conn(IO{user = &sh, read = stopping_read, write = serve_harness_write}, answer_owned, &released, allocator)
+		c := owned_conn(IO{user = &sh, read = stopping_read, write = serve_harness_write}, &released, allocator)
 		defer conn_done(t, c, &track, row.name)
-		c.release = count_release
-		c.write_timeout = REGRESSION_WAIT
-		c.stop = &sh.stop
+				c.stop = &sh.stop
 
 		serve(c)
 
@@ -362,15 +346,13 @@ test_a_drain_decodes_an_open_header_block_for_no_stream :: proc(t: ^testing.T) {
 	track: mem.Tracking_Allocator
 	allocator := track_allocations(&track)
 	released: Released
-	shut := [6]u8{0, u8(Setting.Initial_Window_Size), 0, 0, 0, 0}
-	increment := [4]u8{0, 0, 1, 0}
 	ping := [PING_SIZE]u8{}
 	block := request_block()
 	half := len(block) / 2
 	head := serve_input(
-		frame_bytes(.Settings, 0, 0, shut[:]),
-		frame_bytes(.Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 1, block),
-		frame_bytes(.Headers, FLAG_END_STREAM, 3, block[:half]),
+		shut_window(),
+		build_frame(.Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 1, block),
+		build_frame(.Headers, FLAG_END_STREAM, 3, block[:half]),
 		allocator = context.temp_allocator,
 	)
 	trailing_len := FRAME_HEADER_SIZE + len(ping)
@@ -378,9 +360,9 @@ test_a_drain_decodes_an_open_header_block_for_no_stream :: proc(t: ^testing.T) {
 	input := bytes.concatenate(
 		{
 			head,
-			frame_bytes(.Continuation, FLAG_END_HEADERS, 3, block[half:]),
-			frame_bytes(.Window_Update, 0, 1, increment[:]),
-			frame_bytes(.Ping, 0, 0, ping[:]),
+			build_frame(.Continuation, FLAG_END_HEADERS, 3, block[half:]),
+			one_more_credit(1),
+			build_frame(.Ping, 0, 0, ping[:]),
 		},
 	)
 	defer delete(input)
@@ -389,10 +371,8 @@ test_a_drain_decodes_an_open_header_block_for_no_stream :: proc(t: ^testing.T) {
 		stop_at = len(head),
 	}
 	defer serve_harness_destroy(&sh.h)
-	c := make_conn(IO{user = &sh, read = stopping_read, write = serve_harness_write}, answer_owned, &released, allocator)
+	c := owned_conn(IO{user = &sh, read = stopping_read, write = serve_harness_write}, &released, allocator)
 	defer conn_done(t, c, &track, "drain past an open header block")
-	c.release = count_release
-	c.write_timeout = REGRESSION_WAIT
 	c.stop = &sh.stop
 
 	serve(c)
@@ -543,17 +523,16 @@ test_a_drain_says_a_connection_error_with_its_code :: proc(t: ^testing.T) {
 		code: Error_Code,
 	}
 	rows := [?]Row{{name = "an oversized frame", code = .Frame_Size_Error}, {name = "RST_STREAM on an idle stream", code = .Protocol_Error}}
-	shut := [6]u8{0, u8(Setting.Initial_Window_Size), 0, 0, 0, 0}
 	for row in rows {
 		track: mem.Tracking_Allocator
 		allocator := track_allocations(&track)
 		released: Released
 		head := serve_input(
-			frame_bytes(.Settings, 0, 0, shut[:]),
-			frame_bytes(.Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 1, request_block()),
+			shut_window(),
+			build_frame(.Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 1, request_block()),
 			allocator = context.temp_allocator,
 		)
-		bad := oversized[:] if row.code == .Frame_Size_Error else frame_bytes(.Rst_Stream, 0, 7, cancel[:])
+		bad := oversized[:] if row.code == .Frame_Size_Error else build_frame(.Rst_Stream, 0, 7, cancel[:])
 		input := bytes.concatenate({head, bad})
 		defer delete(input)
 		sh := Stopping_Harness {
@@ -561,11 +540,9 @@ test_a_drain_says_a_connection_error_with_its_code :: proc(t: ^testing.T) {
 			stop_at = len(head),
 		}
 		defer serve_harness_destroy(&sh.h)
-		c := make_conn(IO{user = &sh, read = stopping_read, write = serve_harness_write}, answer_owned, &released, allocator)
+		c := owned_conn(IO{user = &sh, read = stopping_read, write = serve_harness_write}, &released, allocator)
 		defer conn_done(t, c, &track, row.name)
-		c.release = count_release
-		c.write_timeout = REGRESSION_WAIT
-		c.stop = &sh.stop
+				c.stop = &sh.stop
 
 		serve(c)
 
@@ -634,7 +611,7 @@ stream, a failed read, or once `REGRESSION_WAIT` has run out.
 */
 @(private = "file")
 read_frames :: proc(fd: linux.Fd, got: ^[dynamic]u8, until: Maybe(Frame_Type) = nil) -> bool {
-	deadline := time.tick_add(time.tick_now(), REGRESSION_WAIT)
+	deadline := deadline_in(REGRESSION_WAIT)
 	type, wanted := until.?
 	for {
 		pos := 0
@@ -677,9 +654,7 @@ test_a_drain_reads_credit_past_the_shutdown_interrupt :: proc(t: ^testing.T) {
 	if !testing.expect_value(t, ferr, linux.Errno.NONE) || !testing.expect_value(t, linux.fcntl(fds[0], linux.F_SETFL, flags + {.NONBLOCK}), linux.Errno.NONE) {
 		return
 	}
-	shut := [6]u8{0, u8(Setting.Initial_Window_Size), 0, 0, 0, 0}
-	increment := [4]u8{0, 0, 1, 0}
-	head := serve_input(frame_bytes(.Settings, 0, 0, shut[:]), frame_bytes(.Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 1, request_block()))
+	head := serve_input(shut_window(), build_frame(.Headers, FLAG_END_HEADERS | FLAG_END_STREAM, 1, request_block()))
 	defer delete(head)
 	if !testing.expect(t, socket_serve_write(&Socket_Serve{fd = fds[1]}, head), "cannot send the request") {
 		return
@@ -706,9 +681,7 @@ test_a_drain_reads_credit_past_the_shutdown_interrupt :: proc(t: ^testing.T) {
 		fd      = fds[0],
 		stop_at = len(head),
 	}
-	c := make_conn(IO{user = &s, read = socket_serve_read, write = socket_serve_write}, answer_owned, &released, allocator)
-	c.release = count_release
-	c.write_timeout = REGRESSION_WAIT
+	c := owned_conn(IO{user = &s, read = socket_serve_read, write = socket_serve_write}, &released, allocator)
 	c.stop = &s.stop
 	s.c = c
 	h, spawned := loop.spawn(l, proc(data: rawptr) {
@@ -728,7 +701,7 @@ test_a_drain_reads_credit_past_the_shutdown_interrupt :: proc(t: ^testing.T) {
 
 	got := make([dynamic]u8, allocator)
 	if testing.expect(t, read_frames(fds[1], &got, Frame_Type.Goaway), "no GOAWAY") {
-		credit := frame_bytes(.Window_Update, 0, 1, increment[:])
+		credit := one_more_credit(1)
 		testing.expect(t, socket_serve_write(&Socket_Serve{fd = fds[1]}, credit), "cannot send the credit")
 	}
 	if !testing.expect(t, sync.sema_wait_with_timeout(&s.done, REGRESSION_WAIT), "serve never returned") {
@@ -755,9 +728,10 @@ ANSWER_SIZE :: 100
 // Answers inline with an owned body, on the reader, as a handler with no loop does.
 @(private = "file")
 answer_owned :: proc(c: ^Conn, req: ^Request) {
+	id := req.stream_id
 	request_destroy(c, req)
 	owned := make([]u8, ANSWER_SIZE, c.allocator)
-	if respond(c, 1, Response{status = 200, body = owned, owned = owned}) {
+	if respond(c, id, Response{status = 200, body = owned, owned = owned}) {
 		(cast(^Released)c.user).responded += 1
 	}
 }
@@ -901,8 +875,7 @@ test_a_left_body_holds_the_drain_until_it_is_written :: proc(t: ^testing.T) {
 	testing.expect(t, handle_frame(c, Frame_Header{length = len(goaway), type = .Goaway}, goaway), "the peer's GOAWAY ended the connection with a body unsent")
 	testing.expect(t, !saw_frame(&log, .Goaway), "GOAWAY went out with a body unsent")
 
-	increment := [4]u8{0, 0, 1, 0}
-	testing.expect(t, handle_frame(c, Frame_Header{length = 4, type = .Window_Update, stream_id = 1}, increment[:]), "a frame the case builds on was refused")
+	testing.expect(t, handle_frame(c, Frame_Header{length = WINDOW_UPDATE_SIZE, type = .Window_Update, stream_id = 1}, one_more_credit(1)[FRAME_HEADER_SIZE:]), "a frame the case builds on was refused")
 	testing.expect(t, send_deferred(c, credit = true), "send_deferred failed")
 	bytes, ended := data_written(&log, 1)
 	testing.expectf(t, bytes == 10 && ended, "%d bytes of DATA, ended %v", bytes, ended)
@@ -940,4 +913,26 @@ test_a_drain_refuses_no_stream_with_its_body_left :: proc(t: ^testing.T) {
 	testing.expect_value(t, log.goaway_code, Error_Code.No_Error)
 	testing.expect_value(t, log.goaway_last, 1)
 	testing.expect_value(t, count_frames(&log, .Rst_Stream, 1), 0)
+}
+
+// A connection answering with `answer_owned`, counting releases in `released`,
+// its writes held to `REGRESSION_WAIT`.
+@(private = "file")
+owned_conn :: proc(io: IO, released: ^Released, allocator: mem.Allocator) -> ^Conn {
+	c := make_conn(io, answer_owned, released, allocator)
+	c.release = count_release
+	c.write_timeout = REGRESSION_WAIT
+	return c
+}
+
+// A SETTINGS frame shutting the initial window: no stream may send DATA.
+@(private = "file")
+shut_window :: proc() -> []u8 {
+	return build_frame(.Settings, 0, 0, {0, u8(Setting.Initial_Window_Size), 0, 0, 0, 0})
+}
+
+// A WINDOW_UPDATE granting `stream_id`, or the connection at 0, 256 bytes more.
+@(private = "file")
+one_more_credit :: proc(stream_id: u32) -> []u8 {
+	return build_frame(.Window_Update, 0, stream_id, {0, 0, 1, 0})
 }
