@@ -95,6 +95,9 @@ ADDED = [
      and p != "src/dns/util.odin",
      "a big-endian u16 by hand; read a message's fields with a dns.peek_*, or use dns.be16/dns.put_be16 "
      "(or dns.append_u16) where the length is checked, as they panic past the end"),
+    ("header-flags-by-hand", r"\[[23]\]\s*(&|\|=|&~=)\s*0x",
+     lambda p: p not in ("src/dns/decode.odin", "src/dns/edns.odin"),
+     "header flags by hand; read them with dns.peek_flags or dns.peek_rcode and write them with dns.put_flags"),
     ("narration", r"\b(before this (change|fix|PR)|the fix\b|this (change|PR)\b|today\b|there is now\b|the finding\b)",
      lambda p: True,
      "describe the code as it is, not its history or this PR"),

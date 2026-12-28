@@ -193,7 +193,7 @@ answers at once.
 locally_served_zone :: proc(name: string) -> (zone: string, found: bool) {
 	// Every entry is under `arpa.`, and `special_use_zone` asks this for every
 	// query: one compare turns the forward names away before the full scan.
-	if !dns.name_below(name, "arpa.") {
+	if !dns.name_below(name, config.ARPA_ZONE) {
 		return "", false
 	}
 	for z in LOCALLY_SERVED_ZONES {
@@ -214,12 +214,7 @@ else here: the anchor has to sit on a label break, not merely be a string suffix
 */
 @(private)
 covered_by_local_anchor :: proc(s: ^Server, name: string) -> bool {
-	for zone in live(s).anchor_zones {
-		if dns.name_at_or_below(name, zone) {
-			return true
-		}
-	}
-	return false
+	return dns.name_in_zones(name, live(s).anchor_zones)
 }
 
 /*
@@ -529,7 +524,7 @@ synthesises from its address.
 @(private)
 rewrite_at_or_below :: proc(s: ^Server, name: string) -> bool {
 	// A synthesised PTR is only ever below `arpa.`.
-	reverse := dns.name_at_or_below("arpa.", name) || dns.name_at_or_below(name, "arpa.")
+	reverse := dns.name_at_or_below(config.ARPA_ZONE, name) || dns.name_at_or_below(name, config.ARPA_ZONE)
 	for r in live(s).cfg.rewrites {
 		// "*.x." is held as "x." and answers below it.
 		if dns.name_at_or_below(r.domain, name) || (r.wildcard && dns.name_below(name, r.domain)) {

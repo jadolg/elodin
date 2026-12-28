@@ -133,14 +133,18 @@ Profile_Signer :: struct {
 }
 
 // Take the identity `ctx` serves and start with an empty cache. `doh_path` is
-// the DoH endpoint's path, which the profiles will point devices at.
+// the DoH endpoint's path, which the profiles will point devices at. Nil where
+// the allocator ran dry.
 make_profile_signer :: proc(
 	ctx: ^tlsx.Context,
 	doh_path: string,
 	doh_port: int,
 	allocator := context.allocator,
 ) -> ^Profile_Signer {
-	p := new(Profile_Signer, allocator)
+	p, err := new(Profile_Signer, allocator)
+	if err != nil {
+		return nil
+	}
 	p.allocator = allocator
 	p.doh_path = doh_path
 	p.doh_port = doh_port
@@ -352,12 +356,7 @@ profile_dialable_authority :: proc(key: string, host: string) -> bool {
 	}
 	// The only way a colon survives into the host is an authority whose colons
 	// were all part of an address literal.
-	for i in 0 ..< len(host) {
-		if host[i] == ':' {
-			return false
-		}
-	}
-	return true
+	return strings.index_byte(host, ':') < 0
 }
 
 /*

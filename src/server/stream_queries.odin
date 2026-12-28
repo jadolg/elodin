@@ -80,7 +80,7 @@ Stream_Session :: struct {
 	in_flight: int,
 	// Whether the connection's own place - see `STREAM_MAX_IN_FLIGHT` - is taken.
 	own_busy:  bool,
-	// Held across one whole answer, prefix and body, so two never interleave.
+	// Held across one answer's write, so two never interleave.
 	write_mu:  loop.Mutex,
 	// Read by the reader, both atomic. Whether nothing more is written - a write
 	// failed, or the client has too much unread - set by `stream_end` from any

@@ -299,7 +299,7 @@ patch_reply_flags :: proc(buf: []u8, tc: bool, rcode: u8) {
 	flags.aa = false
 	flags.z = false
 	flags.rcode = rcode
-	put_be16(buf, 2, transmute(u16)flags)
+	put_flags(buf, flags)
 }
 
 // Where the wire name at `pos` ends; false when it runs off the end, uses a

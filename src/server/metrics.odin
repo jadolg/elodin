@@ -163,8 +163,13 @@ start_metrics :: proc(s: ^Server, l: ^Listeners) -> bool {
 		report_bind_failure("metrics", cfg.address, cfg.port, err)
 		return false
 	}
-	// So the accept loop wakes up now and then and can see `stop`.
-	_ = net.set_option(sock, .Receive_Timeout, LISTENER_POLL)
+	// So the accept loop wakes up now and then and can see `stop`, which a
+	// blocked accept would otherwise never get back to.
+	if serr := net.set_option(sock, .Receive_Timeout, LISTENER_POLL); serr != nil {
+		net.close(sock)
+		logx.errorf("metrics: cannot set the listening socket's poll timeout (%v)", serr)
+		return false
+	}
 	l.metrics_socket = sock
 	l.metrics_open = true
 
@@ -370,11 +375,11 @@ render_metrics :: proc(s: ^Server, l: ^Listeners, allocator := context.allocator
 	detail=rd` not adding to `elodin_queries_refused_total`.
 	*/
 	metrics.family(&b, "elodin_answers_total", .Counter, "Queries by how they were answered.")
-	metrics.sample(&b, "elodin_answers_total", st.forwarded, metrics.Label{"outcome", "forwarded"})
-	metrics.sample(&b, "elodin_answers_total", st.cached, metrics.Label{"outcome", "cached"})
-	metrics.sample(&b, "elodin_answers_total", st.blocked, metrics.Label{"outcome", "blocked"})
-	metrics.sample(&b, "elodin_answers_total", st.rewritten, metrics.Label{"outcome", "rewritten"})
-	metrics.sample(&b, "elodin_answers_total", st.failed, metrics.Label{"outcome", "failed"})
+	metrics.sample(&b, "elodin_answers_total", st.forwarded, metrics.Label{"outcome", outcome_name(.Forwarded)})
+	metrics.sample(&b, "elodin_answers_total", st.cached, metrics.Label{"outcome", outcome_name(.Cached)})
+	metrics.sample(&b, "elodin_answers_total", st.blocked, metrics.Label{"outcome", outcome_name(.Blocked)})
+	metrics.sample(&b, "elodin_answers_total", st.rewritten, metrics.Label{"outcome", outcome_name(.Rewritten)})
+	metrics.sample(&b, "elodin_answers_total", st.failed, metrics.Label{"outcome", outcome_name(.Failed)})
 	metrics.scalar(
 		&b,
 		"elodin_answers_coalesced_total",
@@ -769,7 +774,7 @@ The name is the one label here whose bytes come from a file rather than from
 this source, which is what the escaping in `metrics.write_label_value` is for.
 
 Every upstream this server has, the routed ones included: an operator watching
-whether their domain controller is answering wants the same four series for it
+whether their domain controller is answering wants the same series for it
 that they get for the public resolvers, and a route that is failing is exactly
 the thing that goes unnoticed otherwise, since it affects only the internal
 names.
@@ -796,7 +801,7 @@ render_upstream_metrics :: proc(b: ^strings.Builder, s: ^Server) {
 		return
 	}
 
-	// One series per configured name, gathered once and walked five times, so
+	// One series per configured name, gathered once and walked once per family, so
 	// the de-duplication happens in one place rather than in each family below.
 	Series :: struct {
 		name:       string,

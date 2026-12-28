@@ -1570,7 +1570,7 @@ answer_locally :: proc(st: ^Query_State) -> bool {
 		// A private reverse zone is not counted: every LAN PTR lands there, and
 		// folded in it would drown the `.onion` and `localhost.` signal the
 		// counter exists for. The query log still tells them apart.
-		private_reverse := dns.name_at_or_below(zone, "arpa.") && zone != config.HOME_ARPA_ZONE
+		private_reverse := dns.name_at_or_below(zone, config.ARPA_ZONE) && zone != config.HOME_ARPA_ZONE
 		if len(out) == 0 {
 			// Nothing built is a failure, as for a rewrite, whichever zone.
 			count_answer(&st.s.stats.failed)
@@ -1696,7 +1696,7 @@ answer_from_cache :: proc(st: ^Query_State) -> bool {
 	*/
 	if !prefetching {
 		wants_prefetch := !st.refresh && st.msg.flags.rd
-		if stored, found := stored_answer(st.s, st.key, st.generation, st.allocator, wants_prefetch, fit = st.limit); found {
+		if stored, found := stored_answer(st.s, st.key, st.generation, st.allocator, prefetch = wants_prefetch, fit = st.limit); found {
 			if !stored.stale {
 				if stored.prefetch {
 					start_prefetch(st.s, st.key, st.query, st.proto, st.client, st.limit, stored.serial)
@@ -1735,8 +1735,8 @@ answer_from_cache :: proc(st: ^Query_State) -> bool {
 		return answered(st, out, .Refused, built)
 	}
 
-	if result, found := answer_remembered_refusal(st); found {
-		return result
+	if answer_remembered_refusal(st) {
+		return true
 	}
 
 	/*
@@ -1864,16 +1864,16 @@ question brings back, which every reader of them refuses alike
 (`refuse_over_budget`).
 */
 @(private)
-answer_remembered_refusal :: proc(st: ^Query_State) -> (result, found: bool) {
+answer_remembered_refusal :: proc(st: ^Query_State) -> bool {
 	if st.validating {
 		if remembered, held := stored_verdict(st.s, st.verdict_key, st.allocator); held {
-			return answered(st, serve_verdict(st.s, remembered, .Bogus, st.query, st.msg, st.q, st.proto, st.client, st.started)), true
+			return answered(st, serve_verdict(st.s, remembered, .Bogus, st.query, st.msg, st.q, st.proto, st.client, st.started))
 		}
 	}
 	if remembered, held := stored_verdict(st.s, st.over_budget_key, st.allocator); held {
-		return serve_over_budget(st, remembered), true
+		return serve_over_budget(st, remembered)
 	}
-	return false, false
+	return false
 }
 
 // The key `st`'s question is stored under as `kind`, built in `kind`'s `size`
@@ -2900,7 +2900,8 @@ whose chain cannot be followed to its end, or that is longer than
 @(private)
 nodata_over_rewrite :: proc(st: ^Query_State) {
 	resp := st.resp
-	if len(resp) < dns.HEADER_SIZE || resp[3] & 0x0f != u8(dns.Rcode.NX_Domain) || len(live(st.s).cfg.rewrites) == 0 {
+	flags, _ := dns.peek_flags(resp)
+	if len(resp) < dns.HEADER_SIZE || flags.rcode != u8(dns.Rcode.NX_Domain) || len(live(st.s).cfg.rewrites) == 0 {
 		return
 	}
 	if st.proven {
@@ -2934,7 +2935,8 @@ nodata_over_rewrite :: proc(st: ^Query_State) {
 		name = target
 	}
 	if rewrite_at_or_below(st.s, name) {
-		resp[3] &~= 0x0f
+		flags.rcode = u8(dns.Rcode.No_Error)
+		dns.put_flags(resp, flags)
 	}
 }
 
@@ -3054,25 +3056,8 @@ finish_answer :: proc(st: ^Query_State) {
 	(RFC 4034 section 3.1.5) and an answer section with nothing at the question
 	name (`cache.concerns_question`).
 	*/
-	if checking_rebind {
-		if out, detail, blocked := rebind_refusal(st.s, st.msg, st.q, decoded, st.limit, st.allocator); blocked {
-			if detail == REBIND_UNREAD {
-				log_query(st.s, st.client, st.proto, st.q, .Failed, detail, st.started)
-				answered(st, out, .Failed, len(out) > 0)
-				return
-			}
-			if detail == REBIND_PRIVATE &&
-			   decoded.full &&
-			   !decoded.msg.flags.tc &&
-			   !(signed && signed_left == 0) &&
-			   dns.rcode_of(decoded.msg) == .No_Error &&
-			   cache.concerns_question(decoded.msg) {
-				cache.forget(live(st.s).answers, st.key, st.stale_hit.serial)
-			}
-			log_query(st.s, st.client, st.proto, st.q, .Blocked, detail, st.started)
-			answered(st, out, .Blocked, true)
-			return
-		}
+	if checking_rebind && refuse_rebound(st, decoded, lapsed = signed && signed_left == 0) {
+		return
 	}
 
 	/*
@@ -3138,8 +3123,9 @@ finish_answer :: proc(st: ^Query_State) {
 		The rule for that is set out where the upstream fails, above: expired
 		data covers an outage, and only a failure to get an answer at all counts
 		as one. This is not an outage. The upstream answered, and this server
-		refused what it said - the same shape as the DNSSEC verdict below, which
-		returns without reaching for `stale_hit` for the same reason. Serving
+		refused what it said - the same shape as the DNSSEC verdict in
+		`validate_reply`, which returns without reaching for `stale_hit` for the
+		same reason. Serving
 		expired data over a refusal reaches past a verdict rather than covering
 		anything, and it tells the operator the wrong story besides: `detail=stale`
 		and a climbing `elodin_cache_stale_total` say the upstream is down while
@@ -3194,101 +3180,13 @@ finish_answer :: proc(st: ^Query_State) {
 		set_ad_bit(st.resp, false)
 	}
 
-	if walkable {
-		if out, verdict := block_cloaked_answer(
-			st.s,
-			walk_answer,
-			st.msg,
-			st.q,
-			st.proto,
-			st.client,
-			st.limit,
-			st.started,
-			st.allocator,
-		); verdict != .Clear {
-			/*
-			`decoded.full`, not `walkable`. The two part company for an answer
-			whose sections past the answer would not parse: the walk runs on the
-			partial reading, and `decoded.msg` is then the answer section alone
-			rather than the whole message these bytes hold.
-
-			Storing from that puts an entry in whose account of itself came from
-			sections that were never read. `cache.put` takes the decode as the
-			description of the wire beside it - what the rcode means, whether
-			the answer redirects, how long any of it is good for - and a reading
-			that stopped after the answer section has no authority section, so a
-			denial arrives with no SOA in it and is turned away, while an answer
-			is kept on a reading of half of it. Nothing further on notices the
-			disagreement: `scan_ttl_offsets` is far more forgiving than the
-			decoder - it follows no compression pointers and bounds no name - so
-			it succeeds on the real wire and the entry goes in looking sound.
-			Add the refusal this particular store stamps on it and that reading
-			is replayed on every hit until it expires, against bytes that say
-			something else.
-
-			So it is not cached at all in that case, and the next query for the
-			name asks the upstream again.
-			*/
-			/*
-			`Unreadable` is not stored. The other two verdicts are stable
-			properties of an answer somebody built - a name is on a list, a chain
-			is past `MAX_CHAIN_NAMES` - and they are worth remembering, which is the
-			whole argument for storing a refusal at all: without it the cheapest
-			name to refuse becomes the most expensive one to serve.
-
-			A record this decoder could not parse is not that. It is as likely to
-			be an upstream or a middlebox having a bad day as an attack, which is
-			the same reasoning that gives it SERVFAIL rather than the operator's
-			block response - and memoising it takes that reasoning back. Stored,
-			one malformed CNAME pins the name to SERVFAIL for up to
-			`cache.max_ttl`, a day by default, with the upstream never asked
-			again; a list reload does not release it either, because the re-walk
-			reads the same stored bytes and reaches the same verdict. The name
-			stays broken until the entry expires, for a record the upstream may
-			have stopped sending within the minute.
-
-			So it goes unstored and the next query asks again, which is what the
-			whole-message version of this - `answer-unreadable` above - already
-			does.
-
-			`unproven_apex_ds` is read here as well as at the store below, and for
-			the reason given there: an apex `DS` the route answered in the
-			parent's place, with nothing established about the delegation, is
-			served and not kept. A verdict stamped on those bytes is a verdict
-			about an answer nobody checked, and the entry carrying it would
-			answer the next client without the parent ever being asked again -
-			which is the one thing that reading is meant to prevent. One apex per
-			routed zone is also not the case the memoisation above was written
-			for.
-			*/
-			if live(st.s).cfg.cache.enabled &&
-			   decoded.full &&
-			   !st.unproven_apex_ds &&
-			   cloak_verdict_worth_keeping(verdict) {
-				// `supersedes`: an answer refused here still replaces the
-				// expired copy (issue #419); see `cache.put`.
-				kept := cache.put(
-					live(st.s).answers,
-					st.key,
-					st.resp,
-					decoded.msg,
-					st.generation,
-					u8(verdict),
-					ede = st.answer_ede,
-					supersedes = st.stale_hit.serial,
-				)
-				if st.flight != nil && kept {
-					st.flight.stored = .Cloak
-				}
-			}
-			answered(st, out, cloak_outcome(verdict), len(out) > 0)
-			return
-		}
+	if walkable && refuse_cloaked_answer(st, walk_answer, decoded) {
+		return
 	}
 
 	/*
-	`unproven_apex_ds` is the one answer on this path that is served and not
-	stored, and it is the routed apex `DS` above: the route answered in the
+	`unproven_apex_ds` is an answer on this path that is served and not stored,
+	and it is the routed apex `DS` above: the route answered in the
 	parent's place, and no statement about the delegation was ever got out of the
 	parent's group - no reply, a SERVFAIL or a REFUSED, a NOERROR whose answer
 	section holds something that is not a DS, a reply that would not decode, or a
@@ -3344,8 +3242,136 @@ finish_answer :: proc(st: ^Query_State) {
 }
 
 /*
+Refuse the answer the rebinding guard will not pass on, saying so, and forget
+the expired copy it replaces where it is an answer `cache.put` would have read;
+false where the guard passes it. `lapsed` is an answer whose signatures have
+lapsed.
+*/
+@(private)
+refuse_rebound :: proc(st: ^Query_State, decoded: Decoded_Answer, lapsed: bool) -> bool {
+	out, detail, blocked := rebind_refusal(st.s, st.msg, st.q, decoded, st.limit, st.allocator)
+	if !blocked {
+		return false
+	}
+	if detail == REBIND_UNREAD {
+		log_query(st.s, st.client, st.proto, st.q, .Failed, detail, st.started)
+		return answered(st, out, .Failed, len(out) > 0)
+	}
+	if detail == REBIND_PRIVATE &&
+	   decoded.full &&
+	   !decoded.msg.flags.tc &&
+	   !lapsed &&
+	   dns.rcode_of(decoded.msg) == .No_Error &&
+	   cache.concerns_question(decoded.msg) {
+		cache.forget(live(st.s).answers, st.key, st.stale_hit.serial)
+	}
+	log_query(st.s, st.client, st.proto, st.q, .Blocked, detail, st.started)
+	return answered(st, out, .Blocked, true)
+}
+
+/*
+Refuse an answer whose CNAME chain the block lists stop, `walk_answer` being the
+records walked, and store the verdict where it is worth keeping; false where the
+chain is clear.
+*/
+@(private)
+refuse_cloaked_answer :: proc(st: ^Query_State, walk_answer: []dns.Record, decoded: Decoded_Answer) -> bool {
+	out, verdict := block_cloaked_answer(
+		st.s,
+		walk_answer,
+		st.msg,
+		st.q,
+		st.proto,
+		st.client,
+		st.limit,
+		st.started,
+		st.allocator,
+	)
+	if verdict == .Clear {
+		return false
+	}
+	/*
+	`decoded.full`, not `walkable`. The two part company for an answer
+	whose sections past the answer would not parse: the walk runs on the
+	partial reading, and `decoded.msg` is then the answer section alone
+	rather than the whole message these bytes hold.
+
+	Storing from that puts an entry in whose account of itself came from
+	sections that were never read. `cache.put` takes the decode as the
+	description of the wire beside it - what the rcode means, whether
+	the answer redirects, how long any of it is good for - and a reading
+	that stopped after the answer section has no authority section, so a
+	denial arrives with no SOA in it and is turned away, while an answer
+	is kept on a reading of half of it. Nothing further on notices the
+	disagreement: `scan_ttl_offsets` is far more forgiving than the
+	decoder - it follows no compression pointers and bounds no name - so
+	it succeeds on the real wire and the entry goes in looking sound.
+	Add the refusal this particular store stamps on it and that reading
+	is replayed on every hit until it expires, against bytes that say
+	something else.
+
+	So it is not cached at all in that case, and the next query for the
+	name asks the upstream again.
+	*/
+	/*
+	`Unreadable` is not stored. The verdicts
+	`cloak_verdict_worth_keeping` keeps are stable properties of an
+	answer somebody built - a name is on a list, a chain is past
+	`MAX_CHAIN_NAMES` - and they are worth remembering, which is the
+	whole argument for storing a refusal at all: without it the cheapest
+	name to refuse becomes the most expensive one to serve.
+
+	A record this decoder could not parse is not that. It is as likely to
+	be an upstream or a middlebox having a bad day as an attack, which is
+	the same reasoning that gives it SERVFAIL rather than the operator's
+	block response - and memoising it takes that reasoning back. Stored,
+	one malformed CNAME pins the name to SERVFAIL for up to
+	`cache.max_ttl`, a day by default, with the upstream never asked
+	again; a list reload does not release it either, because the re-walk
+	reads the same stored bytes and reaches the same verdict. The name
+	stays broken until the entry expires, for a record the upstream may
+	have stopped sending within the minute.
+
+	So it goes unstored and the next query asks again, which is what the
+	whole-message version of this - `answer-unreadable` in `finish_answer` -
+	already does.
+
+	`unproven_apex_ds` is read here as well as at `finish_answer`'s store, and
+	for the reason given there: an apex `DS` the route answered in the
+	parent's place, with nothing established about the delegation, is
+	served and not kept. A verdict stamped on those bytes is a verdict
+	about an answer nobody checked, and the entry carrying it would
+	answer the next client without the parent ever being asked again -
+	which is the one thing that reading is meant to prevent. One apex per
+	routed zone is also not the case the memoisation of verdicts was
+	written for.
+	*/
+	if live(st.s).cfg.cache.enabled &&
+	   decoded.full &&
+	   !st.unproven_apex_ds &&
+	   cloak_verdict_worth_keeping(verdict) {
+		// `supersedes`: an answer refused here still replaces the
+		// expired copy (issue #419); see `cache.put`.
+		kept := cache.put(
+			live(st.s).answers,
+			st.key,
+			st.resp,
+			decoded.msg,
+			st.generation,
+			u8(verdict),
+			ede = st.answer_ede,
+			supersedes = st.stale_hit.serial,
+		)
+		if st.flight != nil && kept {
+			st.flight.stored = .Cloak
+		}
+	}
+	return answered(st, out, cloak_outcome(verdict), len(out) > 0)
+}
+
+/*
 Which rule sets an answer is matched against, read only where both halves are on
-- see where `resolve_query` first takes it.
+- see where `answer_from_cache` first takes it.
 */
 @(private)
 rules_generation :: proc(s: ^Server) -> u64 {
@@ -3430,7 +3456,7 @@ lend_stale :: proc(s: ^Server, stale_hit: Cached_Answer, allocator: mem.Allocato
 }
 
 // A live refusal under `key` (`verdict_key` or `over_budget_key`), looked up as
-// a `probe` - see where `answer_from_cache` first asks for one.
+// a `probe` - see `answer_remembered_refusal`.
 @(private)
 stored_verdict :: proc(
 	s: ^Server,
@@ -3710,7 +3736,7 @@ answering_upstream :: proc(u: ^upstream.Upstream) -> string {
 @(private)
 unreadable_rcode_reported: logx.Gate
 
-// The line about an upstream OPT record `resolve_query` refuses, for a reply
+// The line about an upstream OPT record `judge_reply` refuses, for a reply
 // no upstream can be named for; see `upstream.Upstream.stray_opt`.
 @(private)
 unreadable_opt_reported: logx.Gate
@@ -3904,7 +3930,7 @@ meta_type_refusal :: proc(query: []u8, msg: dns.Message, limit: int, allocator: 
 }
 
 /*
-A hit as `resolve_query` found it.
+A hit as the cache lookups found it.
 
 Carried as one value because these fields travel together from `cache.get` to
 whichever of the three places ends up serving them, and because what has to be
@@ -4516,7 +4542,9 @@ fit_response :: proc(
 	if !ok || len(out) < dns.HEADER_SIZE || len(out) > limit {
 		return nil
 	}
-	out[2] |= 0x02
+	flags, _ := dns.peek_flags(out)
+	flags.tc = true
+	dns.put_flags(out, flags)
 	return out
 }
 
@@ -4546,8 +4574,12 @@ report_udp_ceiling :: proc(size, limit: int, query: dns.Message) {
 	if limit >= int(dns.edns_udp_size(query)) {
 		return
 	}
+	say, first := report_once(&udp_ceiling_reported, logx.enabled(.Debug))
+	if !say {
+		return
+	}
 	name := query.question[0].name if len(query.question) > 0 else "?"
-	if sync.atomic_exchange(&udp_ceiling_reported, true) {
+	if !first {
 		logx.debugf(
 			"server.max_udp_response truncated a %d-byte answer for %s to %d bytes",
 			size,

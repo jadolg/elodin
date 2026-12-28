@@ -667,12 +667,13 @@ settle_header :: proc(wire: []u8, query: dns.Message, validated: bool) {
 	if len(wire) < dns.HEADER_SIZE {
 		return
 	}
-	wire[2] &~= 0x04 | 0x01
-	if query.flags.rd {
-		wire[2] |= 0x01
-	}
-	wire[3] = (wire[3] | 0x80) &~ 0x40
-	set_cd_bit(wire, query.flags.cd)
+	flags, _ := dns.peek_flags(wire)
+	flags.aa = false
+	flags.rd = query.flags.rd
+	flags.ra = true
+	flags.z = false
+	flags.cd = query.flags.cd
+	dns.put_flags(wire, flags)
 	if validated {
 		apply_ad_policy(wire, query)
 		return
@@ -701,11 +702,9 @@ set_ad_bit :: proc(wire: []u8, value: bool) {
 	if len(wire) < dns.HEADER_SIZE {
 		return
 	}
-	if value {
-		wire[3] |= 0x20
-	} else {
-		wire[3] &~= 0x20
-	}
+	flags, _ := dns.peek_flags(wire)
+	flags.ad = value
+	dns.put_flags(wire, flags)
 }
 
 @(private)
@@ -713,11 +712,9 @@ set_cd_bit :: proc(wire: []u8, value: bool) {
 	if len(wire) < dns.HEADER_SIZE {
 		return
 	}
-	if value {
-		wire[3] |= 0x10
-	} else {
-		wire[3] &~= 0x10
-	}
+	flags, _ := dns.peek_flags(wire)
+	flags.cd = value
+	dns.put_flags(wire, flags)
 }
 
 @(private)

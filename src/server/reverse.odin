@@ -52,7 +52,7 @@ And the shape has to be a host's, not a zone's. Four decimal labels under
 `1.168.192.in-addr.arpa.` names a zone cut rather than an address, and there is
 nothing for it to point at.
 
-Where this sits is the other half of the argument. `resolve_query` calls it
+Where this sits is the other half of the argument. `answer_locally` calls it
 immediately below `apply_rewrite`, which is above everything in
 `localzones.odin` - so a synthesised name is answered before the reverse tree
 can be considered, which is what it has to be, and it stays inside the same

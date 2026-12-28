@@ -442,6 +442,16 @@ name_below :: proc(name, zone: string) -> bool {
 	return len(name) != len(zone) && name_at_or_below(name, zone)
 }
 
+// Whether `name` is at or below any of `zones` (`name_at_or_below`).
+name_in_zones :: proc(name: string, zones: []string) -> bool {
+	for zone in zones {
+		if name_at_or_below(name, zone) {
+			return true
+		}
+	}
+	return false
+}
+
 // `name_below`, with the zone's own name counting as inside it.
 name_at_or_below :: proc(name, zone: string) -> bool {
 	if zone == "." {

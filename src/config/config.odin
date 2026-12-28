@@ -1184,6 +1184,8 @@ The name RFC 6761 section 6.3 reserves, with everything under it.
 name itself and any name ending in `.localhost.` - from one entry.
 */
 LOCALHOST_ZONE :: "localhost."
+// The infrastructure zone the reverse trees and `home.arpa.` sit under (RFC 3172).
+ARPA_ZONE :: "arpa."
 // RFC 8375's forward zone for a home network's own names.
 HOME_ARPA_ZONE :: "home.arpa."
 // RFC 7686's zone for Tor's onion services.

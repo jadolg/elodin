@@ -71,11 +71,15 @@ DDR_Designation :: struct {
 @(private)
 DDR_QNAME :: "_dns.resolver.arpa."
 
-// SvcParamKeys (RFC 9460 section 14.3.2, RFC 9461 section 5).
+// SvcParamKeys (RFC 9460 sections 7.3, 7.4 and 14.3.2, RFC 9461 section 5).
 @(private)
 SVC_KEY_ALPN :: u16(1)
 @(private)
 SVC_KEY_PORT :: u16(3)
+@(private)
+SVC_KEY_IPV4HINT :: u16(4)
+@(private)
+SVC_KEY_IPV6HINT :: u16(6)
 @(private)
 SVC_KEY_DOHPATH :: u16(7)
 
