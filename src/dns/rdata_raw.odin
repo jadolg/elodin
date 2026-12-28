@@ -56,12 +56,12 @@ belong to one transaction and are never forwarded as an answer.
 Some of the types listed may not legally be compressed at all: RFC 4034
 sections 3.1.7 and 4.1.1 forbid it for the RRSIG signer and the NSEC next owner,
 and RFC 3597 section 4 for every type defined after it, which covers TALINK, LP,
-DSYNC, IPSECKEY, AMTRELAY and HIP. A sender that does it anyway still hands this
+DSYNC, IPSECKEY, AMTRELAY, HIP, SVCB and HTTPS. A sender that does it anyway still hands this
 decoder a pointer, and expanding it is what Unbound does too; carrying it through
 would put a different name in the answer than the sender wrote.
 
 The types this decoder models natively - NS, CNAME, PTR, DNAME, MB, MG, MR,
-NSAP-PTR, SOA, MX, SRV - are on the list too, because a record of one of them
+NSAP-PTR, SOA, MX, SRV, SVCB, HTTPS - are on the list too, because a record of one of them
 still lands here when its RDATA fails to parse for some other reason. An MX whose
 RDLENGTH counts one byte more than its two fields, a SOA whose serial is short, a
 CNAME whose name will not decode: `decode_record` catches the failure and keeps
@@ -95,7 +95,7 @@ raw_rdata_layout :: proc "contextless" (t: Type, rdata: []u8) -> (layout: Raw_La
 		return {0, 0, 1}, true
 	case .SOA, .MINFO, .RP:
 		return {0, 0, 2}, true
-	case .MX, .AFSDB, .RT, .KX:
+	case .MX, .AFSDB, .RT, .KX, .SVCB, .HTTPS:
 		return {2, 0, 1}, true
 	case .PX:
 		return {2, 0, 2}, true
@@ -372,11 +372,6 @@ holds_unread_name :: proc(msg: Message) -> bool {
 		for rec in section {
 			raw := rec.data.(Rdata_Raw) or_continue
 			layout, known := raw_rdata_layout(rec.type, raw.data)
-			if rec.type == .SVCB || rec.type == .HTTPS {
-				// Not in the table: SvcPriority, then TargetName (RFC 9460
-				// section 2.2).
-				layout, known = Raw_Layout{2, 0, 1}, true
-			}
 			if known && raw_rdata_holds_pointer(layout, raw.data) {
 				return true
 			}

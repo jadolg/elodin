@@ -153,8 +153,8 @@ got:
   `stale_timeout` (RFC 8767 section 5's client response timer), the expired copy
   goes out with a 30-second TTL, or what its RRSIGs have left if that is less,
   and the refresh carries on in the background and caches what it gets. An
-  answer the cache will not keep (a TTL of 0, a denial without a SOA, a private
-  address `rebind` refuses) drops the expired copy instead, so the next query
+  answer the cache will not keep (a TTL of 0, a denial without a SOA, an
+  unreadable name in a record's data, a private address `rebind` refuses) drops the expired copy instead, so the next query
   waits for the upstream. A SERVFAIL, a REFUSED, a truncated or unreadable
   reply, one whose signatures have lapsed, one whose answer section holds
   nothing at the name asked about, or no reply leaves the copy in place. A copy

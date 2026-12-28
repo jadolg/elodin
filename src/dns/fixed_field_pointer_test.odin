@@ -126,3 +126,29 @@ test_the_fixed_fields_at_a_pointer_s_furthest_reach_are_refused :: proc(t: ^test
 		}
 	}
 }
+
+/*
+A target the decoder leaves unread is a pointer into the message it came in, so
+a message written anew does not carry it: it would name whatever lies there. No
+sender may compress one (RFC 9460 section 2.2).
+*/
+@(test)
+test_encode_refuses_an_svcb_target_left_unread :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	for type in ([2]Type{.SVCB, .HTTPS}) {
+		for target in ([2]u8{HEADER_SIZE, FIXED_AT + 5}) {
+			wire := make([dynamic]u8, context.temp_allocator)
+			append(&wire, 0, 1, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0)
+			append(&wire, 1, 'x', 0, 0, u8(type), 0, 1)
+			// SvcPriority 1, the target, and an empty `no-default-alpn`.
+			append(&wire, 0xc0, HEADER_SIZE, 0, u8(type), 0, 1, 0, 2, 'a', 'b', 0, 8, 0, 1, 0xc0, target, 0, 2, 0, 0)
+			m, derr := decode_message(wire[:], context.temp_allocator)
+			if !testing.expectf(t, derr == .None, "%v: decodes as %v", type, derr) {
+				continue
+			}
+			want := Encode_Error.None if target == HEADER_SIZE else Encode_Error.Bad_Rdata
+			_, _, err := encode_message(m, context.temp_allocator)
+			testing.expectf(t, err == want, "%v with its target at %d: encoded with %v, want %v", type, target, err, want)
+		}
+	}
+}

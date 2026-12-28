@@ -1268,7 +1268,8 @@ note_stale_served :: proc(c: ^Cache) {
 Store a response.
 
 Returns false when the message should not be cached at all: truncated answers,
-transient failures, and anything whose effective TTL works out as zero.
+transient failures, a name the decoder left unread, and anything whose effective
+TTL works out as zero.
 
 `checked` is the caller's own note of what it had decided about this answer, kept
 with the entry and handed back by `get` as `recheck` once the caller says its
@@ -1279,7 +1280,8 @@ the caller recognises, and a caller with nothing to say leaves it at zero, which
 `supersedes` is the serial of an expired entry under `key` the caller holds as
 its `serve_stale` fallback (issue #419). It is forgotten when this refuses an
 *answer*: a TTL of 0 (RFC 2181 section 8), a denial without a SOA (RFC 2308
-section 5), an entry too large for the cache. Each is the upstream's word that
+section 5), an entry too large for the cache, one holding a name the decoder
+left unread (`dns.holds_unread_name`). Each is the upstream's word that
 the old copy no longer holds, though none can be kept. A refusal of what is not
 an answer - a failure rcode, a truncated reply, an NXDOMAIN that contradicts
 its own answer section, an answer section with nothing at the question name
@@ -1312,12 +1314,6 @@ put :: proc(
 	if msg.flags.tc {
 		return false
 	}
-	// A name the decoder refused may be read out of a TTL, which every hit
-	// rewrites, so each client would be sent a different one (issue #892).
-	if dns.holds_unread_name(msg) {
-		return false
-	}
-
 	rcode := dns.rcode_of(msg)
 	/*
 	A transient failure is not an answer to remember - except the one this
@@ -1432,6 +1428,12 @@ put :: proc(
 	// signatures allow. A live one caps the lifetime below, at the expiration
 	// second. Above the SOA check, so a lapsed denial keeps the copy too.
 	if signed && signed_left == 0 {
+		return false
+	}
+	// A name the decoder refused may be read out of a TTL, which every hit
+	// rewrites, so each client would be sent a different one (issue #892).
+	if dns.holds_unread_name(msg) {
+		forget(c, key, stale)
 		return false
 	}
 
