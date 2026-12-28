@@ -1057,14 +1057,14 @@ report_refusal :: proc(client: net.Endpoint, proto: Protocol) {
 	The line itself is what has to be paid for, and it is paid for here.
 
 	`logx` renders a line on the stack, and one too long for its buffer through
-	`fmt.tprintf`, out of the calling fiber's scratch - and the two callers are
-	the UDP read loop and the accept loops, neither of which resets one. The read loop's scratch is not
-	the one a query is answered from; that belongs to the fiber the query is
-	started on. The accept loop's is untouched from start to shutdown. At
-	`debug`, where every refusal is logged, that would be scratch a refused source
-	grows for as long as it keeps sending - which is the level an operator turns
-	on to find out why their clients are being refused, so it is the level this
-	must not misbehave at.
+	`fmt.tprintf`, out of the calling fiber's scratch - and the two callers are the
+	UDP read loop and the accept loops, neither of which resets one. The read
+	loop's scratch is not the one a query is answered from; that belongs to the
+	fiber the query is started on. The accept loop's is untouched from start to
+	shutdown. At `debug`, where every refusal is logged, that would be scratch a
+	refused source grows for as long as it keeps sending - which is the level an
+	operator turns on to find out why their clients are being refused, so it is the
+	level this must not misbehave at.
 
 	Released where the garbage is made rather than at the call sites, and safe
 	because both of them hold nothing in the temp allocator across this: the
@@ -1115,8 +1115,9 @@ debug on.
 
 A line too long for `logx`'s stack buffer is rendered out of the read loop's
 scratch, which that loop resets only where it has something to reset, so it is
-released here as `report_refusal` does. Safe for the same reason: both call sites are about to `continue`, and
-neither holds anything in the temp allocator across this.
+released here as `report_refusal` does. Safe for the same reason: both call
+sites are about to `continue`, and neither holds anything in the temp allocator
+across this.
 */
 @(private)
 report_shed :: proc(client: net.Endpoint, limit: int) {

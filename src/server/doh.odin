@@ -80,12 +80,11 @@ is why it is a quarter of a second rather than a second, that being the bound
 `stream_linger` accepts against the same abuse.
 
 Passed by the caller rather than defaulted, so that a path added later has to
-answer where its unread bytes are rather than inherit an answer. The close
-after a chunked request that was answered, the allow-list 403, and a
-connection closed for a shutdown over either HTTP version (`doh_wind_down`,
-`serve_doh2`), pass `STREAM_LINGER_IDLE`: the body was read whole, and what is
-unread is what the client had already pipelined behind it.
-`serve_doh_request`'s other refusals
+answer where its unread bytes are rather than inherit an answer. The close after
+a chunked request that was answered, the allow-list 403, and a connection closed
+for a shutdown over either HTTP version (`doh_wind_down`, `serve_doh2`), pass
+`STREAM_LINGER_IDLE`: the body was read whole, and what is unread is what the
+client had already pipelined behind it. `serve_doh_request`'s other refusals
 drain nothing: each follows a request read in full and keeps the connection
 unless the client asked for `Connection: close`, so neither case leaves the
 close anything to trip over.
@@ -1391,12 +1390,13 @@ matter. A client that stops short of what it declared, that keeps sending past
 the drain on the idle wait, the limit or the deadline rather than holding the
 connection's fiber.
 
-`idle` is the per-read wait, and the caller chooses it because the caller is what
-knows whether the bytes that are left are already here or still arriving. A
+`idle` is the per-read wait, and the caller chooses it because the caller is
+what knows whether the bytes that are left are already here or still arriving. A
 refused request whose body may still be arriving passes `HTTP_LINGER_BODY_IDLE`;
 the allow-list refusal and the shutdown drains, behind which there is only what
-the client had already pipelined, pass `STREAM_LINGER_IDLE`. It is passed rather than defaulted so
-that a path added later has to answer the question rather than inherit an answer.
+the client had already pipelined, pass `STREAM_LINGER_IDLE`. It is passed rather
+than defaulted so that a path added later has to answer the question rather than
+inherit an answer.
 */
 @(private)
 http_linger :: proc(conn: Conn, idle: time.Duration) {

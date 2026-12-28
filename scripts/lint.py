@@ -81,12 +81,14 @@ ADDED = [
     # signed or underscored number is a bug the test would miss.
     ("strconv-int-test", STRCONV_INT, is_test,
      "strconv's integer parsers take + and _ and wrap on overflow; read digits-only (netx.parse_decimal)"),
-    # The high and low byte of one value side by side, the high byte stored at
-    # index 0, or two bytes read back into one; not a 24- or 32-bit field's.
+    # The high and low byte of one value side by side, a high byte stored alone
+    # at index 0 or a named offset, or two bytes read back into one. A line that
+    # shifts by 16 or 24 is a 24- or 32-bit field's and is left alone.
     ("be16-by-hand",
-     r"(?<!16\), )\bu8\(([^()]+(\([^()]*\))?)\s*>>\s*8\),\s*u8\(\1\)"
-     r"|\[0\]\s*=\s*u8\(.*>>\s*8\)\s*$"
-     r"|\]\)\s*<<\s*8\s*\|\s*(int|u16)\(",
+     r"^(?!.*(>>|<<)\s*(16|24)\b)(?:"
+     r".*\bu8\((?P<v>[^()]+(\([^()]*\))?)\s*>>\s*8\)\s*,\s*u8\((?P=v)\)"
+     r"|.*\[(0|[A-Za-z_]\w*)\]\s*=\s*u8\([^()]*(\([^()]*\))?\s*>>\s*8\)\s*(//.*)?$"
+     r"|.*\b(int|u16)\([^()]*\]\)\s*<<\s*8\s*\|\s*(int|u16)\()",
      lambda p: p != "src/dns/util.odin",
      "a big-endian u16 by hand; use dns.be16/dns.put_be16, dns.append_u16 or a dns.peek_*"),
     ("narration", r"\b(before this (change|fix|PR)|the fix\b|this (change|PR)\b|today\b|there is now\b|the finding\b)",
