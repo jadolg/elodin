@@ -418,7 +418,7 @@ test_a_shed_elsewhere_does_not_excuse_a_forgery :: proc(t: ^testing.T) {
 		context.temp_allocator,
 	)
 	testing.expect_value(t, status, Status.Bogus)
-	testing.expect_value(t, reason, "no valid signature")
+	testing.expect_value(t, reason, NO_VALID_SIGNATURE)
 	free_all(context.temp_allocator)
 }
 

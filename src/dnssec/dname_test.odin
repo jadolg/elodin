@@ -83,6 +83,18 @@ DNAME_FIXTURES := []Fixture{
 			"6e29f2de80f1df0ce28e76ad293b66a50725aae4f082f47129b643320d34db50590e270e016109646e616d6574657374" +
 			"000005000100000e1000120861747461636b6572076578616d706c6500",
 	},
+	{
+		// `dname_answer` asked for DS: the DNAME at the apex redirects the name
+		// whatever the type, and its RRSIG does not cover the question.
+		key   = "dname_ds_redirected",
+		name  = "a.dnametest.",
+		type  = .DS,
+		wire  = "123485800001000300000000016109646e616d657465737400002b000109646e616d6574657374000027000100000e10" +
+			"001006746172676574076578616d706c650009646e616d657465737400002e000100000e10005d00270f0100000e106c" +
+			"5048a06a6dc3a0d20109646e616d657465737400d4034a2983ff550a934d9de59c7901bc39e837429a5109b750a2a08b" +
+			"6e29f2de80f1df0ce28e76ad293b66a50725aae4f082f47129b643320d34db50590e270e016109646e616d6574657374" +
+			"000005000100000e100012016106746172676574076578616d706c6500",
+	},
 }
 
 @(test)
@@ -287,32 +299,26 @@ test_a_second_cname_beside_a_dname_synthesis_is_not_authenticated :: proc(t: ^te
 	msg.answer = answer[:]
 
 	tampered, _, enc := dns.encode_message(msg, context.temp_allocator)
-	testing.expect_value(t, enc, dns.Encode_Error.None)
-
-	result := scenario_validate(&DNAME_FIXTURES, "a.dnametest.", .A, tampered, DNAME_ANCHOR)
-	if result.status == .Secure {
-		// If the verdict stands, the planted record must not be in what it covers.
-		out, ok := strip_unauthenticated(tampered, result, context.temp_allocator)
-		if !testing.expect(t, ok, "the pruned response should rebuild") {
-			return
-		}
-		pruned, perr := dns.decode_message(out, context.temp_allocator)
-		if !testing.expect_value(t, perr, dns.Decode_Error.None) {
-			return
-		}
-		for rec in pruned.answer {
-			name, is_name := rec.data.(dns.Rdata_Name)
-			if !is_name {
-				continue
-			}
-			testing.expectf(
-				t,
-				name.name != "evil.example.",
-				"an unsigned CNAME to %s went out under AD beside a DNAME synthesis",
-				name.name,
-			)
-		}
+	if !testing.expect_value(t, enc, dns.Encode_Error.None) {
+		return
 	}
+
+	/*
+	The rescue refused, the planted CNAME is unsigned data at `a.dnametest.`,
+	and the walk asks whether a zone cut there could leave it unsigned. The
+	DNAME at the apex redirects that DS query as it does any other
+	(`dname_ds_redirected`), so the chain to the name is broken. The same
+	fixtures carry `dname_answer` to `Secure` without the planted record, so
+	the verdict is the second CNAME's doing.
+	*/
+	result := scenario_validate(&DNAME_FIXTURES, "a.dnametest.", .A, tampered, DNAME_ANCHOR)
+	testing.expectf(
+		t,
+		result.status == .Bogus && result.reason == BROKEN_CHAIN,
+		"a second CNAME beside a DNAME synthesis came back %v (%q), not bogus for a broken chain",
+		result.status,
+		result.reason,
+	)
 	free_all(context.temp_allocator)
 }
 

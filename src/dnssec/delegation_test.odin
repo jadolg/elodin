@@ -1,9 +1,6 @@
 package dnssec
 
-import "core:mem"
 import "core:testing"
-import "core:time"
-import "elodin:dns"
 
 /*
 Delegations no operator builds on purpose.
@@ -392,22 +389,6 @@ test_an_unfollowable_ds_beside_an_unknown_one_is_bogus :: proc(t: ^testing.T) {
 	free_all(context.temp_allocator)
 }
 
-@(private = "file")
-Dnskey_Counter :: struct {
-	fixtures: []Fixture,
-	dnskey:   int,
-}
-
-// Counts the DNSKEY lookups below the root, the one the anchor answers.
-@(private = "file")
-dnskey_counting_query :: proc(ctx: rawptr, name: string, type: dns.Type, allocator: mem.Allocator, _: ^time.Tick) -> ([]u8, bool) {
-	counter := (^Dnskey_Counter)(ctx)
-	if type == .DNSKEY && !dns.name_equal_fold(name, ".") {
-		counter.dnskey += 1
-	}
-	return fixture_answer(counter.fixtures, name, type, allocator)
-}
-
 @(test)
 test_a_ds_set_with_nothing_usable_costs_no_dnskey_lookup :: proc(t: ^testing.T) {
 	/*
@@ -421,19 +402,16 @@ test_a_ds_set_with_nothing_usable_costs_no_dnskey_lookup :: proc(t: ^testing.T) 
 	cannot be checked against anything is how a chain walk runs out of
 	allowance on a name that had a perfectly good answer waiting.
 	*/
-	counter := Dnskey_Counter {
+	u := Counting_Upstream {
 		fixtures = UA_FIXTURES,
 	}
-	v := make_validator(dnskey_counting_query, &counter, Options{anchors = fixture_anchors(UA_ANCHOR)})
+	v := make_validator(counting_query, &u, Options{anchors = fixture_anchors(UA_ANCHOR)})
 	defer destroy_validator(v)
 
 	result := validate(v, "www.uatest.", .A, scenario_fixture(UA_FIXTURES, "ua_answer"), fixture_now())
 	testing.expect_value(t, result.status, Status.Insecure)
-	testing.expectf(
-		t,
-		counter.dnskey == 0,
-		"a delegation with no usable DS should not send us after its keys, but we asked %d time(s)",
-		counter.dnskey,
-	)
+	// The walk reached the delegation, so the keys below were there to be asked for.
+	testing.expect(t, counting_asked(u, "uatest.", .DS), "the walk never asked for the delegation's DS")
+	testing.expect(t, !counting_asked(u, "uatest.", .DNSKEY), "a delegation with no usable DS sent us after its keys")
 	free_all(context.temp_allocator)
 }

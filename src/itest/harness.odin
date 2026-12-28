@@ -1305,8 +1305,7 @@ build_query :: proc(
 		append(&buf, 0) // root name
 		dns.append_u16(&buf, u16(dns.Type.OPT))
 		dns.append_u16(&buf, edns_size)
-		dns.append_u16(&buf, u16(ttl >> 16))
-		dns.append_u16(&buf, u16(ttl))
+		dns.append_u32(&buf, ttl)
 		rdlength := 0
 		if cookie != nil {
 			rdlength += 4 + len(cookie)

@@ -482,7 +482,7 @@ They cost nothing: their key tag names no key the zone published, so
 What this does *not* claim is that no forgery can drain it. One that copies the
 genuine signature's key tag, algorithm and validity window - all public - buys a
 real verification apiece, and enough of them in front of the real signature will
-exhaust the budget and turn the answer Bogus. That is not fixable by tuning the
+exhaust the budget and leave the answer Indeterminate. That is not fixable by tuning the
 number: the attacker chooses the order and the count, so any budget spent in
 section order can be spent before the record that matters. It is also not a
 capability worth much, since anyone able to rewrite a response that far can deny
@@ -511,7 +511,34 @@ test_free_rejectable_forgeries_do_not_touch_the_budget :: proc(t: ^testing.T) {
 		result.status,
 		result.reason,
 	)
+	// The verdict holds even if each forgery were paid for, since that many fit
+	// in the budget; what they cost is the meter's to say.
+	clean, clean_ok := denial_spend(t, v, scenario_fixture(FIXTURES, "nodata_cloudflare"))
+	planted_cost, planted_ok := denial_spend(t, v, tampered)
+	if clean_ok && planted_ok && testing.expect(t, clean > 0, "the clean denial verified nothing, so a free reject cannot be told from a paid one") {
+		testing.expectf(t, planted_cost == clean, "%d forgeries cost %d verifications beside the clean denial's %d", MAX_SIGNATURES_PER_RRSET, planted_cost, clean)
+	}
 	free_all(context.temp_allocator)
+}
+
+// The verifications `denial_records_for` spends on the authority section of
+// `wire`, a cloudflare.com. denial, once the zone's keys are established.
+@(private = "file")
+denial_spend :: proc(t: ^testing.T, v: ^Validator, wire: []u8, loc := #caller_location) -> (spent: int, ok: bool) {
+	msg, derr := dns.decode_message(wire, context.temp_allocator)
+	if !testing.expectf(t, derr == .None, "the denial did not decode: %v", derr, loc = loc) {
+		return 0, false
+	}
+	now := fixture_now()
+	budget := query_budget(v)
+	trust, keys, established := zone_trust(v, &budget, "cloudflare.com.", now, context.temp_allocator)
+	if !testing.expectf(t, trust == .Secure, "the fixture's zone did not establish, got %v", trust, loc = loc) {
+		return 0, false
+	}
+	walked := budget.verifications
+	seen := make([dynamic]Verified_Denial, 0, 1, context.temp_allocator)
+	denial_records_for(v, &budget, &seen, msg.authority, established, .IN, keys, u32(FIXTURE_TIME), now, context.temp_allocator)
+	return budget.verifications - walked, true
 }
 
 /*
@@ -660,16 +687,8 @@ test_a_near_copy_does_not_evict_the_record_that_verified :: proc(t: ^testing.T) 
 	append(&answer, genuine)
 	msg.answer = answer[:]
 
-	tampered, _, enc := dns.encode_message(msg, context.temp_allocator)
-	testing.expect_value(t, enc, dns.Encode_Error.None)
-
-	result := validate(v, "www.example.com.", .A, tampered, fixture_now())
-	if !testing.expectf(t, result.status == .Secure, "the verdict did not survive (%v)", result.status) {
-		return
-	}
-
-	out, ok := strip_unauthenticated(tampered, result, context.temp_allocator)
-	if !testing.expect(t, ok, "the pruned response should rebuild") {
+	out, _, ok := ad_prune(t, v, msg, "www.example.com.", .A)
+	if !ok {
 		return
 	}
 	after := validate(v, "www.example.com.", .A, out, fixture_now())

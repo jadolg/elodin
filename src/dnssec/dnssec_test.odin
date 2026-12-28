@@ -405,7 +405,9 @@ settles the name as an unsigned delegation before any proof is read.
 @(test)
 test_a_denial_that_runs_out_of_hashing_is_indeterminate :: proc(t: ^testing.T) {
 	msg, err := dns.decode_message(scenario_fixture(FIXTURES, "nxdomain_com"), context.temp_allocator)
-	testing.expect(t, err == .None, "the captured denial should decode")
+	if !testing.expect(t, err == .None, "the captured denial should decode") {
+		return
+	}
 
 	qname :: "zzzz-does-not-exist-xq7.com."
 	// A validator apiece, because what one call learns about the zone is cached
@@ -452,7 +454,9 @@ a NODATA denial contradicted by the denial's own records.
 @(test)
 test_an_nsec_denial_that_fails_is_bogus_even_with_the_hashing_spent :: proc(t: ^testing.T) {
 	msg, err := dns.decode_message(scenario_fixture(FIXTURES, "nodata_cloudflare"), context.temp_allocator)
-	testing.expect(t, err == .None, "the captured denial should decode")
+	if !testing.expect(t, err == .None, "the captured denial should decode") {
+		return
+	}
 
 	qname :: "nosuchname-xq7.cloudflare.com."
 	v := scenario_validator(&FIXTURES)
