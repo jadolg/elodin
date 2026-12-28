@@ -40,7 +40,7 @@ decides to stop reading should decide it where a frame starts, not between the
 halves of one it has already begun to take.
 
 Both halves of this package call it, though only the server has a transport that
-sets one today. A hook that fired on one path and not the other would hand a
+sets one. A hook that fired on one path and not the other would hand a
 client transport that set it a bound it never got, which is the failure it exists
 to prevent.
 */
@@ -396,11 +396,10 @@ serve :: proc(c: ^Conn) {
 	defer {
 		loop.lock(&c.mu)
 		// A GOAWAY claimed on a handler's fiber goes out before the close would
-		// refuse it, bounded as any write is.
-		for c.goaway_writing {
-			if !loop.cond_wait_with_timeout(&c.cond, &c.mu, c.write_timeout) {
-				break
-			}
+		// refuse it, bounded as any write is: one deadline, however many other
+		// broadcasts on `c.cond` wake this first.
+		deadline := time.tick_add(loop.tick_now(), c.write_timeout)
+		for c.goaway_writing && loop.cond_wait_until(&c.cond, &c.mu, deadline) {
 		}
 		c.closed = true
 		loop.cond_broadcast(&c.cond)
@@ -492,15 +491,19 @@ deadline and is then reset. A body given with `owned` never waits there.
 */
 @(private)
 drain :: proc(c: ^Conn, framed := true) {
-	refused := make([dynamic]^Stream, context.temp_allocator)
 	loop.lock(&c.mu)
+	// Room for every stream, so no append below allocates. Without it nothing is
+	// refused, and the connection's close behind the GOAWAY ends them instead.
+	refused, room := make([dynamic]^Stream, 0, len(c.streams), context.temp_allocator)
 	frame, claimed := goaway_claim_locked(c, .No_Error, acted_only = true)
 	// Only this fiber gives a stream to a handler or retires one never given,
 	// so these stay as they are once the lock goes.
 	for _, s in c.streams {
 		// A body left in `owned` is a stream that was answered.
 		if !s.dispatched && s.owned == nil && s.state != .Closed {
-			append(&refused, s)
+			if room == nil {
+				_, _ = append(&refused, s) // lint:allow inside the capacity made above, so it allocates nothing
+			}
 			// A block it has open is still decoded, keeping HPACK in step, for
 			// no stream; see `finish_headers`.
 			if s == c.block_stream {
@@ -550,10 +553,6 @@ read_preface :: proc(c: ^Conn) -> bool {
 	return string(buf[:]) == PREFACE
 }
 
-@(private)
-write_all :: proc(c: ^Conn, buf: []u8) -> bool {
-	return io_write_locked(c, buf)
-}
 
 @(private)
 send_initial_settings :: proc(c: ^Conn) -> bool {
@@ -570,7 +569,7 @@ send_initial_settings :: proc(c: ^Conn) -> bool {
 		{.Max_Header_List_Size, MAX_HEADER_LIST},
 	}
 	buf: [2 * FRAME_HEADER_SIZE + SETTING_SIZE * len(settings) + WINDOW_UPDATE_SIZE]u8
-	return write_all(c, opening_frames(buf[:], "", settings[:]))
+	return io_write_locked(c, opening_frames(buf[:], "", settings[:]))
 }
 
 @(private)
@@ -587,11 +586,7 @@ handle_frame :: proc(c: ^Conn, h: Frame_Header, payload: []u8) -> bool {
 		return handle_settings(c, h, payload)
 
 	case .Ping:
-		if h.flags & FLAG_ACK != 0 {
-			return true
-		}
-		ack := ping_ack_frame(payload)
-		return write_all(c, ack[:])
+		return handle_ping(c, h, payload)
 
 	case .Window_Update:
 		return handle_window_update(c, h, payload)
@@ -946,7 +941,7 @@ looks at would be dropped in silence rather than refused.
 
 Silence is safe only for as long as elodin is the last hop. It terminates every
 request it accepts and reflects no field onward, so none of this is a smuggling
-primitive here today; it becomes one the moment another hop sits in front of or
+primitive here; it becomes one the moment another hop sits in front of or
 behind this endpoint, an h2-to-h1 front end that downgrades a request carrying
 `transfer-encoding` being the classic h2.TE desync. The HTTP/1.1 side of this
 codebase already refuses the same shapes, and the two should not disagree about
@@ -1115,11 +1110,11 @@ shape_is_malformed :: proc(r: Request_Shape) -> bool {
 	One valid value each, which 8.3.1 asks for and which an empty string is not:
 	`:method` is a token and `:scheme` is a scheme, and neither grammar admits
 	nothing at all. `:scheme` is worth more than tidiness here - it is what
-	selects the `:path` checks below, so an empty one carried any `:path` at all
-	straight past them.
+	selects the `:path` checks below, so an empty one would carry any `:path`
+	at all straight past them.
 
 	And a token, not merely something (RFC 9110 9.1): `GE(T`, `GET\x0b` and
-	`POST\t/allowed` were requests, and the last is a request line that an
+	`POST\t/allowed` are not methods, and the last is a request line that an
 	h2-to-h1 hop writes out for a lenient reader to split on the tab (#438).
 	The HTTP/1.1 side refuses the same methods. `:path` is held to what a
 	request target may hold for the same reason.
@@ -1147,7 +1142,7 @@ shape_is_malformed :: proc(r: Request_Shape) -> bool {
 
 	And a scheme at all first: RFC 3986 3.1 writes it in ASCII letters, digits,
 	`+`, `-` and `.`, beginning with a letter. Anything else names no scheme and
-	would carry any `:path` past these checks as surely as an empty one did. And
+	would carry any `:path` past these checks as surely as an empty one would. And
 	folded in ASCII only: `strings.equal_fold` folds Unicode, where the long s
 	(U+017F) is an `s`, so `http\u017f` read as https (#432).
 	*/
@@ -1532,19 +1527,17 @@ store_data :: proc(c: ^Conn, s: ^Stream, data: []u8, frame_len: int) -> (code: E
 	// nothing of it reached a handler, so the client may retry it (RFC 9113
 	// 8.7).
 	//
-	// Charged by capacity, not length: left to `append`, a 64 KiB body in
-	// 16 KiB frames grows a 116 KiB buffer. Grown here instead, doubling but
-	// never past MAX_BODY, so what is charged is what is allocated.
+	// Charged by capacity, not length, and grown here (`body_capacity`), so
+	// what is charged is what is allocated.
 	need := len(s.body) + len(data)
 	s.received += frame_len
-	// The second bound is on the window, not the body: see RECV_WINDOW.
-	oversized := need > MAX_BODY || s.received > RECV_WINDOW / 2
+	oversized := body_oversized(need, s.received)
 	// Past its own `content-length`: malformed already (RFC 9113 8.1.1),
 	// so refused now rather than buffered to its end.
 	past := content_length_exceeds(s.length, need)
 	grow := 0
 	if need > cap(s.body) {
-		grow = min(max(need, 2 * cap(s.body)), MAX_BODY) - cap(s.body)
+		grow = body_capacity(cap(s.body), need) - cap(s.body)
 	}
 	refused = c.request_bytes + grow > MAX_CONN_REQUEST
 	// A body there is no room for is refused as one over the budget is.
@@ -1694,8 +1687,8 @@ all its streams at once.
 
 MAX_BODY alone bounds a stream, not a connection: connection credit goes back
 as DATA arrives, and receive windows are not enforced against a peer anyway, so
-MAX_CONCURRENT streams each parked at MAX_BODY pinned 8 MiB a connection
-(#303), and a long :path on each does as much without any body. Charged as the
+MAX_CONCURRENT streams each parked at MAX_BODY would pin 8 MiB a connection
+(#303), and a long :path on each as much without any body. Charged as the
 fields are decoded and the body buffered, released only when the stream is
 destroyed, so a request handed to a handler still counts until it is answered.
 Two maximal requests at once, where real DoH queries are a few hundred bytes. A
@@ -1704,14 +1697,6 @@ which a client may retry (RFC 9113 8.7).
 */
 MAX_CONN_REQUEST :: 2 * (MAX_BODY + MAX_HEADER_LIST)
 
-// Owe connection-level receive window for bytes that have been read off the
-// wire, whatever became of the stream they belonged to, and hand it back once
-// CREDIT_BATCH has built up.
-@(private)
-give_connection_credit :: proc(c: ^Conn, n: int) -> bool {
-	frame, due := owe_connection_credit(&c.credit_owed, n)
-	return !due || write_all(c, frame[:])
-}
 
 // Adds `n` to `owed` and, once CREDIT_BATCH has built up, is `due` with the
 // connection WINDOW_UPDATE that pays it all back. Server and client alike.
@@ -1736,11 +1721,6 @@ stream_error :: proc(c: ^Conn, stream_id: u32, code: Error_Code) -> bool {
 	return rst_stream(c, stream_id, code)
 }
 
-@(private)
-rst_stream :: proc(c: ^Conn, stream_id: u32, code: Error_Code) -> bool {
-	frame := rst_stream_frame(stream_id, code)
-	return write_all(c, frame[:])
-}
 
 // Whether `stream_id` is in Conn.reset_ids, struck off as well with `forget`.
 // Caller holds `c.mu`.
@@ -1775,7 +1755,7 @@ goaway :: proc(c: ^Conn, code: Error_Code) {
 	if claimed {
 		goaway_write(c, frame[:])
 	} else if again {
-		_ = write_all(c, frame[:])
+		_ = io_write_locked(c, frame[:])
 	}
 }
 
@@ -1812,7 +1792,7 @@ goaway_claim_locked :: proc(
 // Write the GOAWAY `goaway_claim_locked` claimed, and let `serve` close.
 @(private)
 goaway_write :: proc(c: ^Conn, frame: []u8) {
-	_ = write_all(c, frame)
+	_ = io_write_locked(c, frame)
 	loop.lock(&c.mu)
 	c.goaway_writing = false
 	loop.cond_broadcast(&c.cond)

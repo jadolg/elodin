@@ -824,7 +824,7 @@ releasing `c.mu` after appending the body and re-acquiring it to mark the
 response complete.
 
 `client_handle_data` reaches here through the WINDOW_UPDATE it writes for the
-bytes it just consumed. `client_write_all` holds `c.mu` for the length of this
+bytes it just consumed. `io_write_locked` holds `c.mu` for the length of this
 call, so a request thread running its deferred cleanup would be parked on that
 mutex right here and would take it the moment this returns.
 

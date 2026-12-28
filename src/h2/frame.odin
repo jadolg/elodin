@@ -435,6 +435,49 @@ apply_settings :: proc(c: ^$C, payload: []u8) -> Error_Code {
 	return .No_Error
 }
 
+// Whether a body of `need` bytes, after `received` bytes of DATA on its stream,
+// is over what a stream may take: MAX_BODY, or half the window (`RECV_WINDOW`).
+@(private)
+body_oversized :: proc(need, received: int) -> bool {
+	return need > MAX_BODY || received > RECV_WINDOW / 2
+}
+
+/*
+The capacity to grow a body buffer of `capacity` to for `need` bytes: doubled,
+but never past MAX_BODY. Left to `append`, a 65535-byte body in 16 KiB frames is
+held in 112 KiB from an empty buffer and 116 KiB from a 512-byte one.
+*/
+@(private)
+body_capacity :: proc(capacity, need: int) -> int {
+	return min(max(2 * capacity, need), MAX_BODY)
+}
+
+// A PING answered with its ACK; an ACK itself needs nothing. Server and client
+// alike.
+@(private)
+handle_ping :: proc(c: ^$C, h: Frame_Header, payload: []u8) -> bool {
+	if h.flags & FLAG_ACK != 0 {
+		return true
+	}
+	ack := ping_ack_frame(payload)
+	return io_write_locked(c, ack[:])
+}
+
+// Owe connection-level receive window for bytes read off the wire, whatever
+// became of the stream they belonged to, and hand it back once CREDIT_BATCH has
+// built up (`owe_connection_credit`). Server and client alike.
+@(private)
+give_connection_credit :: proc(c: ^$C, n: int) -> bool {
+	frame, due := owe_connection_credit(&c.credit_owed, n)
+	return !due || io_write_locked(c, frame[:])
+}
+
+@(private)
+rst_stream :: proc(c: ^$C, stream_id: u32, code: Error_Code) -> bool {
+	frame := rst_stream_frame(stream_id, code)
+	return io_write_locked(c, frame[:])
+}
+
 /*
 A WINDOW_UPDATE, client and server alike: the increment goes to the
 connection's window or the stream's, and wakes the writers waiting on it. One

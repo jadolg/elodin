@@ -937,8 +937,8 @@ test_control_frames_need_no_room :: proc(t: ^testing.T) {
 			!client_closed(cc),
 			client_handle_frame(cc, Frame_Header{length = 8, type = .Ping}, ping[:]),
 			client_handle_frame(cc, Frame_Header{type = .Settings}, nil),
-			client_give_connection_credit(cc, CREDIT_BATCH),
-			client_rst_stream(cc, 1, .Internal_Error),
+			give_connection_credit(cc, CREDIT_BATCH),
+			rst_stream(cc, 1, .Internal_Error),
 		}
 		client_goaway(cc, .Internal_Error)
 	}

@@ -127,8 +127,6 @@ errno_of :: proc(ret: int) -> linux.Errno {
 @(private = "file")
 CLONE_NEWUSER :: 0x10000000
 @(private = "file")
-IPPROTO_UDPLITE :: 136
-@(private = "file")
 SOCK_NONBLOCK :: uintptr(1 << uint(linux.Socket_FD_Flags_Bits.NONBLOCK))
 @(private = "file")
 SOCK_CLOEXEC :: uintptr(1 << uint(linux.Socket_FD_Flags_Bits.CLOEXEC))
@@ -169,7 +167,7 @@ test_the_filter_answers_by_the_call_and_its_arguments :: proc(t: ^testing.T) {
 		}
 		// A protocol of its own module refused; TCP named outright allowed.
 		if errno_of(linux.syscall(linux.SYS_socket, uintptr(linux.Address_Family.INET), uintptr(linux.Socket_Type.STREAM), uintptr(linux.Protocol.SCTP))) != .EPERM ||
-		   errno_of(linux.syscall(linux.SYS_socket, uintptr(linux.Address_Family.INET6), uintptr(linux.Socket_Type.DGRAM), uintptr(IPPROTO_UDPLITE))) != .EPERM {
+		   errno_of(linux.syscall(linux.SYS_socket, uintptr(linux.Address_Family.INET6), uintptr(linux.Socket_Type.DGRAM), uintptr(linux.Protocol.UDPLite))) != .EPERM {
 			failed |= 1 << 2
 		}
 		if fd := linux.syscall(linux.SYS_socket, uintptr(linux.Address_Family.INET), uintptr(linux.Socket_Type.STREAM), uintptr(linux.Protocol.TCP)); fd < 0 {
@@ -730,19 +728,7 @@ probe_signal_through_socket :: proc(t: ^testing.T, filtered: bool, loc := #calle
 		return {}, false
 	}
 	if victim == 0 {
-		usr1: linux.Sig_Set
-		usr1[0] = 1 << (uint(linux.Signal.SIGUSR1) - 1)
-		if linux.rt_sigprocmask(.SIG_BLOCK, &usr1, nil) != .NONE {
-			linux.exit_group(2)
-		}
-		if n, err := linux.write(ready[1], {1}); n != 1 || err != .NONE {
-			linux.exit_group(2)
-		}
-		wait := linux.Time_Spec {
-			time_sec = 10,
-		}
-		got, err := linux.rt_sigtimedwait(&usr1, nil, &wait)
-		linux.exit_group(0 if err == .NONE && got == .SIGUSR1 else 1)
+		await_signal(ready[1])
 	}
 	reaped := false
 	defer if !reaped {
@@ -785,6 +771,25 @@ probe_signal_through_socket :: proc(t: ^testing.T, filtered: bool, loc := #calle
 	reaped = true
 	probe.signalled = posix.WIFEXITED(status) && posix.WEXITSTATUS(status) == 0
 	return probe, true
+}
+
+// The victim's body: block SIGUSR1, say so with a byte on `ready`, and exit 0
+// once SIGUSR1 comes, 1 if it does not, 2 if it could not set up.
+@(private = "file")
+await_signal :: proc(ready: linux.Fd) -> ! {
+	usr1: linux.Sig_Set
+	usr1[0] = 1 << (uint(linux.Signal.SIGUSR1) - 1)
+	if linux.rt_sigprocmask(.SIG_BLOCK, &usr1, nil) != .NONE {
+		linux.exit_group(2)
+	}
+	if n, err := linux.write(ready, {1}); n != 1 || err != .NONE {
+		linux.exit_group(2)
+	}
+	wait := linux.Time_Spec {
+		time_sec = 10,
+	}
+	got, err := linux.rt_sigtimedwait(&usr1, nil, &wait)
+	linux.exit_group(0 if err == .NONE && got == .SIGUSR1 else 1)
 }
 
 // The prober's body: bit 0 for a socket it could not set up or a datagram that

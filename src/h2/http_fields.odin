@@ -60,7 +60,7 @@ authority_is_valid :: proc(s: string) -> bool {
 /*
 RFC 9110 5.6.1: whether the comma-separated list `value` holds `token`, compared
 without regard to ASCII case. `Connection: keep-alive, close` is a close, which
-a single-token compare missed (#437); each element loses its OWS and nothing
+a single-token compare misses (#437); each element loses its OWS and nothing
 more, and empty elements match nothing. For lists of tokens only, such as
 `Connection`: a comma inside a quoted-string is split on like any other.
 */
@@ -90,9 +90,8 @@ trim_ows :: proc(value: string) -> string {
 
 /*
 An HTTP/1 `Content-Length` value, which is `1*DIGIT` (RFC 9110 8.6) and nothing
-else, with `OWS` around it. One parser for the DoH server and the HTTP client,
-since both carry the same request-smuggling hardening and two that disagree are
-the bug.
+else, with `OWS` around it. One parser for every length and delay this tree
+reads off the wire, since two that disagree are the request-smuggling bug.
 
 `strconv.parse_int` with its default base reads a good deal more: the base comes
 from a prefix, so `0x10` is 16 and `0b1010` is 10; `_` between digits is

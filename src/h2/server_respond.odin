@@ -53,7 +53,7 @@ respond :: proc(c: ^Conn, stream_id: u32, resp: Response) -> bool {
 		close_stream(c, stream_id)
 		return false
 	}
-	if !write_all(c, frame) {
+	if !io_write_locked(c, frame) {
 		close_stream(c, stream_id)
 		return false
 	}
@@ -220,9 +220,7 @@ take_body_credit :: proc(c: ^Conn, stream_id: u32, rest: []u8, owned: []u8, dead
 			// own RST_STREAM: a DATA frame landing in the gap between this
 			// and respond's close_stream must find a stream already known
 			// dead, not send a second RST_STREAM onto one this end just reset.
-			s.cancelled = true
-			set_state(c, s, .Closed)
-			loop.cond_broadcast(&c.cond)
+			_ = mark_stream_closed(c, s) // lint:allow not cancelled, checked above: the RST below is owed
 			loop.unlock(&c.mu)
 			rst_stream(c, stream_id, .Cancel)
 			return 0, .Failed
@@ -282,8 +280,7 @@ send_deferred :: proc(c: ^Conn, credit: bool) -> bool {
 		if expired {
 			// Marked before the RST goes out, as `write_body` marks it: DATA
 			// landing behind it then draws no second one.
-			s.cancelled = true
-			set_state(c, s, .Closed)
+			_ = mark_stream_closed(c, s) // lint:allow an expired body is reset below whatever this says
 			loop.unlock(&c.mu)
 			if !rst_stream(c, id, .Cancel) {
 				return false
@@ -371,7 +368,7 @@ send_continue :: proc(c: ^Conn, stream_id: u32) -> bool {
 	if frame == nil {
 		return true
 	}
-	return write_all(c, frame)
+	return io_write_locked(c, frame)
 }
 
 /*

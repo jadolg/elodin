@@ -317,10 +317,6 @@ client_serve :: proc(c: ^Client) {
 	}
 }
 
-@(private)
-client_write_all :: proc(c: ^Client, buf: []u8) -> bool {
-	return io_write_locked(c, buf)
-}
 
 @(private)
 client_send_preface :: proc(c: ^Client) -> bool {
@@ -339,7 +335,7 @@ client_send_preface :: proc(c: ^Client) -> bool {
 		{.Max_Header_List_Size, MAX_HEADER_LIST},
 	}
 	buf: [len(PREFACE) + 2 * FRAME_HEADER_SIZE + SETTING_SIZE * len(settings) + WINDOW_UPDATE_SIZE]u8
-	return client_write_all(c, opening_frames(buf[:], PREFACE, settings[:]))
+	return io_write_locked(c, opening_frames(buf[:], PREFACE, settings[:]))
 }
 
 @(private)
@@ -358,11 +354,7 @@ client_handle_frame :: proc(c: ^Client, h: Frame_Header, payload: []u8) -> bool 
 		return handle_settings(c, h, payload)
 
 	case .Ping:
-		if h.flags & FLAG_ACK != 0 {
-			return true
-		}
-		ack := ping_ack_frame(payload)
-		return client_write_all(c, ack[:])
+		return handle_ping(c, h, payload)
 
 	case .Window_Update:
 		return handle_window_update(c, h, payload)
@@ -526,12 +518,10 @@ client_handle_continuation :: proc(c: ^Client, h: Frame_Header, payload: []u8) -
 /*
 The `:status` value, which RFC 9113 8.3.2 says is exactly three digits.
 
-`strconv.parse_int` with its default base read more than that: `0x1` came back
-as 1, `0b11001000` as 200, `1_0` as 10, and a fourth digit was accepted rather
-than noticed. A peer's word for how its answer went then differs here from what
-it says anywhere else, which is a poor thing to hang a `== 200` on. Anything
-that is not three digits is not a status, and 0 is how a missing one is already
-reported.
+Digits only: a reader that took `0x1` as 1, `0b11001000` as 200, `1_0` as 10 or
+a fourth digit would read a peer's word for how its answer went differently from
+everywhere else, which is a poor thing to hang a `== 200` on. Anything that is
+not three digits is not a status, and 0 is how a missing one is reported.
 */
 parse_status :: proc(value: string) -> int {
 	if len(value) != 3 {
@@ -650,10 +640,10 @@ client_finish_headers :: proc(c: ^Client, stream_id: u32) -> bool {
 	loop.unlock(&c.mu)
 
 	if malformed {
-		return client_rst_stream(c, stream_id, .Protocol_Error)
+		return rst_stream(c, stream_id, .Protocol_Error)
 	}
 	if need_rst {
-		return client_rst_stream(c, stream_id, .Stream_Closed)
+		return rst_stream(c, stream_id, .Stream_Closed)
 	}
 	return true
 }
@@ -819,20 +809,20 @@ client_handle_data :: proc(c: ^Client, h: Frame_Header, payload: []u8) -> bool {
 	*/
 	if dry || early || oversized {
 		code := Error_Code.Internal_Error if dry else .Protocol_Error if early else .Enhance_Your_Calm
-		return client_rst_stream(c, h.stream_id, code) && client_give_connection_credit(c, len(payload))
+		return rst_stream(c, h.stream_id, code) && give_connection_credit(c, len(payload))
 	}
 
 	if already_ended {
 		sent := true
 		if need_rst {
-			sent = client_rst_stream(c, h.stream_id, .Stream_Closed)
+			sent = rst_stream(c, h.stream_id, .Stream_Closed)
 		}
-		return sent && client_give_connection_credit(c, len(payload))
+		return sent && give_connection_credit(c, len(payload))
 	}
 
 	// Give the credit back; we buffer whole responses anyway. The stream's own
 	// window needs none: see RECV_WINDOW.
-	if !client_give_connection_credit(c, len(payload)) {
+	if !give_connection_credit(c, len(payload)) {
 		return false
 	}
 
@@ -863,16 +853,13 @@ client_store_data :: proc(c: ^Client, s: ^Client_Stream, data: []u8, frame_len: 
 		return
 	}
 	s.received += frame_len
-	// The second bound is on the window, not the body: see RECV_WINDOW.
-	if len(s.body) + len(data) > MAX_BODY || s.received > RECV_WINDOW / 2 {
+	if body_oversized(len(s.body) + len(data), s.received) {
 		oversized = true
 		s.reset = true
 		s.oversized = true
 	} else {
-		// Doubled, but never past MAX_BODY: left to `append`, a
-		// 65535-byte body in 16 KiB frames is held in a 116 KiB buffer.
 		if need := len(s.body) + len(data); need > cap(s.body) {
-			dry = reserve(&s.body, min(max(2 * cap(s.body), need), MAX_BODY)) != nil
+			dry = reserve(&s.body, body_capacity(cap(s.body), need)) != nil
 		}
 		if dry {
 			s.reset = true
@@ -917,7 +904,7 @@ client_end_data :: proc(c: ^Client, stream_id: u32) -> bool {
 	loop.cond_broadcast(&c.cond)
 	loop.unlock(&c.mu)
 	if !matches {
-		return client_rst_stream(c, stream_id, .Protocol_Error)
+		return rst_stream(c, stream_id, .Protocol_Error)
 	}
 	return true
 }
@@ -940,20 +927,6 @@ client_content_defined :: proc(s: ^Client_Stream) -> bool {
 	return !s.head && s.status != 204 && s.status != 304
 }
 
-// Owe connection-level receive window for bytes already read, whatever became
-// of the stream they belonged to, and hand it back once CREDIT_BATCH has built
-// up.
-@(private)
-client_give_connection_credit :: proc(c: ^Client, n: int) -> bool {
-	frame, due := owe_connection_credit(&c.credit_owed, n)
-	return !due || client_write_all(c, frame[:])
-}
-
-@(private)
-client_rst_stream :: proc(c: ^Client, stream_id: u32, code: Error_Code) -> bool {
-	frame := rst_stream_frame(stream_id, code)
-	return client_write_all(c, frame[:])
-}
 
 // Nothing is sent on a connection already closed. INTERNAL_ERROR is what this
 // end sends where it has no room to go on, and `dry` records it for the
@@ -967,17 +940,16 @@ client_goaway :: proc(c: ^Client, code: Error_Code) {
 	// Streams are always client-initiated and push is refused, so we never
 	// process a peer-initiated stream; the last-stream-id field is vestigial.
 	frame := goaway_frame(0, code)
-	_ = client_write_all(c, frame[:])
+	_ = io_write_locked(c, frame[:])
 }
 
 /*
 Send one request and wait for its response.
 
 Opens a new stream on `c`, writes it, and waits until the response completes,
-the connection dies, or `deadline` passes. The deadline is the caller's, taken
-as it is rather than minted again from what was left of it. Safe to call from many fibers at
-once, on any loop — that concurrency is the reason this client exists rather than the
-HTTP/1.1 request-per-connection pool.
+the connection dies, or `deadline` passes. The deadline is the caller's own.
+Safe to call from many fibers at once, on any loop — that concurrency is the
+reason this client exists rather than the HTTP/1.1 request-per-connection pool.
 */
 client_request :: proc(
 	c: ^Client,
@@ -1097,7 +1069,7 @@ open_stream :: proc(c: ^Client, req: Client_Request, block: []u8, deadline: time
 
 	/*
 	The HEADERS write happens in the same critical section as the id
-	allocation above, rather than going through client_write_all after
+	allocation above, rather than going through `io_write_locked` after
 	releasing the lock. RFC 9113 requires a peer to see stream ids used in
 	increasing order; releasing the lock between assigning stream_id and
 	writing its HEADERS frame would let a second caller — assigned a higher
@@ -1205,7 +1177,7 @@ await_response :: proc(c: ^Client, s: ^Client_Stream, deadline: time.Tick, alloc
 			// A final response's head may have come without its body.
 			head := stream_head(s)
 			loop.unlock(&c.mu)
-			client_rst_stream(c, s.id, .Cancel)
+			rst_stream(c, s.id, .Cancel)
 			return head, .Timeout
 		}
 		_ = loop.cond_wait_until(&c.cond, &c.mu, deadline)
@@ -1281,7 +1253,7 @@ client_send_body :: proc(c: ^Client, s: ^Client_Stream, body: []u8, deadline: ti
 			s.dry = true
 			s.rst_sent = true
 			loop.unlock(&c.mu)
-			client_rst_stream(c, s.id, .Internal_Error)
+			rst_stream(c, s.id, .Internal_Error)
 			return false
 		case .Failed:
 			return false
@@ -1328,7 +1300,7 @@ client_take_body_credit :: proc(c: ^Client, s: ^Client_Stream, remaining: int, d
 			s.rst_sent = true
 			loop.unlock(&c.mu)
 			if rst_needed {
-				client_rst_stream(c, s.id, .No_Error)
+				rst_stream(c, s.id, .No_Error)
 			}
 			return 0, true
 		}
@@ -1353,7 +1325,7 @@ client_take_body_credit :: proc(c: ^Client, s: ^Client_Stream, remaining: int, d
 			// granting window and says nothing else is given up on the same
 			// way, and left the same courtesy RST_STREAM rather than holding
 			// the stream open at the peer for the rest of the connection.
-			client_rst_stream(c, s.id, .Cancel)
+			rst_stream(c, s.id, .Cancel)
 			return 0, false
 		}
 		_ = loop.cond_wait_until(&c.cond, &c.mu, deadline)
