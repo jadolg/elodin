@@ -898,7 +898,7 @@ uses - the loser's datagram and its retry over TCP on one, the winner's whole
 reply on the other - and `parity_upstreams_drain` is asked after each with a
 deadline already past, so what it says rests on what is on record and on nothing
 timed. The winner's reply alone does not end the race: every member's has to be
-in. The query is the one #286 found, a known shape that overflows 512 bytes, so
+in, and a reply to another question behind it does not take it back out. The query is the one #286 found, a known shape that overflows 512 bytes, so
 the stub is a stub.
 */
 @(private = "file")
@@ -954,4 +954,17 @@ parity_race_drain_case :: proc(r: ^Runner) {
 		return
 	}
 	check(r, !parity_upstreams_drain(&ups, q, time.tick_now()), "drained on whole replies to another question")
+
+	// Both members' whole answers to `q`, and then a lookup the server made on
+	// its own reaching the loser with the other question: its answer to `q` is
+	// in, whatever came after it.
+	if !check(r, query_tcp(mock_port, q.wire, context.temp_allocator).ok, "the mock did not answer the loser's query over tcp") ||
+	   !check(r, query_tcp(winner_port, q.wire, context.temp_allocator).ok, "the winner did not answer over tcp") ||
+	   !check(r, query_tcp(mock_port, other.wire, context.temp_allocator).ok, "the mock did not answer the other question after it") {
+		return
+	}
+	last, _ := mock_last_reply(mock) // lint:allow a count, not an error: the premise is which question the last reply answers
+	if check(r, !parity_answers_question(last, q), "the loser's last reply answers the question under test, which leaves nothing behind it") {
+		check(r, parity_upstreams_drain(&ups, q, time.tick_now()), "not drained once a reply to another question followed the loser's whole answer")
+	}
 }

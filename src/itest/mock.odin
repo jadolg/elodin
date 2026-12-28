@@ -175,7 +175,14 @@ that one client query really did cause one upstream exchange.
 Reply_Log :: struct {
 	last:  []u8,
 	count: int,
+	// Copies of the first `REPLY_LOG_KEPT` replies since the reset, for a check
+	// on one question that another question's reply may land after.
+	kept:  [dynamic][]u8,
 }
+
+// Enough for an ask's own replies and a datagram's retry over TCP, with room
+// for a background lookup's beside them.
+REPLY_LOG_KEPT :: 8
 
 // Keep a copy of `reply` as the last one sent, and count it.
 @(private)
@@ -184,12 +191,39 @@ reply_log_record :: proc(l: ^Reply_Log, reply: []u8) {
 	l.last = make([]u8, len(reply))
 	copy(l.last, reply)
 	l.count += 1
+	if len(l.kept) < REPLY_LOG_KEPT {
+		kept := make([]u8, len(reply))
+		copy(kept, reply)
+		append(&l.kept, kept)
+	}
 }
 
-// Forget every reply recorded so far, for the count; the last one stays readable.
+// Start the count again from zero. The last reply stays to be read.
 @(private)
 reply_log_reset :: proc(l: ^Reply_Log) {
 	l.count = 0
+	for kept in l.kept {
+		delete(kept)
+	}
+	clear(&l.kept)
+}
+
+@(private)
+reply_log_destroy :: proc(l: ^Reply_Log) {
+	reply_log_reset(l)
+	delete(l.kept)
+	delete(l.last)
+}
+
+// Copies of the replies `reply_log_record` kept since the reset, oldest first.
+@(private)
+reply_log_kept :: proc(l: ^Reply_Log, allocator: runtime.Allocator) -> [][]u8 {
+	out := make([][]u8, len(l.kept), allocator)
+	for kept, i in l.kept {
+		out[i] = make([]u8, len(kept), allocator)
+		copy(out[i], kept)
+	}
+	return out
 }
 
 // A copy of the last reply, nil where none has gone out, and the count.
@@ -463,6 +497,13 @@ mock_reset_replies :: proc(m: ^Mock) {
 	reply_log_reset(&m.replies)
 }
 
+// The first replies the mock sent since the reset; see `Reply_Log.kept`.
+mock_kept_replies :: proc(m: ^Mock, allocator := context.temp_allocator) -> [][]u8 {
+	sync.mutex_lock(&m.mu)
+	defer sync.mutex_unlock(&m.mu)
+	return reply_log_kept(&m.replies, allocator)
+}
+
 @(private)
 record_query :: proc(m: ^Mock, query: []u8) {
 	// Called with m.mu already held.
@@ -657,7 +698,7 @@ mock_stop :: proc(m: ^Mock) {
 		delete(q)
 	}
 	delete(m.last_of_type)
-	delete(m.replies.last)
+	reply_log_destroy(&m.replies)
 	tlsx.context_destroy(m.tls_ctx)
 	free(m)
 }

@@ -199,11 +199,12 @@ parity_settle :: proc(run: ^Parity_Mock_Run, q: Parity_Query, index: int) {
 			reply, count := parity_upstream_last_reply(run.ups, i)
 			fmt.sbprintf(
 				&sb,
-				"\n    upstream %d: %d replies since the reset, last whole %v, answers this question %v",
+				"\n    upstream %d: %d replies since the reset, last whole %v, last answers this question %v, a whole answer kept %v",
 				i,
 				count,
 				parity_whole(reply),
 				parity_answers_question(reply, q),
+				parity_upstream_answered(run.ups, i, q),
 			)
 		}
 		fail(

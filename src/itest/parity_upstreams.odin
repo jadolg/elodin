@@ -130,8 +130,11 @@ the next ask is usually the same question served from the cache, and nothing
 in a reply tells the two asks apart: the server sends the question folded to
 lower case under a fresh ID (`upstream_query` in src/server/resolver.odin). So
 the ask is not over until the race is: every member asked, and every member's
-last reply a whole answer to `q`, a stub's retry over TCP included (issue
-#573). A mock records a reply before it sends it, so that is the event.
+replies since the reset holding a whole answer to `q`, a stub's retry over TCP
+included (issue #573). A mock records a reply before it sends it, so that is
+the event. Any of the replies, not only the last: a lookup the server makes on
+its own - a refresh running on past the client it answered - can reach the
+member after the race's leg did, with another question.
 
 The mocks answer every query, so this ends on the event. `deadline` is a guard
 against a hang: a leg lives at most the upstream timeout, so once that has
@@ -143,10 +146,7 @@ parity_upstreams_drain :: proc(ups: ^Parity_Upstreams, q: Parity_Query, deadline
 			// Each poll copies and parses a reply; handed back every time
 			// rather than piling up to the deadline's worth.
 			runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
-			reply, count := parity_upstream_last_reply(ups, i)
-			// The count, because a reset clears it and not the reply: a whole
-			// answer to an earlier ask of `q` is still there to be read.
-			if count > 0 && parity_whole(reply) && parity_answers_question(reply, q) {
+			if parity_upstream_answered(ups, i, q) {
 				break
 			}
 			if time.tick_diff(time.tick_now(), deadline) <= 0 {
@@ -156,6 +156,18 @@ parity_upstreams_drain :: proc(ups: ^Parity_Upstreams, q: Parity_Query, deadline
 		}
 	}
 	return true
+}
+
+// Whether upstream `i` sent a whole answer to `q` since the reset, among the
+// replies it kept.
+parity_upstream_answered :: proc(ups: ^Parity_Upstreams, i: int, q: Parity_Query) -> bool {
+	kept := mock_kept_replies(ups.mocks[i]) if ups.mocks[i] != nil else doh2_mock_kept_replies(ups.doh[i])
+	for reply in kept {
+		if parity_whole(reply) && parity_answers_question(reply, q) {
+			return true
+		}
+	}
+	return false
 }
 
 // Upstream `i`'s last reply and its count since the reset, mock or DoH alike.
