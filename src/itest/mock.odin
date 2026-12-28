@@ -175,8 +175,8 @@ that one client query really did cause one upstream exchange.
 Reply_Log :: struct {
 	last:  []u8,
 	count: int,
-	// Copies of the first `REPLY_LOG_KEPT` replies since the reset, for a check
-	// on one question that another question's reply may land after.
+	// Copies of the last `REPLY_LOG_KEPT` replies since the reset, oldest first,
+	// for a check on one question that another question's reply may land after.
 	kept:  [dynamic][]u8,
 }
 
@@ -191,11 +191,13 @@ reply_log_record :: proc(l: ^Reply_Log, reply: []u8) {
 	l.last = make([]u8, len(reply))
 	copy(l.last, reply)
 	l.count += 1
-	if len(l.kept) < REPLY_LOG_KEPT {
-		kept := make([]u8, len(reply))
-		copy(kept, reply)
-		append(&l.kept, kept)
+	if len(l.kept) == REPLY_LOG_KEPT {
+		delete(l.kept[0])
+		ordered_remove(&l.kept, 0)
 	}
+	kept := make([]u8, len(reply))
+	copy(kept, reply)
+	append(&l.kept, kept)
 }
 
 // Start the count again from zero. The last reply stays to be read.
@@ -497,7 +499,7 @@ mock_reset_replies :: proc(m: ^Mock) {
 	reply_log_reset(&m.replies)
 }
 
-// The first replies the mock sent since the reset; see `Reply_Log.kept`.
+// The last replies the mock sent since the reset; see `Reply_Log.kept`.
 mock_kept_replies :: proc(m: ^Mock, allocator := context.temp_allocator) -> [][]u8 {
 	sync.mutex_lock(&m.mu)
 	defer sync.mutex_unlock(&m.mu)

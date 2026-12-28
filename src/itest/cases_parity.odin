@@ -898,8 +898,9 @@ uses - the loser's datagram and its retry over TCP on one, the winner's whole
 reply on the other - and `parity_upstreams_drain` is asked after each with a
 deadline already past, so what it says rests on what is on record and on nothing
 timed. The winner's reply alone does not end the race: every member's has to be
-in, and a reply to another question behind it does not take it back out. The query is the one #286 found, a known shape that overflows 512 bytes, so
-the stub is a stub.
+in, a reply to another question behind it does not take it back out, and a stub
+behind it does. The query is the one #286 found, a known shape that overflows
+512 bytes, so the stub is a stub.
 */
 @(private = "file")
 parity_race_drain_case :: proc(r: ^Runner) {
@@ -967,4 +968,36 @@ parity_race_drain_case :: proc(r: ^Runner) {
 	if check(r, !parity_answers_question(last, q), "the loser's last reply answers the question under test, which leaves nothing behind it") {
 		check(r, parity_upstreams_drain(&ups, q, time.tick_now()), "not drained once a reply to another question followed the loser's whole answer")
 	}
+
+	// The winner's last reply to the other question too: the answers to `q` are
+	// still the reference, and the ask still one an upstream answered.
+	if !check(r, query_tcp(winner_port, other.wire, context.temp_allocator).ok, "the winner did not answer the other question after it") {
+		return
+	}
+	reference, _, answered := parity_upstreams_reference(&ups, q)
+	check(r, answered && parity_whole(reference), "no whole reference once every member's last reply answered another question")
+
+	// A stub for `q` behind the loser's whole answer: its retry is to come.
+	if !check(r, query_udp(mock_port, q.wire, context.temp_allocator).ok, "the mock did not answer the loser's second datagram") {
+		return
+	}
+	check(r, !parity_upstreams_drain(&ups, q, time.tick_now()), "drained on an earlier whole answer with a stub's retry over TCP still to come")
+	if !check(r, query_tcp(mock_port, q.wire, context.temp_allocator).ok, "the mock did not answer the second retry over tcp") {
+		return
+	}
+	check(r, parity_upstreams_drain(&ups, q, time.tick_now()), "not drained once the second stub's retry was in")
+
+	// More replies to the other question than a member keeps, then the answers
+	// to `q`: the latest replies are the ones kept.
+	parity_upstreams_reset(&ups)
+	for _ in 0 ..< REPLY_LOG_KEPT {
+		if !check(r, query_tcp(mock_port, other.wire, context.temp_allocator).ok, "the mock did not answer the other question") {
+			return
+		}
+	}
+	if !check(r, query_tcp(mock_port, q.wire, context.temp_allocator).ok, "the mock did not answer the loser's query over tcp") ||
+	   !check(r, query_tcp(winner_port, q.wire, context.temp_allocator).ok, "the winner did not answer over tcp") {
+		return
+	}
+	check(r, parity_upstreams_drain(&ups, q, time.tick_now()), "not drained on a whole answer behind more replies than a member keeps")
 }

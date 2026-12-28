@@ -135,7 +135,7 @@ doh2_mock_reset_replies :: proc(m: ^Doh2_Mock) {
 	reply_log_reset(&m.replies)
 }
 
-// The first replies the mock sent since the reset; see `Reply_Log.kept`.
+// The last replies the mock sent since the reset; see `Reply_Log.kept`.
 doh2_mock_kept_replies :: proc(m: ^Doh2_Mock, allocator := context.temp_allocator) -> [][]u8 {
 	sync.mutex_lock(&m.mu)
 	defer sync.mutex_unlock(&m.mu)
