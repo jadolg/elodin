@@ -109,7 +109,7 @@ test_an_nxdomain_above_a_rewrite_goes_out_as_nodata :: proc(t: ^testing.T) {
 	for row, i in rows {
 		reply := nx_reply(row.name, ..row.chain, signed = row.signed)
 		// EDNS, so the long chain fits a datagram.
-		out, outcome, served, asked := harness_ask(&h, test_query(row.name, id = u16(0x7020 + i), opt = dns.make_opt(dns.MAX_EDNS_UDP_SIZE, false)), reply)
+		out, outcome, served, asked := harness_ask(&h, test_query(row.name, id = u16(0x7020 + i), opt = opt_record(udp_size = dns.MAX_EDNS_UDP_SIZE)), reply)
 		if !testing.expectf(t, served && asked, "%s (%s): served %v, upstream asked %v", row.name, row.reason, served, asked) {
 			continue
 		}

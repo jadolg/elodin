@@ -24,7 +24,7 @@ place the two numbers that meet there - what the client advertised and what
 @(private = "file")
 query_advertising :: proc(size: u16) -> dns.Message {
 	records := make([]dns.Record, 1, context.temp_allocator)
-	records[0] = dns.make_opt(size, false)
+	records[0] = opt_record(udp_size = size)
 	return dns.Message{additional = records}
 }
 
@@ -177,7 +177,7 @@ stale_get :: proc(answers: ^cache.Cache) -> (wire: []u8, hit: cache.Hit, found: 
 // Store an answer for `STALE_NAME`, expired (`expire_entry`) if `expired` says so.
 @(private)
 cache_an_answer :: proc(answers: ^cache.Cache, expired: bool) -> bool {
-	wire := test_reply(STALE_NAME, .A, a_record(STALE_NAME, {192, 0, 2, 1}, 300))
+	wire := test_reply(STALE_NAME, .A, a_record(STALE_NAME, {192, 0, 2, 1}, ttl = 300))
 	decoded, derr := dns.decode_message(wire, context.temp_allocator)
 	if derr != .None {
 		return false
@@ -198,18 +198,8 @@ stale_server :: proc(cfg: ^config.Config, answers: ^cache.Cache, group: ^upstrea
 	return Server{cfg = cfg, answers = answers, group = group}
 }
 
-/*
-A stale-serving server forwarding to one mock upstream on loopback, with
-`STALE_NAME` already in its cache: expired, unless `expired` says otherwise.
-
-The upstream gets `attempts` tries of `timeout` each, and `stale_timeout`, where
-given, replaces the configured response timer. `answers` is the cache to serve
-from, a stale-serving one when nil; the fixture destroys it either way. With
-`looped` the server has a test loop to detach refreshes onto, which
-`stale_fixture_join` stops in the middle of a case and `stale_fixture_stop`
-stops first if it is still running: the loop waits out a refresh that writes to
-the cache and the group on its way out.
-*/
+// A stale-serving server forwarding to one mock upstream on loopback, with
+// `STALE_NAME` already in its cache; `stale_fixture_start` sets it up.
 @(private)
 Stale_Fixture :: struct {
 	socket:  net.UDP_Socket,
@@ -220,6 +210,17 @@ Stale_Fixture :: struct {
 	tl:      Test_Loop,
 }
 
+/*
+Set up `f` with `STALE_NAME` cached: expired, unless `expired` says otherwise.
+
+The upstream gets `attempts` tries of `timeout` each, and `stale_timeout`, where
+given, replaces the configured response timer. `answers` is the cache to serve
+from, a stale-serving one when nil; the fixture destroys it either way. With
+`looped` the server has a test loop to detach refreshes onto, which
+`stale_fixture_join` stops in the middle of a case and `stale_fixture_stop`
+stops first if it is still running: the loop waits out a refresh that writes to
+the cache and the group on its way out.
+*/
 @(private)
 stale_fixture_start :: proc(
 	t: ^testing.T,

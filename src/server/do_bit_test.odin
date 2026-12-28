@@ -123,7 +123,7 @@ test_a_stripped_answer_is_held_to_its_signatures :: proc(t: ^testing.T) {
 	name := "www.example.com."
 	// Ten minutes left on a record that claims a day.
 	sig := rrsig_over(.A, expiration = u32(time.time_to_unix(time.now())) + 600) // lint:allow wall-clock: an RRSIG's expiration is an instant on it
-	reply := test_reply(name, .A, a_record(name, {192, 0, 2, 7}, 86400), dns.Record{name = name, type = .RRSIG, class = .IN, ttl = 86400, data = sig})
+	reply := test_reply(name, .A, a_record(name, {192, 0, 2, 7}, ttl = 86400), dns.Record{name = name, type = .RRSIG, class = .IN, ttl = 86400, data = sig})
 	h: Harness
 	if !harness_start(t, &h, validating = true) {
 		return

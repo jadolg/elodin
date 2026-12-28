@@ -111,6 +111,8 @@ Reload_Race :: struct {
 	listeners: ^Listeners,
 	// Written once the reload has returned; read by the test while it waits.
 	finished:  bool,
+	// What `reload_tls` returned.
+	reloaded:  bool,
 }
 
 /*
@@ -167,9 +169,13 @@ test_reload_tls_waits_for_a_connection_holding_the_context :: proc(t: ^testing.T
 		listeners = &l,
 	}
 	worker := thread.create_and_start_with_poly_data(&race, proc(race: ^Reload_Race) {
-		reload_tls(race.server, race.listeners)
+		race.reloaded = reload_tls(race.server, race.listeners)
 		sync.atomic_store(&race.finished, true)
 	})
+	if !testing.expect(t, worker != nil, "cannot start the reload") {
+		sync.rw_mutex_shared_unlock(&l.tls_mu)
+		return
+	}
 
 	// What is checked is that nothing happens, which no event can say: the
 	// window is the reload's chance to run through the lock it must wait on.
@@ -186,6 +192,7 @@ test_reload_tls_waits_for_a_connection_holding_the_context :: proc(t: ^testing.T
 	thread.destroy(worker)
 
 	testing.expect(t, sync.atomic_load(&race.finished), "reload_tls never finished after the connection let go")
+	testing.expect(t, race.reloaded, "reload_tls reported a failure")
 	testing.expect(t, l.dot_ctx != first, "reload_tls did not swap the context in once it could")
 }
 

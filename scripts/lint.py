@@ -69,6 +69,12 @@ TREE = [
 ]
 
 ADDED = [
+    # A record fixture's TTL is a defaulted int, so it is passed by name.
+    ("positional-ttl",
+     r"\ba_record\([^,()]+,\s*(\{[^}]*\}|[^,(){}]+)\s*,\s*(?!ttl\s*=)[^\s)]"
+     r"|\bcname_record\([^,()]+,\s*[^,()]+,\s*(?!ttl\s*=)[^\s)]",
+     is_test,
+     "a defaulted int is passed by name: ttl = N"),
     # Tests only: a fixture that cannot be built must fail the test there. In
     # production a best-effort write or close is a deliberate discard.
     ("discard", r"(,\s*_\s*:?=\s)|^\s*_\s*=\s", is_test,

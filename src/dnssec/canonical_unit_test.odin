@@ -121,8 +121,8 @@ test_signing_input_writes_the_original_ttl_not_the_records :: proc(t: ^testing.T
 	signing over it would mean a signature that stops verifying a second after
 	it was made.
 	*/
-	fresh := []dns.Record{a_record("www.example.com.", 1, 3600)}
-	nearly_expired := []dns.Record{a_record("www.example.com.", 1, 1)}
+	fresh := []dns.Record{a_record("www.example.com.", 1, ttl = 3600)}
+	nearly_expired := []dns.Record{a_record("www.example.com.", 1, ttl = 1)}
 
 	from_fresh, ok1 := signing_input(golden_sig(.A), "www.example.com.", .IN, fresh, context.temp_allocator)
 	from_aged, ok2 := signing_input(golden_sig(.A), "www.example.com.", .IN, nearly_expired, context.temp_allocator)

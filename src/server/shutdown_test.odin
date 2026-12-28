@@ -8,6 +8,7 @@ import "core:testing"
 import "core:time"
 import "elodin:config"
 import "elodin:loop"
+import "elodin:testkit"
 
 /*
 A connection asks the listeners' `stop` before each request it reads, so one
@@ -44,8 +45,7 @@ test_a_stopping_stream_reads_no_further_message :: proc(t: ^testing.T) {
 	defer net.close(accepted)
 
 	// A query for the root A record behind its length prefix.
-	message := []u8{0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1}
-	query, framed := stream_frame(message, context.temp_allocator)
+	query, framed := stream_frame(test_query(".", id = 0x1234), context.temp_allocator)
 	if !testing.expect(t, framed, "cannot frame the query") {
 		return
 	}
@@ -57,7 +57,7 @@ test_a_stopping_stream_reads_no_further_message :: proc(t: ^testing.T) {
 		cfg = &cfg,
 	}
 	stop := true
-	serve_dns_stream(&s, Conn{socket = accepted, peer = net.Endpoint{address = net.IP4_Loopback, port = 1}, stop = &stop}, .TCP, "test")
+	serve_dns_stream(&s, loopback_conn(accepted, &stop), .TCP, "test")
 	expect_unread(t, accepted, query)
 }
 
@@ -79,7 +79,7 @@ test_a_stopping_doh_connection_reads_no_further_request :: proc(t: ^testing.T) {
 		cfg = &cfg,
 	}
 	stop := true
-	serve_doh(&s, Conn{socket = accepted, peer = net.Endpoint{address = net.IP4_Loopback, port = 1}, stop = &stop}, "test")
+	serve_doh(&s, loopback_conn(accepted, &stop), "test")
 	expect_unread(t, accepted, transmute([]u8)request)
 }
 
@@ -112,27 +112,19 @@ answers back.
 */
 @(test)
 test_a_linger_outlasts_the_shutdown_interrupt :: proc(t: ^testing.T) {
-	client, accepted, paired := loopback_tcp_pair(t)
-	if !paired {
+	f: Linger_Fixture
+	if !linger_start(t, &f) {
 		return
 	}
-	defer net.close(client)
-	defer net.close(accepted)
-	if !testing.expect(t, net.set_blocking(accepted, false) == nil, "cannot make the socket non-blocking") {
-		return
-	}
-	tl: Test_Loop
-	if !testing.expect(t, start_test_loop(&tl), "no loop") {
-		return
-	}
-	defer stop_test_loop(&tl)
+	defer linger_stop(&f)
+	client, accepted := f.client, f.accepted
 
 	// Unset as the linger starts: a shutdown that lands during it.
 	stop := false
 	lg := Lingering {
-		conn = Conn{socket = accepted, stop = &stop},
+		conn = loopback_conn(accepted, &stop),
 	}
-	h, spawned := loop.spawn(tl.loops[0], proc(data: rawptr) {
+	h, spawned := loop.spawn(f.tl.loops[0], proc(data: rawptr) {
 		lg := (^Lingering)(data)
 		// Posted and parked in the linger's first read in one turn, so the
 		// interrupt finds it waiting there.
@@ -145,24 +137,25 @@ test_a_linger_outlasts_the_shutdown_interrupt :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, loop.sema_wait_with_timeout(&lg.started, LINGER_WAIT), "the linger never started")
 	// Set once the linger waits in its read, so it began before the stop.
-	began := time.tick_now()
-	for sync.atomic_load(&h.fiber.state) != .Parked && time.tick_since(began) < LINGER_WAIT {
-		time.sleep(time.Millisecond) // lint:allow a fiber's state moves on its loop's thread; nothing signals it
-	}
-	if !testing.expect(t, sync.atomic_load(&h.fiber.state) == .Parked, "the linger never waited") {
+	if !testing.expect(t, testkit.wait_until(h.fiber, fiber_parked, LINGER_WAIT), "the linger never waited") {
 		return
 	}
 	sync.atomic_store(&stop, true)
 	loop.interrupt(h, linux.Fd(accepted))
 	marker: sync.Sema
 	// Run after the interrupt is acted on, posts being taken in order.
-	_, marked := loop.spawn(tl.loops[0], proc(data: rawptr) {
+	_, marked := loop.spawn(f.tl.loops[0], proc(data: rawptr) {
 		sync.sema_post((^sync.Sema)(data))
 	}, &marker)
-	testing.expect(t, marked, "no marker fiber")
-	testing.expect(t, sync.sema_wait_with_timeout(&marker, LINGER_WAIT), "the marker never ran")
-	_, serr := net.send_tcp(client, transmute([]u8)string(PIPELINED))
-	testing.expectf(t, serr == nil, "cannot send: %v", serr)
+	if !testing.expect(t, marked, "no marker fiber") {
+		return
+	}
+	if !testing.expect(t, sync.sema_wait_with_timeout(&marker, LINGER_WAIT), "the marker never ran") {
+		return
+	}
+	if _, serr := net.send_tcp(client, transmute([]u8)string(PIPELINED)); !testing.expectf(t, serr == nil, "cannot send: %v", serr) {
+		return
+	}
 	testing.expect(t, sync.sema_wait_with_timeout(&lg.done, LINGER_WAIT), "the linger never ended")
 
 	buf: [len(PIPELINED)]u8
@@ -204,23 +197,12 @@ interrupted reader runs again.
 */
 @(test)
 test_a_stopping_doh_connection_drains_a_request_cut_short :: proc(t: ^testing.T) {
-	client, accepted, paired := loopback_tcp_pair(t)
-	if !paired {
+	f: Linger_Fixture
+	if !linger_start(t, &f) {
 		return
 	}
-	defer net.close(client)
-	defer net.close(accepted)
-	if !testing.expect(t, net.set_blocking(accepted, false) == nil, "cannot make the socket non-blocking") {
-		return
-	}
-	if !set_wait(t, client, .Receive_Timeout, LINGER_WAIT) {
-		return
-	}
-	tl: Test_Loop
-	if !testing.expect(t, start_test_loop(&tl), "no loop") {
-		return
-	}
-	defer stop_test_loop(&tl)
+	defer linger_stop(&f)
+	client, accepted := f.client, f.accepted
 
 	cfg := config.default_config()
 	s := Server {
@@ -229,9 +211,9 @@ test_a_stopping_doh_connection_drains_a_request_cut_short :: proc(t: ^testing.T)
 	stop := false
 	pr := Pipelined_Reader {
 		s    = &s,
-		conn = Conn{socket = accepted, peer = net.Endpoint{address = net.IP4_Loopback, port = 1}, stop = &stop},
+		conn = loopback_conn(accepted, &stop),
 	}
-	h, spawned := loop.spawn(tl.loops[0], proc(data: rawptr) {
+	h, spawned := loop.spawn(f.tl.loops[0], proc(data: rawptr) {
 		pr := (^Pipelined_Reader)(data)
 		serve_doh(pr.s, pr.conn, "test")
 		buf: [64]u8
@@ -259,11 +241,7 @@ test_a_stopping_doh_connection_drains_a_request_cut_short :: proc(t: ^testing.T)
 		got += n
 	}
 	// The premise: the reader waits in the read of the second request.
-	began := time.tick_now()
-	for sync.atomic_load(&h.fiber.state) != .Parked && time.tick_since(began) < LINGER_WAIT {
-		time.sleep(time.Millisecond) // lint:allow a fiber's state moves on its loop's thread; nothing signals it
-	}
-	if !testing.expect(t, sync.atomic_load(&h.fiber.state) == .Parked, "the reader never waited on the second request") {
+	if !testing.expect(t, testkit.wait_until(h.fiber, fiber_parked, LINGER_WAIT), "the reader never waited on the second request") {
 		return
 	}
 	sync.atomic_store(&stop, true)
@@ -272,7 +250,7 @@ test_a_stopping_doh_connection_drains_a_request_cut_short :: proc(t: ^testing.T)
 		reader = h,
 		fd     = linux.Fd(accepted),
 	}
-	_, blocking := loop.spawn(tl.loops[0], proc(data: rawptr) {
+	_, blocking := loop.spawn(f.tl.loops[0], proc(data: rawptr) {
 		b := (^Blocker)(data)
 		loop.interrupt(b.reader, b.fd)
 		sync.sema_post(&b.interrupted)
@@ -283,8 +261,10 @@ test_a_stopping_doh_connection_drains_a_request_cut_short :: proc(t: ^testing.T)
 	}
 	testing.expect(t, sync.sema_wait_with_timeout(&b.interrupted, LINGER_WAIT), "the interrupt was never sent")
 	_, serr := net.send_tcp(client, transmute([]u8)string(second_rest))
-	testing.expectf(t, serr == nil, "cannot send: %v", serr)
 	sync.sema_post(&b.release)
+	if !testing.expectf(t, serr == nil, "cannot send: %v", serr) {
+		return
+	}
 	testing.expect(t, sync.sema_wait_with_timeout(&pr.done, LINGER_WAIT), "the reader never finished")
 	testing.expectf(t, pr.left == .Would_Block, "the rest of the request was left unread (%v)", pr.left)
 }
@@ -296,23 +276,12 @@ one.
 */
 @(test)
 test_a_stopping_doh_connection_answers_a_refused_request :: proc(t: ^testing.T) {
-	client, accepted, paired := loopback_tcp_pair(t)
-	if !paired {
+	f: Linger_Fixture
+	if !linger_start(t, &f) {
 		return
 	}
-	defer net.close(client)
-	defer net.close(accepted)
-	if !testing.expect(t, net.set_blocking(accepted, false) == nil, "cannot make the socket non-blocking") {
-		return
-	}
-	if !set_wait(t, client, .Receive_Timeout, LINGER_WAIT) {
-		return
-	}
-	tl: Test_Loop
-	if !testing.expect(t, start_test_loop(&tl), "no loop") {
-		return
-	}
-	defer stop_test_loop(&tl)
+	defer linger_stop(&f)
+	client, accepted := f.client, f.accepted
 
 	cfg := config.default_config()
 	s := Server {
@@ -321,9 +290,9 @@ test_a_stopping_doh_connection_answers_a_refused_request :: proc(t: ^testing.T) 
 	stop := false
 	pr := Pipelined_Reader {
 		s    = &s,
-		conn = Conn{socket = accepted, peer = net.Endpoint{address = net.IP4_Loopback, port = 1}, stop = &stop},
+		conn = loopback_conn(accepted, &stop),
 	}
-	h, spawned := loop.spawn(tl.loops[0], proc(data: rawptr) {
+	h, spawned := loop.spawn(f.tl.loops[0], proc(data: rawptr) {
 		pr := (^Pipelined_Reader)(data)
 		serve_doh(pr.s, pr.conn, "test")
 		sync.sema_post(&pr.done)
@@ -333,11 +302,7 @@ test_a_stopping_doh_connection_answers_a_refused_request :: proc(t: ^testing.T) 
 	}
 	// The premise: the reader waits in the read of its first request when the
 	// stop is set, so it reads the request whole.
-	began := time.tick_now()
-	for sync.atomic_load(&h.fiber.state) != .Parked && time.tick_since(began) < LINGER_WAIT {
-		time.sleep(time.Millisecond) // lint:allow a fiber's state moves on its loop's thread; nothing signals it
-	}
-	if !testing.expect(t, sync.atomic_load(&h.fiber.state) == .Parked, "the reader never waited on the request") {
+	if !testing.expect(t, testkit.wait_until(h.fiber, fiber_parked, LINGER_WAIT), "the reader never waited on the request") {
 		return
 	}
 	sync.atomic_store(&stop, true)
@@ -358,4 +323,44 @@ test_a_stopping_doh_connection_answers_a_refused_request :: proc(t: ^testing.T) 
 	}
 	testing.expectf(t, string(buf[:got]) == "HTTP/1.1 505", "the refusal began %q", string(buf[:got]))
 	testing.expect(t, sync.sema_wait_with_timeout(&pr.done, LINGER_WAIT), "the reader never finished")
+}
+
+// A loopback TCP pair, its accepted end non-blocking and its client's reads
+// bounded by `LINGER_WAIT`, and a loop to run the accepted end's fiber on.
+@(private = "file")
+Linger_Fixture :: struct {
+	client:   net.TCP_Socket,
+	accepted: net.TCP_Socket,
+	tl:       Test_Loop,
+}
+
+// Set up `f`; false, with the test failed and nothing left open, where any part
+// of it cannot be had.
+@(private = "file")
+linger_start :: proc(t: ^testing.T, f: ^Linger_Fixture, loc := #caller_location) -> bool {
+	paired: bool
+	if f.client, f.accepted, paired = loopback_tcp_pair(t); !paired {
+		return false
+	}
+	if testing.expect(t, net.set_blocking(f.accepted, false) == nil, "cannot make the socket non-blocking", loc = loc) &&
+	   set_wait(t, f.client, .Receive_Timeout, LINGER_WAIT, loc = loc) &&
+	   testing.expect(t, start_test_loop(&f.tl), "no loop", loc = loc) {
+		return true
+	}
+	net.close(f.client)
+	net.close(f.accepted)
+	return false
+}
+
+@(private = "file")
+linger_stop :: proc(f: ^Linger_Fixture) {
+	stop_test_loop(&f.tl)
+	net.close(f.client)
+	net.close(f.accepted)
+}
+
+// Whether `f` waits parked: set on its loop's thread, which signals nothing.
+@(private = "file")
+fiber_parked :: proc(f: ^loop.Fiber) -> bool {
+	return sync.atomic_load(&f.state) == .Parked
 }

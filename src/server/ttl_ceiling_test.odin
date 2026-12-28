@@ -26,7 +26,7 @@ CACHE_OFF :: max(u32)
 
 @(private = "file")
 upstream_reply :: proc(ttl: u32) -> []u8 {
-	return test_reply(HOSTILE_NAME, .A, a_record(HOSTILE_NAME, {192, 0, 2, 7}, ttl))
+	return test_reply(HOSTILE_NAME, .A, a_record(HOSTILE_NAME, {192, 0, 2, 7}, ttl = ttl))
 }
 
 /*
@@ -186,9 +186,6 @@ far too small to be trimmed, so the answer sits where it did.
 @(test)
 test_an_unbounded_answer_is_forwarded_with_what_could_be_bounded :: proc(t: ^testing.T) {
 	reply := upstream_reply(max(u32))
-	if !testing.expect(t, len(reply) >= dns.HEADER_SIZE, "the mock reply was not built") {
-		return
-	}
 	offsets, scanned := dns.scan_ttl_offsets(reply, context.temp_allocator)
 	if !testing.expect(t, scanned && len(offsets) == 1, "the intact reply did not scan") {
 		return

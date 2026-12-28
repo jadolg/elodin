@@ -1092,10 +1092,11 @@ loopback_tcp_pair :: proc(
 }
 
 // The server's end of a loopback connection as the handlers take it. The peer
-// is a loopback address, which no test's ACL or rate limiter refuses.
+// is a loopback address, which no test's ACL or rate limiter refuses; `stop`
+// stands in for the listeners' own.
 @(private)
-loopback_conn :: proc(socket: net.TCP_Socket) -> Conn {
-	return Conn{socket = socket, peer = net.Endpoint{address = net.IP4_Loopback, port = 1}}
+loopback_conn :: proc(socket: net.TCP_Socket, stop: ^bool = nil) -> Conn {
+	return Conn{socket = socket, peer = net.Endpoint{address = net.IP4_Loopback, port = 1}, stop = stop}
 }
 
 // An `Http_Reader` over `conn` with an empty buffer of `HTTP_BUF_SIZE`, taken
@@ -1309,7 +1310,7 @@ query_with_records :: proc(name: string, additional: ..dns.Record) -> []u8 {
 // `udp_size`, as an EDNS upstream writes one.
 @(private)
 edns_reply :: proc(name: string, addr: [4]u8, udp_size: u16 = config.DEFAULT_MAX_UDP_RESPONSE) -> []u8 {
-	wire, ok := dns.ensure_opt(test_reply(name, .A, a_record(name, addr, 300)), udp_size, context.temp_allocator)
+	wire, ok := dns.ensure_opt(test_reply(name, .A, a_record(name, addr, ttl = 300)), udp_size, context.temp_allocator)
 	if !ok {
 		panic("the test reply took no OPT record")
 	}

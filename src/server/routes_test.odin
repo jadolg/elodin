@@ -856,7 +856,7 @@ test_a_malformed_opt_is_no_chain_lookup :: proc(t: ^testing.T) {
 		group = group,
 	}
 
-	reply := test_reply("stray.example.", .DS, dns.make_opt(dns.MAX_EDNS_UDP_SIZE, false))
+	reply := test_reply("stray.example.", .DS, opt_record(udp_size = dns.MAX_EDNS_UDP_SIZE))
 	// The premise: the shape is the one the refusal reads.
 	testing.expect(t, dns.peek_opt_unreadable(reply), "the reply does not carry the stray OPT record")
 
@@ -1346,8 +1346,8 @@ test_a_parked_parent_is_still_asked_when_the_route_is_parked_too :: proc(t: ^tes
 	which is a different fault in a different place.
 	*/
 	// Counted only where the case has already failed: each count drains its
-	// socket on a twenty-millisecond timeout, which is a cost and a side effect
-	// that the passing path has no use for.
+	// socket on `MOCK_DRAIN_WAIT`, which is a cost and a side effect that the
+	// passing path has no use for.
 	if !parent.got {
 		testing.expectf(
 			t,

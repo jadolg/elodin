@@ -503,9 +503,6 @@ test_a_clients_extended_rcode_byte_is_not_forwarded :: proc(t: ^testing.T) {
 	// that reads the OPT record, and nothing at all to the version gate. And a
 	// payload size of its own, so the forwarded figure below can only be ours.
 	query := tlsa_query(ext = 4, advertised = dns.MAX_EDNS_UDP_SIZE)
-	if !testing.expect(t, len(query) > dns.HEADER_SIZE, "the query did not encode") {
-		return
-	}
 	testing.expect_value(t, u16(dns.peek_rcode(query)), u16(64))
 	testing.expect_value(t, dns.peek_udp_size(query), u16(dns.MAX_EDNS_UDP_SIZE))
 

@@ -67,7 +67,7 @@ test_a_miss_past_the_upstream_waits_fails_and_a_hit_is_served :: proc(t: ^testin
 	s.upstream_waits = upstream_wait_ceiling(&s)
 
 	hit := "hit.example."
-	if !seed_cache(t, answers, hit, test_reply(hit, .A, a_record(hit, {192, 0, 2, 1}, 300))) {
+	if !seed_cache(t, answers, hit, test_reply(hit, .A, a_record(hit, {192, 0, 2, 1}, ttl = 300))) {
 		return
 	}
 

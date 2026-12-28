@@ -187,6 +187,9 @@ ask_raw :: proc(
 	mock: ^thread.Thread
 	if forwarded {
 		mock = thread.create_and_start_with_poly_data(&x, serve_canned)
+		if !testing.expect(t, mock != nil, "cannot start the mock") {
+			return nil, .Failed, false
+		}
 	}
 	out, got, sent := handle_query(&s, query, .UDP, TEST_CLIENT, request)
 	if forwarded {
@@ -758,7 +761,9 @@ test_a_zero_ip_block_response_still_reaches_the_client :: proc(t: ^testing.T) {
 		testing.expect_value(t, outcome, Outcome.Blocked)
 
 		msg, derr := dns.decode_message(out, context.temp_allocator)
-		testing.expect_value(t, derr, dns.Decode_Error.None)
+		if !testing.expect_value(t, derr, dns.Decode_Error.None) {
+			return
+		}
 		testing.expectf(
 			t,
 			len(msg.answer) == 1,

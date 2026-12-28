@@ -53,17 +53,17 @@ superseded_lapsed_rrsig :: proc() -> dns.Record {
 superseded_cases :: proc() -> []Superseded_Case {
 	tracker :: "tracker.evil.example."
 	chain := dns.Record{name = STALE_NAME, type = .CNAME, class = .IN, data = dns.Rdata_Name{name = tracker}}
-	private := a_record(STALE_NAME, {10, 0, 0, 1}, 300)
+	private := a_record(STALE_NAME, {10, 0, 0, 1}, ttl = 300)
 	// Copied out of this frame, where the literal lives.
 	cases, err := slice.clone([]Superseded_Case {
-		{name = "a TTL-0 answer", reply = test_reply(STALE_NAME, .A, a_record(STALE_NAME, LIVE_ADDR, 0))},
+		{name = "a TTL-0 answer", reply = test_reply(STALE_NAME, .A, a_record(STALE_NAME, LIVE_ADDR, ttl = 0))},
 		{name = "a NODATA without a SOA", reply = test_reply(STALE_NAME, .A)},
 		{name = "an NXDOMAIN without a SOA", reply = test_reply(STALE_NAME, .A, rcode = .NX_Domain)},
 		{name = "a SERVFAIL", reply = test_reply(STALE_NAME, .A, rcode = .Serv_Fail), kept = true},
 		{name = "a REFUSED", reply = test_reply(STALE_NAME, .A, rcode = .Refused), kept = true},
 		{
 			name  = "a TTL-0 chain to a listed name",
-			reply = test_reply(STALE_NAME, .A, chain, a_record(tracker, LIVE_ADDR, 0)),
+			reply = test_reply(STALE_NAME, .A, chain, a_record(tracker, LIVE_ADDR, ttl = 0)),
 			block = "tracker.evil.example",
 		},
 		{name = "a private address", reply = test_reply(STALE_NAME, .A, private), rebind = true},
@@ -71,7 +71,7 @@ superseded_cases :: proc() -> []Superseded_Case {
 		// this one contradicts itself and is no answer to supersede anything with.
 		{
 			name  = "an NXDOMAIN carrying an address",
-			reply = test_reply(STALE_NAME, .A, a_record(STALE_NAME, LIVE_ADDR, 300), rcode = .NX_Domain),
+			reply = test_reply(STALE_NAME, .A, a_record(STALE_NAME, LIVE_ADDR, ttl = 300), rcode = .NX_Domain),
 			kept  = true,
 		},
 		{
@@ -83,7 +83,7 @@ superseded_cases :: proc() -> []Superseded_Case {
 		// Neither is read in full, which is no answer to supersede anything with.
 		{
 			name  = "a TTL-0 answer with junk after it",
-			reply = superseded_junk(test_reply(STALE_NAME, .A, a_record(STALE_NAME, LIVE_ADDR, 0))),
+			reply = superseded_junk(test_reply(STALE_NAME, .A, a_record(STALE_NAME, LIVE_ADDR, ttl = 0))),
 			kept  = true,
 		},
 		{
@@ -103,12 +103,12 @@ superseded_cases :: proc() -> []Superseded_Case {
 		// that was asked, which the cache reads as a denial and rebind refuses.
 		{
 			name  = "a NOERROR about another name",
-			reply = test_reply(STALE_NAME, .A, a_record("other.example.", LIVE_ADDR, 300)),
+			reply = test_reply(STALE_NAME, .A, a_record("other.example.", LIVE_ADDR, ttl = 300)),
 			kept  = true,
 		},
 		{
 			name   = "a private address at another name",
-			reply  = test_reply(STALE_NAME, .A, a_record("other.example.", {10, 0, 0, 1}, 300)),
+			reply  = test_reply(STALE_NAME, .A, a_record("other.example.", {10, 0, 0, 1}, ttl = 300)),
 			kept   = true,
 			rebind = true,
 		},
@@ -256,8 +256,8 @@ reached.
 */
 @(test)
 test_a_truncated_reply_keeps_the_stale_copy :: proc(t: ^testing.T) {
-	run_truncated(t, test_reply(STALE_NAME, .A, a_record(STALE_NAME, LIVE_ADDR, 0)), false)
-	run_truncated(t, test_reply(STALE_NAME, .A, a_record(STALE_NAME, {10, 0, 0, 1}, 300)), true)
+	run_truncated(t, test_reply(STALE_NAME, .A, a_record(STALE_NAME, LIVE_ADDR, ttl = 0)), false)
+	run_truncated(t, test_reply(STALE_NAME, .A, a_record(STALE_NAME, {10, 0, 0, 1}, ttl = 300)), true)
 	free_all(context.temp_allocator)
 }
 

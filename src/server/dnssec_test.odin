@@ -312,7 +312,7 @@ test_ad_never_goes_out_over_records_the_verdict_missed :: proc(t: ^testing.T) {
 	the signature that held up was checked over the answer section's records and
 	says nothing about these.
 	*/
-	msg := with_forged_ns(signed_response(), a_record("www.example.com.", {203, 0, 113, 67}, 300))
+	msg := with_forged_ns(signed_response(), a_record("www.example.com.", {203, 0, 113, 67}, ttl = 300))
 
 	additional := make([dynamic]dns.Record, 0, len(msg.additional) + 1, context.temp_allocator)
 	append(&additional, ..msg.additional)

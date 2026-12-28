@@ -36,7 +36,9 @@ test_rd_zero_is_refused_without_forwarding :: proc(t: ^testing.T) {
 	testing.expect_value(t, outcome, Outcome.Refused)
 
 	decoded, derr := dns.decode_message(out, context.temp_allocator)
-	testing.expect_value(t, derr, dns.Decode_Error.None)
+	if !testing.expect_value(t, derr, dns.Decode_Error.None) {
+		return
+	}
 	testing.expect_value(t, dns.rcode_of(decoded), dns.Rcode.Refused)
 	// RA says the server offers recursion, not that this query used it - RFC
 	// 1035 section 4.1.1. Declining to recurse for this one does not mean the
@@ -61,7 +63,9 @@ test_rd_zero_refusal_echoes_edns :: proc(t: ^testing.T) {
 	testing.expect_value(t, outcome, Outcome.Refused)
 
 	decoded, derr := dns.decode_message(out, context.temp_allocator)
-	testing.expect_value(t, derr, dns.Decode_Error.None)
+	if !testing.expect_value(t, derr, dns.Decode_Error.None) {
+		return
+	}
 	testing.expect(t, dns.edns_present(decoded), "the OPT record did not survive a refusal on the RD gate")
 
 	free_all(context.temp_allocator)

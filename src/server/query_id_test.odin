@@ -38,7 +38,7 @@ QNAME :: "www.example.com."
 // The answer the mock upstream gives, for the question every case here asks.
 @(private = "file")
 mock_reply :: proc() -> []u8 {
-	return test_reply(QNAME, .A, a_record(QNAME, {93, 184, 216, 34}, 300))
+	return test_reply(QNAME, .A, a_record(QNAME, {93, 184, 216, 34}, ttl = 300))
 }
 
 /*

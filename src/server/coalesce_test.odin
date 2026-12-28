@@ -165,10 +165,10 @@ serve_mock :: proc(m: ^Mock) {
 coalesce_reply :: proc(hi, lo: u8, ttl: u32, rcode: dns.Rcode, cloak := false) -> []u8 {
 	answer: [2]dns.Record
 	n := 1
-	answer[0] = a_record(QNAME, {192, 0, 2, 7}, ttl)
+	answer[0] = a_record(QNAME, {192, 0, 2, 7}, ttl = ttl)
 	if cloak {
-		answer[0] = cname_record(QNAME, TRACKER, ttl)
-		answer[1] = a_record(TRACKER, {192, 0, 2, 7}, ttl)
+		answer[0] = cname_record(QNAME, TRACKER, ttl = ttl)
+		answer[1] = a_record(TRACKER, {192, 0, 2, 7}, ttl = ttl)
 		n = 2
 	}
 	if rcode != .No_Error {
