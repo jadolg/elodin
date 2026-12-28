@@ -107,12 +107,6 @@ Path_Beneath_Attr :: struct #packed {
 
 @(private)
 CREATE_RULESET_VERSION :: 1
-
-// The Landlock ABI this kernel offers to this process, or minus the errno that
-// says why it offers none.
-landlock_abi :: proc() -> int {
-	return int(linux.syscall(linux.SYS_landlock_create_ruleset, uintptr(0), uintptr(0), uintptr(CREATE_RULESET_VERSION)))
-}
 @(private)
 RULE_PATH_BENEATH :: 1
 @(private)
@@ -121,6 +115,12 @@ PR_SET_NO_NEW_PRIVS :: 38
 PR_SET_MDWE :: 65
 @(private)
 PR_MDWE_REFUSE_EXEC_GAIN :: 1
+
+// The Landlock ABI this kernel offers to this process, or minus the errno that
+// says why it offers none.
+landlock_abi :: proc() -> int {
+	return int(linux.syscall(linux.SYS_landlock_create_ruleset, uintptr(0), uintptr(0), uintptr(CREATE_RULESET_VERSION)))
+}
 
 /*
 Apply the plan's `PR_SET_NO_NEW_PRIVS` and Landlock layers to this thread and

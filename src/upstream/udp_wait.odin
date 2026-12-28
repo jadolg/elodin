@@ -45,7 +45,10 @@ note_wait :: #force_inline proc(waits: ^[16]Noted_Wait, count: ^int, at, deadlin
 
 @(private)
 note_udp_wait :: #force_inline proc(deadline: time.Tick) {
-	note_wait(&udp_waits, &udp_wait_count, loop.tick_now(), deadline)
+	// Here as well as in `note_wait`, so a build without tests reads no clock.
+	when ODIN_TEST {
+		note_wait(&udp_waits, &udp_wait_count, loop.tick_now(), deadline)
+	}
 }
 
 @(private)
