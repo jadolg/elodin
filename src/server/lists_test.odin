@@ -7,6 +7,7 @@ import "core:net"
 import "core:os"
 import "core:path/filepath"
 import "core:strings"
+import "core:sync"
 import "core:sys/posix"
 import "core:testing"
 import "core:thread"
@@ -19,16 +20,20 @@ import "elodin:upstream"
 
 /*
 The default configuration with its list cache in a directory of its own, made
-here under `LISTS_TEST_DIR` with `name` in it (`testkit.private_dir`), since
-other worktrees run this suite on the same box. The path is in the temp arena;
-the caller removes the directory, and frees the arena only after that. False,
-with the test failed, where it cannot be made.
+here under `LISTS_TEST_DIR` (`testkit.private_dir`), since other worktrees run
+this suite on the same box. The path is in the temp arena; the caller removes
+the directory, and frees the arena only after that. False, with the test failed,
+where it cannot be made.
 */
+// Ended runs' directories are swept once a run, not on every test's.
 @(private = "file")
-list_test_dir :: proc(t: ^testing.T, name: string, loc := #caller_location) -> (cfg: config.Config, dir: string, ok: bool) {
-	testkit.sweep_private_dirs(LISTS_TEST_DIR)
+lists_swept: sync.Once
+
+@(private = "file")
+list_test_dir :: proc(t: ^testing.T, loc := #caller_location) -> (cfg: config.Config, dir: string, ok: bool) {
+	sync.once_do(&lists_swept, proc() {testkit.sweep_private_dirs(LISTS_TEST_DIR)})
 	made: string
-	made, ok = testkit.private_dir(fmt.tprintf("%s%s-", LISTS_TEST_DIR, name))
+	made, ok = testkit.private_dir(LISTS_TEST_DIR)
 	if !testing.expect(t, ok, "cannot make the cache directory", loc = loc) {
 		return
 	}
@@ -290,7 +295,7 @@ test_a_refresh_that_loses_a_list_keeps_the_rules_in_effect :: proc(t: ^testing.T
 	// network reads it; taking the copy away is losing both.
 	// Registered first so it runs last: the removals below read paths it zeroes.
 	defer free_all(context.temp_allocator)
-	cfg, dir, made := list_test_dir(t, "lost")
+	cfg, dir, made := list_test_dir(t)
 	if !made {
 		return
 	}
@@ -324,9 +329,9 @@ test_a_refresh_that_loses_a_list_keeps_the_rules_in_effect :: proc(t: ^testing.T
 test_a_list_that_never_loaded_does_not_hold_the_others_back :: proc(t: ^testing.T) {
 	// Otherwise one list gone for good would freeze every other list at the
 	// rules it had when the server started.
-	// A download with no copy in an empty cache directory, read without the
+	// A download with no copy in the cache directory, read without the
 	// network: unavailable from the start.
-	cfg, dir, made := list_test_dir(t, "never")
+	cfg, dir, made := list_test_dir(t)
 	if !made {
 		return
 	}
@@ -379,7 +384,7 @@ test_a_cached_copy_is_replaced_whole :: proc(t: ^testing.T) {
 	*/
 	// Registered first so it runs last: the removals below read paths it zeroes.
 	defer free_all(context.temp_allocator)
-	cfg, dir, made := list_test_dir(t, "replaced-whole")
+	cfg, dir, made := list_test_dir(t)
 	if !made {
 		return
 	}
@@ -496,7 +501,7 @@ test_a_deleted_file_list_is_lifted :: proc(t: ^testing.T) {
 test_a_cached_copy_that_is_no_list_is_not_loaded :: proc(t: ^testing.T) {
 	// Registered first so it runs last: the removals below read paths it zeroes.
 	defer free_all(context.temp_allocator)
-	cfg, dir, made := list_test_dir(t, "not-a-list")
+	cfg, dir, made := list_test_dir(t)
 	if !made {
 		return
 	}
@@ -535,7 +540,7 @@ file that is another list's cache under its own name is not touched (#487).
 @(test)
 test_a_cache_named_by_a_query_moves :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
-	cfg, dir, made := list_test_dir(t, "move")
+	cfg, dir, made := list_test_dir(t)
 	if !made {
 		return
 	}
@@ -602,7 +607,7 @@ file name, and no fingerprint, holds the query (#487).
 @(test)
 test_a_changed_query_is_not_fresh :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
-	cfg, dir, made := list_test_dir(t, "query")
+	cfg, dir, made := list_test_dir(t)
 	if !made {
 		return
 	}
@@ -667,7 +672,7 @@ one that reads as a url with no query's.
 @(test)
 test_a_named_lists_copy_survives_the_fingerprint :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
-	cfg, dir, made := list_test_dir(t, "named")
+	cfg, dir, made := list_test_dir(t)
 	if !made {
 		return
 	}
@@ -707,7 +712,7 @@ list's, fresh and standing in offline (#487).
 @(test)
 test_a_given_name_like_a_default_keeps_its_copy :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
-	_, dir, made := list_test_dir(t, "given")
+	_, dir, made := list_test_dir(t)
 	if !made {
 		return
 	}
@@ -841,7 +846,7 @@ test_a_fresh_cached_page_is_downloaded_over :: proc(t: ^testing.T) {
 	// Registered before the removals so it runs after them: they read paths it
 	// zeroes.
 	defer free_all(context.temp_allocator)
-	cfg, dir, made := list_test_dir(t, "fresh-page")
+	cfg, dir, made := list_test_dir(t)
 	if !made {
 		return
 	}
@@ -884,7 +889,7 @@ test_a_refresh_leaves_no_download_in_scratch :: proc(t: ^testing.T) {
 	defer stop_one_list(&one, server)
 
 	defer free_all(context.temp_allocator)
-	cfg, dir, made := list_test_dir(t, "scratch")
+	cfg, dir, made := list_test_dir(t)
 	if !made {
 		return
 	}
@@ -938,7 +943,7 @@ test_an_empty_download_with_no_copy_does_not_hold_the_others_back :: proc(t: ^te
 	// Registered before the removals so it runs after them: they read paths it
 	// zeroes.
 	defer free_all(context.temp_allocator)
-	cfg, dir, made := list_test_dir(t, "emptied")
+	cfg, dir, made := list_test_dir(t)
 	if !made {
 		return
 	}
@@ -998,7 +1003,7 @@ FIFO is neither waited on nor read.
 test_the_list_cache_follows_no_symlink :: proc(t: ^testing.T) {
 	// Registered first so it runs last: the removals below read paths it zeroes.
 	defer free_all(context.temp_allocator)
-	cfg, dir, made := list_test_dir(t, "symlinks")
+	cfg, dir, made := list_test_dir(t)
 	if !made {
 		return
 	}
@@ -1327,7 +1332,7 @@ refused in turn: the copy is read whole or the load is `.No_Memory`.
 @(test)
 test_a_cached_copy_with_no_memory_to_read_is_no_memory :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
-	cfg, dir, made := list_test_dir(t, "no-memory-copy")
+	cfg, dir, made := list_test_dir(t)
 	if !made {
 		return
 	}
@@ -1611,6 +1616,14 @@ test_a_rebuild_downloads_each_list_once :: proc(t: ^testing.T) {
 		// Registered first so it runs last: the removals below read paths it
 		// zeroes.
 		defer free_all(context.temp_allocator)
+		cfg, dir, made := list_test_dir(t)
+		if !made {
+			return
+		}
+		// Runs after the copies' removal below, and fails on one left behind.
+		defer if err := os.remove(dir); err != nil {
+			testing.expectf(t, false, "run %d: %s not removed: %v", fail_at, dir, err)
+		}
 		ones: [2]One_List
 		servers: [2]^thread.Thread
 		urls: [2]string
@@ -1623,14 +1636,6 @@ test_a_rebuild_downloads_each_list_once :: proc(t: ^testing.T) {
 				return
 			}
 			servers[l], urls[l] = server, url
-		}
-		cfg, dir, made := list_test_dir(t, fmt.tprintf("once-%d", fail_at))
-		if !made {
-			return
-		}
-		// Runs after the copies' removal below, and fails on one left behind.
-		defer if err := os.remove(dir); err != nil {
-			testing.expectf(t, false, "run %d: %s not removed: %v", fail_at, dir, err)
 		}
 		// Never fresh, so every build would download.
 		cfg.blocking.refresh = 0
@@ -1747,7 +1752,7 @@ turn; where the new list after it is left out, the downloaded one is read again.
 @(test)
 test_a_list_read_again_keeps_its_load :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
-	cfg, dir, made := list_test_dir(t, "read-again")
+	cfg, dir, made := list_test_dir(t)
 	if !made {
 		return
 	}
@@ -1905,7 +1910,7 @@ whatever else holds the refresh back, and wherever the list is in the order
 @(test)
 test_a_list_left_out_is_retried_whatever_holds_the_refresh_back :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
-	cfg, dir, made := list_test_dir(t, "left-out-held")
+	cfg, dir, made := list_test_dir(t)
 	if !made {
 		return
 	}
@@ -2050,7 +2055,7 @@ read back as its own url's. With memory to spare, the move is made.
 @(test)
 test_a_move_without_memory_moves_nothing_it_cannot_name :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
-	cfg, dir, made := list_test_dir(t, "move-no-memory")
+	cfg, dir, made := list_test_dir(t)
 	if !made {
 		return
 	}
@@ -2148,7 +2153,7 @@ fingerprint is their own, and lists it does not, alike.
 @(test)
 test_a_copy_saved_without_memory_is_its_own :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
-	cfg, dir, made := list_test_dir(t, "save-no-memory")
+	cfg, dir, made := list_test_dir(t)
 	if !made {
 		return
 	}
@@ -2274,7 +2279,7 @@ before, or for one the list is given later. Another url's copy is left as it was
 @(test)
 test_a_copy_without_its_fingerprint_is_not_saved :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
-	cfg, dir, made := list_test_dir(t, "save-unmarked")
+	cfg, dir, made := list_test_dir(t)
 	if !made {
 		return
 	}
@@ -2332,7 +2337,7 @@ download goes to a port nothing listens on.
 @(test)
 test_a_name_spelt_short_is_not_fresh :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
-	cfg, dir, made := list_test_dir(t, "fresh-no-memory")
+	cfg, dir, made := list_test_dir(t)
 	if !made {
 		return
 	}
@@ -2385,7 +2390,7 @@ short, at a path the operator never named.
 @(test)
 test_cache_directories_need_no_memory :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
-	_, dir, made := list_test_dir(t, "mkdirs-no-memory")
+	_, dir, made := list_test_dir(t)
 	if !made {
 		return
 	}
@@ -2447,7 +2452,7 @@ goes, so the moved copy is never read as that query's download.
 @(test)
 test_a_move_whose_fingerprint_cannot_be_written_drops_the_key :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
-	cfg, dir, made := list_test_dir(t, "move-unmarked")
+	cfg, dir, made := list_test_dir(t)
 	if !made {
 		return
 	}
