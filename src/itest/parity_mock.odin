@@ -476,10 +476,10 @@ pm_opt :: proc(query: []u8, r: ^Pg_Rand, shape: int, allocator: mem.Allocator) -
 	*other* options when this server takes this cookie back out. An upstream
 	whose OPT record was assembled by the codec under test could not ask it.
 	*/
-	if sent, has_cookie := pw_find_option(q, 10); has_cookie && len(sent) >= 8 {
+	if sent, has_cookie := pw_option(q.opt.options, 10); has_cookie && len(sent) >= PC_COOKIE_CLIENT_LEN {
 		pm_put16(&rdata, 10)
-		pm_put16(&rdata, 16)
-		append(&rdata, ..sent[:8])
+		pm_put16(&rdata, u16(PC_COOKIE_CLIENT_LEN + len(PM_SERVER_COOKIE)))
+		append(&rdata, ..sent[:PC_COOKIE_CLIENT_LEN])
 		append(&rdata, ..PM_SERVER_COOKIE)
 	}
 

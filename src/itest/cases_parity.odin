@@ -174,9 +174,7 @@ run_parity_live :: proc(r: ^Runner, opts: Parity_Options) {
 // Whether the scenario sent its queries; false when it was skipped or never got
 // a server to send them through.
 run_parity_live_scenario :: proc(r: ^Runner, opts: Parity_Options, s: Parity_Scenario) -> (sent: bool) {
-	// Heap rather than the arena; see `run_parity_scenario`.
-	title := fmt.aprintf("parity against %s: %s - %s (seed %d)", opts.upstream, s.name, s.levers, opts.seed)
-	defer delete(title)
+	title := fmt.tprintf("parity against %s: %s - %s (seed %d)", opts.upstream, s.name, s.levers, opts.seed)
 
 	host, port, split_ok := parity_split_host_port(opts.upstream)
 	if !split_ok {

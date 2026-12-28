@@ -201,7 +201,7 @@ main :: proc() {
 		on a nightly run reproducible on a laptop.
 		*/
 		if parity_opts.seed == 0 {
-			parity_opts.seed = u64(time.now()._nsec)
+			parity_opts.seed = u64(time.now()._nsec) // lint:allow wall-clock: a seed, not a duration
 		}
 		parity_opts.verbose = verbose
 		/*
@@ -477,7 +477,7 @@ make_work_dir :: proc() -> string {
 	if base == "" {
 		base = "/tmp"
 	}
-	dir := fmt.aprintf("%s/elodin-itest-%d", base, time.now()._nsec)
+	dir := fmt.aprintf("%s/elodin-itest-%d", base, time.now()._nsec) // lint:allow wall-clock: a unique name, not a duration
 	if err := os.make_directory(dir); err != nil {
 		fmt.eprintfln("itest: cannot create %s: %v", dir, err)
 		os.exit(2)
@@ -515,7 +515,6 @@ ensure_certificate :: proc(work_dir: string) -> (cert, key: string, ok: bool) {
 	}
 
 	// Confirm OpenSSL will actually load the pair before promising TLS cases.
-	tlsx.init()
 	ctx, terr := tlsx.server_context(cert_path, key_path, []string{"dot"})
 	if terr != .None {
 		return "", "", false

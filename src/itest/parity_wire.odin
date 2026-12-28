@@ -146,7 +146,7 @@ does not, that is the finding.
 */
 pw_parse :: proc(msg: []u8, allocator := context.temp_allocator) -> (out: Pw_Msg) {
 	out.size = len(msg)
-	if len(msg) < 12 {
+	if len(msg) < dns.HEADER_SIZE {
 		out.err = fmt.aprintf("short message: %d bytes", len(msg), allocator = allocator)
 		return out
 	}
@@ -167,7 +167,7 @@ pw_parse :: proc(msg: []u8, allocator := context.temp_allocator) -> (out: Pw_Msg
 		out.counts[i] = pw_u16(msg, 4 + i * 2)
 	}
 
-	pos := 12
+	pos := dns.HEADER_SIZE
 	questions := make([dynamic]Pw_Question, 0, int(out.counts[0]), allocator)
 	for _ in 0 ..< int(out.counts[0]) {
 		q: Pw_Question
@@ -206,7 +206,7 @@ pw_parse :: proc(msg: []u8, allocator := context.temp_allocator) -> (out: Pw_Msg
 	// read as one record replaced by another.
 	kept := make([dynamic]Pw_RR, 0, len(sections[2]), allocator)
 	for rec in sections[2] {
-		if rec.type != 41 {
+		if rec.type != u16(dns.Type.OPT) {
 			append(&kept, rec)
 			continue
 		}
@@ -569,19 +569,10 @@ pw_do :: proc(m: Pw_Msg) -> bool {
 	return m.opt.present && m.opt.flags & PW_DO != 0
 }
 
-pw_find_option :: proc(m: Pw_Msg, code: u16) -> (data: []u8, found: bool) {
-	for o in m.opt.options {
-		if o.code == code {
-			return o.data, true
-		}
-	}
-	return nil, false
-}
-
-// The same search over the options a generated query carried, which holds at
-// most one of each code (`pg_options`).
-pq_find_option :: proc(q: Parity_Query, code: u16) -> (data: []u8, found: bool) {
-	for o in q.options {
+// The data of the first option with `code` among `options`: a parsed
+// message's (`m.opt.options`) or a generated query's (`q.options`).
+pw_option :: proc(options: []Pw_Option, code: u16) -> (data: []u8, found: bool) {
+	for o in options {
 		if o.code == code {
 			return o.data, true
 		}

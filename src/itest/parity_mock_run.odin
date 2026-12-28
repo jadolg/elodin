@@ -49,12 +49,7 @@ Parity_Mock_Run :: struct {
 
 @(private = "file")
 run_parity_scenario :: proc(r: ^Runner, opts: Parity_Options, s: Parity_Scenario) {
-	// Heap, not the arena: `start_case` keeps the pointer and `fail` reads it
-	// back on every divergence, by which time the loop below has reset the temp
-	// allocator many times over. Freed after `end_case`, which defers run in
-	// reverse order.
-	title := fmt.aprintf("parity: %s - %s (seed %d)", s.name, s.levers, opts.seed)
-	defer delete(title)
+	title := fmt.tprintf("parity: %s - %s (seed %d)", s.name, s.levers, opts.seed)
 	tls := r.cert_file != ""
 	if parity_needs_tls(s) && !tls {
 		skip_case(r, title, "no certificate for the tls upstream")
@@ -283,7 +278,7 @@ parity_settle :: proc(run: ^Parity_Mock_Run, q: Parity_Query, index: int) {
 
 // The client cookie a query carried, or nil.
 parity_sent_cookie :: proc(q: Parity_Query) -> []u8 {
-	if data, found := pq_find_option(q, u16(dns.EDNS_Option_Code.Cookie)); found && len(data) >= 8 {
+	if data, found := pw_option(q.options, u16(dns.EDNS_Option_Code.Cookie)); found && len(data) >= PC_COOKIE_CLIENT_LEN {
 		return data
 	}
 	return nil
@@ -317,7 +312,7 @@ parity_cookie_handshake :: proc(run: ^Parity_Mock_Run, q: Parity_Query) -> (show
 	_, _, asked := parity_upstreams_reference(run.ups, q)
 	sent := parity_sent_cookie(q)
 	m := pw_parse(answer, context.temp_allocator)
-	got, has := pw_find_option(m, u16(dns.EDNS_Option_Code.Cookie))
+	got, has := pw_option(m.opt.options, u16(dns.EDNS_Option_Code.Cookie))
 
 	problem := ""
 	switch {

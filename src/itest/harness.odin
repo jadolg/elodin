@@ -645,7 +645,7 @@ without_dnssec :: proc(config: string, allocator := context.temp_allocator) -> s
 	if names_key(config, "dnssec") {
 		return config
 	}
-	return strings.concatenate({config, "\ndnssec:\n  enabled: false\n"}, allocator)
+	return strings.concatenate({config, "\n", DNSSEC_OFF}, allocator)
 }
 
 /*
@@ -798,18 +798,13 @@ start_server_raw :: proc(
 	return srv, true
 }
 
-/*
-Probe until the server answers.
-
-The probe is a CHAOS version.bind query, which the server answers locally and so
-does not depend on any upstream being reachable. Each attempt uses a short
-socket timeout: a datagram sent before the listener is bound is simply lost, so
-the probe has to be retried rather than waited on.
-*/
+// Each probe attempt's socket timeout: a datagram sent before the listener is
+// bound is lost, so the probe retries rather than waits.
 @(private)
 PROBE_TIMEOUT :: 250 * time.Millisecond
 
-// The CHAOS version.bind query every readiness probe sends.
+// The CHAOS version.bind query every readiness probe sends, which the server
+// answers locally, whatever its upstreams.
 @(private)
 probe_query :: proc() -> []u8 {
 	return build_query("version.bind.", u16(dns.Type.TXT), class = u16(dns.Class.CH))
@@ -865,7 +860,7 @@ wait_started :: proc(srv: ^Server, port: int, over: Probe) -> bool {
 		if stop_waiting(hang) {
 			return false
 		}
-		if over == .Dot || over == .Doh {
+		if over != .Udp {
 			time.sleep(PROBE_RETRY_PAUSE) // lint:allow a refused dial comes back at once; see PROBE_RETRY_PAUSE
 		}
 	}
@@ -880,13 +875,13 @@ Probe :: enum {
 }
 
 /*
-How long to wait between attempts at a TLS listener that is not up yet.
+How long to wait between attempts at a stream listener that is not up yet.
 
-The UDP and TCP probes need no such pause: a datagram sent to an unbound port is
-answered by nothing at all, and a TCP dial that is refused is retried through
-`query_tcp`, so an attempt already costs a socket timeout. The TLS dials are
-refused immediately instead, and retrying them flat out would spin a core for
-as long as the start takes to save milliseconds.
+The UDP probe needs no such pause: a datagram sent to an unbound port is
+answered by nothing at all, so an attempt already costs `PROBE_TIMEOUT`. A dial
+to a port nothing listens on is refused at once, on any stream transport, and
+retrying it flat out would spin a core for as long as the start takes to save
+milliseconds.
 */
 @(private)
 PROBE_RETRY_PAUSE :: 10 * time.Millisecond
@@ -1276,7 +1271,7 @@ build_query :: proc(
 	name: string,
 	qtype: u16,
 	id: u16 = 0x4242,
-	class: u16 = 1,
+	class := u16(dns.Class.IN),
 	edns_size: u16 = 0,
 	dnssec_ok := false,
 	checking_disabled := false,
@@ -1295,22 +1290,23 @@ build_query :: proc(
 	buf := make([dynamic]u8, 0, 64, allocator)
 
 	arcount: u16 = 1 if edns_size > 0 else 0
-	append(&buf, u8(id >> 8), u8(id))
+	dns.append_u16(&buf, id)
 	append(&buf, 0x01, 0x10 if checking_disabled else 0x00) // RD, and CD when asked
-	append(&buf, 0, 1) // qdcount
+	dns.append_u16(&buf, 1) // qdcount
 	append(&buf, 0, 0, 0, 0) // ancount, nscount
-	append(&buf, u8(arcount >> 8), u8(arcount))
+	dns.append_u16(&buf, arcount)
 
 	append_name(&buf, name)
-	append(&buf, u8(qtype >> 8), u8(qtype))
-	append(&buf, u8(class >> 8), u8(class))
+	dns.append_u16(&buf, qtype)
+	dns.append_u16(&buf, class)
 
 	if edns_size > 0 {
-		ttl: u32 = 0x0000_8000 if dnssec_ok else 0
+		ttl: u32 = dns.EDNS_DO if dnssec_ok else 0
 		append(&buf, 0) // root name
-		append(&buf, 0, 41) // OPT
-		append(&buf, u8(edns_size >> 8), u8(edns_size))
-		append(&buf, u8(ttl >> 24), u8(ttl >> 16), u8(ttl >> 8), u8(ttl))
+		dns.append_u16(&buf, u16(dns.Type.OPT))
+		dns.append_u16(&buf, edns_size)
+		dns.append_u16(&buf, u16(ttl >> 16))
+		dns.append_u16(&buf, u16(ttl))
 		rdlength := 0
 		if cookie != nil {
 			rdlength += 4 + len(cookie)
@@ -1324,28 +1320,30 @@ build_query :: proc(
 		for tags in key_tags {
 			rdlength += 4 + len(tags)
 		}
-		append(&buf, u8(rdlength >> 8), u8(rdlength))
+		dns.append_u16(&buf, u16(rdlength))
 		if cookie != nil {
-			append(&buf, 0, 10) // COOKIE
-			append(&buf, u8(len(cookie) >> 8), u8(len(cookie)))
-			append(&buf, ..cookie)
+			append_query_option(&buf, .Cookie, cookie)
 		}
 		if padding != nil {
-			append(&buf, 0, 12) // PADDING
-			append(&buf, u8(len(padding) >> 8), u8(len(padding)))
-			append(&buf, ..padding)
+			append_query_option(&buf, .Padding, padding)
 		}
 		if keepalive {
-			append(&buf, 0, 11) // edns-tcp-keepalive
-			append(&buf, 0, 0) // no TIMEOUT, which is the only shape a client sends
+			// No TIMEOUT, which is the only shape a client sends.
+			append_query_option(&buf, .TCP_Keepalive, nil)
 		}
 		for tags in key_tags {
-			append(&buf, 0, 14) // edns-key-tag
-			append(&buf, u8(len(tags) >> 8), u8(len(tags)))
-			append(&buf, ..tags)
+			append_query_option(&buf, .Key_Tag, tags)
 		}
 	}
 	return buf[:]
+}
+
+// One EDNS option, code, length and data, as `build_query` writes it.
+@(private = "file")
+append_query_option :: proc(buf: ^[dynamic]u8, code: dns.EDNS_Option_Code, data: []u8) {
+	dns.append_u16(buf, u16(code))
+	dns.append_u16(buf, u16(len(data)))
+	append(buf, ..data)
 }
 
 // `name` in wire form, label by label to the root, by hand for the same reason.
@@ -1475,7 +1473,7 @@ what it reads here - `cases_queryid.odin` draws distinct transaction IDs from it
 wants a length guard of its own rather than a second failure line.
 */
 parse_header :: proc(r: ^Runner, wire: []u8) -> (h: Header) {
-	if len(wire) < 12 {
+	if len(wire) < dns.HEADER_SIZE {
 		fail(r, "the reply is %d bytes, too short to hold a header", len(wire))
 		return {}
 	}
@@ -1744,31 +1742,8 @@ generate_named_cert :: proc(cert_path, key_path, name: string, rsa := false, san
 // suite only ever needs to tell "the expected certificate is live" from
 // "it is not".
 dot_handshake_verifies :: proc(dot_port: int, ca_file, hostname: string) -> bool {
-	plain, dialled := dial_tcp(dot_port)
-	if !dialled {
-		return false
-	}
-	socket := plain.socket
-	// Closed here only while no session owns it: `tlsx.close` closes it too,
-	// and a second close of the same number can take a descriptor another
-	// thread has opened in between.
-	handshaken := false
-	defer if !handshaken {
-		net.close(socket)
-	}
-
-	ctx, cerr := tlsx.client_context(true, ca_file, nil, context.temp_allocator)
-	if cerr != .None {
-		return false
-	}
-	defer tlsx.context_destroy(ctx)
-
-	conn, terr := tlsx.client_connect(ctx, socket, hostname)
-	if terr != .None {
-		return false
-	}
-	handshaken = true
-	tlsx.close(conn)
+	conn := dial_tls(dot_port, ca_file = ca_file, hostname = hostname) or_return
+	close_conn(&conn)
 	return true
 }
 

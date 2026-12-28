@@ -92,20 +92,8 @@ parity_ask_reference :: proc(host: string, port: int, query: []u8) -> (answer: [
 	if !m.ok || !m.tc {
 		return answer, true
 	}
-	return parity_ask_tcp(host, port, query)
-}
-
-// One query over TCP to a resolver somewhere else.
-@(private)
-parity_ask_tcp :: proc(host: string, port: int, query: []u8) -> (answer: []u8, ok: bool) {
-	address := net.parse_address(host)
-	if address == nil {
-		return nil, false
-	}
-	conn := dial_tcp(port, address = address) or_return
-	defer net.close(conn.socket)
-	res := stream_query(&conn, query, context.temp_allocator)
-	return res.wire, res.ok
+	tcp := query_tcp(port, query, context.temp_allocator, address = address)
+	return tcp.wire, tcp.ok
 }
 
 /*
@@ -126,9 +114,9 @@ parity_client_limit :: proc(q: Parity_Query, ceiling: int) -> int {
 		return dns.MAX_MESSAGE
 	}
 	if !q.edns {
-		return 512
+		return dns.MAX_UDP_SIZE
 	}
-	return min(max(int(q.udp_size), 512), ceiling)
+	return min(max(int(q.udp_size), dns.MAX_UDP_SIZE), ceiling)
 }
 
 /*
