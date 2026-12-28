@@ -118,7 +118,8 @@ walk_kept :: proc(msg: []u8, start, ahead, keep: int) -> (end, additional_at: in
 // `glue_targets` of the `count` authority records at `start` of `msg`.
 @(private = "file")
 referral_glue :: proc(msg: []u8, start, count: int, allocator: mem.Allocator, spent: ^int) -> (glue: map[string]struct{}, ok: bool) {
-	r := Reader{msg = msg, pos = start, spent = spent}
+	fields: Fixed_Fields
+	r := Reader{msg = msg, pos = start, spent = spent, fixed = &fields}
 	authority, err := decode_records(&r, count, allocator)
 	if err != .None {
 		return nil, false
@@ -201,7 +202,8 @@ assemble_cut :: proc(
 	owner: [MAX_NAME_WIRE]u8
 	owner_len := 0
 	if l.opt_at >= 0 {
-		name, _, err := decode_name(msg, l.opt_at, allocator)
+		fields: Fixed_Fields
+		name, _, err := decode_name(msg, l.opt_at, allocator, &fields)
 		if err != .None || !request_charge(spent, len(name)) {
 			return nil, false
 		}
@@ -334,6 +336,7 @@ Owners :: struct {
 	first:    string,
 	first_at: int,
 	held:     int,
+	fixed:    Fixed_Fields,
 }
 
 // The owner of the record at `at`, valid until the next call.
@@ -353,7 +356,7 @@ owners_read :: proc(o: ^Owners, msg: []u8, at: int, allocator: mem.Allocator) ->
 	if o.first_at == at {
 		return o.first, true
 	}
-	read, _, err := decode_name(msg, at, mem.arena_allocator(&o.arena))
+	read, _, err := decode_name(msg, at, mem.arena_allocator(&o.arena), &o.fixed)
 	return read, err == .None
 }
 

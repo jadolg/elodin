@@ -185,9 +185,9 @@ rest of this file, and both unreadable-answer paths in the resolver, answer it
 the same way.
 
 It costs little that a client keeps: a CNAME reaches `Rdata_Raw` only when the
-name inside it ran outside the message, pointed into the header (issue #605) or
-at anything but a prior occurrence of a name (issue #886), came to more than 255
-octets, or did not end where its RDLENGTH says (RFC 1035 section 3.2.1), and the
+name inside it ran outside the message, pointed into the header (issue #605), at
+anything but a prior occurrence of a name (issue #886) or to a record's fixed
+fields (issue #892), came to more than 255 octets, or did not end where its RDLENGTH says (RFC 1035 section 3.2.1), and the
 whole message decoded around it - so this is a target no well-formed reply
 carries, in an answer that otherwise parsed. A lenient client may still read
 one: RFC 9267 section 2 asks only that a pointer point backwards, which a name

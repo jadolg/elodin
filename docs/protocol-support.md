@@ -34,13 +34,16 @@ name from the one elodin checked. Nor is one whose pointer does not lead to a
 prior occurrence of a name (RFC 1035 section 4.1.4): the labels it leads to have
 to end before the name they finish began, as every compressor writes them, and
 not run on over the pointer into the records after it, which an answer elodin
-shortens for the client's payload size may no longer hold. A query carrying
-either is answered FORMERR. An answer carrying either in an owner name is
-handled like any answer that does not decode: it is not cached, and [rebinding
-protection](rebinding.md) refuses it. Either inside a record's data (a CNAME, NS
-or MX target) leaves that record unread, kept as the bytes it arrived as like
-any record data that does not decode; with blocking on, a CNAME kept that way
-has the answer refused.
+shortens for the client's payload size may no longer hold. Nor is one led by a
+pointer to a record's fixed fields (type, class, TTL and data length), or through
+them: elodin rewrites the TTL, and the [cache](cache.md) counts it down, so the
+name would change with it. A query carrying any of these is answered FORMERR. An
+answer carrying one in an owner name is handled like any answer that does not
+decode: it is not cached, and [rebinding protection](rebinding.md) refuses it.
+One inside a record's data (a CNAME, NS or MX target) leaves that record unread,
+kept as the bytes it arrived as like any record data that does not decode; the
+answer is not cached, and with blocking on, one with a CNAME kept that way is
+refused.
 
 Also handled: EDNS0 — elodin forwards a query of its own built from the
 question, with an OPT record at 1232 bytes and none of the client's options

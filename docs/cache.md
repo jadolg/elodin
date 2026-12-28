@@ -60,6 +60,9 @@ rewritten in place on each hit.
   than the first of them stays valid, and no copy, fresh, stale or forwarded, is
   told a longer TTL. `min_ttl` extends neither. One whose signature has already
   expired is not kept (RFC 4034 section 3.1.5).
+- **Replies with an unreadable name.** A reply holding a name elodin
+  [does not read](protocol-support.md) because of where its compression pointer
+  leads is not kept, whether the name owns a record or is in its data.
 - **Replies too costly to read.** A reply whose names, written out, come to more
   than 640 KiB (a few kilobytes of compression pointers at long binary names
   reach that) can't be stored. With the cache on it is refused rather than
@@ -150,8 +153,8 @@ got:
   `stale_timeout` (RFC 8767 section 5's client response timer), the expired copy
   goes out with a 30-second TTL, or what its RRSIGs have left if that is less,
   and the refresh carries on in the background and caches what it gets. An
-  answer the cache will not keep (a TTL of 0, a denial without a SOA, a private
-  address `rebind` refuses) drops the expired copy instead, so the next query
+  answer the cache will not keep (a TTL of 0, a denial without a SOA, an
+  unreadable name in a record's data, a private address `rebind` refuses) drops the expired copy instead, so the next query
   waits for the upstream. A SERVFAIL, a REFUSED, a truncated or unreadable
   reply, one whose signatures have lapsed, one whose answer section holds
   nothing at the name asked about, or no reply leaves the copy in place. A copy

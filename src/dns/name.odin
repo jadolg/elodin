@@ -1,5 +1,6 @@
 package dns
 
+import "base:intrinsics"
 import "core:mem"
 import "core:strings"
 import "core:unicode"
@@ -32,6 +33,74 @@ append_escaped_byte :: proc(buf: []u8, n: int, c: u8) -> int {
 	return n + 1
 }
 
+// How far from where a pointer leads a name can be read: its labels stop with the
+// one that takes it past `MAX_NAME_WIRE`.
+@(private)
+NAME_REACH :: MAX_NAME_WIRE + 1 + MAX_LABEL_LEN
+
+/*
+Where the fixed fields of a message's records start, TYPE through RDLENGTH, for
+`pointer_limit`. One value serves every name read from one message, and is
+filled only as far as a name is led past the question section. Only `next` has
+to start at zero: `starts` is cleared when the first record is walked, so a
+message with no such name does not pay for its 2 KB.
+*/
+@(private)
+Fixed_Fields :: struct {
+	// Where the first record starts, and the next one to walk; zero until asked.
+	records, next: int,
+	// A bit for each octet a 14-bit pointer can lead a name to.
+	starts:        [(0x4000 + NAME_REACH + 63) / 64]u64,
+}
+
+/*
+Where the labels a pointer leads to at `target`, for a name starting at `start`,
+have to end: by `start`, and before the fixed fields of the first record behind
+`target`, or the first record where `target` is in the question section. False
+where `target` is itself in a record's fixed fields. The records are walked once
+per `f`, however many names ask.
+
+No name lives in those fields, and the TTL among them is written in place: by
+`cap_ttls`, and by the cache on each hit. The name a client reads out of one
+would not be the one checked here (issue #892). RFC 1035 section 4.1.4 is silent
+on it, as on the header (`follow_pointer`).
+*/
+@(private)
+pointer_limit :: proc(f: ^Fixed_Fields, msg: []u8, target, start: int) -> (limit: int, ok: bool) {
+	if f.next == 0 {
+		first, _, _, walked := records_start(msg)
+		f.records = first if walked else len(msg)
+		f.next = f.records
+	}
+	if target < f.records {
+		return min(start, f.records), true
+	}
+	if f.next == f.records {
+		f.starts = {}
+	}
+	for f.next < start {
+		_, fixed, next, walked := skip_record(msg, f.next)
+		if fixed > 0 && fixed / 64 < len(f.starts) {
+			f.starts[fixed / 64] |= 1 << uint(fixed % 64)
+		}
+		f.next = next if walked else len(msg)
+	}
+
+	// The first fields that end past `target`, which hold it if they start by it.
+	from, reach := target - RECORD_FIXED_WIRE + 1, target + NAME_REACH
+	ahead := f.starts[from / 64] &~ (1 << uint(from % 64) - 1)
+	for word := from / 64; word * 64 < reach; word += 1 {
+		if word > from / 64 {
+			ahead = f.starts[word]
+		}
+		if ahead != 0 {
+			fields := word * 64 + int(intrinsics.count_trailing_zeros(ahead))
+			return min(start, fields), fields > target
+		}
+	}
+	return min(start, reach), true
+}
+
 /*
 Why `n` bytes at `pos` of `msg` cannot be read for a name whose reading has to
 stop at `limit`: past the end of `msg`, a short buffer, and past `limit` within
@@ -51,11 +120,12 @@ name_read_fault :: proc "contextless" (msg: []u8, pos, n, limit: int) -> Decode_
 /*
 Follows the compression pointer at `pos` by `decode_name`'s rule, for a name
 whose labels since the last hop began at `start^` and must end by `limit^`: the
-pointer's two octets end by `limit^`, and its target is before `start^` and past
-the header. The two move to the target, which is returned.
+pointer's two octets end by `limit^`, and its target is before `start^`, past the
+header and, by `fixed` unless it is nil, outside every record's fixed fields. The
+two move to the target, which is returned.
 */
 @(private)
-follow_pointer :: proc "contextless" (msg: []u8, pos: int, start, limit: ^int) -> (target: int, err: Decode_Error) {
+follow_pointer :: proc(msg: []u8, pos: int, start, limit: ^int, fixed: ^Fixed_Fields) -> (target: int, err: Decode_Error) {
 	if fault := name_read_fault(msg, pos, 2, limit^); fault != .None {
 		return 0, fault
 	}
@@ -70,7 +140,14 @@ follow_pointer :: proc "contextless" (msg: []u8, pos: int, start, limit: ^int) -
 	if target >= start^ || target < HEADER_SIZE {
 		return 0, .Bad_Pointer
 	}
-	start^, limit^ = target, start^
+	end := start^
+	if fixed != nil {
+		clear: bool
+		if end, clear = pointer_limit(fixed, msg, target, end); !clear {
+			return 0, .Bad_Pointer
+		}
+	}
+	start^, limit^ = target, end
 	return target, .None
 }
 
@@ -90,8 +167,12 @@ it run on over the pointer and past the record holding it; BIND's
 this way, every byte a name reads lies before the end of its own pointer, so a
 prefix of the message reads each name in it as the whole message does
 (`cut_to_fit`, issue #886).
+
+`fixed` is the message's `Fixed_Fields`, and a pointer that leads a name to or
+through a record's fixed fields is refused (`pointer_limit`). Nil is for bytes that are a name on their own and no message,
+where no pointer is followed.
 */
-decode_name :: proc(msg: []u8, offset: int, allocator := context.allocator) -> (name: string, next: int, err: Decode_Error) {
+decode_name :: proc(msg: []u8, offset: int, allocator := context.allocator, fixed: ^Fixed_Fields = nil) -> (name: string, next: int, err: Decode_Error) {
 	buf: [MAX_NAME_PRESENTATION]u8
 	blen := 0
 
@@ -147,7 +228,7 @@ decode_name :: proc(msg: []u8, offset: int, allocator := context.allocator) -> (
 			pos += 1 + label_len
 
 		case 0xc0:
-			target, fault := follow_pointer(msg, pos, &start, &limit)
+			target, fault := follow_pointer(msg, pos, &start, &limit, fixed)
 			if fault != .None {
 				return "", 0, fault
 			}

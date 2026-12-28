@@ -56,12 +56,12 @@ belong to one transaction and are never forwarded as an answer.
 Some of the types listed may not legally be compressed at all: RFC 4034
 sections 3.1.7 and 4.1.1 forbid it for the RRSIG signer and the NSEC next owner,
 and RFC 3597 section 4 for every type defined after it, which covers TALINK, LP,
-DSYNC, IPSECKEY, AMTRELAY and HIP. A sender that does it anyway still hands this
+DSYNC, IPSECKEY, AMTRELAY, HIP, SVCB and HTTPS. A sender that does it anyway still hands this
 decoder a pointer, and expanding it is what Unbound does too; carrying it through
 would put a different name in the answer than the sender wrote.
 
 The types this decoder models natively - NS, CNAME, PTR, DNAME, MB, MG, MR,
-NSAP-PTR, SOA, MX, SRV - are on the list too, because a record of one of them
+NSAP-PTR, SOA, MX, SRV, SVCB, HTTPS - are on the list too, because a record of one of them
 still lands here when its RDATA fails to parse for some other reason. An MX whose
 RDLENGTH counts one byte more than its two fields, a SOA whose serial is short, a
 CNAME whose name will not decode: `decode_record` catches the failure and keeps
@@ -95,7 +95,7 @@ raw_rdata_layout :: proc "contextless" (t: Type, rdata: []u8) -> (layout: Raw_La
 		return {0, 0, 1}, true
 	case .SOA, .MINFO, .RP:
 		return {0, 0, 2}, true
-	case .MX, .AFSDB, .RT, .KX:
+	case .MX, .AFSDB, .RT, .KX, .SVCB, .HTTPS:
 		return {2, 0, 1}, true
 	case .PX:
 		return {2, 0, 2}, true
@@ -245,7 +245,7 @@ expand_rdata_names :: proc(
 		// aims outside the record - but the name's own bytes have to lie inside
 		// it. `next` is the first byte after the name in the record being
 		// walked, so a name that overran the RDATA shows up as an end past it.
-		name, next, derr := decode_name(msg, pos, allocator)
+		name, next, derr := decode_name(msg, pos, allocator, r.fixed)
 		if derr != .None {
 			r.dry |= derr == .Out_Of_Memory
 			return nil, false
@@ -358,6 +358,24 @@ raw_rdata_holds_pointer :: proc "contextless" (layout: Raw_Layout, rdata: []u8) 
 			return pointer
 		}
 		pos = end
+	}
+	return false
+}
+
+/*
+Whether a record of `msg` holds a name the decoder left unread: one kept as
+`Rdata_Raw` with a compression pointer where a name belongs. What a client reads
+there is not known here.
+*/
+holds_unread_name :: proc(msg: Message) -> bool {
+	for section in ([3][]Record{msg.answer, msg.authority, msg.additional}) {
+		for rec in section {
+			raw := rec.data.(Rdata_Raw) or_continue
+			layout, known := raw_rdata_layout(rec.type, raw.data)
+			if known && raw_rdata_holds_pointer(layout, raw.data) {
+				return true
+			}
+		}
 	}
 	return false
 }

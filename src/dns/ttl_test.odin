@@ -371,17 +371,18 @@ test_wire_names_equal :: proc(t: ^testing.T) {
 	append(&msg, 0xC0, H + 25, 1, 'a', 1, 'b', 0)
 	// The header spells "a.b." from its third byte, which H+21 points at.
 	copy(msg[2:7], []u8{1, 'a', 1, 'b', 0})
-	testing.expect(t, wire_names_equal(msg[:], H, H + 5), "a case difference made two names")
-	testing.expect(t, wire_names_equal(msg[:], H + 5, H + 10), "a pointer made two names")
-	testing.expect(t, !wire_names_equal(msg[:], H, H + 12), "a.b. and a.c. read as one")
-	testing.expect(t, !wire_names_equal(msg[:], H, H + 17), "a forward pointer was followed")
-	testing.expect(t, !wire_names_equal(msg[:], H, H + 19), "a pointer to itself was followed")
-	testing.expect(t, !wire_names_equal(msg[:], H, H + 21), "a pointer into the header was followed")
-	testing.expect(t, !wire_names_equal(msg[:], H, H + 23), "a forward pointer to the same name was followed")
+	fields: Fixed_Fields
+	testing.expect(t, wire_names_equal(msg[:], H, H + 5, &fields), "a case difference made two names")
+	testing.expect(t, wire_names_equal(msg[:], H + 5, H + 10, &fields), "a pointer made two names")
+	testing.expect(t, !wire_names_equal(msg[:], H, H + 12, &fields), "a.b. and a.c. read as one")
+	testing.expect(t, !wire_names_equal(msg[:], H, H + 17, &fields), "a forward pointer was followed")
+	testing.expect(t, !wire_names_equal(msg[:], H, H + 19, &fields), "a pointer to itself was followed")
+	testing.expect(t, !wire_names_equal(msg[:], H, H + 21, &fields), "a pointer into the header was followed")
+	testing.expect(t, !wire_names_equal(msg[:], H, H + 23, &fields), "a forward pointer to the same name was followed")
 	// And with the pointer on the other side.
-	testing.expect(t, !wire_names_equal(msg[:], H + 21, H), "a pointer into the header was followed, as the first name")
-	testing.expect(t, !wire_names_equal(msg[:], H + 23, H), "a forward pointer was followed, as the first name")
-	testing.expect(t, !wire_names_equal(msg[:], H, len(msg)), "a name past the end read as one")
+	testing.expect(t, !wire_names_equal(msg[:], H + 21, H, &fields), "a pointer into the header was followed, as the first name")
+	testing.expect(t, !wire_names_equal(msg[:], H + 23, H, &fields), "a forward pointer was followed, as the first name")
+	testing.expect(t, !wire_names_equal(msg[:], H, len(msg), &fields), "a name past the end read as one")
 	free_all(context.temp_allocator)
 }
 

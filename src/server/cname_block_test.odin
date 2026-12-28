@@ -39,8 +39,9 @@ blocking_harness_stop :: proc(h: ^Harness) {
 }
 
 /*
-A CNAME at the question whose RDATA is a compression pointer past the end of the
-message: the record decodes as `Rdata_Raw`, and the message decodes whole.
+A CNAME at the question whose RDATA holds an octet past the end of its name: the
+record decodes as `Rdata_Raw`, and the message decodes whole. It holds no
+compression pointer, so `cache.put` keeps the message (`dns.holds_unread_name`).
 `extra_a` adds an A record at the question name behind it.
 */
 @(private = "file")
@@ -55,9 +56,9 @@ unreadable_cname_reply :: proc(extra_a := false) -> []u8 {
 	append(&wire, ..base)
 	wire[7] = 2 if extra_a else 1 // ANCOUNT
 	// Owner written out rather than compressed; CNAME, IN, TTL 60, RDLENGTH 2,
-	// and the pointer.
+	// the root and the octet past it.
 	append(&wire, ..owner[:n])
-	append(&wire, 0, 5, 0, 1, 0, 0, 0, 60, 0, 2, 0xc0, 0xfe)
+	append(&wire, 0, 5, 0, 1, 0, 0, 0, 60, 0, 2, 0, 0)
 	if extra_a {
 		append(&wire, 0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 1)
 	}

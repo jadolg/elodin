@@ -4,6 +4,7 @@ import "core:fmt"
 import "core:slice"
 import "core:strings"
 import "core:time"
+import "elodin:cache"
 import "elodin:config"
 import "elodin:dns"
 import "elodin:server"
@@ -184,6 +185,34 @@ over_pointer_answer :: proc(allocator := context.allocator) -> []u8 {
 	append(&msg, 0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 2)
 	two := len(msg) - 1
 	append(&msg, 0xc0, u8(two), 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 9)
+	return msg[:]
+}
+
+@(private = "file")
+TTL_POINTER_QNAME :: "ttlptr.wire.test."
+
+/*
+The question, then a record of `type` at it whose RDATA is `head` and a pointer
+to the third octet of its own TTL, 354: a label of one octet there, `b`, ended by
+RDLENGTH's high octet, until the TTL is counted down (issue #892). The TTL is
+under the default `max_ttl`, so it is not rewritten ahead of the decode. For A
+the record is a CNAME, with an A record behind it whose owner points at that
+target.
+*/
+@(private = "file")
+ttl_pointer_answer :: proc(type: dns.Type, head: []u8, allocator := context.allocator) -> []u8 {
+	msg := make([dynamic]u8, allocator)
+	append(&msg, 0, 0, 0x81, 0x80, 0, 1, 0, 2 if type == .A else 1, 0, 0, 0, 0)
+	append(&msg, 6, 't', 't', 'l', 'p', 't', 'r', 4, 'w', 'i', 'r', 'e', 4, 't', 'e', 's', 't', 0, 0, u8(type), 0, 1)
+	append(&msg, 0xc0, dns.HEADER_SIZE, 0, u8(dns.Type.CNAME if type == .A else type), 0, 1)
+	ttl := len(msg)
+	append(&msg, 0, 0, 1, 'b', 0, u8(len(head) + 2))
+	append(&msg, ..head)
+	target := len(msg)
+	append(&msg, 0xc0, u8(ttl + 2))
+	if type == .A {
+		append(&msg, 0xc0, u8(target), 0, 1, 0, 1, 0, 0, 1, 44, 0, 4, 192, 0, 2, 9)
+	}
 	return msg[:]
 }
 
@@ -371,6 +400,12 @@ run_wire_cases :: proc(r: ^Runner) {
 	over_pointer := over_pointer_answer(context.allocator)
 	defer delete(over_pointer)
 	mock_reply(mock, OVER_POINTER_QNAME, u16(dns.Type.A), over_pointer)
+	ttl_owner := ttl_pointer_answer(.A, {}, context.allocator)
+	defer delete(ttl_owner)
+	mock_reply(mock, TTL_POINTER_QNAME, u16(dns.Type.A), ttl_owner)
+	ttl_exchange := ttl_pointer_answer(.MX, {0, 10}, context.allocator)
+	defer delete(ttl_exchange)
+	mock_reply(mock, TTL_POINTER_QNAME, u16(dns.Type.MX), ttl_exchange)
 
 	if !mock_start_or_skip(r, mock, "wire") {
 		return
@@ -657,6 +692,37 @@ run_wire_cases :: proc(r: ^Runner) {
 				check(r, res.ok, "query %d: no response", i)
 			}
 			check_eq_int(r, mock_total(mock) - before, 2, "upstream queries for an answer whose name runs over its pointer asked twice")
+		}
+	}
+	end_case(r)
+
+	start_case(r, "malformed: an upstream answer whose name points into a TTL is not cached")
+	{
+		/*
+		Issue #892. Kept, the TTL would be counted down in the bytes each hit is
+		served from, and the name read out of it with it. An owner like that
+		fails the decode; an MX exchange leaves its record unread in a message
+		that decodes, so the cache refuses that one itself.
+		*/
+		_, owner_err := dns.decode_message(ttl_owner, context.temp_allocator)
+		check(r, owner_err == .Bad_Pointer, "the premise: the owner reads as %v, not as a bad pointer", owner_err)
+		_, exchange_err := dns.decode_message(ttl_exchange, context.temp_allocator)
+		check(r, exchange_err == .None, "the premise: the MX answer reads as %v", exchange_err)
+		ttl := dns.read_ttl_at(ttl_exchange, len(ttl_exchange) - 10)
+		check(r, ttl == 354 && ttl < cache.DEFAULT_MAX_TTL, "the premise: a TTL of %d is capped before the decode", ttl)
+		cached_port := next_port(r)
+		cached_cfg := config_passthrough(cached_port, upstream_port, cache = "{ enabled: true }")
+		cached, started := start_server(r, Server_Options{config = cached_cfg, udp_port = cached_port, tcp_port = cached_port})
+		if started {
+			defer stop_server(&cached)
+			for type in ([2]dns.Type{.A, .MX}) {
+				before := mock_total(mock)
+				for i in 0 ..< 2 {
+					res := query_udp(cached_port, build_query(TTL_POINTER_QNAME, u16(type), edns_size = config.DEFAULT_MAX_UDP_RESPONSE))
+					check(r, res.ok, "%v query %d: no response", type, i)
+				}
+				check_eq_int(r, mock_total(mock) - before, 2, fmt.tprintf("upstream queries for an %v answer whose name points into a TTL asked twice", type))
+			}
 		}
 	}
 	end_case(r)

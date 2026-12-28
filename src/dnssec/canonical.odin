@@ -144,7 +144,7 @@ other.
 That table is "a name may be compressed in here", and this asks "is a name in
 here lowercased for a signature", which only the types in RFC 4034 section 6.2
 are (`downcases_rdata_names`). So only those are walked. NSAP-PTR, NSEC, TALINK,
-LP, DSYNC, IPSECKEY, AMTRELAY and HIP are in the table and copied as they are:
+LP, DSYNC, IPSECKEY, AMTRELAY, HIP, SVCB and HTTPS are in the table and copied as they are:
 downcasing them would build a canonical form no signer ever computed (RFC 6840
 section 5.1 took NSEC off the RFC 4034 list). RRSIG is copied as it is too,
 though on the list: no RRSIG set is itself signed, and the validator

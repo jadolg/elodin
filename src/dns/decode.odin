@@ -297,6 +297,9 @@ Reader :: struct {
 	RDATA fallback - still fails the record it was copying.
 	*/
 	dry:        bool,
+	// For `decode_name`; nil for a reading of the first question alone, whose name
+	// has nothing ahead of it but the header for a pointer to lead to.
+	fixed:      ^Fixed_Fields,
 }
 
 /*
@@ -426,7 +429,7 @@ r_bytes :: proc(r: ^Reader, n: int, allocator: mem.Allocator) -> (v: []u8, err: 
 @(private)
 r_name :: proc(r: ^Reader, allocator: mem.Allocator) -> (name: string, err: Decode_Error) {
 	next: int
-	name, next, err = decode_name(r.msg, r.pos, allocator)
+	name, next, err = decode_name(r.msg, r.pos, allocator, r.fixed)
 	if err != .None {
 		r.dry |= err == .Out_Of_Memory
 		return
@@ -533,7 +536,9 @@ decode_sections :: proc(
 	if over_request_budget(spent) {
 		return {}, .Request_Budget
 	}
-	r := Reader{msg = msg, spent = spent}
+	fields: Fixed_Fields = ---
+	fields.next = 0
+	r := Reader{msg = msg, spent = spent, fixed = &fields}
 
 	m.id = r_u16(&r) or_return
 	m.flags = transmute(Flags)(r_u16(&r) or_return)
