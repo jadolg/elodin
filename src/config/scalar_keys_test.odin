@@ -21,6 +21,8 @@ test_non_string_scalar_keys_are_refused :: proc(t: ^testing.T) {
 			"upstream:\n  zones:\n    - domains: [corp.example]\n      servers: [10.0.0.1]\n      strategy: %s\n",
 			"upstream.zones[0].strategy: expected a string",
 		},
+		// Read as no `type`, an encrypted upstream asked for would be plain UDP
+		// to port 53, with nothing said.
 		{"upstream:\n  servers:\n    - address: 1.1.1.1\n      type: %s\n", "upstream.servers[0].type: expected a string"},
 		{
 			"upstream:\n  zones:\n    - domains: [corp.example]\n      servers:\n        - address: 10.0.0.1\n          type: %s\n",
@@ -45,23 +47,6 @@ test_non_string_scalar_keys_are_refused :: proc(t: ^testing.T) {
 			expect_refused(t, src, c.want, exact = true)
 		}
 	}
-}
-
-/*
-`type: [tls]` on an upstream given by address does not load at all: read as no
-`type`, it would be plain UDP to port 53, an encrypted upstream asked for and
-plaintext sent with nothing said.
-*/
-@(test)
-test_upstream_type_list_does_not_load_as_udp :: proc(t: ^testing.T) {
-	// Refused for the `type`, not for some other reason that would pass this
-	// with the list still read as no `type`.
-	expect_refused(
-		t,
-		"upstream:\n  servers:\n    - address: 1.1.1.1\n      type: [tls]\n",
-		"upstream.servers[0].type: expected a string",
-		exact = true,
-	)
 }
 
 // A key written empty (`type:` or `type: ~`) is still the key left out, and a

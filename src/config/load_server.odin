@@ -75,7 +75,7 @@ load_sandbox :: proc(l: ^Loader, n: ^yaml.Node, cfg: ^Config) {
 	if !opt_string(l, n, "sandbox", &s, "server") {
 		return
 	}
-	folded := dns.name_fold(s, l.allocator)
+	folded := dns.name_fold(s, context.temp_allocator)
 	for name, mode in sandbox.MODE_NAMES {
 		if folded == name {
 			cfg.server.sandbox = mode

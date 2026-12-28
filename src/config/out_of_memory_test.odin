@@ -189,7 +189,7 @@ test_a_file_read_without_memory_is_refused_with_out_of_memory :: proc(t: ^testin
 	if !testing.expect(t, os.write_entire_file(path, OOM_DOC) == nil, "cannot write the configuration") {
 		return
 	}
-	defer os.remove(path)
+	defer testing.expect(t, os.remove(path) == nil, "cannot remove the configuration")
 	for fail_for in ([?]int{1, max(int)}) {
 		refused := 0
 		for fail_at := 1; ; fail_at += 1 {

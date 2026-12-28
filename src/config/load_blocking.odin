@@ -94,7 +94,7 @@ block_list_from_map :: proc(l: ^Loader, e: ^yaml.Node, item_path: string) -> (bl
 	opt_string(l, e, "file", &bl.file, item_path)
 	opt_bool(l, e, "enabled", &bl.enabled, item_path)
 	if f: string; opt_string(l, e, "format", &f, item_path) {
-		switch dns.name_fold(f, l.allocator) {
+		switch dns.name_fold(f, context.temp_allocator) {
 		case "auto":
 			bl.format = .Auto
 		case "hosts":
@@ -177,7 +177,7 @@ load_block_response :: proc(l: ^Loader, n: ^yaml.Node, cfg: ^Config) {
 	if !has_response {
 		return
 	}
-	switch dns.name_fold(response, l.allocator) {
+	switch dns.name_fold(response, context.temp_allocator) {
 	case "nxdomain", "nx_domain":
 		cfg.blocking.response = .NX_Domain
 	case "nodata", "no_data", "empty":

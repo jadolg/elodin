@@ -117,14 +117,23 @@ test_a_route_needs_servers :: proc(t: ^testing.T) {
 	)
 }
 
-// And somewhere to send it from: a route with no domains claims nothing.
+// And somewhere to send it from: a route with no domains claims nothing, and
+// one written empty or null is the same route.
 @(test)
 test_a_route_needs_domains :: proc(t: ^testing.T) {
-	expect_refused(
-		t,
-		MINIMAL + "  zones:\n    - servers: [10.0.0.1]\n",
-		"has to say which names it takes",
-	)
+	for src in ([]string {
+			MINIMAL + "  zones:\n    - servers: [10.0.0.1]\n",
+			MINIMAL + "  zones:\n    - servers: [10.0.0.1]\n      domains: []\n",
+			MINIMAL + "  zones:\n    - servers: [10.0.0.1]\n      domains: ~\n",
+		}) {
+		expect_refused(
+			t,
+			src,
+			"upstream.zones[0].domains: a route has to say which names it takes, such as [corp.example]",
+			exact = true,
+			count = 1,
+		)
+	}
 }
 
 /*
