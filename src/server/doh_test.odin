@@ -369,7 +369,7 @@ Split_Pair :: struct {
 // off it.
 @(private = "file")
 all_read :: proc(p: ^Split_Pair) -> bool {
-	return testkit.unacked_bytes(linux.Fd(p.client)) == 0 && unread_bytes(linux.Fd(p.accepted)) == 0
+	return testkit.unacked_bytes(linux.Fd(p.client)) == 0 && testkit.unread_bytes(linux.Fd(p.accepted)) == 0
 }
 
 // Send `part` from the client and wait until the handler has read it off its

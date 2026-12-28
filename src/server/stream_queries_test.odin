@@ -157,8 +157,7 @@ test_stream_answers_written_at_once_arrive_whole :: proc(t: ^testing.T) {
 	responses: [STALL_WRITERS][size_of(u16) + STALL_ANSWER]u8
 	started := 0
 	for &job, i in jobs {
-		responses[i][0] = u8(STALL_ANSWER >> 8)
-		responses[i][1] = u8(STALL_ANSWER & 0xff)
+		dns.put_be16(responses[i][:], 0, STALL_ANSWER)
 		for &b in responses[i][size_of(u16):] {
 			b = u8('a' + i)
 		}
@@ -179,7 +178,7 @@ test_stream_answers_written_at_once_arrive_whole :: proc(t: ^testing.T) {
 		if !testing.expectf(t, tlsx.read_full(pair.reader, prefix[:]) == .None, "answer %d: no prefix", n) {
 			return
 		}
-		length := int(prefix[0]) << 8 | int(prefix[1])
+		length := int(dns.be16(prefix[:], 0))
 		if !testing.expectf(t, length == STALL_ANSWER, "answer %d: a prefix of %d, not %d", n, length, STALL_ANSWER) {
 			return
 		}

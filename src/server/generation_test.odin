@@ -135,9 +135,13 @@ reload_applied :: proc(t: ^testing.T, f: ^Gen_Fixture, text: string, loc := #cal
 	return testing.expect(t, reload_from(t, f, text).applied, "the reload was not applied", loc = loc)
 }
 
+// `text` written to the fixture's file and reloaded; nothing applied, with the
+// test failed, where the file cannot be written.
 @(private)
 reload_from :: proc(t: ^testing.T, f: ^Gen_Fixture, text: string) -> (out: Reloaded) {
-	testing.expect(t, os.write_entire_file(f.path, text) == nil, "cannot write the reloaded configuration")
+	if !testing.expect(t, os.write_entire_file(f.path, text) == nil, "cannot write the reloaded configuration") {
+		return
+	}
 	out.outcome = reload_config(&f.s, f.path)
 	out.lists_current = true
 	if out.blocking {
@@ -407,6 +411,12 @@ test_a_retired_generation_waits_for_its_requests_and_goes_oldest_first :: proc(t
 	holders: [2]^thread.Thread
 	for &h, i in hs {
 		holders[i] = thread.create_and_start_with_poly_data(&h, hold_a_request)
+		if !testing.expect(t, holders[i] != nil, "cannot start a holder") {
+			for j in 0 ..< i {
+				release_holder(&hs[j], holders[j])
+			}
+			return
+		}
 		sync.sema_wait(&h.pinned)
 	}
 
@@ -735,7 +745,9 @@ test_a_reload_that_adds_a_list_keeps_each_lists_history :: proc(t: ^testing.T) {
 
 	a_path := strings.clone(list_cache_path(f.s.gens.current.cfg, f.s.gens.current.cfg.blocking.lists[0]))
 	defer delete(a_path)
-	testing.expect(t, os.write_entire_file(a_path, "||a.example^\n") == nil)
+	if !testing.expect(t, os.write_entire_file(a_path, "||a.example^\n") == nil, "cannot write the first list") {
+		return
+	}
 	defer os.remove(a_path)
 	pin(&f.s)
 	reload_filters(&f.s, false)
@@ -746,7 +758,9 @@ test_a_reload_that_adds_a_list_keeps_each_lists_history :: proc(t: ^testing.T) {
 	both := swap(BASE, "blocking: { enabled: false }", fmt.tprintf(LISTS, dir, fmt.tprintf("%s, %s", b_list, a_list)))
 	// The new list is there to be loaded; the old one, now second, is not.
 	b_path := fmt.tprintf("%s/%s", dir, config.list_cache_file(config.Block_List{name = "b", url = "http://127.0.0.1:1/b.txt"}))
-	testing.expect(t, os.write_entire_file(b_path, "||b.example^\n") == nil)
+	if !testing.expect(t, os.write_entire_file(b_path, "||b.example^\n") == nil, "cannot write the second list") {
+		return
+	}
 	defer os.remove(b_path)
 	out := reload_from(t, f, both)
 	testing.expect(t, out.applied && out.blocking, "adding a list was not a blocking change")
@@ -805,10 +819,11 @@ test_a_reload_does_not_need_the_certificates_it_will_not_reopen :: proc(t: ^test
 	*/
 	cert := fmt.tprintf("/tmp/elodin-server-generation-test-cert-%d.pem", os.get_pid())
 	key := fmt.tprintf("/tmp/elodin-server-generation-test-key-%d.pem", os.get_pid())
-	testing.expect(t, os.write_entire_file(cert, "not read by the loader") == nil)
-	testing.expect(t, os.write_entire_file(key, "not read by the loader") == nil)
 	defer os.remove(cert)
 	defer os.remove(key)
+	if !testing.expect(t, os.write_entire_file(cert, "not read by the loader") == nil && os.write_entire_file(key, "not read by the loader") == nil, "cannot write the certificate files") {
+		return
+	}
 	with_dot := strings.concatenate(
 		{BASE, fmt.tprintf("listeners: {{ dot: {{ enabled: true, cert_file: %q, key_file: %q }} }}\n", cert, key)},
 		context.temp_allocator,
@@ -843,6 +858,9 @@ test_a_retired_group_still_in_use_closes_its_idle_connections :: proc(t: ^testin
 		s = &f.s,
 	}
 	holder := thread.create_and_start_with_poly_data(&h, hold_a_request)
+	if !testing.expect(t, holder != nil, "cannot start the holder") {
+		return
+	}
 	sync.sema_wait(&h.pinned)
 	reload_applied(t, f, swap(BASE, "127.0.0.1:1", "127.0.0.1:2"))
 
@@ -855,11 +873,17 @@ test_a_retired_group_still_in_use_closes_its_idle_connections :: proc(t: ^testin
 	testing.expect_value(t, reap_generations(&f.s), 0)
 	testing.expect_value(t, len(old.group.servers[0].idle), 0)
 
+	release_holder(&h, holder)
+}
+
+// Let a pinned holder read, then end its request and join it.
+@(private = "file")
+release_holder :: proc(h: ^Holder, th: ^thread.Thread) {
 	sync.sema_post(&h.go_read)
 	sync.sema_wait(&h.saw_late)
 	sync.sema_post(&h.release)
-	thread.join(holder)
-	thread.destroy(holder)
+	thread.join(th)
+	thread.destroy(th)
 }
 
 @(test)
@@ -870,7 +894,9 @@ test_a_sighup_reads_a_list_file_again_with_the_configuration_unchanged :: proc(t
 	waiting for `blocking.refresh`, which is a day by default.
 	*/
 	list := fmt.tprintf("/tmp/elodin-server-generation-test-list-%d.txt", os.get_pid())
-	testing.expect(t, os.write_entire_file(list, "||one.example^\n") == nil)
+	if !testing.expect(t, os.write_entire_file(list, "||one.example^\n") == nil, "cannot write the list file") {
+		return
+	}
 	defer os.remove(list)
 	text := swap(BASE, "blocking: { enabled: false }", fmt.tprintf("blocking: {{ enabled: true, lists: [{{ name: own, file: %q }}] }}", list))
 	f, ok := boot_fixture(t, "list-file", text)
@@ -883,7 +909,9 @@ test_a_sighup_reads_a_list_file_again_with_the_configuration_unchanged :: proc(t
 	unpin(&f.s)
 	testing.expect_value(t, filter.engine_match(f.s.filters, "one.example", .A), filter.Decision.Blocked)
 
-	testing.expect(t, os.write_entire_file(list, "||two.example^\n") == nil)
+	if !testing.expect(t, os.write_entire_file(list, "||two.example^\n") == nil, "cannot rewrite the list file") {
+		return
+	}
 	out := reload_from(t, f, text)
 	testing.expect(t, !out.applied, "an unchanged configuration made a new generation")
 	testing.expect(t, out.blocking && out.rules, "the list file was not read again")
@@ -908,7 +936,9 @@ test_a_held_connection_is_read_against_the_allow_list_in_effect :: proc(t: ^test
 	testing.expect(t, stream_source_allowed(&s, peer, .TCP), "loopback refused under the default list")
 
 	narrowed, ok := config.parse_prefix("192.0.2.0/24")
-	testing.expect(t, ok, "the prefix did not parse")
+	if !testing.expect(t, ok, "the prefix did not parse") {
+		return
+	}
 	cfg.server.allow_from = []config.Prefix{narrowed}
 	testing.expect(t, !stream_source_allowed(&s, peer, .TCP), "a source the list no longer names was admitted")
 	testing.expect_value(t, s.stats.refused, 1)
@@ -1007,9 +1037,6 @@ test_the_first_generation_looks_up_no_upstream_hostname :: proc(t: ^testing.T) {
 		}
 		b.socket, b.port, b.bound = sock, spec.port, true
 	}
-	if !testing.expect(t, strings.contains(BASE, `servers: ["127.0.0.1:1"]`), "BASE names no servers to replace") {
-		return
-	}
 	f, ok := boot_fixture(t, "boot-unresolved", bootstrap_config(boots))
 	if !ok {
 		return
@@ -1073,9 +1100,13 @@ resolve_through :: proc(f: ^Gen_Fixture, boots: ^[2]Boot) -> (groups: [2]^upstre
 	l := live(&f.s)
 	groups = {l.group, l.routes[0].group if len(l.routes) == 1 else nil}
 	unpin(&f.s)
+	// A mock that did not start leaves its name unresolved, which the caller's
+	// assertions on `groups` see.
 	for th in threads {
-		thread.join(th)
-		thread.destroy(th)
+		if th != nil {
+			thread.join(th)
+			thread.destroy(th)
+		}
 	}
 	return groups
 }

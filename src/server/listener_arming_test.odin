@@ -97,22 +97,24 @@ expect_answered :: proc(t: ^testing.T, client: net.UDP_Socket, query: []u8) {
 	answer: [dns.MAX_UDP_SIZE]u8
 	n, _, rerr := net.recv_udp(client, answer[:])
 	if testing.expectf(t, rerr == nil && n >= dns.HEADER_SIZE, "the queued datagram was not answered once armed: n=%d %v", n, rerr) {
-		testing.expect_value(t, answer[1], query[1])
+		got, _ := dns.peek_id(answer[:n]) // lint:allow a whole header was read, checked above
+		want, _ := dns.peek_id(query) // lint:allow the query is a whole header
+		testing.expect_value(t, got, want)
 	}
 }
 
-// Whether a datagram waits unread in any of the `^Listeners` readers' sockets.
+// Whether a datagram waits unread in any of `l`'s readers' sockets.
 @(private = "file")
 queued_in_a_reader :: proc(l: ^Listeners) -> bool {
 	for reader in l.udp {
-		if unread_bytes(linux.Fd(reader.socket)) > 0 {
+		if testkit.unread_bytes(linux.Fd(reader.socket)) > 0 {
 			return true
 		}
 	}
 	return false
 }
 
-// Whether the `^Listeners` hold a connection beside their permanent loops.
+// Whether `l` holds a connection beside its permanent loops.
 @(private = "file")
 accepted_one :: proc(l: ^Listeners) -> bool {
 	cm := &l.conns

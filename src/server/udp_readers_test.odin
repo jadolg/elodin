@@ -471,7 +471,7 @@ test_a_reader_lets_its_queries_run_between_batches :: proc(t: ^testing.T) {
 	drained := Drained{&s, &l}
 	testing.expect(t, testkit.wait_until(&drained, proc(d: ^Drained) -> bool {
 			return sync.atomic_load(&d.l.udp[0].received) > 0 &&
-				unread_bytes(linux.Fd(d.l.udp[0].socket)) == 0 &&
+				testkit.unread_bytes(linux.Fd(d.l.udp[0].socket)) == 0 &&
 				queries_pending(d.s) == 0
 		}, 5 * time.Second), "the reader never worked through its queue")
 	last := sync.atomic_load(&l.udp[0].received)

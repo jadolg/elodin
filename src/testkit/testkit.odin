@@ -96,6 +96,17 @@ unacked_bytes :: proc(fd: linux.Fd) -> int {
 	return int(n)
 }
 
+// Bytes `fd` holds that its reader has not taken: `FIONREAD`, which on a UDP
+// socket is the next datagram's. -1 when the kernel will not say.
+unread_bytes :: proc(fd: linux.Fd) -> int {
+	FIONREAD :: 0x541B
+	n: i32
+	if i32(linux.ioctl(fd, FIONREAD, uintptr(&n))) < 0 {
+		return -1
+	}
+	return int(n)
+}
+
 /*
 An allocator that refuses `fail_for` requests from its `fail_at`th on, counting
 every allocation and resize in `seen`, and hands every other to `backing`. Left

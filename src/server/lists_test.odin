@@ -5,6 +5,7 @@ import "core:fmt"
 import "core:mem"
 import "core:net"
 import "core:os"
+import "core:path/filepath"
 import "core:strings"
 import "core:sys/posix"
 import "core:testing"
@@ -18,18 +19,29 @@ import "elodin:upstream"
 
 /*
 The default configuration with its list cache in a directory of its own, made
-here: `/tmp/elodin-server-lists-test-<name>-<pid>`, per process since other
-worktrees run this suite on the same box. The caller removes it, and frees the
-temp arena the path is in only after that.
+here under `LISTS_TEST_DIR` with `name` in it (`testkit.private_dir`), since
+other worktrees run this suite on the same box. The path is in the temp arena;
+the caller removes the directory, and frees the arena only after that. False,
+with the test failed, where it cannot be made.
 */
 @(private = "file")
-list_test_dir :: proc(t: ^testing.T, name: string, loc := #caller_location) -> (cfg: config.Config, dir: string) {
-	dir = fmt.tprintf("/tmp/elodin-server-lists-test-%s-%d", name, os.get_pid())
-	testing.expect(t, os.make_directory(dir) == nil, "cannot make the cache directory", loc = loc)
+list_test_dir :: proc(t: ^testing.T, name: string, loc := #caller_location) -> (cfg: config.Config, dir: string, ok: bool) {
+	testkit.sweep_private_dirs(LISTS_TEST_DIR)
+	made: string
+	made, ok = testkit.private_dir(fmt.tprintf("%s%s-", LISTS_TEST_DIR, name))
+	if !testing.expect(t, ok, "cannot make the cache directory", loc = loc) {
+		return
+	}
+	dir = strings.clone(made, context.temp_allocator)
+	delete(made, runtime.heap_allocator())
 	cfg = config.default_config()
 	cfg.blocking.cache_dir = dir
 	return
 }
+
+// Where `list_test_dir` makes its directories.
+@(private = "file")
+LISTS_TEST_DIR :: "/tmp/elodin-server-lists-test-"
 
 // A server over `cfg` with an empty filter engine, as a list reload finds one.
 @(private = "file")
@@ -278,7 +290,10 @@ test_a_refresh_that_loses_a_list_keeps_the_rules_in_effect :: proc(t: ^testing.T
 	// network reads it; taking the copy away is losing both.
 	// Registered first so it runs last: the removals below read paths it zeroes.
 	defer free_all(context.temp_allocator)
-	cfg, dir := list_test_dir(t, "lost")
+	cfg, dir, made := list_test_dir(t, "lost")
+	if !made {
+		return
+	}
 	defer os.remove(dir)
 	cfg.blocking.lists = []config.Block_List{{name = "l", url = "http://192.0.2.1/l.txt", format = .Adblock, enabled = true}}
 	path := strings.clone(list_cache_path(&cfg, cfg.blocking.lists[0]), context.temp_allocator)
@@ -309,14 +324,18 @@ test_a_refresh_that_loses_a_list_keeps_the_rules_in_effect :: proc(t: ^testing.T
 test_a_list_that_never_loaded_does_not_hold_the_others_back :: proc(t: ^testing.T) {
 	// Otherwise one list gone for good would freeze every other list at the
 	// rules it had when the server started.
-	path := fmt.tprintf("/tmp/elodin-server-lists-test-never-%d.txt", os.get_pid())
-	testing.expect(t, os.write_entire_file(path, "||first.example^\n") == nil)
-	defer os.remove(path)
-
-	cfg := config.default_config()
 	// A download with no copy in an empty cache directory, read without the
 	// network: unavailable from the start.
-	cfg.blocking.cache_dir = fmt.tprintf("/tmp/elodin-server-lists-test-never-cache-%d", os.get_pid())
+	cfg, dir, made := list_test_dir(t, "never")
+	if !made {
+		return
+	}
+	defer os.remove_all(dir)
+	path := fmt.tprintf("%s/never.txt", dir)
+	if !testing.expect(t, os.write_entire_file(path, "||first.example^\n") == nil, "cannot write the list") {
+		return
+	}
+
 	cfg.blocking.lists = []config.Block_List {
 		{name = "missing", url = "http://192.0.2.1/l.txt", format = .Adblock, enabled = true},
 		{name = "l", file = path, format = .Adblock, enabled = true},
@@ -360,7 +379,10 @@ test_a_cached_copy_is_replaced_whole :: proc(t: ^testing.T) {
 	*/
 	// Registered first so it runs last: the removals below read paths it zeroes.
 	defer free_all(context.temp_allocator)
-	cfg, dir := list_test_dir(t, "replaced-whole")
+	cfg, dir, made := list_test_dir(t, "replaced-whole")
+	if !made {
+		return
+	}
 	defer os.remove_all(dir)
 	list := config.Block_List{name = "l", url = "http://192.0.2.1/l.txt", format = .Hosts, enabled = true}
 	path := list_cache_path(&cfg, list)
@@ -474,7 +496,10 @@ test_a_deleted_file_list_is_lifted :: proc(t: ^testing.T) {
 test_a_cached_copy_that_is_no_list_is_not_loaded :: proc(t: ^testing.T) {
 	// Registered first so it runs last: the removals below read paths it zeroes.
 	defer free_all(context.temp_allocator)
-	cfg, dir := list_test_dir(t, "not-a-list")
+	cfg, dir, made := list_test_dir(t, "not-a-list")
+	if !made {
+		return
+	}
 	defer os.remove(dir)
 	list := config.Block_List{name = "l", url = "http://192.0.2.1/l.txt", format = .Hosts, enabled = true}
 	path := list_cache_path(&cfg, list)
@@ -510,7 +535,10 @@ file that is another list's cache under its own name is not touched (#487).
 @(test)
 test_a_cache_named_by_a_query_moves :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
-	cfg, dir := list_test_dir(t, "move")
+	cfg, dir, made := list_test_dir(t, "move")
+	if !made {
+		return
+	}
 	defer os.remove(dir)
 	moved := config.Block_List{name = "http://192.0.2.1/a", url = "http://192.0.2.1/a?key=SECRET", format = .Hosts, enabled = true}
 	stale := config.Block_List{name = "http://192.0.2.1/b", url = "http://192.0.2.1/b?key=SECRET", format = .Hosts, enabled = true}
@@ -574,7 +602,10 @@ file name, and no fingerprint, holds the query (#487).
 @(test)
 test_a_changed_query_is_not_fresh :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
-	cfg, dir := list_test_dir(t, "query")
+	cfg, dir, made := list_test_dir(t, "query")
+	if !made {
+		return
+	}
 	defer os.remove(dir)
 	// Port 1 on loopback refuses at once, so a download that is tried fails fast.
 	a := config.Block_List{name = "http://127.0.0.1:1/l", url = "http://127.0.0.1:1/l?key=SECRET1", format = .Hosts, enabled = true}
@@ -636,7 +667,10 @@ one that reads as a url with no query's.
 @(test)
 test_a_named_lists_copy_survives_the_fingerprint :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
-	cfg, dir := list_test_dir(t, "named")
+	cfg, dir, made := list_test_dir(t, "named")
+	if !made {
+		return
+	}
 	defer os.remove(dir)
 	named := config.Block_List{name = "oisd", url = "http://127.0.0.1:1/l?key=SECRET", format = .Hosts, enabled = true, named = true}
 	path := list_cache_path(&cfg, named)
@@ -657,8 +691,9 @@ test_a_named_lists_copy_survives_the_fingerprint :: proc(t: ^testing.T) {
 	testing.expect(t, os.exists(source_path(path)))
 	// A non-empty directory in the `.tmp`'s place, which the write cannot
 	// remove to create its own.
-	testing.expect(t, os.make_directory(fmt.tprintf("%s.tmp", path)) == nil)
-	testing.expect(t, os.write_entire_file(fmt.tprintf("%s.tmp/keep", path), "x") == nil)
+	if !testing.expect(t, os.make_directory(fmt.tprintf("%s.tmp", path)) == nil && os.write_entire_file(fmt.tprintf("%s.tmp/keep", path), "x") == nil, "cannot plant the directory") {
+		return
+	}
 	bare := config.Block_List{name = "oisd", url = "http://127.0.0.1:1/l", format = .Hosts, enabled = true, named = true}
 	save_cached_copy(&cfg, bare, "0.0.0.0 bare.example\n")
 	testing.expect(t, os.exists(source_path(path)), "a failed write dropped the old copy's fingerprint")
@@ -672,8 +707,10 @@ list's, fresh and standing in offline (#487).
 @(test)
 test_a_given_name_like_a_default_keeps_its_copy :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
-	dir := fmt.tprintf("/tmp/elodin-server-lists-test-given-%d", os.get_pid())
-	testing.expect(t, os.make_directory(dir) == nil)
+	_, dir, made := list_test_dir(t, "given")
+	if !made {
+		return
+	}
 	defer os.remove(dir)
 	cfg, err := config.load_string(
 		"upstream:\n  servers: [1.1.1.1]\nblocking:\n  lists: [{name: \"http://127.0.0.1:1/g\", url: \"http://127.0.0.1:1/g?key=SECRET\"}]\n",
@@ -725,7 +762,7 @@ serve_one_list :: proc(one: ^One_List) {
 		// wait out their timeout.
 		if net.set_option(client, .Receive_Timeout, 3 * time.Second) != nil {
 			net.close(client)
-			net.shutdown(one.listener, .Both)
+			_ = net.shutdown(one.listener, .Both) // lint:allow the server is stopping either way; the fetches after it are refused or time out
 			return
 		}
 		buf: [1024]u8
@@ -781,7 +818,7 @@ stop_one_list :: proc(one: ^One_List, server: ^thread.Thread) {
 	// Wakes an accept still waiting, for a test that returned before dialling
 	// every request: an event, not a deadline the fetches between dials race.
 	// Ignored on a listener every accept is already done with.
-	net.shutdown(one.listener, .Both)
+	_ = net.shutdown(one.listener, .Both) // lint:allow its error is the already-finished listener the comment names
 	thread.join(server)
 	thread.destroy(server)
 	net.close(one.listener)
@@ -804,7 +841,10 @@ test_a_fresh_cached_page_is_downloaded_over :: proc(t: ^testing.T) {
 	// Registered before the removals so it runs after them: they read paths it
 	// zeroes.
 	defer free_all(context.temp_allocator)
-	cfg, dir := list_test_dir(t, "fresh-page")
+	cfg, dir, made := list_test_dir(t, "fresh-page")
+	if !made {
+		return
+	}
 	defer os.remove(dir)
 	list := config.Block_List {
 		name    = "l",
@@ -844,7 +884,10 @@ test_a_refresh_leaves_no_download_in_scratch :: proc(t: ^testing.T) {
 	defer stop_one_list(&one, server)
 
 	defer free_all(context.temp_allocator)
-	cfg, dir := list_test_dir(t, "scratch")
+	cfg, dir, made := list_test_dir(t, "scratch")
+	if !made {
+		return
+	}
 	defer os.remove_all(dir)
 	lists: [LISTS]config.Block_List
 	for &list, i in lists {
@@ -895,7 +938,10 @@ test_an_empty_download_with_no_copy_does_not_hold_the_others_back :: proc(t: ^te
 	// Registered before the removals so it runs after them: they read paths it
 	// zeroes.
 	defer free_all(context.temp_allocator)
-	cfg, dir := list_test_dir(t, "emptied")
+	cfg, dir, made := list_test_dir(t, "emptied")
+	if !made {
+		return
+	}
 	defer os.remove(dir)
 	cfg.blocking.refresh = 0
 	cfg.blocking.lists = []config.Block_List{{name = "l", url = url, format = .Hosts, enabled = true}}
@@ -952,7 +998,10 @@ FIFO is neither waited on nor read.
 test_the_list_cache_follows_no_symlink :: proc(t: ^testing.T) {
 	// Registered first so it runs last: the removals below read paths it zeroes.
 	defer free_all(context.temp_allocator)
-	cfg, dir := list_test_dir(t, "symlinks")
+	cfg, dir, made := list_test_dir(t, "symlinks")
+	if !made {
+		return
+	}
 	defer os.remove_all(dir)
 	victim := fmt.tprintf("%s-victim", dir)
 	defer os.remove(victim)
@@ -1278,7 +1327,10 @@ refused in turn: the copy is read whole or the load is `.No_Memory`.
 @(test)
 test_a_cached_copy_with_no_memory_to_read_is_no_memory :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
-	cfg, dir := list_test_dir(t, "no-memory-copy")
+	cfg, dir, made := list_test_dir(t, "no-memory-copy")
+	if !made {
+		return
+	}
 	defer os.remove(dir)
 	// A query, so the copy is read only beside its fingerprint.
 	list := config.Block_List{name = "l", url = "http://192.0.2.1/l.txt?key=k", format = .Hosts, enabled = true}
@@ -1417,16 +1469,13 @@ allocation of a first build is refused in turn, from an empty engine.
 @(test)
 test_a_list_without_memory_that_never_loaded_is_left_out :: proc(t: ^testing.T) {
 	N :: 200
-	paths: [2]string
-	for &path, l in paths {
-		name := fmt.tprintf("first-%d", l)
-		written: bool
-		if path, written = write_hosts_list(t, name, name, N); !written {
-			return
-		}
+	paths, written := write_hosts_lists(t, "first", N)
+	if !written {
+		return
 	}
-	defer os.remove(paths[0])
-	defer os.remove(paths[1])
+	defer for p in paths {
+		os.remove(p)
+	}
 	cfg := config.default_config()
 	cfg.blocking.lists = []config.Block_List {
 		{name = "a", file = paths[0], format = .Hosts, enabled = true},
@@ -1493,16 +1542,13 @@ list too big to ever fit does not hold every refresh back for good.
 @(test)
 test_a_new_list_without_memory_does_not_hold_the_others_back :: proc(t: ^testing.T) {
 	N :: 200
-	paths: [2]string
-	for &path, l in paths {
-		name := fmt.tprintf("new-%d", l)
-		written: bool
-		if path, written = write_hosts_list(t, name, name, N); !written {
-			return
-		}
+	paths, written := write_hosts_lists(t, "new", N)
+	if !written {
+		return
 	}
-	defer os.remove(paths[0])
-	defer os.remove(paths[1])
+	defer for p in paths {
+		os.remove(p)
+	}
 	old := config.Block_List{name = "old", file = paths[0], format = .Hosts, enabled = true}
 	added := config.Block_List{name = "added", file = paths[1], format = .Hosts, enabled = true}
 
@@ -1578,7 +1624,10 @@ test_a_rebuild_downloads_each_list_once :: proc(t: ^testing.T) {
 			}
 			servers[l], urls[l] = server, url
 		}
-		cfg, dir := list_test_dir(t, fmt.tprintf("once-%d", fail_at))
+		cfg, dir, made := list_test_dir(t, fmt.tprintf("once-%d", fail_at))
+		if !made {
+			return
+		}
 		// Runs after the copies' removal below, and fails on one left behind.
 		defer if err := os.remove(dir); err != nil {
 			testing.expectf(t, false, "run %d: %s not removed: %v", fail_at, dir, err)
@@ -1633,16 +1682,13 @@ the added one's own load go ahead in both, and only the old one's, which
 @(test)
 test_a_list_in_effect_that_runs_out_leaves_out_the_new_ones_first :: proc(t: ^testing.T) {
 	N :: 200
-	paths: [2]string
-	for &path, l in paths {
-		name := fmt.tprintf("room-%d", l)
-		written: bool
-		if path, written = write_hosts_list(t, name, name, N); !written {
-			return
-		}
+	paths, written := write_hosts_lists(t, "room", N)
+	if !written {
+		return
 	}
-	defer os.remove(paths[0])
-	defer os.remove(paths[1])
+	defer for p in paths {
+		os.remove(p)
+	}
 	old := config.Block_List{name = "old", file = paths[0], format = .Hosts, enabled = true}
 	added := config.Block_List{name = "added", file = paths[1], format = .Hosts, enabled = true}
 
@@ -1701,7 +1747,10 @@ turn; where the new list after it is left out, the downloaded one is read again.
 @(test)
 test_a_list_read_again_keeps_its_load :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
-	cfg, dir := list_test_dir(t, "read-again")
+	cfg, dir, made := list_test_dir(t, "read-again")
+	if !made {
+		return
+	}
 	defer os.remove(dir)
 	// Never fresh, so the download is tried, and refused: nothing listens there.
 	cfg.blocking.refresh = 0
@@ -1812,16 +1861,13 @@ refused in turn.
 */
 @(test)
 test_a_build_says_only_what_it_loaded :: proc(t: ^testing.T) {
-	paths: [2]string
-	for &path, l in paths {
-		name := fmt.tprintf("said-%d", l)
-		written: bool
-		if path, written = write_hosts_list(t, name, name, 200); !written {
-			return
-		}
+	paths, written := write_hosts_lists(t, "said", 200)
+	if !written {
+		return
 	}
-	defer os.remove(paths[0])
-	defer os.remove(paths[1])
+	defer for p in paths {
+		os.remove(p)
+	}
 	cfg := config.default_config()
 	cfg.blocking.lists = []config.Block_List {
 		{name = "a", file = paths[0], format = .Hosts, enabled = true},
@@ -1859,7 +1905,10 @@ whatever else holds the refresh back, and wherever the list is in the order
 @(test)
 test_a_list_left_out_is_retried_whatever_holds_the_refresh_back :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
-	cfg, dir := list_test_dir(t, "left-out-held")
+	cfg, dir, made := list_test_dir(t, "left-out-held")
+	if !made {
+		return
+	}
 	defer os.remove(dir)
 	page := config.Block_List{name = "page", url = "http://192.0.2.1/page.txt", format = .Hosts, enabled = true}
 	page_path := list_cache_path(&cfg, page)
@@ -2001,7 +2050,10 @@ read back as its own url's. With memory to spare, the move is made.
 @(test)
 test_a_move_without_memory_moves_nothing_it_cannot_name :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
-	cfg, dir := list_test_dir(t, "move-no-memory")
+	cfg, dir, made := list_test_dir(t, "move-no-memory")
+	if !made {
+		return
+	}
 	defer os.remove(dir)
 	// `kept` is named by its url, so its own copy has the name `other`'s url
 	// gave its copy before #487.
@@ -2016,7 +2068,7 @@ test_a_move_without_memory_moves_nothing_it_cannot_name :: proc(t: ^testing.T) {
 	moved_old := strings.concatenate({dir, "/", config.list_cache_name(moved.url)}, context.temp_allocator)
 	moved_path := list_cache_path(&cfg, moved)
 	all := []string{kept_own, other_path, moved_old, moved_path}
-	files := []string{filepath_base(kept_own), filepath_base(moved_old), filepath_base(moved_path), filepath_base(source_path(moved_path))}
+	files := []string{filepath.base(kept_own), filepath.base(moved_old), filepath.base(moved_path), filepath.base(source_path(moved_path))}
 	defer for f in all {
 		os.remove(f)
 		os.remove(source_path(f))
@@ -2053,12 +2105,6 @@ test_a_move_without_memory_moves_nothing_it_cannot_name :: proc(t: ^testing.T) {
 		refused += 1
 	}
 	testing.expect(t, refused > 0, "no allocation was refused")
-}
-
-// The last element of `path`.
-@(private = "file")
-filepath_base :: proc(path: string) -> string {
-	return path[strings.last_index_byte(path, '/') + 1:]
 }
 
 // What is in the cache before `test_a_copy_saved_without_memory_is_its_own` saves.
@@ -2102,7 +2148,10 @@ fingerprint is their own, and lists it does not, alike.
 @(test)
 test_a_copy_saved_without_memory_is_its_own :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
-	cfg, dir := list_test_dir(t, "save-no-memory")
+	cfg, dir, made := list_test_dir(t, "save-no-memory")
+	if !made {
+		return
+	}
 	defer os.remove(dir)
 	cfg.blocking.cache_dir = strings.concatenate({dir, "/", SAVE_SUB}, context.temp_allocator)
 	defer os.remove(cfg.blocking.cache_dir)
@@ -2151,7 +2200,7 @@ clear_save_copies :: proc(path: string) {
 // refused in turn; false where the test cannot go on.
 @(private = "file")
 save_refused_in_turn :: proc(t: ^testing.T, f: ^Save_Fixture, old: Before, run_length: int) -> bool {
-	files := []string{filepath_base(f.path), filepath_base(source_path(f.path))}
+	files := []string{filepath.base(f.path), filepath.base(source_path(f.path))}
 	refused := 0
 	for fail_at := 1; ; fail_at += 1 {
 		clear_save_copies(f.path)
@@ -2225,7 +2274,10 @@ before, or for one the list is given later. Another url's copy is left as it was
 @(test)
 test_a_copy_without_its_fingerprint_is_not_saved :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
-	cfg, dir := list_test_dir(t, "save-unmarked")
+	cfg, dir, made := list_test_dir(t, "save-unmarked")
+	if !made {
+		return
+	}
 	defer os.remove(dir)
 	list := config.Block_List{name = "l", url = "http://192.0.2.1/l.txt?key=k", format = .Hosts, enabled = true, named = true}
 	before := config.Block_List{name = "l", url = "http://192.0.2.1/l.txt?key=old", format = .Hosts, enabled = true, named = true}
@@ -2280,7 +2332,10 @@ download goes to a port nothing listens on.
 @(test)
 test_a_name_spelt_short_is_not_fresh :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
-	cfg, dir := list_test_dir(t, "fresh-no-memory")
+	cfg, dir, made := list_test_dir(t, "fresh-no-memory")
+	if !made {
+		return
+	}
 	defer os.remove(dir)
 	b := config.Block_List{name = "b", url = "http://127.0.0.1:1/b", format = .Hosts, enabled = true}
 	ab := config.Block_List{name = "ab", url = "http://127.0.0.1:1/ab", format = .Hosts, enabled = true}
@@ -2330,7 +2385,10 @@ short, at a path the operator never named.
 @(test)
 test_cache_directories_need_no_memory :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
-	_, dir := list_test_dir(t, "mkdirs-no-memory")
+	_, dir, made := list_test_dir(t, "mkdirs-no-memory")
+	if !made {
+		return
+	}
 	defer os.remove(dir)
 	top := strings.concatenate({dir, "/a"}, context.temp_allocator)
 	path := strings.concatenate({top, "//b/"}, context.temp_allocator)
@@ -2389,7 +2447,10 @@ goes, so the moved copy is never read as that query's download.
 @(test)
 test_a_move_whose_fingerprint_cannot_be_written_drops_the_key :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
-	cfg, dir := list_test_dir(t, "move-unmarked")
+	cfg, dir, made := list_test_dir(t, "move-unmarked")
+	if !made {
+		return
+	}
 	defer os.remove(dir)
 	moved := config.Block_List{name = "http://192.0.2.1/a", url = "http://192.0.2.1/a?key=SECRET", format = .Hosts, enabled = true}
 	// The same name before the query changed, whose copy and fingerprint are at it.
@@ -2438,6 +2499,23 @@ write_hosts_list :: proc(t: ^testing.T, tag, prefix: string, n: int, loc := #cal
 	ok = testing.expectf(t, os.write_entire_file(path, strings.to_string(b)) == nil, "cannot write %s", path, loc = loc)
 	if !ok {
 		os.remove(path)
+	}
+	return
+}
+
+// Two hosts lists of `n` names each, tagged `tag-0` and `tag-1` as
+// `write_hosts_list` tags one. False, with neither left on disk, where either
+// cannot be written.
+@(private = "file")
+write_hosts_lists :: proc(t: ^testing.T, tag: string, n: int, loc := #caller_location) -> (paths: [2]string, ok: bool) {
+	for &path, l in paths {
+		name := fmt.tprintf("%s-%d", tag, l)
+		if path, ok = write_hosts_list(t, name, name, n, loc = loc); !ok {
+			if l > 0 {
+				os.remove(paths[0])
+			}
+			return
+		}
 	}
 	return
 }

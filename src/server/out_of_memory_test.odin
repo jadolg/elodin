@@ -566,7 +566,7 @@ test_a_stream_message_without_room_ends_the_connection :: proc(t: ^testing.T) {
 	}
 	defer net.close(client)
 	defer net.close(accepted)
-	if oerr := net.set_option(accepted, .Receive_Timeout, 5 * time.Second); !testing.expect_value(t, oerr, nil) {
+	if !set_wait(t, accepted, .Receive_Timeout, 5 * time.Second) {
 		return
 	}
 	// Two, each longer than the read-ahead, so each is read into the temp
@@ -575,7 +575,7 @@ test_a_stream_message_without_room_ends_the_connection :: proc(t: ^testing.T) {
 	wire := make([]u8, 2 * (2 + LONG), context.allocator)
 	defer delete(wire)
 	for at in ([]int{0, 2 + LONG}) {
-		wire[at], wire[at + 1] = u8(LONG >> 8), u8(LONG & 0xff)
+		dns.put_be16(wire, at, LONG)
 	}
 	if _, serr := net.send_tcp(client, wire); !testing.expect_value(t, serr, nil) {
 		return
@@ -636,7 +636,7 @@ test_an_http_request_without_room_is_not_read_short :: proc(t: ^testing.T) {
 		if !testing.expect_value(t, serr, nil) {
 			return
 		}
-		if oerr := net.set_option(accepted, .Receive_Timeout, 3 * time.Second); !testing.expect_value(t, oerr, nil) {
+		if !set_wait(t, accepted, .Receive_Timeout, 3 * time.Second) {
 			return
 		}
 		// On the heap, sized for the whole request: only the fields are refused.

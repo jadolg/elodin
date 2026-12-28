@@ -171,6 +171,9 @@ mc_roundtrip :: proc(t: ^testing.T, request: string, signer: ^Profile_Signer = n
 		conn   = loopback_conn(accepted),
 	}
 	handler := thread.create_and_start_with_poly_data(&session, run_serve_doh)
+	if !testing.expect(t, handler != nil, "cannot start the handler") {
+		return
+	}
 	defer {
 		thread.join(handler)
 		thread.destroy(handler)

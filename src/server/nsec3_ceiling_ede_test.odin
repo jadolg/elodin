@@ -8,7 +8,6 @@ import "core:time"
 import "elodin:cache"
 import "elodin:config"
 import "elodin:dns"
-import "elodin:loop"
 import "elodin:dnssec"
 import "elodin:testkit"
 import "elodin:upstream"
@@ -198,6 +197,10 @@ ceiling_start :: proc(
 	anchors[0] = anchor
 	f.srv.validator = dnssec.make_validator(validator_query, &f.srv, dnssec.Options{anchors = anchors, max_nsec3_iterations = 5})
 	f.worker = thread.create_and_start_with_poly_data(&f.mock, ceiling_mock_serve)
+	if !testing.expect(t, f.worker != nil, "cannot start the mock", loc = loc) {
+		ceiling_stop(f)
+		return false
+	}
 	return true
 }
 
@@ -224,17 +227,6 @@ ceiling_stop :: proc(f: ^Ceiling_Fixture) {
 	if quiet, has := f.quiet.?; has {
 		net.close(quiet)
 		f.quiet = nil
-	}
-}
-
-// Every entry in `answers` past its TTL, in every shard, since which one an
-// entry lands in is the cache's own hash.
-@(private = "file")
-expire_all :: proc(answers: ^cache.Cache) {
-	for &shard in answers.shards {
-		for _, e in shard.entries {
-			e.expires = loop.moment_add(loop.moment_now(), -1 * time.Second)
-		}
 	}
 }
 
@@ -271,7 +263,7 @@ test_an_answer_insecure_over_the_iteration_ceiling_carries_ede_27 :: proc(t: ^te
 	defer ceiling_stop(&f)
 	wire := ceiling_query(C_QNAME)
 
-	first, outcome, served := handle_query(&f.srv, wire, .UDP, "test", context.temp_allocator)
+	first, outcome, served := handle_query(&f.srv, wire, .UDP, TEST_CLIENT, context.temp_allocator)
 	testing.expect(t, served, "no response for the first query")
 	testing.expect_value(t, outcome, Outcome.Forwarded)
 	code, found := ceiling_ede_of(t, first)
@@ -279,7 +271,7 @@ test_an_answer_insecure_over_the_iteration_ceiling_carries_ede_27 :: proc(t: ^te
 	testing.expect_value(t, code, u16(dns.EDE_UNSUPPORTED_NSEC3_ITERATIONS))
 
 	// And from the cache, which is where the next client gets it.
-	second, again, served_again := handle_query(&f.srv, wire, .UDP, "test", context.temp_allocator)
+	second, again, served_again := handle_query(&f.srv, wire, .UDP, TEST_CLIENT, context.temp_allocator)
 	testing.expect(t, served_again, "no response for the second query")
 	testing.expect_value(t, again, Outcome.Cached)
 	code, found = ceiling_ede_of(t, second)
@@ -301,7 +293,7 @@ test_an_answer_insecure_over_the_iteration_ceiling_carries_ede_27 :: proc(t: ^te
 	defer stop_test_loop(&tl)
 	f.srv.loops = tl.loops[:]
 	expire_all(answers)
-	refreshed, refreshed_outcome, served_refresh := handle_query(&f.srv, wire, .UDP, "test", context.temp_allocator)
+	refreshed, refreshed_outcome, served_refresh := handle_query(&f.srv, wire, .UDP, TEST_CLIENT, context.temp_allocator)
 	testing.expect(t, served_refresh, "no response for the refreshed query")
 	testing.expect_value(t, refreshed_outcome, Outcome.Forwarded)
 	code, found = ceiling_ede_of(t, refreshed)
@@ -311,7 +303,7 @@ test_an_answer_insecure_over_the_iteration_ceiling_carries_ede_27 :: proc(t: ^te
 	expire_all(answers)
 	sync.atomic_store(&f.mock.silent, true)
 	f.cfg.cache.stale_timeout = 100 * time.Millisecond
-	stale, stale_outcome, served_stale := handle_query(&f.srv, wire, .UDP, "test", context.temp_allocator)
+	stale, stale_outcome, served_stale := handle_query(&f.srv, wire, .UDP, TEST_CLIENT, context.temp_allocator)
 	testing.expect(t, served_stale, "no response for the stale query")
 	testing.expect_value(t, stale_outcome, Outcome.Cached)
 	code, found = ceiling_ede_of(t, stale)
@@ -368,7 +360,7 @@ test_a_cname_rewrite_to_an_answer_over_the_ceiling_keeps_ede_27 :: proc(t: ^test
 	f.cfg.rewrites = rules
 
 	wire := ceiling_query("alias.lan.")
-	out, outcome, served := handle_query(&f.srv, wire, .UDP, "test", context.temp_allocator)
+	out, outcome, served := handle_query(&f.srv, wire, .UDP, TEST_CLIENT, context.temp_allocator)
 	testing.expect(t, served, "no response")
 	testing.expect_value(t, outcome, Outcome.Rewritten)
 	code, found := ceiling_ede_of(t, out)
@@ -397,7 +389,7 @@ test_the_chain_lookups_spend_what_is_left_of_the_query_budget :: proc(t: ^testin
 	defer ceiling_stop(&f)
 	wire := ceiling_query(C_QNAME, 0x4390)
 
-	out, _, served := handle_query(&f.srv, wire, .UDP, "test", context.temp_allocator)
+	out, _, served := handle_query(&f.srv, wire, .UDP, TEST_CLIENT, context.temp_allocator)
 	if !testing.expect(t, served, "no response at all") {
 		return
 	}

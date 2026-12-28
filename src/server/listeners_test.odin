@@ -904,6 +904,9 @@ test_the_wait_for_a_message_is_not_spent_on_reading_it :: proc(t: ^testing.T) {
 		split    = 2,
 	}
 	client := thread.create_and_start_with_poly_data(&sender, send_split)
+	if !testing.expect(t, client != nil, "cannot start the sender") {
+		return
+	}
 	defer {
 		thread.join(client)
 		thread.destroy(client)

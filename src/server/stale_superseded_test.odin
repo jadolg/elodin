@@ -218,7 +218,7 @@ serve_one_truncated :: proc(x: ^Tcp_Superseded) {
 		return
 	}
 	buf: [dns.MAX_UDP_SIZE]u8
-	want := int(length[0]) << 8 | int(length[1])
+	want := int(dns.be16(length[:], 0))
 	got := 0
 	for got < want && want <= len(buf) {
 		n, err := net.recv_tcp(conn, buf[got:want])
@@ -235,7 +235,7 @@ serve_one_truncated :: proc(x: ^Tcp_Superseded) {
 	if len(x.reply) > dns.MAX_UDP_SIZE {
 		return
 	}
-	out[0], out[1] = u8(len(x.reply) >> 8), u8(len(x.reply))
+	dns.put_be16(out[:], 0, u16(len(x.reply)))
 	copy(out[2:], x.reply)
 	out[2], out[3] = buf[0], buf[1]
 	out[4] |= 0x02 // TC

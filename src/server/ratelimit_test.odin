@@ -1436,8 +1436,7 @@ test_a_reply_to_the_unspecified_address_comes_home :: proc(t: ^testing.T) {
 		}
 		defer net.close(rx)
 		// Without the timeout a datagram that never arrives hangs the run.
-		if oerr := net.set_option(rx, .Receive_Timeout, time.Second); oerr != nil {
-			testing.expectf(t, false, "cannot set a receive timeout: %v", oerr)
+		if !set_wait(t, rx, .Receive_Timeout, time.Second) {
 			return
 		}
 		bound, berr := net.bound_endpoint(rx)

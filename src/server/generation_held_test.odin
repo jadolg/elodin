@@ -28,12 +28,14 @@ test_a_reload_keeps_the_cookie_secret_unless_the_file_changes_it :: proc(t: ^tes
 	}
 	defer close_fixture(f)
 	old := f.s.gens.current.cookies
+	if !testing.expect(t, old != nil, "no keeper at boot") {
+		return
+	}
 	secret := old.secrets.slots[old.secrets.epoch % COOKIE_SECRET_SLOTS].key
 	testing.expect(t, old.secrets.next_roll != 0, "a drawn secret has no rollover scheduled")
 
-	reload_applied(t, f, swap(BASE, "cookies: { enabled: true }", "cookies: { enabled: true, require: true }"))
-	cur := f.s.gens.current.cookies
-	if !testing.expect(t, cur != nil, "no keeper after the reload") {
+	cur, reloaded := reload_with_cookies(t, f, "cookies: { enabled: true, require: true }")
+	if !reloaded {
 		return
 	}
 	testing.expect(t, cur.require, "require was not applied")
@@ -48,10 +50,7 @@ test_a_reload_keeps_the_cookie_secret_unless_the_file_changes_it :: proc(t: ^tes
 	their grace, and the one the second replaces gets its own (RFC 7873
 	section 7.1).
 	*/
-	req: Cookie_Request
-	copy(req.client[:], "clientck")
-	req.ip_len = 4
-	req.ip[0] = 192
+	req := cookie_request("636c69656e74636b", "192.0.0.0")
 	now := cookie_now()
 	under_first := make_cookie(cur, req, now)
 	sync.atomic_store(&cur.secrets.next_roll, loop.moment_add(loop.moment_now(), -time.Second))
@@ -61,7 +60,9 @@ test_a_reload_keeps_the_cookie_secret_unless_the_file_changes_it :: proc(t: ^tes
 	}
 
 	replaced := cur
-	cur = reload_with_cookies(t, f, "cookies: { enabled: true, secret: \"000102030405060708090a0b0c0d0e0f\" }")
+	if cur, reloaded = reload_with_cookies(t, f, "cookies: { enabled: true, secret: \"000102030405060708090a0b0c0d0e0f\" }"); !reloaded {
+		return
+	}
 	/*
 	The replaced keeper stops rolling, and issues under the new secrets from
 	the swap on: the retiring generation answers on while it drains, and a
@@ -74,7 +75,9 @@ test_a_reload_keeps_the_cookie_secret_unless_the_file_changes_it :: proc(t: ^tes
 	testing.expect_value(t, cur.secrets.next_roll, 0)
 	under_third := make_cookie(cur, req, now)
 
-	cur = reload_with_cookies(t, f, "cookies: { enabled: true, secret: \"101112131415161718191a1b1c1d1e1f\" }")
+	if cur, reloaded = reload_with_cookies(t, f, "cookies: { enabled: true, secret: \"101112131415161718191a1b1c1d1e1f\" }"); !reloaded {
+		return
+	}
 	testing.expect(t, verify_cookie(cur, under_third[:], req, now), "the secret the second reload replaced was refused inside its grace")
 	testing.expect(t, verify_cookie(cur, under_second[:], req, now), "the secret the first reload replaced was refused inside its grace")
 	testing.expect(t, verify_cookie(cur, under_first[:], req, now), "the secret the rollover retired was refused inside its grace")
@@ -84,10 +87,15 @@ test_a_reload_keeps_the_cookie_secret_unless_the_file_changes_it :: proc(t: ^tes
 	from_oldest_again := make_cookie(old, req, now)
 	testing.expect(t, verify_cookie(cur, from_oldest_again[:], req, later), "a keeper two replacements back does not issue under the latest secrets")
 
-	cur = reload_with_cookies(t, f, "cookies: { enabled: true, secret: \"000102030405060708090a0b0c0d0e0f\" }")
+	if cur, reloaded = reload_with_cookies(t, f, "cookies: { enabled: true, secret: \"000102030405060708090a0b0c0d0e0f\" }"); !reloaded {
+		return
+	}
 
 	// `previous_secret` alone changing keeps the secret issued under.
-	staged := reload_with_cookies(t, f, "cookies: { enabled: true, secret: \"000102030405060708090a0b0c0d0e0f\", previous_secret: \"f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff\" }")
+	staged, staged_ok := reload_with_cookies(t, f, "cookies: { enabled: true, secret: \"000102030405060708090a0b0c0d0e0f\", previous_secret: \"f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff\" }")
+	if !staged_ok {
+		return
+	}
 	testing.expect(t, staged.has_accepted, "previous_secret was not applied")
 	testing.expect(t, staged.secrets == cur.secrets, "a change to previous_secret alone replaced the secrets")
 }
@@ -239,8 +247,15 @@ test_a_restart_only_key_the_machine_moved_is_held_unnamed :: proc(t: ^testing.T)
 	}
 
 	testing.expect(t, derived.server.sizing.derived_max_pending, "BASE names max_pending, so nothing is tested")
-	moved.server.sizing.machine.memory = derived.server.sizing.machine.memory * 2 + config.QUERY_MEMORY_BYTES * 64
+	// A machine between the bounds, so the moved one derives another figure: one
+	// past `MAX_DERIVED_PENDING` would derive the same.
+	derived.server.sizing.machine.memory = config.QUERY_MEMORY_BYTES * config.QUERY_MEMORY_SHARE * 4 * config.MIN_DERIVED_PENDING
+	derived.server.max_pending = config.derive_max_pending(derived.server.sizing.machine)
+	moved.server.sizing.machine.memory = derived.server.sizing.machine.memory * 2
 	moved.server.max_pending = config.derive_max_pending(moved.server.sizing.machine)
+	if !testing.expect(t, moved.server.max_pending != derived.server.max_pending, "premise: the moved machine derives another figure") {
+		return
+	}
 	named := keep_restart_only(&derived, &moved, context.temp_allocator)
 	testing.expectf(t, len(named) == 0, "named %v for a file that names no max_pending", named)
 	testing.expect_value(t, moved.server.max_pending, derived.server.max_pending)
@@ -271,10 +286,14 @@ test_a_restart_only_share_moved_by_max_connections_names_it :: proc(t: ^testing.
 }
 
 // `cookies` in place of BASE's cookie line, reloaded; the keeper it left current.
+// False, with the test failed, where the reload did not apply or left no keeper.
 @(private = "file")
-reload_with_cookies :: proc(t: ^testing.T, f: ^Gen_Fixture, cookies: string, loc := #caller_location) -> ^Cookie_Keeper {
-	reload_applied(t, f, swap(BASE, "cookies: { enabled: true }", cookies), loc = loc)
-	return f.s.gens.current.cookies
+reload_with_cookies :: proc(t: ^testing.T, f: ^Gen_Fixture, cookies: string, loc := #caller_location) -> (keeper: ^Cookie_Keeper, ok: bool) {
+	if !reload_applied(t, f, swap(BASE, "cookies: { enabled: true }", cookies), loc = loc) {
+		return nil, false
+	}
+	keeper = f.s.gens.current.cookies
+	return keeper, testing.expect(t, keeper != nil, "no keeper after the reload", loc = loc)
 }
 
 /*

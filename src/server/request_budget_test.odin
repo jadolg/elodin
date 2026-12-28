@@ -41,7 +41,7 @@ builds, and it is the names this is about.
 @(private = "file")
 budget_bomb :: proc(answer_records := 0) -> []u8 {
 	// Two names a record, and one record past the budget.
-	return name_budget_bomb(records = dns.NAME_BUDGET / (2 * name_budget_bomb_name()) + 1, answer_records = answer_records)
+	return name_budget_bomb(records = dns.NAME_BUDGET / (2 * name_budget_bomb_cost()) + 1, answer_records = answer_records)
 }
 
 @(private = "file")

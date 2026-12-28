@@ -68,7 +68,7 @@ answer_keepalive :: proc(t: ^testing.T, wire: []u8) -> (units: u16, found: bool)
 	) {
 		return 0, false
 	}
-	return u16(data[0]) << 8 | u16(data[1]), true
+	return dns.be16(data, 0), true
 }
 
 /*

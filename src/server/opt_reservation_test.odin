@@ -136,7 +136,7 @@ client_query :: proc(advertised: u16, edns: bool) -> []u8 {
 	if !edns {
 		return test_query(QNAME, id = 0x1234)
 	}
-	return test_query(QNAME, id = 0x1234, opt = dns.make_opt(advertised, false))
+	return test_query(QNAME, id = 0x1234, opt = opt_record(udp_size = advertised))
 }
 
 /*
