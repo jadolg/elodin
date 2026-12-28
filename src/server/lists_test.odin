@@ -2,6 +2,7 @@ package server
 
 import "base:runtime"
 import "core:fmt"
+import "core:math/rand"
 import "core:mem"
 import "core:net"
 import "core:os"
@@ -19,16 +20,42 @@ import "elodin:testkit"
 import "elodin:upstream"
 
 /*
+The test runner seeds every test's generator alike, so lists tests running at
+once draw the same random suffixes for their directories: past
+`testkit.private_dir`'s tries at one seed, each is still made.
+*/
+@(test)
+test_list_dirs_drawn_from_one_seed_are_each_made :: proc(t: ^testing.T) {
+	N :: 9
+	dirs: [N]string
+	defer for d in dirs {
+		if d != "" {
+			testing.expectf(t, os.remove(d) == nil, "%s not removed", d)
+			delete(d, runtime.heap_allocator())
+		}
+	}
+	for i in 0 ..< N {
+		state := rand.create(1)
+		context.random_generator = rand.default_random_generator(&state)
+		made: bool
+		dirs[i], made = testkit.private_dir(LISTS_TEST_DIR)
+		if !testing.expectf(t, made, "directory %d of %d drawn from one seed was not made", i + 1, N) {
+			return
+		}
+	}
+}
+
+// Ended runs' directories are swept once a run, not on every test's.
+@(private = "file")
+lists_swept: sync.Once
+
+/*
 The default configuration with its list cache in a directory of its own, made
 here under `LISTS_TEST_DIR` (`testkit.private_dir`), since other worktrees run
 this suite on the same box. The path is in the temp arena; the caller removes
 the directory, and frees the arena only after that. False, with the test failed,
 where it cannot be made.
 */
-// Ended runs' directories are swept once a run, not on every test's.
-@(private = "file")
-lists_swept: sync.Once
-
 @(private = "file")
 list_test_dir :: proc(t: ^testing.T, loc := #caller_location) -> (cfg: config.Config, dir: string, ok: bool) {
 	sync.once_do(&lists_swept, proc() {testkit.sweep_private_dirs(LISTS_TEST_DIR)})
