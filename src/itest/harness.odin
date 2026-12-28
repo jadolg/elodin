@@ -1515,15 +1515,12 @@ parse_header :: proc(r: ^Runner, wire: []u8) -> (h: Header) {
 		fail(r, "the reply is %d bytes, too short to hold a header", len(wire))
 		return {}
 	}
-	h.id = u16(wire[0]) << 8 | u16(wire[1])
-	h.qr = wire[2] & 0x80 != 0
-	h.aa = wire[2] & 0x04 != 0
-	h.tc = wire[2] & 0x02 != 0
-	h.rd = wire[2] & 0x01 != 0
-	h.ra = wire[3] & 0x80 != 0
-	h.ad = wire[3] & 0x20 != 0
-	h.cd = wire[3] & 0x10 != 0
-	h.rcode = int(wire[3] & 0x0f)
+	h.id, _ = dns.peek_id(wire) // lint:allow the length is checked above
+	flags, _ := dns.peek_flags(wire) // lint:allow the length is checked above
+	h.qr, h.aa, h.tc, h.rd = flags.qr, flags.aa, flags.tc, flags.rd
+	h.ra, h.ad, h.cd = flags.ra, flags.ad, flags.cd
+	// The header's own four bits: the OPT record's high bits are not this.
+	h.rcode = int(flags.rcode)
 	h.qdcount = int(u16(wire[4]) << 8 | u16(wire[5]))
 	h.ancount = int(u16(wire[6]) << 8 | u16(wire[7]))
 	h.nscount = int(u16(wire[8]) << 8 | u16(wire[9]))

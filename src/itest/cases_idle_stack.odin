@@ -62,7 +62,7 @@ mapped, the page its header is in.
 IDLE_REST_BYTES :: 2048
 
 // Warm stacks finished fibers may leave. The case runs one loop (`readers: 1`),
-// which trims them to `loop.WARM_IDLE_KEEP` (8) within two `loop.TRIM_AFTER` of
+// which trims them to `loop.WARM_IDLE_KEEP` within two `loop.TRIM_AFTER` of
 // going quiet; the bound leaves room over that.
 @(private = "file")
 IDLE_WARM :: 64

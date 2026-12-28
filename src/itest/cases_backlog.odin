@@ -1,6 +1,5 @@
 package itest
 
-import "core:encoding/endian"
 import "core:fmt"
 import "core:net"
 import "core:sync"
@@ -125,7 +124,8 @@ paced_big_queries :: proc(udp_port: int) -> (answered: int) {
 		if rerr != nil || n < dns.HEADER_SIZE {
 			continue
 		}
-		if int(endian.unchecked_get_u16be(buf[:n])) < QUERIES && dns.Rcode(buf[3] & 0x0f) == .No_Error {
+		id, _ := dns.peek_id(buf[:n]) // lint:allow a whole header was read, checked above
+		if int(id) < QUERIES && dns.peek_rcode(buf[:n]) == .No_Error {
 			answered += 1
 		}
 	}
@@ -330,9 +330,10 @@ attack_and_victim :: proc(udp_port: int, mock: ^Mock) -> (answered, slow, failed
 		if rerr != nil || n < dns.HEADER_SIZE {
 			continue
 		}
-		id := int(endian.unchecked_get_u16be(buf[:n]))
+		wire_id, _ := dns.peek_id(buf[:n]) // lint:allow a whole header was read, checked above
+		id := int(wire_id)
 		victim := id >= VICTIM_ID && id < VICTIM_ID + VICTIMS
-		ok := dns.Rcode(buf[3] & 0x0f) == .No_Error
+		ok := dns.peek_rcode(buf[:n]) == .No_Error
 		switch {
 		case victim && ok:
 			answered += 1

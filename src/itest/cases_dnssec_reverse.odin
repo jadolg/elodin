@@ -1,5 +1,6 @@
 package itest
 
+import "core:strings"
 import "elodin:config"
 import "elodin:dns"
 
@@ -250,13 +251,18 @@ run_dnssec_reverse_cases :: proc(r: ^Runner) {
 	start_case(r, "dnssec: the ipv4 reverse name beside it is unaffected")
 	{
 		// The counterpart: six labels never reach a label-count bound, so
-		// in-addr.arpa. says nothing about one. Nothing signs this one here, so it fails closed - what
-		// matters is that both names reach a verdict of their own rather than
-		// one being decided by its length.
+		// in-addr.arpa. says nothing about one. Nothing signs this one here, so
+		// it fails closed. What matters is that it reaches a verdict of its own
+		// rather than one decided by its length, and a refusal on length comes
+		// before any DS is asked for: the walk asking for one under
+		// `in-addr.arpa.` is what tells the two apart.
 		res := query_udp(udp_port, build_query("8.8.8.8.in-addr.arpa.", u16(dns.Type.PTR), edns_size = config.DEFAULT_MAX_UDP_RESPONSE))
 		if check(r, res.ok, "no response") {
 			h := parse_header(r, res.wire)
 			check_eq_int(r, h.rcode, int(dns.Rcode.Serv_Fail), "rcode for an unsigned ipv4 reverse name")
+			ds := mock_last_query_of(mock, u16(dns.Type.DS))
+			q, read := dns.peek_question(ds, context.temp_allocator)
+			check(r, read && strings.has_suffix(q.name, "in-addr.arpa."), "the walk asked for no DS under in-addr.arpa. (last DS asked: %q)", q.name)
 		}
 	}
 	end_case(r)

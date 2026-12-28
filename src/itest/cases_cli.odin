@@ -325,8 +325,9 @@ run_cli_cases :: proc(r: ^Runner) {
 	end_case(r)
 
 	/*
-	The worker keys #547 removed are unknown keys: `--check` refuses a file that
-	names one, and says which. The connection walk bound is still a setting.
+	`workers`, `upstream_workers` and `running_workers` are unknown keys:
+	`--check` refuses a file that names one, and says which.
+	`dnssec.max_connection_walks` is a setting.
 	*/
 	start_case(r, "cli: --check refuses the removed worker keys and names each")
 	{
@@ -446,17 +447,6 @@ terminated, which means none of the teardown ever runs: connections are cut
 mid-answer, and the ordering that makes the teardown safe is never exercised at
 all.
 */
-@(private = "file")
-config_for_shutdown :: proc(udp_port, upstream_port: int) -> string {
-	return base_config(
-		udp_port,
-		upstream_at(upstream_port),
-		log = "{ level: info }",
-		tcp = tcp_at(udp_port),
-		cache = "{ enabled: true }",
-	)
-}
-
 run_shutdown_cases :: proc(r: ^Runner) {
 	f := fixture("a")
 	mock := fixture_mock(r, "shutdown", {f})
@@ -469,7 +459,16 @@ run_shutdown_cases :: proc(r: ^Runner) {
 	udp_port := next_port(r)
 	srv, ok := start_server(
 		r,
-		Server_Options{config = config_for_shutdown(udp_port, upstream_port), udp_port = udp_port},
+		Server_Options {
+			config = base_config(
+				udp_port,
+				upstream_at(upstream_port),
+				log = "{ level: info }",
+				tcp = tcp_at(udp_port),
+				cache = "{ enabled: true }",
+			),
+			udp_port = udp_port,
+		},
 	)
 	if !ok {
 		return

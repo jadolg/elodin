@@ -34,7 +34,7 @@ config_for :: proc(udp_port: int, servers: string, extra := "") -> string {
 		servers,
 		log = "{ level: debug, queries: true }",
 		upstream_extra = "  strategy: failover\n  attempts: 1",
-		extra = fmt.tprintf("dnssec: {{ enabled: false }}\n%s", extra),
+		extra = fmt.tprintf("%s%s", DNSSEC_OFF, extra),
 	)
 }
 
@@ -95,7 +95,7 @@ run_extended_rcode_cases :: proc(r: ^Runner) {
 						// And the client is told why rather than left with a
 						// bare SERVFAIL: RFC 8914 code 0, "Other", with the
 						// rcode in the text.
-						check_eq_int(r, extended_error(r, res.wire), 0, "extended DNS error code")
+						check_eq_int(r, extended_error(r, res.wire), dns.EDE_OTHER, "extended DNS error code")
 					}
 				}
 				end_case(r)
@@ -121,7 +121,7 @@ run_extended_rcode_cases :: proc(r: ^Runner) {
 			skip_case(r, "extended rcode: failover", "cannot start the mock upstreams")
 		} else {
 			udp_port := next_port(r)
-			servers := fmt.tprintf(`["127.0.0.1:%d", "127.0.0.1:%d"]`, broken_port, good_port)
+			servers := upstreams_at({broken_port, good_port})
 			srv, ok := start_server(
 				r,
 				Server_Options{config = config_for(udp_port, servers), udp_port = udp_port},
