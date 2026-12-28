@@ -1740,8 +1740,11 @@ generate_named_cert :: proc(cert_path, key_path, name: string, rsa := false, san
 // name the corresponding certificate was issued for. `false` covers both "no
 // connection" and "the certificate presented was not the one trusted" - the
 // suite only ever needs to tell "the expected certificate is live" from
-// "it is not".
+// "it is not". An empty `ca_file` is `false`: `dial_tls` would verify nothing.
 dot_handshake_verifies :: proc(dot_port: int, ca_file, hostname: string) -> bool {
+	if ca_file == "" {
+		return false
+	}
 	conn := dial_tls(dot_port, ca_file = ca_file, hostname = hostname) or_return
 	close_conn(&conn)
 	return true
