@@ -4,7 +4,6 @@ import "core:fmt"
 import "core:net"
 import "core:sync"
 import "core:sys/linux"
-import "core:sys/posix"
 import "core:testing"
 import "core:thread"
 import "core:time"
@@ -104,7 +103,7 @@ serve_udp_mock :: proc(
 		socket, bound = bind_loopback_udp(t) or_return
 	}
 	m.socket = socket
-	set_socket_timeouts(socket, 50 * time.Millisecond)
+	set_or_fail(t, socket, .Receive_Timeout, 50 * time.Millisecond)
 	worker = thread.create_and_start_with_poly_data(m, serve)
 	if !testing.expect(t, worker != nil, "cannot start the responder") {
 		net.close(socket)
@@ -583,20 +582,21 @@ example_query :: proc(id: u16, name := "example.com.", edns := true, allocator :
 	return wire
 }
 
-/*
-Close `socket` with SO_LINGER 0, so the peer gets a reset rather than an
-orderly end of stream. False where the option is refused; the socket is closed
-either way.
-*/
+// How many datagrams wait unread on `socket`, read off without waiting: what a
+// silent upstream was sent. The socket is left non-blocking; -1, with the test
+// failed, where it cannot be made so.
 @(private)
-reset_close :: proc(socket: net.TCP_Socket) -> bool {
-	lg := posix.linger {
-		l_onoff  = 1,
-		l_linger = 0,
+queued_datagrams :: proc(t: ^testing.T, socket: net.UDP_Socket, loc := #caller_location) -> (n: int) {
+	if !testing.expect(t, net.set_blocking(socket, false) == nil, "cannot make the socket non-blocking", loc = loc) {
+		return -1
 	}
-	set := posix.setsockopt(posix.FD(socket), posix.SOL_SOCKET, .LINGER, &lg, posix.socklen_t(size_of(lg))) == .OK
-	net.close(socket)
-	return set
+	buf: [dns.MAX_UDP_SIZE]u8
+	for {
+		if _, _, err := net.recv_udp(socket, buf[:]); err != nil {
+			return
+		}
+		n += 1
+	}
 }
 
 /*

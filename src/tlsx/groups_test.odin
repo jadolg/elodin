@@ -3,7 +3,6 @@ package tlsx
 import "core:c"
 import "core:fmt"
 import "core:strings"
-import "core:sys/posix"
 import "core:testing"
 import "elodin:dns"
 
@@ -60,9 +59,6 @@ already needs secp256r1 offered (RFC 8422 section 4), is the itest's
 */
 @(test)
 test_only_cheap_key_exchange_groups_are_agreed :: proc(t: ^testing.T) {
-	// A refused handshake leaves one end writing to a socket the other has
-	// closed. The server ignores SIGPIPE (see main.odin); so must the test.
-	posix.sigignore(.SIGPIPE)
 	cert, key, have := ensure_certs()
 	if !testing.expect(t, have, "no test certificate") {
 		return
@@ -133,9 +129,6 @@ and a list OpenSSL reads as fewer groups than it names (OpenSSL 3.3 skipping a
 */
 @(test)
 test_every_group_list_refuses_finite_field_groups :: proc(t: ^testing.T) {
-	// A refused handshake leaves one end writing to a socket the other has
-	// closed. The server ignores SIGPIPE (see main.odin); so must the test.
-	posix.sigignore(.SIGPIPE)
 	cert, key, have := ensure_certs()
 	if !testing.expect(t, have, "no test certificate") {
 		return
@@ -187,9 +180,6 @@ reaches one over TLS 1.2, where its groups bound the certificate's curve (RFC
 */
 @(test)
 test_a_p384_certificate_still_handshakes :: proc(t: ^testing.T) {
-	// A refused handshake leaves one end writing to a socket the other has
-	// closed. The server ignores SIGPIPE (see main.odin); so must the test.
-	posix.sigignore(.SIGPIPE)
 	dir := sign_dir()
 	cert, key := in_dir(dir, "p384.pem"), in_dir(dir, "p384-key.pem")
 	if !testing.expect(t, self_signed(dir, cert, key, "2", "/CN=elodin.local", ELODIN_SAN, curve = "secp384r1"), "openssl could not make a P-384 certificate") {

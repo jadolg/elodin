@@ -13,8 +13,7 @@ failure.
 
 Ignore it once for the whole test binary, matching main. The write still fails
 through the normal EPIPE path, so nothing that relies on the error is masked.
-The sibling socket suites do the same per test (upstream_test.odin,
-tlsx_test.odin); this package has too many network tests to guard one at a time.
+The tlsx and upstream tests do the same, each in a `sigpipe_test.odin` of its own.
 */
 @(init)
 ignore_sigpipe_in_tests :: proc "contextless" () {

@@ -65,7 +65,7 @@ test_doh_request_survives_a_buffer_that_grows :: proc(t: ^testing.T) {
 	defer strings.builder_destroy(&b)
 	request := padded_request(&b)
 
-	listener, bound, lok := loopback_listener(t)
+	listener, bound, lok := testkit.listen_loopback(t)
 	if !lok {
 		return
 	}
@@ -242,7 +242,7 @@ test_doh_reader_gives_back_an_oversized_buffer :: proc(t: ^testing.T) {
 		strings.write_byte(&b, 'q')
 	}
 
-	listener, bound, lok := loopback_listener(t)
+	listener, bound, lok := testkit.listen_loopback(t)
 	if !lok {
 		return
 	}
@@ -1142,7 +1142,7 @@ bounded only per read would still be collecting bytes when this case ends.
 */
 @(test)
 test_doh_reader_gives_up_on_a_drip_fed_request :: proc(t: ^testing.T) {
-	listener, bound, lok := loopback_listener(t)
+	listener, bound, lok := testkit.listen_loopback(t)
 	if !lok {
 		return
 	}
@@ -1442,7 +1442,7 @@ test_doh_reader_stops_a_header_that_never_ends_within_one_read :: proc(t: ^testi
 		strings.write_byte(&b, 'a')
 	}
 
-	listener, bound, lok := loopback_listener(t)
+	listener, bound, lok := testkit.listen_loopback(t)
 	if !lok {
 		return
 	}

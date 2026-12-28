@@ -149,17 +149,18 @@ test_a_dot_query_goes_out_padded_and_its_reply_comes_back_stripped :: proc(t: ^t
 	testing.expectf(
 		t,
 		asked % dns.PAD_QUERY_BLOCK == 0,
-		"a %d-byte query arrived %d bytes past a 128-octet block",
+		"a %d-byte query arrived %d bytes past a %d-octet block",
 		asked,
 		asked % dns.PAD_QUERY_BLOCK,
+		dns.PAD_QUERY_BLOCK,
 	)
 	testing.expectf(t, asked > len(wire), "the query arrived at its natural %d bytes", len(wire))
 
 	/*
-	And the reply's padding stops here. The mock padded to 468; what this server
-	keeps is the answer, because the copy it keeps goes into a cache that is
-	shared with clients on transports where those bytes are a cost and not a
-	mitigation.
+	And the reply's padding stops here. The mock padded to
+	`dns.PAD_RESPONSE_BLOCK`; what this server keeps is the answer, because the
+	copy it keeps goes into a cache that is shared with clients on transports
+	where those bytes are a cost and not a mitigation.
 	*/
 	_, carried := dns.peek_edns_option(resp, .Padding)
 	testing.expect(t, !carried, "the upstream's padding was passed on rather than stripped")

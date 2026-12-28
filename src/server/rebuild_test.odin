@@ -25,7 +25,7 @@ test_a_rebuild_does_not_take_the_signals_main_acts_on :: proc(t: ^testing.T) {
 	a handler for the test, without SA_RESTART as `main` installs it, so a
 	signal the thread took would interrupt the read rather than end the process.
 	*/
-	listener, bound, listening := loopback_listener(t)
+	listener, bound, listening := testkit.listen_loopback(t)
 	if !listening {
 		return
 	}

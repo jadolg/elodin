@@ -9,6 +9,7 @@ import "core:time"
 import "elodin:config"
 import "elodin:dns"
 import "elodin:loop"
+import "elodin:testkit"
 
 // A bootstrap server answering A for any name with `addr` and `ttl`, or nothing
 // while `silent`. Fields other than `socket` and `stop` are under `mu`.
@@ -434,8 +435,8 @@ test_a_connection_from_before_a_move_is_not_used_again :: proc(t: ^testing.T) {
 	testing.expect_value(t, sync.atomic_load(&c.refs), 1)
 
 	for current in ([]bool{false, true}) {
-		socket, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
-		if !testing.expectf(t, lerr == nil, "cannot open a socket: %v", lerr) {
+		socket, _, listening := testkit.listen_loopback(t)
+		if !listening {
 			return
 		}
 		put_idle(u, Stream{socket = socket, epoch = u.epoch if current else u.epoch - 1})

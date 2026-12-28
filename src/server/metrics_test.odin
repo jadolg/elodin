@@ -12,6 +12,7 @@ import "elodin:cache"
 import "elodin:config"
 import "elodin:dns"
 import "elodin:loop"
+import "elodin:testkit"
 import "elodin:tlsx"
 import "elodin:upstream"
 
@@ -184,7 +185,7 @@ nothing here waits for a timeout.
 @(test)
 test_a_failed_exchange_is_published_with_its_kind :: proc(t: ^testing.T) {
 	// A port nobody is listening on: bound to learn a free one, then dropped.
-	probe, bound, listening := loopback_listener(t)
+	probe, bound, listening := testkit.listen_loopback(t)
 	if !listening {
 		return
 	}

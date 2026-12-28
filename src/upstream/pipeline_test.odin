@@ -9,7 +9,6 @@ import "elodin:config"
 import "elodin:dns"
 import "elodin:loop"
 import "elodin:testkit"
-import "elodin:netx"
 
 /*
 A TCP responder that answers nothing until two queries have arrived on one
@@ -103,16 +102,7 @@ Pipe_Leg :: struct {
 
 @(private = "file")
 pipe_leg :: proc(leg: ^Pipe_Leg) {
-	query := dns.Message {
-		id       = leg.id,
-		question = []dns.Question{{name = leg.name, type = .A, class = .IN}},
-	}
-	query.flags.rd = true
-	wire, _, enc := dns.encode_message(query, context.allocator)
-	if enc != .None {
-		leg.err = .Bad_Response
-		return
-	}
+	wire := example_query(leg.id, leg.name, edns = false, allocator = context.allocator)
 	defer delete(wire)
 
 	timeout := leg.timeout if leg.timeout > 0 else 3 * time.Second
@@ -151,15 +141,8 @@ answer comes back under the ID its caller wrote, which is the contract
 */
 @(test)
 test_tcp_pipelines_onto_one_connection :: proc(t: ^testing.T) {
-	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
-	if lerr != nil {
-		testing.expectf(t, false, "cannot listen on loopback: %v", lerr)
-		return
-	}
-	bound, berr := net.bound_endpoint(listener)
-	if berr != nil {
-		net.close(listener)
-		testing.expectf(t, false, "cannot read the listener's port: %v", berr)
+	listener, bound, listening := testkit.listen_loopback(t)
+	if !listening {
 		return
 	}
 
@@ -228,83 +211,13 @@ test_tcp_pipelines_onto_one_connection :: proc(t: ^testing.T) {
 }
 
 /*
-A responder that accepts every connection, reads every query and answers none.
-
-The shape of an upstream that has stopped answering while its TCP stack has
-not, which is the case `PIPELINE_MAX_OUTSTANDING` exists for.
-*/
-@(private = "file")
-Silent_Mock :: struct {
-	listener: net.TCP_Socket,
-	conns:    int,
-	stop:     bool,
-	threads:  [dynamic]^thread.Thread,
-	mu:       sync.Mutex,
-	// Reads that brought bytes, across every connection.
-	got:      int,
-}
-
-@(private = "file")
-silent_mock_loop :: proc(m: ^Silent_Mock) {
-	for {
-		client, accepted := accept_until_stop(m.listener, &m.stop)
-		if !accepted {
-			break
-		}
-		sync.atomic_add(&m.conns, 1)
-		if !mock_bound(client, 50 * time.Millisecond) {
-			net.close(client)
-			continue
-		}
-		conn := new(Silent_Conn)
-		conn.mock = m
-		conn.socket = client
-		th := thread.create_and_start_with_poly_data(conn, silent_conn_loop)
-		if th == nil {
-			// Dropped, so the query on it fails rather than nobody reading it.
-			net.close(client)
-			free(conn)
-			continue
-		}
-		sync.mutex_lock(&m.mu)
-		append(&m.threads, th)
-		sync.mutex_unlock(&m.mu)
-	}
-}
-
-@(private = "file")
-Silent_Conn :: struct {
-	mock:   ^Silent_Mock,
-	socket: net.TCP_Socket,
-}
-
-// Drain whatever arrives, so the queries are read and never answered rather
-// than left to fill a socket buffer.
-@(private = "file")
-silent_conn_loop :: proc(conn: ^Silent_Conn) {
-	defer free(conn)
-	defer net.close(conn.socket)
-	buf: [4096]u8
-	for !sync.atomic_load(&conn.mock.stop) {
-		n, err := net.recv_tcp(conn.socket, buf[:])
-		if netx.timed_out(err) {
-			continue
-		}
-		if err != nil || n <= 0 {
-			return
-		}
-		sync.atomic_add(&conn.mock.got, 1)
-	}
-}
-
-/*
 Past `PIPELINE_MAX_OUTSTANDING` a caller opens a connection of its own.
 
 The bound is what keeps an upstream that has stopped answering from costing an
 unbounded queue of waiters on one connection. What it must not do is shut the
 callers past it out: they get a connection of their own, so a stalled upstream
 slows them down rather than failing them for want of a slot. Checked with a
-responder that answers nothing, since that is the only way to hold 64 queries
+responder that answers nothing (`SILENT`), so that `BOUND` queries stay
 outstanding at once, and what the extra callers prove is that the mock saw a
 second connection - which under the shared path alone it never would.
 */
@@ -317,35 +230,20 @@ test_a_full_connection_does_not_shut_callers_out :: proc(t: ^testing.T) {
 	BOUND :: 8
 	LEGS :: BOUND + 4
 
-	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
-	if lerr != nil {
-		testing.expectf(t, false, "cannot listen on loopback: %v", lerr)
-		return
-	}
-	bound, berr := net.bound_endpoint(listener)
-	if berr != nil {
-		net.close(listener)
-		testing.expectf(t, false, "cannot read the listener's port: %v", berr)
+	listener, bound, listening := testkit.listen_loopback(t)
+	if !listening {
 		return
 	}
 	set_or_fail(t, listener, .Receive_Timeout, 50 * time.Millisecond)
 
-	m := Silent_Mock {
-		listener = listener,
-		threads  = make([dynamic]^thread.Thread, 0, LEGS),
+	m := Wedge_Mock {
+		listener    = listener,
+		answer_from = SILENT,
+		budget      = -1,
+		threads     = make([dynamic]^thread.Thread, 0, LEGS),
 	}
-	acceptor := must_start(t, thread.create_and_start_with_poly_data(&m, silent_mock_loop))
-	defer {
-		sync.atomic_store(&m.stop, true)
-		thread.join(acceptor)
-		thread.destroy(acceptor)
-		for th in m.threads {
-			thread.join(th)
-			thread.destroy(th)
-		}
-		delete(m.threads)
-		net.close(listener)
-	}
+	acceptor := must_start(t, thread.create_and_start_with_poly_data(&m, wedge_mock_loop))
+	defer stop_wedge_mock(&m, acceptor)
 
 	u, uerr := make_upstream(
 		config.Upstream_Spec{name = "full", kind = .TCP, address = "127.0.0.1", port = bound.port},
@@ -467,8 +365,7 @@ handoff_mock_loop :: proc(m: ^Handoff_Mock) {
 	for stray == ids[0] || stray == ids[1] {
 		stray += 1
 	}
-	framed[2] = u8(stray >> 8)
-	framed[3] = u8(stray)
+	dns.set_id_in_place(framed[2:], stray)
 	_ = write_all_tcp(client, framed) // lint:allow a reply lost here fails the exchange under test
 
 	hold_until_stop(&m.stop)
@@ -547,15 +444,8 @@ test_a_caller_that_gives_up_hands_on_the_reading :: proc(t: ^testing.T) {
 	// Only ever reached by a patient caller nobody handed the reading to.
 	PATIENT :: 8 * time.Second
 
-	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
-	if lerr != nil {
-		testing.expectf(t, false, "cannot listen on loopback: %v", lerr)
-		return
-	}
-	bound, berr := net.bound_endpoint(listener)
-	if berr != nil {
-		net.close(listener)
-		testing.expectf(t, false, "cannot read the listener's port: %v", berr)
+	listener, bound, listening := testkit.listen_loopback(t)
+	if !listening {
 		return
 	}
 	set_or_fail(t, listener, .Receive_Timeout, 200 * time.Millisecond)
@@ -652,9 +542,33 @@ Wedge_Mock :: struct {
 	// stops for good, whatever it is dialled on.
 	budget:   int,
 	answered: int,
+	// Queries read, across every connection.
+	got:      int,
 	stop:     bool,
 	threads:  [dynamic]^thread.Thread,
 	mu:       sync.Mutex,
+}
+
+/*
+`Wedge_Mock.answer_from` for a responder that accepts every connection, reads
+every query and answers none: an upstream that has stopped answering while its
+TCP stack has not, which is the case `PIPELINE_MAX_OUTSTANDING` exists for.
+*/
+@(private = "file")
+SILENT :: max(int)
+
+// Stop `m`: its acceptor, then every connection's thread, then its listener.
+@(private = "file")
+stop_wedge_mock :: proc(m: ^Wedge_Mock, acceptor: ^thread.Thread) {
+	sync.atomic_store(&m.stop, true)
+	thread.join(acceptor)
+	thread.destroy(acceptor)
+	for th in m.threads {
+		thread.join(th)
+		thread.destroy(th)
+	}
+	delete(m.threads)
+	net.close(m.listener)
 }
 
 @(private = "file")
@@ -704,6 +618,7 @@ wedge_conn_loop :: proc(conn: ^Wedge_Conn) {
 			return
 		}
 		defer delete(q)
+		sync.atomic_add(&conn.mock.got, 1)
 		if !conn.answer || !wedge_may_answer(conn.mock) {
 			// Read and dropped, with the connection left open.
 			continue
@@ -749,15 +664,8 @@ unacked data, which on Linux is about fifteen minutes.
 */
 @(test)
 test_a_connection_that_stopped_answering_is_dropped :: proc(t: ^testing.T) {
-	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
-	if lerr != nil {
-		testing.expectf(t, false, "cannot listen on loopback: %v", lerr)
-		return
-	}
-	bound, berr := net.bound_endpoint(listener)
-	if berr != nil {
-		net.close(listener)
-		testing.expectf(t, false, "cannot read the listener's port: %v", berr)
+	listener, bound, listening := testkit.listen_loopback(t)
+	if !listening {
 		return
 	}
 	set_or_fail(t, listener, .Receive_Timeout, 50 * time.Millisecond)
@@ -769,17 +677,7 @@ test_a_connection_that_stopped_answering_is_dropped :: proc(t: ^testing.T) {
 		threads     = make([dynamic]^thread.Thread, 0, 4),
 	}
 	acceptor := must_start(t, thread.create_and_start_with_poly_data(&m, wedge_mock_loop))
-	defer {
-		sync.atomic_store(&m.stop, true)
-		thread.join(acceptor)
-		thread.destroy(acceptor)
-		for th in m.threads {
-			thread.join(th)
-			thread.destroy(th)
-		}
-		delete(m.threads)
-		net.close(listener)
-	}
+	defer stop_wedge_mock(&m, acceptor)
 
 	u, uerr := make_upstream(
 		config.Upstream_Spec{name = "wedged", kind = .TCP, address = "127.0.0.1", port = bound.port},
@@ -979,15 +877,8 @@ half_read_case :: proc(t: ^testing.T, split_prefix: bool) {
 	IMPATIENT :: 600 * time.Millisecond
 	PATIENT :: 6 * time.Second
 
-	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
-	if lerr != nil {
-		testing.expectf(t, false, "cannot listen on loopback: %v", lerr)
-		return
-	}
-	bound, berr := net.bound_endpoint(listener)
-	if berr != nil {
-		net.close(listener)
-		testing.expectf(t, false, "cannot read the listener's port: %v", berr)
+	listener, bound, listening := testkit.listen_loopback(t)
+	if !listening {
 		return
 	}
 	set_or_fail(t, listener, .Receive_Timeout, 50 * time.Millisecond)
@@ -1091,7 +982,7 @@ mute_mock_loop :: proc(m: ^Mute_Mock) {
 		}
 		sync.mutex_lock(&m.mu)
 		if m.hold > 0 && len(m.held) >= m.hold {
-			_ = reset_close(client) // lint:allow a refused SO_LINGER is a FIN, which fails the handshake as well
+			_ = testkit.reset_close(client) // lint:allow a refused SO_LINGER is a FIN, which fails the handshake as well
 			m.resets += 1
 		} else {
 			append(&m.held, client)
@@ -1130,15 +1021,8 @@ test_waiting_for_a_dial_is_bounded_by_the_callers_own_timeout :: proc(t: ^testin
 	BUDGET :: 400 * time.Millisecond
 	QUEUED :: 30 * time.Second
 
-	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
-	if lerr != nil {
-		testing.expectf(t, false, "cannot listen on loopback: %v", lerr)
-		return
-	}
-	bound, berr := net.bound_endpoint(listener)
-	if berr != nil {
-		net.close(listener)
-		testing.expectf(t, false, "cannot read the listener's port: %v", berr)
+	listener, bound, listening := testkit.listen_loopback(t)
+	if !listening {
 		return
 	}
 	set_or_fail(t, listener, .Receive_Timeout, 50 * time.Millisecond)
@@ -1234,15 +1118,8 @@ stating it this way. It goes red when the last of them goes.
 test_one_send_costs_one_timeout :: proc(t: ^testing.T) {
 	BUDGET :: 500 * time.Millisecond
 
-	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
-	if lerr != nil {
-		testing.expectf(t, false, "cannot listen on loopback: %v", lerr)
-		return
-	}
-	bound, berr := net.bound_endpoint(listener)
-	if berr != nil {
-		net.close(listener)
-		testing.expectf(t, false, "cannot read the listener's port: %v", berr)
+	listener, bound, listening := testkit.listen_loopback(t)
+	if !listening {
 		return
 	}
 	set_or_fail(t, listener, .Receive_Timeout, 50 * time.Millisecond)
@@ -1257,17 +1134,7 @@ test_one_send_costs_one_timeout :: proc(t: ^testing.T) {
 		threads     = make([dynamic]^thread.Thread, 0, 4),
 	}
 	acceptor := must_start(t, thread.create_and_start_with_poly_data(&m, wedge_mock_loop))
-	defer {
-		sync.atomic_store(&m.stop, true)
-		thread.join(acceptor)
-		thread.destroy(acceptor)
-		for th in m.threads {
-			thread.join(th)
-			thread.destroy(th)
-		}
-		delete(m.threads)
-		net.close(listener)
-	}
+	defer stop_wedge_mock(&m, acceptor)
 
 	u, uerr := make_upstream(
 		config.Upstream_Spec{name = "once", kind = .TCP, address = "127.0.0.1", port = bound.port},
@@ -1414,15 +1281,8 @@ test_a_half_read_message_gets_one_budget :: proc(t: ^testing.T) {
 	// and leaves little of it for what follows.
 	SECOND_AT :: 400 * time.Millisecond
 
-	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
-	if lerr != nil {
-		testing.expectf(t, false, "cannot listen on loopback: %v", lerr)
-		return
-	}
-	bound, berr := net.bound_endpoint(listener)
-	if berr != nil {
-		net.close(listener)
-		testing.expectf(t, false, "cannot read the listener's port: %v", berr)
+	listener, bound, listening := testkit.listen_loopback(t)
+	if !listening {
 		return
 	}
 	set_or_fail(t, listener, .Receive_Timeout, 50 * time.Millisecond)
@@ -1508,15 +1368,8 @@ test_a_late_reader_overruns_by_the_grace_not_the_timeout :: proc(t: ^testing.T) 
 	// is written against is the connection's timeout granted to a reader that
 	// is already out of time.
 
-	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
-	if lerr != nil {
-		testing.expectf(t, false, "cannot listen on loopback: %v", lerr)
-		return
-	}
-	bound, berr := net.bound_endpoint(listener)
-	if berr != nil {
-		net.close(listener)
-		testing.expectf(t, false, "cannot read the listener's port: %v", berr)
+	listener, bound, listening := testkit.listen_loopback(t)
+	if !listening {
 		return
 	}
 	set_or_fail(t, listener, .Receive_Timeout, 50 * time.Millisecond)
@@ -1591,17 +1444,11 @@ to be observed is the connection's state and not the query's answer.
 */
 @(test)
 test_a_write_that_sent_nothing_leaves_the_connection_alone :: proc(t: ^testing.T) {
-	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
-	if lerr != nil {
-		testing.expectf(t, false, "cannot listen on loopback: %v", lerr)
+	listener, bound, listening := testkit.listen_loopback(t)
+	if !listening {
 		return
 	}
 	defer net.close(listener)
-	bound, berr := net.bound_endpoint(listener)
-	if berr != nil {
-		testing.expectf(t, false, "cannot read the listener's port: %v", berr)
-		return
-	}
 	set_or_fail(t, listener, .Receive_Timeout, 50 * time.Millisecond)
 
 	// Nothing has to answer: the write is what is under test, and it never
@@ -1636,16 +1483,7 @@ test_a_write_that_sent_nothing_leaves_the_connection_alone :: proc(t: ^testing.T
 	}
 	defer _ = pipe_unref(c)
 
-	query := dns.Message {
-		id       = 0x3c3c,
-		question = []dns.Question{{name = "spent.invalid.", type = .A, class = .IN}},
-	}
-	query.flags.rd = true
-	wire, _, enc := dns.encode_message(query, context.allocator)
-	if enc != .None {
-		testing.expectf(t, false, "cannot encode the query: %v", enc)
-		return
-	}
+	wire := example_query(0x3c3c, "spent.invalid.", edns = false, allocator = context.allocator)
 	defer delete(wire)
 
 	// A deadline that has already passed, which is what a caller coming out of
@@ -1721,13 +1559,8 @@ recycle_mock_loop :: proc(m: ^Recycle_Mock) {
 
 @(test)
 test_a_recycled_connection_costs_no_answer_and_no_health :: proc(t: ^testing.T) {
-	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
-	if !testing.expectf(t, lerr == nil, "cannot listen: %v", lerr) {
-		return
-	}
-	bound, berr := net.bound_endpoint(listener)
-	if !testing.expectf(t, berr == nil, "cannot read the port: %v", berr) {
-		net.close(listener)
+	listener, bound, listening := testkit.listen_loopback(t)
+	if !listening {
 		return
 	}
 	set_or_fail(t, listener, .Receive_Timeout, 200 * time.Millisecond)
@@ -1756,15 +1589,7 @@ test_a_recycled_connection_costs_no_answer_and_no_health :: proc(t: ^testing.T) 
 	}
 	defer destroy(u)
 
-	query := dns.Message {
-		id       = 0x4242,
-		question = []dns.Question{{name = "example.com.", type = .A, class = .IN}},
-	}
-	query.flags.rd = true
-	wire, _, enc := dns.encode_message(query, context.temp_allocator)
-	if !testing.expectf(t, enc == .None, "cannot encode: %v", enc) {
-		return
-	}
+	wire := example_query(0x4242, edns = false)
 
 	// This query dials, is hung up on without an answer, and must still come
 	// back with one from the connection it dials next.
@@ -1945,13 +1770,8 @@ if this returns at all, the sweep did not take its own lock twice.
 */
 @(test)
 test_grooming_a_live_connection_returns :: proc(t: ^testing.T) {
-	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
-	if !testing.expectf(t, lerr == nil, "cannot listen: %v", lerr) {
-		return
-	}
-	bound, berr := net.bound_endpoint(listener)
-	if !testing.expectf(t, berr == nil, "cannot read the port: %v", berr) {
-		net.close(listener)
+	listener, bound, listening := testkit.listen_loopback(t)
+	if !listening {
 		return
 	}
 	set_or_fail(t, listener, .Receive_Timeout, 200 * time.Millisecond)
@@ -1980,15 +1800,7 @@ test_grooming_a_live_connection_returns :: proc(t: ^testing.T) {
 	}
 	defer destroy(u)
 
-	query := dns.Message {
-		id       = 0x5151,
-		question = []dns.Question{{name = "example.com.", type = .A, class = .IN}},
-	}
-	query.flags.rd = true
-	wire, _, enc := dns.encode_message(query, context.temp_allocator)
-	if !testing.expectf(t, enc == .None, "cannot encode: %v", enc) {
-		return
-	}
+	wire := example_query(0x5151, edns = false)
 	_, e := exchange(u, wire, 2 * time.Second, context.temp_allocator)
 	if !testing.expectf(t, e == .None, "the exchange failed: %v", e) {
 		return
@@ -2014,33 +1826,20 @@ often a source may connect is what this all started with.
 */
 @(test)
 test_a_timeout_does_not_teach_an_idle_ceiling :: proc(t: ^testing.T) {
-	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
-	if !testing.expectf(t, lerr == nil, "cannot listen: %v", lerr) {
-		return
-	}
-	bound, berr := net.bound_endpoint(listener)
-	if !testing.expectf(t, berr == nil, "cannot read the port: %v", berr) {
-		net.close(listener)
+	listener, bound, listening := testkit.listen_loopback(t)
+	if !listening {
 		return
 	}
 	set_or_fail(t, listener, .Receive_Timeout, 50 * time.Millisecond)
 
-	m := Silent_Mock {
-		listener = listener,
-		threads  = make([dynamic]^thread.Thread, 0, 2),
+	m := Wedge_Mock {
+		listener    = listener,
+		answer_from = SILENT,
+		budget      = -1,
+		threads     = make([dynamic]^thread.Thread, 0, 2),
 	}
-	acceptor := must_start(t, thread.create_and_start_with_poly_data(&m, silent_mock_loop))
-	defer {
-		sync.atomic_store(&m.stop, true)
-		thread.join(acceptor)
-		thread.destroy(acceptor)
-		for th in m.threads {
-			thread.join(th)
-			thread.destroy(th)
-		}
-		delete(m.threads)
-		net.close(listener)
-	}
+	acceptor := must_start(t, thread.create_and_start_with_poly_data(&m, wedge_mock_loop))
+	defer stop_wedge_mock(&m, acceptor)
 
 	u, uerr := make_upstream(
 		config.Upstream_Spec{name = "slowpoke", kind = .TCP, address = "127.0.0.1", port = bound.port},
@@ -2052,15 +1851,7 @@ test_a_timeout_does_not_teach_an_idle_ceiling :: proc(t: ^testing.T) {
 	}
 	defer destroy(u)
 
-	query := dns.Message {
-		id       = 0x6262,
-		question = []dns.Question{{name = "example.com.", type = .A, class = .IN}},
-	}
-	query.flags.rd = true
-	wire, _, enc := dns.encode_message(query, context.temp_allocator)
-	if !testing.expectf(t, enc == .None, "cannot encode: %v", enc) {
-		return
-	}
+	wire := example_query(0x6262, edns = false)
 
 	// The first lone timeout only counts; it leaves the connection up, and
 	// moves `last` forward so the gap below is measured from here.
@@ -2188,13 +1979,8 @@ truncate_serve :: proc(m: ^Truncate_Mock, client: net.TCP_Socket) {
 
 @(test)
 test_a_truncated_pipelined_reply_is_not_a_hang_up :: proc(t: ^testing.T) {
-	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
-	if !testing.expectf(t, lerr == nil, "cannot listen: %v", lerr) {
-		return
-	}
-	bound, berr := net.bound_endpoint(listener)
-	if !testing.expectf(t, berr == nil, "cannot read the port: %v", berr) {
-		net.close(listener)
+	listener, bound, listening := testkit.listen_loopback(t)
+	if !listening {
 		return
 	}
 	set_or_fail(t, listener, .Receive_Timeout, 200 * time.Millisecond)
@@ -2220,15 +2006,7 @@ test_a_truncated_pipelined_reply_is_not_a_hang_up :: proc(t: ^testing.T) {
 	}
 	defer destroy(u)
 
-	query := dns.Message {
-		id       = 0x5151,
-		question = []dns.Question{{name = "example.com.", type = .A, class = .IN}},
-	}
-	query.flags.rd = true
-	wire, _, enc := dns.encode_message(query, context.temp_allocator)
-	if !testing.expectf(t, enc == .None, "cannot encode: %v", enc) {
-		return
-	}
+	wire := example_query(0x5151, edns = false)
 
 	_, err := exchange(u, wire, 2 * time.Second, context.temp_allocator)
 	testing.expectf(t, err == .IO_Error, "a truncated reply was reported as %v", err)
@@ -2263,28 +2041,19 @@ the cancel arrives.
 */
 @(test)
 test_a_cancelled_reader_does_not_spin_on_its_loop :: proc(t: ^testing.T) {
-	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
-	if !testing.expectf(t, lerr == nil, "cannot listen on loopback: %v", lerr) {
+	listener, bound, listening := testkit.listen_loopback(t)
+	if !listening {
 		return
 	}
-	bound := endpoint_or_fail(t, listener)
 	set_or_fail(t, listener, .Receive_Timeout, 50 * time.Millisecond)
-	m := Silent_Mock {
-		listener = listener,
-		threads  = make([dynamic]^thread.Thread, 0, 1),
+	m := Wedge_Mock {
+		listener    = listener,
+		answer_from = SILENT,
+		budget      = -1,
+		threads     = make([dynamic]^thread.Thread, 0, 1),
 	}
-	acceptor := must_start(t, thread.create_and_start_with_poly_data(&m, silent_mock_loop))
-	defer {
-		sync.atomic_store(&m.stop, true)
-		thread.join(acceptor)
-		thread.destroy(acceptor)
-		for th in m.threads {
-			thread.join(th)
-			thread.destroy(th)
-		}
-		delete(m.threads)
-		net.close(listener)
-	}
+	acceptor := must_start(t, thread.create_and_start_with_poly_data(&m, wedge_mock_loop))
+	defer stop_wedge_mock(&m, acceptor)
 
 	u, uerr := make_upstream(
 		config.Upstream_Spec{name = "cancelled", kind = .TCP, address = "127.0.0.1", port = bound.port},
@@ -2307,7 +2076,10 @@ test_a_cancelled_reader_does_not_spin_on_its_loop :: proc(t: ^testing.T) {
 		id      = 0x4343,
 		timeout = 10 * time.Second,
 	}
-	_, _ = loop.spawn(l, proc(data: rawptr) {pipe_leg((^Pipe_Leg)(data))}, &leg)
+	if _, spawned := loop.spawn(l, proc(data: rawptr) {pipe_leg((^Pipe_Leg)(data))}, &leg); !testing.expect(t, spawned, "cannot spawn the caller") {
+		stop_loop_within(t, l, th, 3 * time.Second)
+		return
+	}
 	// The premise: the query is on the wire, so the caller is past its dial and
 	// waiting on the reply.
 	got_one :: proc(m: ^$M) -> bool {return sync.atomic_load(&m.got) > 0}

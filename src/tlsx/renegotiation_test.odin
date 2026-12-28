@@ -4,6 +4,7 @@ import "core:net"
 import "core:testing"
 import "core:thread"
 import "core:time"
+import "elodin:testkit"
 
 @(private = "file")
 SSL_CTRL_GET_TOTAL_RENEGOTIATIONS :: 12
@@ -81,7 +82,7 @@ test_the_client_does_not_renegotiate_at_the_servers_request :: proc(t: ^testing.
 	if !testing.expect(t, have, "no certificate available and openssl could not make one") {
 		return
 	}
-	listener, bound, listening := listen_loopback(t)
+	listener, bound, listening := testkit.listen_loopback(t)
 	if !listening {
 		return
 	}

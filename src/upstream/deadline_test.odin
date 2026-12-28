@@ -30,16 +30,7 @@ start_echo_mock :: proc(t: ^testing.T, m: ^Echo_Mock, name: string) -> (u: ^Upst
 
 @(private = "file")
 deadline_query :: proc() -> []u8 {
-	msg := dns.Message {
-		id       = 0x3270,
-		question = []dns.Question{{name = "hole.example.test.", type = .A, class = .IN}},
-	}
-	msg.flags.rd = true
-	wire, _, err := dns.encode_message(msg, context.temp_allocator)
-	if err != .None {
-		panic("the deadline query does not encode")
-	}
-	return wire
+	return example_query(0x3270, "hole.example.test.", edns = false)
 }
 
 /*
@@ -233,9 +224,7 @@ test_a_member_parked_by_this_query_is_not_asked_again_first :: proc(t: ^testing.
 // having waited two lookups (A and AAAA) for nothing.
 @(private = "file")
 slow_unresolvable :: proc(t: ^testing.T, bu: ^Upstream) -> (u: ^Upstream, ok: bool) {
-	// Kept by the upstream, so not a literal on this frame.
-	bootstrap := make([]string, 1, context.temp_allocator)
-	bootstrap[0] = fmt.tprintf("127.0.0.1:%d", bu.endpoint.port)
+	bootstrap := []string{fmt.tprintf("127.0.0.1:%d", bu.endpoint.port)}
 	uerr: Error
 	u, uerr = make_upstream(
 		config.Upstream_Spec{name = "unresolvable", kind = .UDP, address = "slow-bootstrap.example.test", port = 53, bootstrap = bootstrap},

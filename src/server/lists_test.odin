@@ -832,7 +832,7 @@ start_one_list :: proc(
 	url: string,
 	ok: bool,
 ) {
-	listener, bound, listening := loopback_listener(t, loc = loc)
+	listener, bound, listening := testkit.listen_loopback(t, loc = loc)
 	if !listening {
 		return
 	}

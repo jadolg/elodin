@@ -9,6 +9,7 @@ import "core:thread"
 import "core:time"
 import "elodin:config"
 import "elodin:dns"
+import "elodin:testkit"
 
 /*
 A UDP upstream whose port is closed fails in a syscall, not at the timeout
@@ -134,11 +135,10 @@ Echo_Fixture :: struct {
 @(private = "file")
 start_echo :: proc(t: ^testing.T) -> (f: Echo_Fixture, ok: bool) {
 	for _ in 0 ..< 16 {
-		listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
-		if !testing.expectf(t, lerr == nil, "cannot listen on loopback: %v", lerr) {
+		listener, bound, listening := testkit.listen_loopback(t)
+		if !listening {
 			return
 		}
-		bound := endpoint_or_fail(t, listener)
 		udp, held := refusing_udp(t, bound.port)
 		if !held {
 			net.close(listener)

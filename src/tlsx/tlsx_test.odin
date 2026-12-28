@@ -135,21 +135,6 @@ ensure_certs :: proc() -> (cert, key: string, ok: bool) {
 	return cert_path, key_path, cert_ok
 }
 
-// A listener on a loopback port the kernel picks, and that port.
-@(private)
-listen_loopback :: proc(t: ^testing.T, loc := #caller_location) -> (listener: net.TCP_Socket, bound: net.Endpoint, ok: bool) {
-	sock, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
-	if !testing.expectf(t, lerr == nil, "cannot listen on loopback: %v", lerr, loc = loc) {
-		return
-	}
-	ep, berr := net.bound_endpoint(sock)
-	if !testing.expectf(t, berr == nil, "cannot read the bound port: %v", berr, loc = loc) {
-		net.close(sock)
-		return
-	}
-	return sock, ep, true
-}
-
 // The receive and send timeout on each end of a fixture's connection, and the
 // bound on its accept.
 @(private = "file")
@@ -197,7 +182,7 @@ the fixture itself could not be set up, which has already failed the test.
 */
 @(private)
 handshake_with :: proc(t: ^testing.T, sctx, cctx: ^Context, hostname: string) -> (client, server: ^Conn, err: Error, ran: bool) {
-	listener, bound, listening := listen_loopback(t)
+	listener, bound, listening := testkit.listen_loopback(t)
 	if !listening {
 		return nil, nil, .None, false
 	}
@@ -466,8 +451,10 @@ test_idle_reader_does_not_block_a_writer :: proc(t: ^testing.T) {
 	// read goes out only once the read has timed out, and the echo then
 	// arrives for nobody.
 	echoed: [8]u8
-	read(p.server, echoed[:])
-	write(p.server, echoed[:])
+	got, rerr := read(p.server, echoed[:])
+	testing.expect_value(t, rerr, Error.None)
+	_, werr = write(p.server, echoed[:got])
+	testing.expect_value(t, werr, Error.None)
 	thread.join(idle_thread)
 	testing.expect_value(t, idle.err, Error.None)
 	testing.expect_value(t, idle.n, len(payload))
@@ -529,6 +516,8 @@ verified_handshake :: proc(t: ^testing.T, hostname: string) -> (err: Error, ran:
 Reset_Ctx :: struct {
 	listener: net.TCP_Socket,
 	done:     bool,
+	// Whether SO_LINGER took, so that the close went out as a reset.
+	reset:    bool,
 }
 
 // Accept, wait for the handshake to actually start, then hang up hard:
@@ -544,8 +533,12 @@ reset_worker :: proc(r: ^Reset_Ctx) {
 	}
 	// Bounded so a client that never sends anything (a future change to this
 	// test, say) fails this worker fast instead of hanging it - and the test's
-	// own thread.join with it - forever.
-	_ = net.set_option(sock, .Receive_Timeout, 10 * time.Second)
+	// own thread.join with it - forever. Refused, the worker resets nothing,
+	// which the test reports.
+	if net.set_option(sock, .Receive_Timeout, FIXTURE_TIMEOUT) != nil {
+		net.close(sock)
+		return
+	}
 	// Block for at least one byte of ClientHello before resetting. Without
 	// this, close() races the client's own connect(): under CI load the RST
 	// can land while dial_tcp_from_endpoint is still reading connect()'s
@@ -555,12 +548,7 @@ reset_worker :: proc(r: ^Reset_Ctx) {
 	// handshake is underway by the time the RST goes out.
 	buf: [1]u8
 	_, _ = net.recv_tcp(sock, buf[:])
-	lg := posix.linger {
-		l_onoff  = 1,
-		l_linger = 0,
-	}
-	posix.setsockopt(posix.FD(sock), posix.SOL_SOCKET, .LINGER, &lg, posix.socklen_t(size_of(lg)))
-	net.close(sock)
+	r.reset = testkit.reset_close(sock)
 }
 
 /*
@@ -576,12 +564,8 @@ at the point of failure and carried out.
 */
 @(test)
 test_handshake_reset_by_peer_reports_the_transport_error :: proc(t: ^testing.T) {
-	// The RST arrives while OpenSSL still has bytes to push, so the write that
-	// follows it raises SIGPIPE. The server ignores it (see main.odin); the test
-	// runner does not.
-	posix.sigignore(.SIGPIPE)
 
-	listener, bound, listening := listen_loopback(t)
+	listener, bound, listening := testkit.listen_loopback(t)
 	if !listening {
 		return
 	}
@@ -601,6 +585,7 @@ test_handshake_reset_by_peer_reports_the_transport_error :: proc(t: ^testing.T) 
 	defer {
 		thread.join(reset)
 		thread.destroy(reset)
+		testing.expect(t, rctx.reset, "the peer could not bound its read or set SO_LINGER, so its close was no reset")
 	}
 
 	sock, derr := net.dial_tcp_from_endpoint(bound)
@@ -608,8 +593,10 @@ test_handshake_reset_by_peer_reports_the_transport_error :: proc(t: ^testing.T) 
 		testing.expectf(t, false, "cannot dial: %v", derr)
 		return
 	}
-	_ = net.set_option(sock, .Receive_Timeout, 10 * time.Second)
-	_ = net.set_option(sock, .Send_Timeout, 10 * time.Second)
+	if !testing.expect(t, set_fixture_timeouts(sock), "cannot bound the client's socket") {
+		net.close(sock)
+		return
+	}
 
 	conn, herr := client_connect(cctx, sock, "elodin.local")
 	if herr == .None {
@@ -642,10 +629,6 @@ literal leaves the hostname empty while `verify` defaults on.
 */
 @(test)
 test_verifying_context_refuses_a_nameless_peer :: proc(t: ^testing.T) {
-	// Both ends of the session are shut down here, so the second close_notify
-	// goes to a socket whose peer has already gone. The server ignores SIGPIPE
-	// for the same reason (see main.odin); the test runner does not.
-	posix.sigignore(.SIGPIPE)
 
 	// A name the certificate does not carry is refused, which is what shows the
 	// checking is on at all. OpenSSL fails the handshake itself over it, so the
@@ -685,7 +668,6 @@ tied to a name and is not.
 */
 @(test)
 test_verifying_context_refuses_a_name_it_cannot_bind :: proc(t: ^testing.T) {
-	posix.sigignore(.SIGPIPE)
 
 	long := strings.repeat("a", 300, context.temp_allocator)
 	defer free_all(context.temp_allocator)
@@ -808,8 +790,11 @@ alpn_client_worker :: proc(a: ^Alpn_Client) {
 		a.err = .IO_Error
 		return
 	}
-	_ = net.set_option(sock, .Receive_Timeout, 10 * time.Second)
-	_ = net.set_option(sock, .Send_Timeout, 10 * time.Second)
+	if !set_fixture_timeouts(sock) {
+		net.close(sock)
+		a.err = .IO_Error
+		return
+	}
 	conn, cerr := client_connect(a.ctx, sock, "")
 	if cerr != .None {
 		net.close(sock)
@@ -845,7 +830,6 @@ own order - nothing a scribbled-over buffer could produce.
 */
 @(test)
 test_alpn_outlives_the_context_that_installed_it :: proc(t: ^testing.T) {
-	posix.sigignore(.SIGPIPE)
 
 	cert, key, have := ensure_certs()
 	if !have {
@@ -857,7 +841,7 @@ test_alpn_outlives_the_context_that_installed_it :: proc(t: ^testing.T) {
 	alloc := scribbler_init(&scribbler)
 	defer scribbler_release(&scribbler)
 
-	listener, bound, listening := listen_loopback(t)
+	listener, bound, listening := testkit.listen_loopback(t)
 	if !listening {
 		return
 	}
@@ -898,8 +882,11 @@ test_alpn_outlives_the_context_that_installed_it :: proc(t: ^testing.T) {
 		testing.expectf(t, false, "cannot accept: %v", aerr)
 		return
 	}
-	_ = net.set_option(sock, .Receive_Timeout, 10 * time.Second)
-	_ = net.set_option(sock, .Send_Timeout, 10 * time.Second)
+	if !testing.expect(t, set_fixture_timeouts(sock), "cannot bound the accepted socket") {
+		context_destroy(sctx)
+		net.close(sock)
+		return
+	}
 
 	// The half of accepting that reads the context, and the only half the
 	// reload's lock covers.
@@ -1002,9 +989,11 @@ server's connection slots indefinitely, and did it before the handshake complete
 `handshake_loop` takes one deadline instead; see it, and `Read_Budget` on the
 server side, where the data phase has the same shape.
 
-The drip is shorter than the timeout, which is what makes it a drip. Forty bytes
-at that interval is six seconds of trickle against a handshake given 400ms, so what is asserted is that the handshake gave up long before the trickle
-ran out - a handshake bounded per read instead would still have been waiting.
+The drip is shorter than the timeout, which is what makes it a drip.
+`DRIP_BYTES` at `DRIP_INTERVAL` is a trickle many times the handshake's
+`BUDGET`, so what is asserted is that the handshake gave up long before the
+trickle ran out - a handshake bounded per read instead would still have been
+waiting.
 */
 @(test)
 test_a_drip_fed_handshake_is_given_up_on_at_the_deadline :: proc(t: ^testing.T) {
@@ -1012,7 +1001,7 @@ test_a_drip_fed_handshake_is_given_up_on_at_the_deadline :: proc(t: ^testing.T) 
 	if !testing.expect(t, have, "no certificate available and openssl could not make one") {
 		return
 	}
-	listener, bound, listening := listen_loopback(t)
+	listener, bound, listening := testkit.listen_loopback(t)
 	if !listening {
 		return
 	}
@@ -1097,7 +1086,7 @@ wait held the worker that dialled it for as long as it cared to.
 */
 @(test)
 test_a_drip_fed_server_hello_is_given_up_on_at_the_deadline :: proc(t: ^testing.T) {
-	listener, bound, listening := listen_loopback(t)
+	listener, bound, listening := testkit.listen_loopback(t)
 	if !listening {
 		return
 	}
@@ -1178,8 +1167,10 @@ resume_server_worker :: proc(r: ^Resume_Server) {
 		if err != nil {
 			return
 		}
-		_ = net.set_option(sock, .Receive_Timeout, 10 * time.Second)
-		_ = net.set_option(sock, .Send_Timeout, 10 * time.Second)
+		if !set_fixture_timeouts(sock) {
+			net.close(sock)
+			continue
+		}
 		conn, terr := server_accept(r.ctx, sock)
 		if terr != .None {
 			net.close(sock)
@@ -1218,7 +1209,7 @@ resume_fixture :: proc(t: ^testing.T, f: ^Resume_Fixture, version: c.long, round
 	if !testing.expect(t, have, "no certificate available and openssl could not make one", loc = loc) {
 		return
 	}
-	f.srv.listener, f.ep, f.listening = listen_loopback(t, loc)
+	f.srv.listener, f.ep, f.listening = testkit.listen_loopback(t, loc)
 	if !f.listening {
 		return
 	}
@@ -1285,8 +1276,9 @@ resume_client :: proc(
 		return
 	}
 	defer net.close(sock)
-	_ = net.set_option(sock, .Receive_Timeout, 10 * time.Second)
-	_ = net.set_option(sock, .Send_Timeout, 10 * time.Second)
+	if !testing.expect(t, set_fixture_timeouts(sock), "cannot bound the client's socket") {
+		return
+	}
 	ssl := SSL_new(cctx)
 	if ssl == nil {
 		testing.expect(t, false, "SSL_new failed")
@@ -1373,10 +1365,6 @@ never reached the cache.
 */
 @(test)
 test_the_server_keeps_no_session_and_clients_still_resume :: proc(t: ^testing.T) {
-	// A client that gives up mid-handshake leaves the server's alert going to a
-	// closed socket, which raises SIGPIPE. The server ignores it (see main.odin);
-	// the test runner does not.
-	posix.sigignore(.SIGPIPE)
 
 	for version in ([]c.long{TLS1_2_VERSION, TLS1_3_VERSION}) {
 		cached, reused, ok := resume_twice(t, version, false, nil)
@@ -1430,7 +1418,6 @@ a clock moved ahead, as an idle listener's would be.
 */
 @(test)
 test_ticket_keys_rotate_and_old_tickets_stop_resuming :: proc(t: ^testing.T) {
-	posix.sigignore(.SIGPIPE)
 
 	for version in ([]c.long{TLS1_2_VERSION, TLS1_3_VERSION}) {
 		f: Resume_Fixture
@@ -1535,7 +1522,6 @@ answers a callback that seals nothing, in TLS 1.2 and 1.3 alike.
 */
 @(test)
 test_retired_ticket_keys_are_erased_and_never_redrawn :: proc(t: ^testing.T) {
-	posix.sigignore(.SIGPIPE)
 
 	for version in ([]c.long{TLS1_2_VERSION, TLS1_3_VERSION}) {
 		f: Resume_Fixture
@@ -1635,7 +1621,7 @@ capture_hello :: proc(c: ^Hello_Capture) {
 		return
 	}
 	defer net.close(sock)
-	_ = net.set_option(sock, .Receive_Timeout, 10 * time.Second) // lint:allow discard: a failed timeout only lengthens a failing test
+	_ = net.set_option(sock, .Receive_Timeout, FIXTURE_TIMEOUT) // lint:allow discard: a failed timeout only lengthens a failing test
 	for c.n < len(c.hello) {
 		got, rerr := net.recv_tcp(sock, c.hello[c.n:])
 		if rerr != nil || got == 0 {
@@ -1694,7 +1680,7 @@ has_server_name :: proc(record: []u8) -> (found, ok: bool) {
 // The ClientHello `client_connect` sends for `hostname`.
 @(private = "file")
 hello_for :: proc(t: ^testing.T, hostname: string) -> (hello: []u8, ok: bool) {
-	listener, bound, listening := listen_loopback(t)
+	listener, bound, listening := testkit.listen_loopback(t)
 	if !listening {
 		return nil, false
 	}
@@ -1706,7 +1692,7 @@ hello_for :: proc(t: ^testing.T, hostname: string) -> (hello: []u8, ok: bool) {
 	defer context_destroy(cctx)
 
 	// So a dial that never arrives cannot hold the accept forever.
-	if !testing.expect(t, net.set_option(listener, .Receive_Timeout, 10 * time.Second) == nil, "cannot bound the accept") {
+	if !testing.expect(t, net.set_option(listener, .Receive_Timeout, FIXTURE_TIMEOUT) == nil, "cannot bound the accept") {
 		return nil, false
 	}
 	capture := new(Hello_Capture, context.temp_allocator)
@@ -1721,7 +1707,7 @@ hello_for :: proc(t: ^testing.T, hostname: string) -> (hello: []u8, ok: bool) {
 		thread.destroy(worker)
 		return nil, false
 	}
-	_ = net.set_option(sock, .Receive_Timeout, 10 * time.Second) // lint:allow discard: a failed timeout only lengthens a failing test
+	_ = net.set_option(sock, .Receive_Timeout, FIXTURE_TIMEOUT) // lint:allow discard: a failed timeout only lengthens a failing test
 	// The peer hangs up after the ClientHello, so the handshake fails; only
 	// what was sent matters.
 	if conn, err := client_connect(cctx, sock, hostname); err == .None {
@@ -1744,7 +1730,6 @@ against the certificate's IP SAN.
 */
 @(test)
 test_an_address_is_sent_no_sni :: proc(t: ^testing.T) {
-	posix.sigignore(.SIGPIPE)
 	Row :: struct {
 		hostname: string,
 		sni:      bool,
@@ -1772,7 +1757,6 @@ test_an_address_is_sent_no_sni :: proc(t: ^testing.T) {
 // verified, and one the certificate does not carry is refused.
 @(test)
 test_an_address_is_still_verified_against_the_certificate :: proc(t: ^testing.T) {
-	posix.sigignore(.SIGPIPE)
 	right, ran := verified_handshake(t, "127.0.0.1")
 	if !ran {
 		return

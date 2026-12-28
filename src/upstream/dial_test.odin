@@ -6,6 +6,7 @@ import "core:sys/linux"
 import "core:testing"
 import "core:time"
 import "elodin:config"
+import "elodin:testkit"
 
 /*
 A dialled connection stays non-blocking (#547).
@@ -19,12 +20,11 @@ fails, the loop just answers one query at a time.
 */
 @(test)
 test_a_dialled_connection_stays_non_blocking :: proc(t: ^testing.T) {
-	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
-	if !testing.expectf(t, lerr == nil, "cannot listen: %v", lerr) {
+	listener, bound, listening := testkit.listen_loopback(t)
+	if !listening {
 		return
 	}
 	defer net.close(listener)
-	bound := endpoint_or_fail(t, listener)
 
 	socket, derr := dial_tcp_timeout(bound, time.Second)
 	if !testing.expectf(t, derr == .None, "cannot dial: %v", derr) {
@@ -67,15 +67,11 @@ and `Dial_Reset` exists so either is retried (#638).
 */
 @(test)
 test_a_tcp_dial_reset_before_it_connected_is_retried :: proc(t: ^testing.T) {
-	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
-	if !testing.expectf(t, lerr == nil, "cannot listen: %v", lerr) {
+	listener, bound, listening := testkit.listen_loopback(t)
+	if !listening {
 		return
 	}
 	defer net.close(listener)
-	bound, berr := net.bound_endpoint(listener)
-	if !testing.expectf(t, berr == nil, "cannot read the listener's port: %v", berr) {
-		return
-	}
 	u, uerr := make_upstream(
 		config.Upstream_Spec{name = "reset", kind = .TCP, address = "127.0.0.1", port = bound.port},
 		8,

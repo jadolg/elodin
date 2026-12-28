@@ -887,7 +887,7 @@ once the prefix is in. Against a one-second budget, measured from the connection
 */
 @(test)
 test_the_wait_for_a_message_is_not_spent_on_reading_it :: proc(t: ^testing.T) {
-	listener, bound, ok := loopback_listener(t)
+	listener, bound, ok := testkit.listen_loopback(t)
 	if !ok {
 		return
 	}

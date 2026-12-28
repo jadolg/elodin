@@ -15,9 +15,9 @@ import "elodin:testkit"
 /*
 RST_STREAM(REFUSED_STREAM) says the server never processed the request - RFC
 9113 8.7 names it safe to retry - and it is what a server at its
-SETTINGS_MAX_CONCURRENT_STREAMS sends. It surfaced as `.HTTP_Error`, which
-`exchange` charges to the upstream's health, so a concurrency spike benched a
-resolver that was answering fine (#326).
+SETTINGS_MAX_CONCURRENT_STREAMS sends. So it is retried rather than surfaced as
+`.HTTP_Error`, which `exchange` charges to the upstream's health: a concurrency
+spike must not bench a resolver that is answering fine (#326).
 
 The peer here is scripted over plain TCP, handed to the upstream as its shared
 connection the way `get_h2_conn` would after ALPN: it refuses the first
@@ -176,17 +176,13 @@ exchange_with_peer :: proc(
 	headers: int,
 	wait: time.Duration,
 ) {
-	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
-	if !testing.expectf(t, lerr == nil, "cannot listen: %v", lerr) {
+	listener, bound, listening := testkit.listen_loopback(t)
+	if !listening {
 		return .IO_Error, 0, 0
 	}
 	defer net.close(listener)
 	// Bounds the peer's accept, so a case that never dials it still joins.
 	if oerr := net.set_option(listener, .Receive_Timeout, 5 * time.Second); !testing.expectf(t, oerr == nil, "cannot bound the peer's accept: %v", oerr) {
-		return .IO_Error, 0, 0
-	}
-	bound, berr := net.bound_endpoint(listener)
-	if !testing.expectf(t, berr == nil, "cannot read the port: %v", berr) {
 		return .IO_Error, 0, 0
 	}
 	p := Refusing_Peer {
@@ -219,26 +215,15 @@ exchange_with_peer :: proc(
 		return .IO_Error, 0, 0
 	}
 
-	query := dns.Message {
-		id       = 0x3260,
-		question = []dns.Question{{name = "example.com.", type = .A, class = .IN}},
-	}
-	query.flags.rd = true
-	wire, _, enc := dns.encode_message(query, context.temp_allocator)
-	if !testing.expect_value(t, enc, dns.Encode_Error.None) {
-		// The peer reads from this frame until the connection goes down.
-		destroy(u)
-		thread.join(peer)
-		thread.destroy(peer)
-		return .IO_Error, 0, 0
-	}
+	ID :: 0x3260
+	wire := example_query(ID, edns = false)
 	body := doh_body(wire)
 
 	resp: []u8
 	resp, err = exchange_doh_h2(u, wire, body, 3 * time.Second, time.tick_add(time.tick_now(), 3 * time.Second), allocator)
 	if err == .None {
 		id, has_id := dns.peek_id(resp)
-		testing.expectf(t, has_id && id == query.id, "the reply came back on ID %d, not %d", id, query.id)
+		testing.expectf(t, has_id && id == ID, "the reply came back on ID %d, not %d", id, ID)
 	}
 
 	wait = max(-loop.moment_since(u.throttled_until), 0)
@@ -302,17 +287,13 @@ test_a_member_that_refused_is_not_asked_again_in_the_same_query :: proc(t: ^test
 
 @(private = "file")
 ask_a_refusing_member_and_a_silent_one :: proc(t: ^testing.T, retry_after: string) -> (asked: int) {
-	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
-	if !testing.expectf(t, lerr == nil, "cannot listen: %v", lerr) {
+	listener, bound, listening := testkit.listen_loopback(t)
+	if !listening {
 		return
 	}
 	defer net.close(listener)
 	// Bounds the peer's accept, so a case that never dials it still joins.
 	if oerr := net.set_option(listener, .Receive_Timeout, 5 * time.Second); !testing.expectf(t, oerr == nil, "cannot bound the peer's accept: %v", oerr) {
-		return
-	}
-	bound, berr := net.bound_endpoint(listener)
-	if !testing.expectf(t, berr == nil, "cannot read the port: %v", berr) {
 		return
 	}
 	head := make([dynamic]u8, 0, 64, context.temp_allocator)
@@ -345,12 +326,7 @@ ask_a_refusing_member_and_a_silent_one :: proc(t: ^testing.T, retry_after: strin
 		return
 	}
 	defer stop_udp_mock(&m, worker, b)
-	msg := dns.Message{id = 0x3272, question = []dns.Question{{name = "r5.example.test.", type = .A, class = .IN}}}
-	msg.flags.rd = true
-	query, _, enc := dns.encode_message(msg, context.temp_allocator)
-	if !testing.expect_value(t, enc, dns.Encode_Error.None) {
-		return
-	}
+	query := example_query(0x3272, "r5.example.test.", edns = false)
 	ups := []^Upstream{a, b}
 	g := failover_group(ups, 300 * time.Millisecond, attempts = 2)
 	resp, _, rerr := resolve(&g, query, context.allocator)

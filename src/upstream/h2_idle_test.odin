@@ -6,6 +6,7 @@ import "core:testing"
 import "core:time"
 import "elodin:h2"
 import "elodin:loop"
+import "elodin:testkit"
 
 /*
 `close_idle` retires the shared HTTP/2 connection the way it does every other
@@ -26,16 +27,11 @@ H2_Idle_Fixture :: struct {
 
 @(private = "file")
 h2_idle_setup :: proc(t: ^testing.T, f: ^H2_Idle_Fixture) -> bool {
-	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
-	if !testing.expectf(t, lerr == nil, "cannot listen: %v", lerr) {
+	listener, bound, listening := testkit.listen_loopback(t)
+	if !listening {
 		return false
 	}
 	f.listener = listener
-	bound, berr := net.bound_endpoint(listener)
-	if !testing.expectf(t, berr == nil, "cannot read the listener's port: %v", berr) {
-		net.close(listener)
-		return false
-	}
 	u, made := doh_test_upstream(t, bound.port, "h2idle")
 	if !made {
 		net.close(listener)

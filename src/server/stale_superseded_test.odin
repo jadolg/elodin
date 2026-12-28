@@ -10,6 +10,7 @@ import "elodin:cache"
 import "elodin:config"
 import "elodin:dns"
 import "elodin:filter"
+import "elodin:testkit"
 import "elodin:upstream"
 
 /*
@@ -263,7 +264,7 @@ test_a_truncated_reply_keeps_the_stale_copy :: proc(t: ^testing.T) {
 
 @(private = "file")
 run_truncated :: proc(t: ^testing.T, reply: []u8, rebind: bool) {
-	listener, bound, listening := loopback_listener(t)
+	listener, bound, listening := testkit.listen_loopback(t)
 	if !listening {
 		return
 	}

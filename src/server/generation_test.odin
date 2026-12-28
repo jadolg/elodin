@@ -975,7 +975,7 @@ test_a_rebuild_holds_no_generation_a_reload_replaces :: proc(t: ^testing.T) {
 	generation the reload replaced is released at once, not held - with every
 	one retired after it - until the download ends (#416).
 	*/
-	listener, bound, listening := loopback_listener(t)
+	listener, bound, listening := testkit.listen_loopback(t)
 	if !listening {
 		return
 	}

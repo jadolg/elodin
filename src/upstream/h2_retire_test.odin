@@ -128,15 +128,11 @@ Loop_Hold :: struct {
 
 @(private = "file")
 replace_dead_h2 :: proc(t: ^testing.T, reader_gone: bool) {
-	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
-	if !testing.expectf(t, lerr == nil, "cannot listen: %v", lerr) {
+	listener, bound, listening := testkit.listen_loopback(t)
+	if !listening {
 		return
 	}
 	defer net.close(listener)
-	bound, berr := net.bound_endpoint(listener)
-	if !testing.expectf(t, berr == nil, "cannot read the listener's port: %v", berr) {
-		return
-	}
 
 	u, made := doh_test_upstream(t, bound.port, "retire")
 	if !made {
@@ -244,15 +240,11 @@ group - for good.
 */
 @(test)
 test_finished_h2_readers_leave_no_count_behind :: proc(t: ^testing.T) {
-	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
-	if !testing.expectf(t, lerr == nil, "cannot listen: %v", lerr) {
+	listener, bound, listening := testkit.listen_loopback(t)
+	if !listening {
 		return
 	}
 	defer net.close(listener)
-	bound, berr := net.bound_endpoint(listener)
-	if !testing.expectf(t, berr == nil, "cannot read the listener's port: %v", berr) {
-		return
-	}
 	u, made := doh_test_upstream(t, bound.port, "reap")
 	if !made {
 		return
@@ -369,15 +361,11 @@ reports rather than hangs.
 */
 @(test)
 test_a_cancelled_h2_reader_leaves_its_loop :: proc(t: ^testing.T) {
-	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
-	if !testing.expectf(t, lerr == nil, "cannot listen: %v", lerr) {
+	listener, bound, listening := testkit.listen_loopback(t)
+	if !listening {
 		return
 	}
 	defer net.close(listener)
-	bound, berr := net.bound_endpoint(listener)
-	if !testing.expectf(t, berr == nil, "cannot read the listener's port: %v", berr) {
-		return
-	}
 	u, made := doh_test_upstream(t, bound.port, "cancelled")
 	if !made {
 		return
@@ -439,10 +427,11 @@ test_a_cancelled_h2_reader_leaves_its_loop :: proc(t: ^testing.T) {
 
 /*
 Wrap a negotiated stream in an h2 client and start its reader: `make_h2_conn`,
-then `start_h2_reader`, the caller holding `u.mu`. For a test, off a loop,
-where a preface write that waits blocks only its own thread; a fiber
-builds the connection before taking the lock instead (see `get_h2_conn`). Nil
-where there is no room for it, as `make_h2_conn`.
+then `start_h2_reader`, the caller holding `u.mu`. Nil where there is no room
+for it, as `make_h2_conn`. Production builds the connection before taking the
+lock instead (see `get_h2_conn`), since a preface write that waits would hold
+every fiber queued on `u.mu`; a test's fresh loopback socket takes the preface
+whole, so its callers may build it under the lock, on a loop fiber or off one.
 */
 @(private)
 start_h2_conn :: proc(u: ^Upstream, stream: Stream) -> ^H2_Conn {

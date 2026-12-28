@@ -262,6 +262,36 @@ PRIVATE_DIR_TRIES :: 8
 private_dirs_made: int
 
 /*
+Close `socket` with SO_LINGER 0, so the peer gets a reset rather than an
+orderly end of stream. False where the option is refused; the socket is closed
+either way.
+*/
+reset_close :: proc(socket: net.TCP_Socket) -> bool {
+	lg := posix.linger {
+		l_onoff  = 1,
+		l_linger = 0,
+	}
+	set := posix.setsockopt(posix.FD(socket), posix.SOL_SOCKET, .LINGER, &lg, posix.socklen_t(size_of(lg))) == .OK
+	net.close(socket)
+	return set
+}
+
+// A TCP listener on a loopback port the kernel picks, and that port; nothing is
+// left open, and the test has failed, where there is none.
+listen_loopback :: proc(t: ^testing.T, loc := #caller_location) -> (listener: net.TCP_Socket, bound: net.Endpoint, ok: bool) {
+	sock, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
+	if !testing.expectf(t, lerr == nil, "cannot listen on loopback: %v", lerr, loc = loc) {
+		return
+	}
+	at, berr := net.bound_endpoint(sock)
+	if !testing.expectf(t, berr == nil, "cannot read the bound port: %v", berr, loc = loc) {
+		net.close(sock)
+		return
+	}
+	return sock, at, true
+}
+
+/*
 A directory of this run's own: `prefix` (an absolute path's leading part) with
 the pid, this run's count of them and a random suffix appended, made by this
 call at mode 0700, so nothing can already be there and nobody else can plant

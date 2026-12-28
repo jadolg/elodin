@@ -87,15 +87,15 @@ crafted_forward_pointer :: proc() -> []u8 {
 crafted_opt :: proc(rdlength: Maybe(u16), options: ..[]u8) -> []u8 {
 	b := make([dynamic]u8, 0, 48, context.temp_allocator)
 	append(&b, 0)                      // root owner name
-	append(&b, 0x00, 0x29)             // OPT
-	append(&b, u8(dns.EDNS_UDP_SIZE >> 8), u8(dns.EDNS_UDP_SIZE & 0xff)) // UDP payload size
+	dns.append_u16(&b, u16(dns.Type.OPT))
+	dns.append_u16(&b, dns.EDNS_UDP_SIZE) // UDP payload size
 	append(&b, 0x00, 0x00, 0x00, 0x00) // extended rcode, version, flags
 	n := 0
 	for part in options {
 		n += len(part)
 	}
 	claimed := rdlength.? or_else u16(n)
-	append(&b, u8(claimed >> 8), u8(claimed))
+	dns.append_u16(&b, claimed)
 	for part in options {
 		append(&b, ..part)
 	}
@@ -109,8 +109,8 @@ crafted_cookie_option :: proc(parts: ..[]u8) -> []u8 {
 	for part in parts {
 		n += len(part)
 	}
-	append(&b, 0x00, 0x0a) // COOKIE
-	append(&b, u8(n >> 8), u8(n))
+	dns.append_u16(&b, u16(dns.EDNS_Option_Code.Cookie))
+	dns.append_u16(&b, u16(n))
 	for part in parts {
 		append(&b, ..part)
 	}
@@ -184,7 +184,7 @@ undecodable_shapes :: proc() -> []Shape {
 }
 
 /*
-The reported issue, over every shape of it.
+Every shape of a reply the matcher accepts and a decode refuses.
 
 A reply the matcher accepts and a decode refuses is still judged on its cookie.
 Declining to judge it would mean accepting it, and put the whole mechanism
@@ -473,8 +473,8 @@ A reply with no cookie, to a query that carried none.
 This is what a client asking without EDNS produces: `attach_cookie` will not add
 an OPT record on its behalf, so the query goes out bare, and a cookie-aware
 upstream answers it bare in turn (RFC 7873 section 5.2.1). The reply has to be
-accepted. Requiring one here rejected the only answer that could ever arrive, and
-turned a name that resolves into an upstream timeout and a servfail.
+accepted: requiring one here would reject the only answer that could ever
+arrive, and turn a name that resolves into an upstream timeout and a servfail.
 
 The upstream still holds a server cookie throughout - that is the whole point.
 What decides it is the query, not what has been learned.
