@@ -93,7 +93,7 @@ upstream_wait_begin :: proc(s: ^Server, ceiling: int) -> bool {
 }
 
 // `n` more on `counter` unless that takes it past `limit`, zero or less being no
-// limit: `submit_query`'s, `upstream_wait_begin`'s and `answer_off_scratch`'s
+// limit: `submit_query`'s, `upstream_wait_begin`'s and `answer_charge`'s
 // check-and-count.
 @(private)
 take_place :: proc(counter: ^int, limit: int, n := 1) -> bool {

@@ -54,7 +54,7 @@ a check that fails closed on the whole message is one decision made once. And a
 filtered answer is an answer no authority ever gave, handed to the client under
 this server's name with nothing to say a record is missing.
 
-The refusal is not cached. `resolve_query` calls this before `cache.put`, which
+The refusal is not cached. `refuse_rebound` calls this before `finish_answer`'s `cache.put`, which
 is the ordering that matters - without it the first client's private answer is
 stored and every later client is served it without the check ever running again -
 but the synthesised NODATA is not stored either. What this saw was one answer,
@@ -181,17 +181,10 @@ Whether this can be on by default is decided by these exemptions existing, and
 the argument for the default it has is in `Rebind_Config`.
 */
 
-// SvcParamKeys 4 and 6, RFC 9460 sections 7.3 and 7.4. Everything else in the
-// parameter list is a port, an ALPN or a public key, none of which name a host.
-@(private)
-SVCB_IPV4HINT :: 4
-@(private)
-SVCB_IPV6HINT :: 6
-
 /*
 Whether this query's answer has to be read before it can be passed on.
 
-The cheap half of the refusal below, asked by `resolve_query` before it decodes
+The cheap half of the refusal below, asked by `finish_answer` before it decodes
 anything: everything here is settled from the question and the configuration,
 without looking at a single byte of the answer.
 
@@ -228,7 +221,9 @@ rebind_reads_answer :: proc(s: ^Server, q: dns.Question) -> bool {
 	case:
 		return false
 	}
-	return !rebind_exempt(live(s).cfg.rebind.allow_domains, q.name) && !is_zone_routed(s, q.name)
+	// At or below an allowed domain, so `home.example` covers itself and
+	// everything under it, as `--rebind-domain-ok=/home.example/` does in dnsmasq.
+	return !dns.name_in_zones(q.name, live(s).cfg.rebind.allow_domains) && !is_zone_routed(s, q.name)
 }
 
 // The detail of a rebinding check this server could not read for itself.
@@ -327,7 +322,7 @@ that reads cleanly beside an authority or additional section that does not is on
 this server can still check and still pass on. Refusing it would take a name down
 over a part of the message nothing acts on, and that name resolves today.
 `Decoded_Answer.partial` is that same decode stopped after the answer section,
-and it is what the CNAME walk in `resolve_query` falls back to as well, for the
+and it is what the CNAME walk (`refuse_cloaked_answer`) falls back to as well, for the
 same reason.
 
 None of which reopens the bypass the fail-closed rule was written for. That one
@@ -463,23 +458,6 @@ rebind_nodata :: proc(
 }
 
 /*
-Whether the question sits inside a zone the operator said may answer privately.
-
-At or below, so `home.example` in the list covers `home.example` itself and
-everything under it, which is what `--rebind-domain-ok=/home.example/` means in
-dnsmasq and what an operator writing a zone name expects.
-*/
-@(private)
-rebind_exempt :: proc(domains: []string, name: string) -> bool {
-	for domain in domains {
-		if dns.name_at_or_below(name, domain) {
-			return true
-		}
-	}
-	return false
-}
-
-/*
 The first address in the answer that is inside private space.
 
 First rather than all of them: one is enough to refuse the whole message, and
@@ -596,8 +574,10 @@ private_svcb_hint :: proc(params: []u8, loopback_ok: bool) -> (addr: [16]u8, v6:
 		value := params[i:i + size]
 		i += size
 
-		switch key {
-		case SVCB_IPV4HINT:
+		// Of the keys, only the address hints name a host: the rest are a port,
+		// an ALPN or a public key.
+		switch u16(key) {
+		case SVC_KEY_IPV4HINT:
 			for off := 0; off + 4 <= len(value); off += 4 {
 				a: [16]u8
 				copy(a[:], value[off:off + 4])
@@ -605,7 +585,7 @@ private_svcb_hint :: proc(params: []u8, loopback_ok: bool) -> (addr: [16]u8, v6:
 					return a, false, true
 				}
 			}
-		case SVCB_IPV6HINT:
+		case SVC_KEY_IPV6HINT:
 			for off := 0; off + 16 <= len(value); off += 16 {
 				a: [16]u8
 				copy(a[:], value[off:off + 16])

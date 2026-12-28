@@ -480,7 +480,7 @@ Rate_Limiter :: struct {
 	lock:      sync.Mutex,
 	allocator: mem.Allocator,
 	// Counted here rather than in Stats because these are properties of the
-	// limiter, and read by tests.
+	// limiter.
 	limited:   u64,
 	slipped:   u64,
 	/*

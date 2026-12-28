@@ -828,6 +828,12 @@ peek_flags :: proc(msg: []u8) -> (flags: Flags, ok: bool) {
 	return transmute(Flags)(be16(msg, 2)), true
 }
 
+// Write `flags` into the header of `msg`, which the caller has checked is long
+// enough to hold them (`peek_flags`).
+put_flags :: proc(msg: []u8, flags: Flags) {
+	put_be16(msg, 2, transmute(u16)flags)
+}
+
 // The question count (RFC 1035 section 4.1.1), read off the header without
 // parsing anything; false for a message too short to hold it.
 peek_qdcount :: proc(msg: []u8) -> (count: u16, ok: bool) {

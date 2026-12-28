@@ -221,6 +221,29 @@ test_profile_is_signed_once_per_authority :: proc(t: ^testing.T) {
 	testing.expect_value(t, sync.atomic_load(&p.signed_total), u64(1))
 }
 
+// A signer the allocator has no room for is nil, which `start_doh` refuses to
+// start on, rather than a nil pointer written through.
+@(test)
+test_a_profile_signer_without_room_is_nil :: proc(t: ^testing.T) {
+	p, ctx, ok := make_test_signer(t)
+	if !ok {
+		return
+	}
+	defer tlsx.context_destroy(ctx)
+	defer destroy_profile_signer(p)
+	if !testing.expect(t, p != nil, "premise: a signer with room is made") {
+		return
+	}
+
+	f := testkit.Fail_Nth{backing = context.allocator, fail_at = 1, fail_for = 1}
+	dry := make_profile_signer(ctx, "/dns-query", TEST_DOH_PORT, allocator = testkit.fail_nth(&f))
+	defer if dry != nil {
+		destroy_profile_signer(dry)
+	}
+	testing.expect_value(t, f.seen, 1)
+	testing.expect(t, dry == nil, "a signer was handed back without the memory for it")
+}
+
 /*
 The profile that comes back is the signed form of the profile for that authority.
 
