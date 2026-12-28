@@ -1000,4 +1000,18 @@ parity_race_drain_case :: proc(r: ^Runner) {
 		return
 	}
 	check(r, parity_upstreams_drain(&ups, q, time.tick_now()), "not drained on a whole answer behind more replies than a member keeps")
+
+	// And the oldest is the one let go: an answer with as many replies behind
+	// it as a member keeps is gone.
+	parity_upstreams_reset(&ups)
+	if !check(r, query_tcp(mock_port, q.wire, context.temp_allocator).ok, "the mock did not answer the loser's query over tcp") ||
+	   !check(r, query_tcp(winner_port, q.wire, context.temp_allocator).ok, "the winner did not answer over tcp") {
+		return
+	}
+	for _ in 0 ..< REPLY_LOG_KEPT {
+		if !check(r, query_tcp(mock_port, other.wire, context.temp_allocator).ok, "the mock did not answer the other question") {
+			return
+		}
+	}
+	check(r, !parity_upstreams_drain(&ups, q, time.tick_now()), "an answer with a member's whole log behind it is still kept")
 }

@@ -181,7 +181,8 @@ Reply_Log :: struct {
 }
 
 // Enough for an ask's own replies and a datagram's retry over TCP, with room
-// for a background lookup's beside them.
+// for a background lookup's beside them. An answer with this many replies behind
+// it is no longer kept, which the undrained diagnostic shows as a count past it.
 REPLY_LOG_KEPT :: 8
 
 // Keep a copy of `reply` as the last one sent, and count it.
@@ -200,7 +201,8 @@ reply_log_record :: proc(l: ^Reply_Log, reply: []u8) {
 	append(&l.kept, kept)
 }
 
-// Start the count again from zero. The last reply stays to be read.
+// Start the count again from zero, and forget the kept replies, so none from
+// before the reset is read as an answer after it. The last reply stays to be read.
 @(private)
 reply_log_reset :: proc(l: ^Reply_Log) {
 	l.count = 0
