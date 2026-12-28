@@ -38,6 +38,8 @@ which is what makes it a drip rather than a client that has simply stopped.
 DRIP :: 400 * time.Millisecond
 @(private = "file")
 BUDGET :: 1 * time.Second
+// Written into the config in whole seconds.
+#assert(BUDGET % time.Second == 0)
 // Comfortably past `BUDGET` and short enough that a case that fails does not hold
 // the suite up: a connection still open after this many drips is one nothing
 // reclaimed.

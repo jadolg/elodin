@@ -1394,11 +1394,12 @@ run_stale_refresh_cases :: proc(r: ^Runner) {
 		second := query_udp(udp_port, build_query(qname, u16(dns.Type.A), id = 12))
 		held := wait_held(mock, 1, &srv)
 		mock_release_hold(mock)
+		// Before the client's verdict, so a failure says whether the refresh went out.
+		check(r, held, "the refresh never reached the upstream: %s", mock_hold_report(mock))
 		if !check(r, second.ok, "the client was not served from the entry at the 300ms timer") {
 			end_case(r)
 			return
 		}
-		check(r, held, "the refresh never reached the upstream: %s", mock_hold_report(mock))
 		check_eq_int(r, mock_total(mock), 1, "upstream queries for the refresh")
 
 		// Long enough for the released answer to reach the refresh and be

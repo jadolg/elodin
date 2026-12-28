@@ -164,30 +164,30 @@ run_strategy_cases :: proc(r: ^Runner) {
 			if ok {
 				start_case(r, "strategy: race returns the first answer to arrive")
 				{
-					// Held until a second query comes, so the only answer there
-					// is to wait for is the fast one's; the release below lets
-					// the held answer arrive behind it. The upstream timeout is
-					// past the client's, so a race that waited on the slow member
-					// would leave the client unanswered.
+					// Held until the next case's query comes, so the only answer
+					// there is to wait for is the fast one's. The upstream timeout
+					// is past the client's, so a race that waited on the slow
+					// member would leave the client unanswered.
 					mock_hold_until(slow, 2)
 					res := query_udp(udp_port, build_query(QNAME, u16(dns.Type.A)))
 					if check(r, res.ok, "no response") {
 						check_eq_str(r, first_address(r, res.wire), "198.51.100.8", "winning upstream")
 					}
 					check(r, wait_held(slow, 1, &srv), "the slow upstream was never asked: %s", mock_hold_report(slow))
-					mock_release_hold(slow)
 				}
 				end_case(r)
 
 				start_case(r, "strategy: race still answers when the fast upstream is the only one left")
 				{
-					// Both were queried; the losing answer must not leak out or
-					// corrupt the next query.
+					// The next query reaching the slow member sends both held
+					// answers, the lost race's first, while this race is still
+					// open; neither may leak out or corrupt this query.
 					res := query_udp(udp_port, build_query(QNAME, u16(dns.Type.A), id = 99))
 					if check(r, res.ok, "no response") {
 						h := parse_header(r, res.wire)
 						check(r, h.id == 99, "wrong ID after a race: %04x", h.id)
 					}
+					check(r, wait_held(slow, 2, &srv), "the lost race's answer was never sent beside this one: %s", mock_hold_report(slow))
 				}
 				end_case(r)
 				stop_server(&srv)
