@@ -724,11 +724,11 @@ test_truncated_response :: proc(t: ^testing.T) {
 			continue
 		}
 		testing.expectf(t, len(got) >= HEADER_SIZE, "%s: %d bytes came back", c.what, len(got))
-		testing.expectf(t, got[2] & 0x80 != 0, "%s: QR not set", c.what)
-		testing.expectf(t, got[2] & 0x02 != 0, "%s: TC not set", c.what)
+		testing.expectf(t, wire_flags(got).qr, "%s: QR not set", c.what)
+		testing.expectf(t, wire_flags(got).tc, "%s: TC not set", c.what)
 		// Nothing is claimed that is not there.
-		questions := int(got[4]) << 8 | int(got[5])
-		testing.expectf(t, questions == 0 || len(got) > HEADER_SIZE, "%s: a question claimed but not carried", c.what)
+		questions, counted := peek_qdcount(got)
+		testing.expectf(t, counted && (questions == 0 || len(got) > HEADER_SIZE), "%s: a question claimed but not carried", c.what)
 		for i in 6 ..< HEADER_SIZE {
 			testing.expectf(t, got[i] == 0, "%s: section count at byte %d is not zero", c.what, i)
 		}
@@ -788,19 +788,19 @@ test_ra_is_a_capability_flag_not_tied_to_rd :: proc(t: ^testing.T) {
 	// datagram takes, which is the only way it ever reaches `error_response`.
 	err_rd, err_rd_ok := error_response(rd_wire, Message{}, .Serv_Fail, context.temp_allocator)
 	testing.expect(t, err_rd_ok, "error_response built nothing for an RD=1 query")
-	testing.expect(t, err_rd[3] & 0x80 != 0, "RA not set in error_response for an RD=1 query")
+	testing.expect(t, wire_flags(err_rd).ra, "RA not set in error_response for an RD=1 query")
 
 	err_no_rd, err_no_rd_ok := error_response(no_rd_wire, Message{}, .Serv_Fail, context.temp_allocator)
 	testing.expect(t, err_no_rd_ok, "error_response built nothing for an RD=0 query")
-	testing.expect(t, err_no_rd[3] & 0x80 != 0, "RA not set in error_response for an RD=0 query")
+	testing.expect(t, wire_flags(err_no_rd).ra, "RA not set in error_response for an RD=0 query")
 
 	trunc_rd, trunc_rd_ok := truncated_response(rd_wire, MAX_UDP_SIZE, context.temp_allocator)
 	testing.expect(t, trunc_rd_ok, "truncated_response built nothing for an RD=1 query")
-	testing.expect(t, trunc_rd[3] & 0x80 != 0, "RA not set in truncated_response for an RD=1 query")
+	testing.expect(t, wire_flags(trunc_rd).ra, "RA not set in truncated_response for an RD=1 query")
 
 	trunc_no_rd, trunc_no_rd_ok := truncated_response(no_rd_wire, MAX_UDP_SIZE, context.temp_allocator)
 	testing.expect(t, trunc_no_rd_ok, "truncated_response built nothing for an RD=0 query")
-	testing.expect(t, trunc_no_rd[3] & 0x80 != 0, "RA not set in truncated_response for an RD=0 query")
+	testing.expect(t, wire_flags(trunc_no_rd).ra, "RA not set in truncated_response for an RD=0 query")
 }
 
 @(test)

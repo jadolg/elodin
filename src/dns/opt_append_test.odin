@@ -83,8 +83,7 @@ expect_appended :: proc(t: ^testing.T, wire: []u8, options: []EDNS_Option = nil,
 		testing.expect(t, mem.compare(out[:10], wire[:10]) == 0, "the header changed ahead of ARCOUNT", loc = loc)
 		testing.expect(t, mem.compare(out[12:len(wire)], wire[12:]) == 0, "the bytes ahead of the record changed", loc = loc)
 	}
-	arcount := int(u16(wire[10]) << 8 | u16(wire[11]))
-	testing.expect_value(t, int(u16(out[10]) << 8 | u16(out[11])), arcount + 1, loc)
+	testing.expect_value(t, be16(out, 10), be16(wire, 10) + 1, loc)
 
 	rebuilt, rok := rebuild_with_opt(wire, EDNS_UDP_SIZE, options, context.temp_allocator, nil)
 	testing.expect(t, rok, "rebuild_with_opt failed", loc = loc)
@@ -148,12 +147,12 @@ test_ensure_opt_decodes_nothing :: proc(t: ^testing.T) {
 // cut.
 @(test)
 test_add_opt_record_at_the_size_limit :: proc(t: ^testing.T) {
-	fits := append_fixture_of_size(MAX_MESSAGE - 11)
-	testing.expect_value(t, len(fits), MAX_MESSAGE - 11)
+	fits := append_fixture_of_size(MAX_MESSAGE - EMPTY_OPT_SIZE)
+	testing.expect_value(t, len(fits), MAX_MESSAGE - EMPTY_OPT_SIZE)
 	expect_appended(t, fits)
 
-	over := append_fixture_of_size(MAX_MESSAGE - 10)
-	testing.expect_value(t, len(over), MAX_MESSAGE - 10)
+	over := append_fixture_of_size(MAX_MESSAGE - (EMPTY_OPT_SIZE - 1))
+	testing.expect_value(t, len(over), MAX_MESSAGE - (EMPTY_OPT_SIZE - 1))
 	spent := 0
 	out, ok := add_opt_record(over, EDNS_UDP_SIZE, nil, context.temp_allocator, &spent)
 	rebuilt, rok := rebuild_with_opt(over, EDNS_UDP_SIZE, nil, context.temp_allocator, nil)

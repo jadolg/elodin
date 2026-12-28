@@ -252,7 +252,7 @@ test_strip_edns_options_drops_a_second_opt_record :: proc(t: ^testing.T) {
 	// fields a writer reaching only the first would leave behind.
 	first := make_opt(EDNS_UDP_SIZE, false)
 	first.data = Rdata_OPT{options = two_options()}
-	second := make_opt(512, true)
+	second := make_opt(MAX_UDP_SIZE, true)
 	second.ttl |= u32(1) << 16
 	second.data = Rdata_OPT{options = two_options()}
 
@@ -313,7 +313,7 @@ test_strip_edns_options_drops_a_second_opt_behind_an_empty_first :: proc(t: ^tes
 
 	// Nothing in the first, everything in the second.
 	first := make_opt(EDNS_UDP_SIZE, false)
-	second := make_opt(512, true)
+	second := make_opt(MAX_UDP_SIZE, true)
 	second.ttl |= u32(1) << 16
 	second.data = Rdata_OPT{options = two_options()}
 

@@ -22,23 +22,25 @@ test_header_built_replies_clear_aa_and_z :: proc(t: ^testing.T) {
 		return
 	}
 	// The premise: the bits are on the wire as the client sent them.
-	if !testing.expect(t, wire[2] & 0x04 != 0 && wire[3] & 0x40 != 0, "the fixture does not carry AA and Z") {
+	if !testing.expect(t, wire_flags(wire).aa && wire_flags(wire).z, "the fixture does not carry AA and Z") {
 		return
 	}
 
 	tc, tc_ok := truncated_response(wire, EDNS_UDP_SIZE, context.temp_allocator)
 	if testing.expect(t, tc_ok, "truncated_response built nothing") {
-		testing.expectf(t, tc[2] & 0x04 == 0, "AA echoed on the slipped reply: flags %02x%02x", tc[2], tc[3])
-		testing.expectf(t, tc[3] & 0x40 == 0, "Z echoed on the slipped reply: flags %02x%02x", tc[2], tc[3])
-		testing.expect(t, tc[2] & 0x02 != 0, "TC not set on the slipped reply")
+		flags := wire_flags(tc)
+		testing.expectf(t, !flags.aa, "AA echoed on the slipped reply: flags %v", flags)
+		testing.expectf(t, !flags.z, "Z echoed on the slipped reply: flags %v", flags)
+		testing.expect(t, flags.tc, "TC not set on the slipped reply")
 	}
 
 	// An empty Message forces the fallback that patches the query's header.
 	fe, fe_ok := error_response(wire, Message{}, .Form_Err, context.temp_allocator)
 	if testing.expect(t, fe_ok, "error_response built nothing") {
-		testing.expectf(t, fe[2] & 0x04 == 0, "AA echoed on the FORMERR fallback: flags %02x%02x", fe[2], fe[3])
-		testing.expectf(t, fe[3] & 0x40 == 0, "Z echoed on the FORMERR fallback: flags %02x%02x", fe[2], fe[3])
-		testing.expect_value(t, fe[3] & 0x0f, u8(Rcode.Form_Err))
+		flags := wire_flags(fe)
+		testing.expectf(t, !flags.aa, "AA echoed on the FORMERR fallback: flags %v", flags)
+		testing.expectf(t, !flags.z, "Z echoed on the FORMERR fallback: flags %v", flags)
+		testing.expect_value(t, flags.rcode, u8(Rcode.Form_Err))
 	}
 	free_all(context.temp_allocator)
 }

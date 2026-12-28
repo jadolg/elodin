@@ -16,14 +16,20 @@ question name, and the owner of the last record a cut at `MAX_UDP_SIZE` keeps
 (`fit_records`) aimed at `target` instead. One byte back, at the last octet of
 the address before it, which reads as a label of 20 octets, it is a name that
 runs on over its own pointer and the record holding it into the next one, the
-fifth byte of which (the high byte of its class) ends it. The cut leaves that
-record out, so the whole message decoded and its cut did not.
+fifth byte of which (the high byte of its class) ends it. Neither the whole
+message nor its cut decodes then.
 */
+// `pointer_owned_run`'s A records' length, and where its question `a.` ends.
+@(private = "file")
+RUN_RECORD :: 16
+@(private = "file")
+RUN_QUESTION_END :: HEADER_SIZE + 3 + 4
+
 @(private = "file")
 pointer_owned_run :: proc(target: int) -> (msg: []u8) {
 	N :: 50
-	RECORD :: 16
-	QUESTION_END :: HEADER_SIZE + 3 + 4
+	RECORD :: RUN_RECORD
+	QUESTION_END :: RUN_QUESTION_END
 	msg = make([]u8, QUESTION_END + N * RECORD, context.temp_allocator)
 	put_be16(msg, 0, 7)
 	put_be16(msg, 2, 0x8180)
@@ -44,7 +50,7 @@ pointer_owned_run :: proc(target: int) -> (msg: []u8) {
 // neither.
 @(test)
 test_a_cut_of_a_message_that_decodes_decodes :: proc(t: ^testing.T) {
-	at := HEADER_SIZE + 7 + (fit_records(MAX_UDP_SIZE) - 1) * 16
+	at := RUN_QUESTION_END + (fit_records(MAX_UDP_SIZE) - 1) * RUN_RECORD
 	_, over := decode_message(pointer_owned_run(at - 1), context.temp_allocator)
 	testing.expect_value(t, over, Decode_Error.Bad_Pointer)
 	free_all(context.temp_allocator)
@@ -126,7 +132,7 @@ test_the_name_walkers_follow_the_decoder_s_pointer_rule :: proc(t: ^testing.T) {
 	// No question; one answer of a private-use type whose RDATA holds the chain,
 	// then an OPT record owned by its first pointer.
 	msg := make([dynamic]u8, context.temp_allocator)
-	append(&msg, 0, 1, 0x81, 0x80, 0, 0, 0, 1, 0, 0, 0, 1)
+	put_header(&msg, 1, arcount = 1, qdcount = 0)
 	append(&msg, 0, 0xff, 0, 0, 1, 0, 0, 0, 0, 0, 0)
 	rdata := len(msg)
 	for len(msg) < 192 {
@@ -135,7 +141,7 @@ test_the_name_walkers_follow_the_decoder_s_pointer_rule :: proc(t: ^testing.T) {
 	append(&msg, 0, 0xc0)
 	put_be16(msg[:], rdata - 2, u16(len(msg) - rdata))
 	first := len(msg)
-	append(&msg, 0xc0, 193, 0, 41, 0x10, 0, 0, 0, 0, 0, 0, 0)
+	put_opt(&msg, size = MAX_EDNS_UDP_SIZE, owner = 193)
 
 	_, _, err := decode_name(msg[:], first, context.temp_allocator)
 	testing.expect_value(t, err, Decode_Error.Bad_Pointer)

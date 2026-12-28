@@ -276,13 +276,9 @@ flight_follow :: proc(
 	same: bool,
 ) {
 	sync.mutex_lock(&s.inflight.mu)
-	start := loop.tick_now()
-	for !f.landed {
-		left := patience - loop.tick_since(start)
-		if left <= 0 {
-			break
-		}
-		_ = loop.cond_wait_with_timeout(&f.cond, &s.inflight.mu, left)
+	deadline := time.tick_add(loop.tick_now(), patience)
+	for !f.landed && time.tick_diff(loop.tick_now(), deadline) > 0 {
+		_ = loop.cond_wait_until(&f.cond, &s.inflight.mu, deadline)
 	}
 	landed = f.landed
 	if landed {

@@ -19,12 +19,13 @@ long_wire_name :: proc() -> []u8 {
 }
 
 // A response header under ID 0x1234 with `flags` (QR, RD and RA unless told
-// otherwise), one question, and the given answer and additional counts.
+// otherwise), one question unless told otherwise, and the given answer and
+// additional counts.
 @(private)
-put_header :: proc(buf: ^[dynamic]u8, ancount: u16, arcount: u16 = 0, flags: u16 = 0x8180) {
+put_header :: proc(buf: ^[dynamic]u8, ancount: u16, arcount: u16 = 0, flags: u16 = 0x8180, qdcount: u16 = 1) {
 	append(buf, 0x12, 0x34)
 	append_u16(buf, flags)
-	append_u16(buf, 1)
+	append_u16(buf, qdcount)
 	append_u16(buf, ancount)
 	append_u16(buf, 0)
 	append_u16(buf, arcount)
@@ -73,6 +74,30 @@ put_pointer_record :: proc(buf: ^[dynamic]u8, type: Type, rdata: []u8, ttl: u32 
 	append_u16(buf, u16(Class.IN))
 	append_u16(buf, u16(ttl >> 16))
 	append_u16(buf, u16(ttl))
+	append_u16(buf, u16(len(rdata)))
+	append(buf, ..rdata)
+}
+
+// `wire`'s header flags; none for a message too short to hold them, which a
+// check for a set flag fails on.
+@(private)
+wire_flags :: proc(wire: []u8) -> Flags {
+	flags, _ := peek_flags(wire) // lint:allow too short reads as no flags, as documented above
+	return flags
+}
+
+// An OPT record carrying `rdata` as it is, with `size` in its class and no
+// flags: owned by the root, or by a pointer at offset `owner` where one is given.
+@(private)
+put_opt :: proc(buf: ^[dynamic]u8, rdata: []u8 = nil, size: u16 = EDNS_UDP_SIZE, owner := -1) {
+	if owner < 0 {
+		append(buf, 0)
+	} else {
+		append_u16(buf, 0xc000 | u16(owner))
+	}
+	append_u16(buf, u16(Type.OPT))
+	append_u16(buf, size)
+	append(buf, 0, 0, 0, 0) // extended rcode, version, flags
 	append_u16(buf, u16(len(rdata)))
 	append(buf, ..rdata)
 }
@@ -133,18 +158,18 @@ pointer_px_answer :: proc() -> []u8 {
 	append_u16(&msg, u16(Type.PX))
 	append_u16(&msg, u16(Class.IN))
 	for i in 0 ..< count {
-		if i == 0 {
-			append(&msg, ..name)
-		} else {
-			append(&msg, 0xc0, 0x0c)
+		// Preference 10, then both names at the long one.
+		rdata := []u8{0, 10, 0xc0, u8(long_at), 0xc0, u8(long_at)}
+		if i > 0 {
+			put_pointer_record(&msg, .PX, rdata)
+			continue
 		}
+		append(&msg, ..name)
 		append_u16(&msg, u16(Type.PX))
 		append_u16(&msg, u16(Class.IN))
-		append(&msg, 0, 0, 0x0e, 0x10)
-		append_u16(&msg, 6) // rdlength
-		append_u16(&msg, 10) // preference
-		append(&msg, 0xc0, u8(long_at))
-		append(&msg, 0xc0, u8(long_at))
+		append(&msg, 0, 0, 0x0e, 0x10) // TTL 3600
+		append_u16(&msg, u16(len(rdata)))
+		append(&msg, ..rdata)
 	}
 	return msg[:]
 }
@@ -398,22 +423,10 @@ test_a_rebuilt_message_still_decodes :: proc(t: ^testing.T) {
 	append_u16(&msg, u16(Type.PX))
 	append_u16(&msg, u16(Class.IN))
 	for _ in 0 ..< 100 {
-		append(&msg, 0xc0, 0x0c)
-		append_u16(&msg, u16(Type.PX))
-		append_u16(&msg, u16(Class.IN))
-		append(&msg, 0, 0, 0x0e, 0x10)
-		append_u16(&msg, 6)
-		append_u16(&msg, 10)
-		append(&msg, 0xc0, 0x0c)
-		append(&msg, 0xc0, 0x0c)
+		put_pointer_record(&msg, .PX, {0, 10, 0xc0, 0x0c, 0xc0, 0x0c})
 	}
 	for _ in 0 ..< 300 {
-		append(&msg, 0xc0, 0x0c)
-		append_u16(&msg, u16(Type.A))
-		append_u16(&msg, u16(Class.IN))
-		append(&msg, 0, 0, 0x0e, 0x10)
-		append_u16(&msg, 4)
-		append(&msg, 93, 184, 216, 34)
+		put_pointer_record(&msg, .A, {93, 184, 216, 34})
 	}
 
 	backing := make([]u8, 16 << 20)

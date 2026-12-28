@@ -16,7 +16,7 @@ different name for the client than for the checks run on it here.
 @(private = "file")
 fixed_field_answer :: proc(target: int, text: [4]u8) -> []u8 {
 	msg := make([dynamic]u8, context.temp_allocator)
-	append(&msg, 0x12, 0x34, 0x81, 0x80, 0, 1, 0, 3, 0, 0, 0, 0)
+	put_header(&msg, 3)
 	append(&msg, 1, 'x', 0, 0, 1, 0, 1)
 	append(&msg, 0xc0, HEADER_SIZE, 0, 16, 0, 1, 0, 2, 'a', 'b', 0, 5, 4, text[0], text[1], text[2], text[3])
 	append(&msg, 0xc0, HEADER_SIZE, 0, 16, 0, 1, 0, 0, 1, 44, 0, 2, 0, 0)
@@ -103,7 +103,7 @@ test_the_fixed_fields_at_a_pointer_s_furthest_reach_are_refused :: proc(t: ^test
 	REACH :: 0x3fff
 	for over in 0 ..= 1 {
 		msg := make([dynamic]u8, context.temp_allocator)
-		append(&msg, 0, 1, 0x81, 0x80, 0, 0, 0, 3, 0, 0, 0, 0)
+		put_header(&msg, 3, qdcount = 0)
 		// One NULL record up to the target, a label of eight octets there. With
 		// `over` it is the record's last octet, and the label is the next record.
 		append(&msg, 0, 0, 10, 0, 1, 0, 0, 0, 60, 0, 0)
@@ -138,7 +138,7 @@ test_encode_refuses_an_svcb_target_left_unread :: proc(t: ^testing.T) {
 	for type in ([2]Type{.SVCB, .HTTPS}) {
 		for target in ([2]u8{HEADER_SIZE, FIXED_AT + 5}) {
 			wire := make([dynamic]u8, context.temp_allocator)
-			append(&wire, 0, 1, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0)
+			put_header(&wire, 1)
 			append(&wire, 1, 'x', 0, 0, u8(type), 0, 1)
 			// SvcPriority 1, the target, and an empty `no-default-alpn`.
 			append(&wire, 0xc0, HEADER_SIZE, 0, u8(type), 0, 1, 0, 2, 'a', 'b', 0, 8, 0, 1, 0xc0, target, 0, 2, 0, 0)

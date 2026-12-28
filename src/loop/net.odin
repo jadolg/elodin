@@ -15,7 +15,7 @@ would have blocked: the call is made, and when it says `Would_Block` the fiber
 waits for the descriptor and makes it again.
 
 How long they wait is the socket's own `SO_RCVTIMEO` or `SO_SNDTIMEO`, read when
-the first attempt would block, so everything that sets those today - a
+the first attempt would block, so everything that sets those - a
 connection's `client_timeout`, an upstream exchange's deadline, a listener's poll
 interval - goes on meaning what it meant, and a wait that runs out returns
 `Would_Block` exactly as a timed-out blocking call does on Linux. The deadline is
@@ -85,8 +85,9 @@ socket_deadline :: proc(fd: linux.Fd, option: linux.Socket_Option, start: Tick) 
 
 /*
 Wait for `fd` until `deadline`: the one the caller gave when it comes `armed`,
-otherwise the one the socket option gives, computed once. False when the wait ended without the descriptor becoming ready: a timeout, a
-cancellation, or a descriptor epoll will not take.
+otherwise the one the socket option gives, computed once. False when the wait
+ended without the descriptor becoming ready: a timeout, a cancellation, or a
+descriptor epoll will not take.
 
 A wait that ends without parking - the deadline already spent, the fiber
 cancelled, epoll refusing the descriptor - counts as a turn, as a completed call

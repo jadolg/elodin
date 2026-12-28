@@ -306,7 +306,7 @@ test_peek_rcode_reads_the_extended_bits :: proc(t: ^testing.T) {
 
 	wire, _, err := encode_message(resp, context.temp_allocator)
 	testing.expect_value(t, err, Encode_Error.None)
-	testing.expect_value(t, wire[3] & 0xf, u8(7))
+	testing.expect_value(t, wire_flags(wire).rcode, u8(7))
 	testing.expect_value(t, peek_rcode(wire), Rcode.Bad_Cookie)
 
 	// Without an OPT record the header is all there is.
@@ -337,14 +337,14 @@ test_set_edns_udp_size_rewrites_the_opt_class :: proc(t: ^testing.T) {
 	wire := opt_query(nil)
 	testing.expect_value(t, int(peek_udp_size(wire)), EDNS_UDP_SIZE)
 
-	testing.expect(t, set_edns_udp_size(wire, 512), "set_edns_udp_size failed")
-	testing.expect_value(t, int(peek_udp_size(wire)), 512)
+	testing.expect(t, set_edns_udp_size(wire, MAX_UDP_SIZE), "set_edns_udp_size failed")
+	testing.expect_value(t, int(peek_udp_size(wire)), MAX_UDP_SIZE)
 
 	// Nothing else moved: the message still decodes and still carries one OPT.
 	m, derr := decode_message(wire, context.temp_allocator)
 	testing.expect_value(t, derr, Decode_Error.None)
 	testing.expect_value(t, len(m.additional), 1)
-	testing.expect_value(t, int(edns_udp_size(m)), 512)
+	testing.expect_value(t, int(edns_udp_size(m)), MAX_UDP_SIZE)
 
 	// And it is a plain assignment, not a ceiling: raising it works too.
 	testing.expect(t, set_edns_udp_size(wire, MAX_EDNS_UDP_SIZE), "set_edns_udp_size failed on the way up")
@@ -508,7 +508,7 @@ test_badvers_needs_its_opt_record_to_read_as_a_refusal :: proc(t: ^testing.T) {
 	wire, _, err := encode_message(resp, context.temp_allocator)
 	testing.expect_value(t, err, Encode_Error.None)
 
-	testing.expect_value(t, wire[3] & 0xf, u8(0))
+	testing.expect_value(t, wire_flags(wire).rcode, u8(0))
 	testing.expect_value(t, peek_rcode(wire), Rcode.Bad_Vers)
 
 	decoded, derr := decode_message(wire, context.temp_allocator)
@@ -566,27 +566,20 @@ raw_reply :: proc(ancount, arcount: u16, tail: ..[]u8) -> []u8 {
 // tile can be written on purpose.
 @(private = "file")
 raw_opt :: proc(options: ..[]u8) -> []u8 {
-	b := make([dynamic]u8, 0, 32, context.temp_allocator)
-	append(&b, 0)                      // root owner name
-	append(&b, 0x00, 0x29)             // OPT
-	append_u16(&b, EDNS_UDP_SIZE)
-	append(&b, 0x00, 0x00, 0x00, 0x00) // extended rcode, version, flags
-	n := 0
+	rdata := make([dynamic]u8, context.temp_allocator)
 	for part in options {
-		n += len(part)
+		append(&rdata, ..part)
 	}
-	append(&b, u8(n >> 8), u8(n))
-	for part in options {
-		append(&b, ..part)
-	}
+	b := make([dynamic]u8, context.temp_allocator)
+	put_opt(&b, rdata[:])
 	return b[:]
 }
 
 @(private = "file")
 raw_option :: proc(code: u16, data: []u8) -> []u8 {
 	b := make([dynamic]u8, 0, 32, context.temp_allocator)
-	append(&b, u8(code >> 8), u8(code))
-	append(&b, u8(len(data) >> 8), u8(len(data)))
+	append_u16(&b, code)
+	append_u16(&b, u16(len(data)))
 	append(&b, ..data)
 	return b[:]
 }

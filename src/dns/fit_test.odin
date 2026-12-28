@@ -43,6 +43,26 @@ a_run :: proc(name: string, n: int) -> []Record {
 	return out
 }
 
+// `n` A records, one apiece at `h<i>.example.com.`, in the temp arena.
+@(private)
+a_apiece :: proc(n: int) -> []Record {
+	out := make([]Record, n, context.temp_allocator)
+	for i in 0 ..< n {
+		out[i] = Record{name = fmt.tprintf("h%d.example.com.", i), type = .A, class = .IN, ttl = 300, data = Rdata_A{addr = {10, 1, u8(i >> 8), u8(i)}}}
+	}
+	return out
+}
+
+// `n` bytes of OPT RDATA whose first option header claims more than they hold.
+@(private)
+overclaiming_options :: proc(n: int) -> []u8 {
+	out := make([]u8, n, context.temp_allocator)
+	for &b in out {
+		b = 0xff
+	}
+	return out
+}
+
 @(private = "file")
 with_opt :: proc(records: []Record, at: int, ext_rcode: u8 = 0) -> []Record {
 	out := make([]Record, len(records) + 1, context.temp_allocator)
@@ -65,20 +85,13 @@ RRset; at the larger limits, in both.
 odd_opt_message :: proc(raw: bool) -> Message {
 	opt := make_opt(MAX_EDNS_UDP_SIZE, true, ext_rcode = 1)
 	if raw {
-		// An option header claiming more than the RDATA holds.
-		held := make([]u8, 24, context.temp_allocator)
-		for &b in held {
-			b = 0xff
-		}
-		opt.data = Rdata_Raw{data = held}
+		opt.data = Rdata_Raw{data = overclaiming_options(24)}
 	} else {
 		opt.name = "x.example."
 	}
 	additional := make([dynamic]Record, context.temp_allocator)
 	append(&additional, ..a_run("big.example.com.", 60))
-	for i in 0 ..< 600 {
-		append(&additional, Record{name = fmt.tprintf("h%d.example.com.", i), type = .A, class = .IN, ttl = 300, data = Rdata_A{addr = {10, 1, u8(i >> 8), u8(i)}}})
-	}
+	append(&additional, ..a_apiece(600))
 	append(&additional, opt)
 	return response_to("example.com.", a_run("example.com.", 1), nil, additional[:])
 }
@@ -197,7 +210,7 @@ test_cut_to_fit_writes_out_the_opt_owner :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 	m := response_to("example.com.", a_run("example.com.", 300), nil, nil)
 	plain := test_wire(m)
-	// The last A record's RDATA is 192.0.2.y, so point at the zero in its second
+	// The last A record's RDATA is 10.0.x.y, so point at the zero in its second
 	// octet, at RDATA offset 1.
 	zero := len(plain) - 3
 	if !testing.expect(t, plain[zero] == 0, "the fixture has no zero octet where the pointer aims") {
@@ -397,17 +410,17 @@ test_cut_to_fit_reads_left_out_addresses_up_to_the_bound :: proc(t: ^testing.T) 
 	keep := fit_records(MAX_UDP_SIZE)
 	authority := []Record{ns_at("zone.example.", "ns1.zone.example.")}
 	for tc, extra in ([?]bool{false, true}) {
-		// Addresses at as many owners, so none is read for another, all behind
-		// the cut and none of them glue.
+		// An address apiece at as many owners, so none is read for another, all
+		// behind the cut and none of them glue.
 		n := 2 * keep - 1 + extra
 		additional := make([]Record, n + 1, context.temp_allocator)
 		for i in 0 ..< n {
-			additional[i] = a_answer(strings.concatenate({"h", strings.repeat("x", i % 50 + 1, context.temp_allocator), ".example.net."}, context.temp_allocator), 300, u8(i))
+			additional[i] = a_answer(fmt.tprintf("h%d.example.net.", i), 300, u8(i))
 		}
 		additional[n] = make_opt(MAX_EDNS_UDP_SIZE, false)
 		msg := test_wire(response_to("www.zone.example.", nil, authority, additional))
 		cut, kept := cut_to_fit(msg, MAX_UDP_SIZE, context.temp_allocator)
-		got := len(cut) > 2 && cut[2] & 0x02 != 0
+		got := wire_flags(cut).tc
 		testing.expectf(t, kept < len(msg) && got == tc, "%d addresses left out: TC %v, want %v", n - keep + 1, got, tc)
 	}
 }
@@ -461,7 +474,7 @@ test_cut_to_fit_without_room_for_glue_does_not_drop_tc :: proc(t: ^testing.T) {
 
 	// The premise: with room to spare the cut leaves the glue out and says so.
 	roomy, roomy_kept := cut_to_fit(msg, MAX_UDP_SIZE, context.temp_allocator)
-	if !testing.expect(t, roomy_kept < len(msg) && roomy[2] & 0x02 != 0, "with room to spare the cut does not carry TC") {
+	if !testing.expect(t, roomy_kept < len(msg) && wire_flags(roomy).tc, "with room to spare the cut does not carry TC") {
 		return
 	}
 	// Past what the cut and its glue list take, so some sizes cut.
@@ -476,7 +489,7 @@ test_cut_to_fit_without_room_for_glue_does_not_drop_tc :: proc(t: ^testing.T) {
 			continue
 		}
 		cuts += 1
-		if cut[2] & 0x02 == 0 {
+		if !wire_flags(cut).tc {
 			untruncated += 1
 			if first_bad < 0 {
 				first_bad = size

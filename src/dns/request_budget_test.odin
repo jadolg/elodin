@@ -15,7 +15,9 @@ bounds everything its readings take, against `REQUEST_DECODE_BUDGET`.
 */
 
 // What one request can hold: two readings in `decode_answer`, one in
-// `fit_response`, and `dnssec.MAX_LOOKUPS_PER_QUERY` chain lookups.
+// `fit_response`, and `dnssec.MAX_LOOKUPS_PER_QUERY` chain lookups. dns cannot
+// import dnssec; the server package's request_budget_test derives the same
+// figure from the constant, against the same `REQUEST_DECODE_BUDGET`.
 @(private = "file")
 READINGS :: 35
 
@@ -259,7 +261,7 @@ A heavy request of the ordinary kind is nowhere near the budget.
 The worst shape a legitimate query reaches, and the figure the budget is sized
 against: a full-length answer read the three times the answer path reads one,
 and a DNSKEY reply for each of the `READINGS - 3` steps a chain walk may take. That
-is 1,356,752 bytes measured, against the eight megabytes a request may have -
+is about 1.36 MB, against the eight megabytes a request may have -
 what the budget refuses costs that much out of a few kilobytes of wire, and what
 real traffic does costs this.
 */
