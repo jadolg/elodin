@@ -225,7 +225,9 @@ assemble_cut :: proc(
 	put_be16(out, 8, u16(authority))
 	put_be16(out, 10, u16(additional))
 	if l.glue_unread {
-		out[2] |= 0x02
+		flags, _ := peek_flags(out)
+		flags.tc = true
+		put_flags(out, flags)
 	}
 	return out, true
 }

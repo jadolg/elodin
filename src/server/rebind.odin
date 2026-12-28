@@ -54,7 +54,7 @@ a check that fails closed on the whole message is one decision made once. And a
 filtered answer is an answer no authority ever gave, handed to the client under
 this server's name with nothing to say a record is missing.
 
-The refusal is not cached. `finish_answer` calls this before `cache.put`, which
+The refusal is not cached. `refuse_rebound` calls this before `finish_answer`'s `cache.put`, which
 is the ordering that matters - without it the first client's private answer is
 stored and every later client is served it without the check ever running again -
 but the synthesised NODATA is not stored either. What this saw was one answer,
@@ -322,7 +322,7 @@ that reads cleanly beside an authority or additional section that does not is on
 this server can still check and still pass on. Refusing it would take a name down
 over a part of the message nothing acts on, and that name resolves today.
 `Decoded_Answer.partial` is that same decode stopped after the answer section,
-and it is what the CNAME walk in `finish_answer` falls back to as well, for the
+and it is what the CNAME walk (`refuse_cloaked_answer`) falls back to as well, for the
 same reason.
 
 None of which reopens the bypass the fail-closed rule was written for. That one

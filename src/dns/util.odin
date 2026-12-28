@@ -496,7 +496,8 @@ peek_referral :: proc(msg: []u8) -> bool {
 	nscount := int(be16(msg, 8))
 	// A header rcode other than zero composes to something other than NOERROR
 	// whatever the OPT record adds, so only a zero one needs the walk below.
-	if nscount == 0 || msg[3] & 0x0f != 0 || (ancount == 0 && msg[2] & 0x04 != 0) {
+	flags, _ := peek_flags(msg)
+	if nscount == 0 || flags.rcode != 0 || (ancount == 0 && flags.aa) {
 		return false
 	}
 	// The alias branch reads one question, and decodes nothing for any other.
@@ -1095,7 +1096,8 @@ age_ttls :: proc(msg: []u8, age: u32) {
 	}
 	answers := sections.answer
 	authority := answers + sections.authority
-	denial := answers == 0 || msg[3] & 0x0f == u8(Rcode.NX_Domain)
+	flags, _ := peek_flags(msg)
+	denial := answers == 0 || flags.rcode == u8(Rcode.NX_Domain)
 	for i in 0 ..< total {
 		type, fixed, next, rec_ok := skip_record(msg, pos)
 		if fixed == 0 {
