@@ -27,13 +27,7 @@ R_TIMEOUT :: 2 * time.Second
 
 @(private = "file")
 refused_query :: proc() -> []u8 {
-	query := dns.Message {
-		id       = 0x6220,
-		question = []dns.Question{{name = "example.com.", type = .A, class = .IN}},
-	}
-	query.flags.rd = true
-	wire, _, _ := dns.encode_message(query, context.temp_allocator)
-	return wire
+	return example_query(0x6220, edns = false)
 }
 
 @(private = "file")
@@ -69,9 +63,14 @@ test_a_refused_udp_upstream_fails_at_once :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, linux.connect(fd, &to), linux.Errno.NONE)
 	probe: [4]u8
-	_, _ = linux.send(fd, probe[:], {})
+	if _, sent := linux.send(fd, probe[:], {}); !testing.expectf(t, sent == .NONE, "cannot send the probe: %v", sent) {
+		return
+	}
 	tv := linux.Time_Val{seconds = 1}
-	_ = linux.setsockopt(fd, linux.SOL_SOCKET, linux.Socket_Option.RCVTIMEO, &tv)
+	// Unbounded, a refusal that never came would leave the read below waiting.
+	if bounded := linux.setsockopt(fd, linux.SOL_SOCKET, linux.Socket_Option.RCVTIMEO, &tv); !testing.expectf(t, bounded == .NONE, "cannot bound the probe's read: %v", bounded) {
+		return
+	}
 	_, rerr := linux.recv(fd, probe[:], {})
 	if !testing.expectf(t, rerr == .ECONNREFUSED, "a connected probe to the closed port read %v, not a refusal", rerr) {
 		return
@@ -82,12 +81,10 @@ test_a_refused_udp_upstream_fails_at_once :: proc(t: ^testing.T) {
 		return
 	}
 	defer destroy(u)
-	started := time.tick_now()
 	resp, err := exchange(u, refused_query(), R_TIMEOUT, context.temp_allocator)
-	spent := time.tick_since(started)
-	// Refused over TCP as well, which is the verdict, and long before the timeout.
+	// Refused over TCP as well, which is the verdict. Only the refusal reaches
+	// it: the one deadline is the UDP one, which would end `.Timeout`.
 	testing.expectf(t, err == .Dial_Failed, "the exchange ended %v (%d bytes), not as a refused dial", err, len(resp))
-	testing.expectf(t, spent < R_TIMEOUT / 2, "the exchange took %v, where a refusal is a syscall", spent)
 	free_all(context.temp_allocator)
 }
 
@@ -107,7 +104,7 @@ echo_tcp_serve :: proc(listener: net.TCP_Socket) {
 		return
 	}
 	for {
-		frame: [2 + 512]u8
+		frame: [2 + dns.MAX_UDP_SIZE]u8
 		if read_full_tcp(client, frame[:2]) != .None {
 			return
 		}
@@ -183,12 +180,10 @@ test_a_udp_refusal_is_checked_over_tcp :: proc(t: ^testing.T) {
 	defer stop_echo(&f)
 
 	query := refused_query()
-	started := time.tick_now()
 	resp, err := exchange(f.u, query, R_TIMEOUT, context.temp_allocator)
-	spent := time.tick_since(started)
+	// The echo comes over TCP, which only the refusal leads to.
 	testing.expectf(t, err == .None, "the exchange ended %v, where the server answers over TCP", err)
 	testing.expectf(t, len(resp) == len(query), "the answer is %d bytes, not the %d echoed", len(resp), len(query))
-	testing.expectf(t, spent < R_TIMEOUT / 2, "the exchange took %v, where a refusal is a syscall", spent)
 	// Not `healthy`, which holds until `FAILURE_THRESHOLD` failures and could not see one.
 	failures := stats_of(f.u).failures
 	testing.expectf(t, failures == 0, "a refusal the server contradicted was charged against it: %d failures", failures)

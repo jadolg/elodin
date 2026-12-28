@@ -1,60 +1,63 @@
 package upstream
 
 import "core:fmt"
-import "core:net"
 import "core:sync"
 import "core:testing"
-import "core:thread"
 import "core:time"
 import "elodin:dns"
 import "elodin:h2"
 import "elodin:logx"
 import "elodin:loop"
-import "elodin:testkit"
+
+// A time a call set, and the moments read just before and after the call.
+Window_Set :: struct {
+	until, before, after: loop.Moment,
+}
+
+/*
+Expects `w.until` to lie `want` past a moment between `w.before` and `w.after`,
+less up to `early` for a length the caller cannot pin to the nanosecond. A
+`want` of zero expects `w.until` already past.
+*/
+expect_until :: proc(t: ^testing.T, w: Window_Set, want: time.Duration, what: string, early := time.Duration(0), loc := #caller_location) -> bool {
+	if want == 0 {
+		return testing.expectf(t, w.until <= w.before, "%s: set %v ahead, where nothing was asked", what, time.Duration(w.until - w.before), loc = loc)
+	}
+	lo, hi := loop.moment_add(w.before, want - early), loop.moment_add(w.after, want)
+	return testing.expectf(t, lo <= w.until && w.until <= hi, "%s: set %v past the call, want %v", what, time.Duration(w.until - w.before), want, loc = loc)
+}
 
 /*
 Run one DoH exchange over HTTP/1.1 against `reply`, and charge the upstream
-for it as `exchange` would. Hands back the kind, how long a `Retry-After` has
-the upstream left alone for, and whether it is still asked first.
+for it as `exchange` would. Hands back the kind, when a `Retry-After` leaves the
+upstream alone until with the moments around the exchange, and whether it is
+still asked first.
 */
 @(private = "file")
-throttle_on_h1_reply :: proc(t: ^testing.T, reply: string) -> (err: Error, window: time.Duration, up: bool, ok: bool) {
+throttle_on_h1_reply :: proc(t: ^testing.T, reply: string) -> (err: Error, set: Window_Set, up: bool, ok: bool) {
 	query := EXAMPLE_QUERY
-	listener, bound, listening := testkit.listen_loopback(t)
-	if !listening {
+	run, started := start_http_mock(t, reply)
+	if !started {
 		return
 	}
-	defer net.close(listener)
-	// A run that never dials still ends: the mock gives up on `accept`.
-	if serr := net.set_option(listener, .Receive_Timeout, 3 * time.Second); !testing.expectf(t, serr == nil, "cannot bound the accept: %v", serr) {
-		return
-	}
-	m := Http_Mock {
-		listener = listener,
-		reply    = reply,
-	}
-	server := thread.create_and_start_with_poly_data(&m, http_mock_once)
-	if !testing.expect(t, server != nil, "cannot start the mock") {
-		return
-	}
-	defer {
-		thread.join(server)
-		thread.destroy(server)
-	}
+	defer stop_http_mock(run)
 
-	u, made := doh_test_upstream(t, bound.port, "throttling")
+	u, made := doh_test_upstream(t, run.bound.port, "throttling")
 	if !made {
 		return
 	}
 	defer destroy(u)
 
 	resp: []u8
+	set.before = loop.moment_now()
 	resp, err = exchange_doh_h1(u, query, query, time.tick_add(loop.tick_now(), 2 * time.Second), context.temp_allocator)
 	if !testing.expectf(t, resp == nil && err != .None, "a refusal came back as an answer: %v", err) {
 		return
 	}
 	record_failure(u, err)
-	return err, max(-loop.moment_since(u.throttled_until), 0), healthy(u), true
+	set.after = loop.moment_now()
+	set.until = u.throttled_until
+	return err, set, healthy(u), true
 }
 
 /*
@@ -70,8 +73,9 @@ test_a_throttled_doh_h1_reply_parks_for_its_retry_after :: proc(t: ^testing.T) {
 	Row :: struct {
 		what:   string,
 		reply:  string,
-		err:    Error,
-		window: time.Duration,
+		err:     Error,
+		window:  time.Duration,
+		by_date: bool,
 	}
 	at, built := time.time_to_datetime(time.time_add(loop.now(), 4 * time.Minute))
 	if !testing.expect(t, built, "cannot read the clock as a date") {
@@ -90,6 +94,7 @@ test_a_throttled_doh_h1_reply_parks_for_its_retry_after :: proc(t: ^testing.T) {
 			reply = fmt.tprintf("HTTP/1.1 503 Service Unavailable\r\nRetry-After: %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", in_four_minutes),
 			err = .Unavailable,
 			window = 4 * time.Minute,
+			by_date = true,
 		},
 		{
 			what = "503 with a maintenance page and no Retry-After",
@@ -171,22 +176,15 @@ test_a_throttled_doh_h1_reply_parks_for_its_retry_after :: proc(t: ^testing.T) {
 		},
 	}
 	for row in rows {
-		err, window, up, ok := throttle_on_h1_reply(t, row.reply)
+		err, set, up, ok := throttle_on_h1_reply(t, row.reply)
 		if !ok {
 			continue
 		}
 		testing.expectf(t, err == row.err, "%s: %v, want %v", row.what, err, row.err)
-		// A date has whole seconds, and both clocks moved on a little since.
-		testing.expectf(
-			t,
-			window <= row.window && window > row.window - 2 * time.Second,
-			"%s: left alone for %v, want %v",
-			row.what,
-			window,
-			row.window,
-		)
+		// A date has whole seconds, read off the wall clock before `before`.
+		expect_until(t, set, row.window, row.what, early = 2 * time.Second if row.by_date else 0)
 		// One failure parks nothing; only the wait does.
-		testing.expectf(t, up == (row.window == 0), "%s: asked first %v with a window of %v", row.what, up, window)
+		testing.expectf(t, up == (row.window == 0), "%s: asked first %v, where the window is %v", row.what, up, row.window)
 	}
 	free_all(context.temp_allocator)
 }
@@ -223,14 +221,15 @@ since the server is taking queries again.
 test_only_an_answer_sent_after_the_refusal_lifts_a_retry_after :: proc(t: ^testing.T) {
 	u: Upstream
 	before := loop.tick_now()
+	asked := loop.moment_now()
 	note_throttled(&u, .Throttled, 429, 300)
+	noted := loop.moment_now()
 	record_failure(&u, .Throttled)
 	testing.expect(t, !healthy(&u), "asked to wait 300s, the upstream is still asked first")
 	record_success(&u, time.Millisecond, sent = before)
 	testing.expect(t, !healthy(&u), "an answer to a query sent before the refusal lifted it")
 	testing.expect(t, !answering(&u), "a member asked to be left alone is counted as answering")
-	wait := -loop.moment_since(u.throttled_until)
-	testing.expectf(t, wait > 5 * time.Minute - time.Second && wait <= 5 * time.Minute, "left alone for %v, want 5m", wait)
+	expect_until(t, {u.throttled_until, asked, noted}, 5 * time.Minute, "a 300s Retry-After")
 
 	record_success(&u, time.Millisecond, sent = time.tick_add(u.refused_at, time.Millisecond))
 	testing.expect(t, healthy(&u), "an answer to a query sent after the refusal did not lift it")
@@ -254,12 +253,7 @@ test_a_parked_member_that_answers_its_group_is_back :: proc(t: ^testing.T) {
 	if !testing.expect(t, !healthy(u), "the Retry-After did not park the member") {
 		return
 	}
-	msg := dns.Message{id = 0x3271, question = []dns.Question{{name = "throttled.example.test.", type = .A, class = .IN}}}
-	msg.flags.rd = true
-	query, _, encoded := dns.encode_message(msg, context.temp_allocator)
-	if !testing.expect_value(t, encoded, dns.Encode_Error.None) {
-		return
-	}
+	query := example_query(0x3271, name = "throttled.example.test.", edns = false)
 	ups := []^Upstream{u}
 	g := failover_group(ups, time.Second, attempts = 2)
 	resp, _, err := resolve(&g, query, context.allocator)
@@ -280,10 +274,11 @@ test_a_retry_after_does_not_lengthen_a_later_cooldown :: proc(t: ^testing.T) {
 	note_throttled(&u, .Throttled, 429, 300)
 	record_failure(&u, .Throttled)
 	record_failure(&u, .Timeout)
+	before := loop.moment_now()
 	record_failure(&u, .Timeout)
+	after := loop.moment_now()
 	testing.expect_value(t, u.failures, FAILURE_THRESHOLD)
-	cooldown := -loop.moment_since(u.down_until)
-	testing.expectf(t, cooldown <= COOLDOWN && cooldown > COOLDOWN - time.Second, "a timeout run parked for %v", cooldown)
+	expect_until(t, {u.down_until, before, after}, COOLDOWN, "a timeout run")
 }
 
 /*
@@ -294,16 +289,18 @@ what an earlier one asked for.
 @(test)
 test_a_later_shorter_retry_after_does_not_cut_a_longer_one :: proc(t: ^testing.T) {
 	u: Upstream
+	before := loop.moment_now()
 	note_throttled(&u, .Throttled, 429, 120)
+	after := loop.moment_now()
 	note_throttled(&u, .Unavailable, 503, 0)
-	wait := -loop.moment_since(u.throttled_until)
-	testing.expectf(t, wait <= 2 * time.Minute && wait > 2 * time.Minute - time.Second, "asked to wait %v after a 120s and a bare 503", wait)
+	expect_until(t, {u.throttled_until, before, after}, 2 * time.Minute, "a 120s and a bare 503")
 
 	v: Upstream
+	before = loop.moment_now()
 	note_throttled(&v, .Throttled, 429, 300)
+	after = loop.moment_now()
 	note_throttled(&v, .Throttled, 429, 120)
-	wait = -loop.moment_since(v.throttled_until)
-	testing.expectf(t, wait <= 5 * time.Minute && wait > 5 * time.Minute - time.Second, "asked to wait %v after a 300s and a 120s", wait)
+	expect_until(t, {v.throttled_until, before, after}, 5 * time.Minute, "a 300s and a 120s")
 }
 
 /*
@@ -370,9 +367,9 @@ test_a_throttled_doh_h2_reply_carries_its_retry_after :: proc(t: ^testing.T) {
 			trailers = make([dynamic]u8, 0, 16, context.temp_allocator)
 			h2.encode_header(&trailers, ":status", "200")
 		}
-		err, wait := exchange_with_head(t, interim[:], head[:], row.body, reset = row.reset, stall = row.stall, hang_up = row.hang_up, trailers = trailers[:])
+		err, set := exchange_with_head(t, interim[:], head[:], row.body, reset = row.reset, stall = row.stall, hang_up = row.hang_up, trailers = trailers[:])
 		testing.expectf(t, err == row.err, "%s: %v, want %v", row.what, err, row.err)
-		testing.expectf(t, wait <= row.wait && wait > row.wait - time.Second, "%s: asked to wait %v, want %v", row.what, wait, row.wait)
+		expect_until(t, set, row.wait, row.what)
 	}
 	free_all(context.temp_allocator)
 }

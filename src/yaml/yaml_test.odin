@@ -278,9 +278,9 @@ test_byte_size_forms :: proc(t: ^testing.T) {
 		{"64.5MiB", 0, false},
 		{"0x40", 0, false},
 		{"", 0, false},
-		// Would wrap to something small and plausible if it were let through.
+		// Past what an i64 holds, as a count and once multiplied by the unit.
 		{"9223372036854775808", 0, false},
-		{"16777216TiB", 0, false},
+		{"8589934592GiB", 0, false},
 		{"99999999999GiB", 0, false},
 	}
 
@@ -373,10 +373,9 @@ test_tab_indentation_rejected :: proc(t: ^testing.T) {
 
 @(test)
 test_mismatched_flow_close_rejected :: proc(t: ^testing.T) {
-	// A flow collection closed by the wrong bracket left the item scanner
-	// parked on the stray closer: it consumed nothing, so every turn of the
-	// loop appended one more empty scalar and the parser ate memory until the
-	// process died.
+	// A flow collection closed by the wrong bracket is refused. The item
+	// scanner consumes nothing at a stray closer, so a loop that went on past
+	// one would append an empty scalar per turn until memory ran out.
 	cases := []string{"a: [x}", "a: [1, 2}", "a: [}", "a: {k: [v}}", "a: [[1]}"}
 	for src in cases {
 		_, err := parse(src, context.temp_allocator)
@@ -387,8 +386,8 @@ test_mismatched_flow_close_rejected :: proc(t: ^testing.T) {
 
 @(test)
 test_escaped_quote_does_not_close_scalar :: proc(t: ^testing.T) {
-	// `\"` closed double-quote mode one byte early, so everything after it was
-	// read as if unquoted: a `#` became a comment and a `: ` a key separator.
+	// `\"` does not close double-quote mode: what follows it is still quoted,
+	// so a `#` is content and not a comment, and a `: ` is not a key separator.
 	root, err := parse("key: \"val\\\" # not comment\"\n", context.temp_allocator)
 	if !testing.expectf(t, err == nil, "parse failed: %v", err) {
 		return
@@ -413,8 +412,8 @@ test_escaped_quote_in_quoted_key :: proc(t: ^testing.T) {
 
 @(test)
 test_escaped_quote_in_sequence_entry :: proc(t: ^testing.T) {
-	// The `: ` inside the quoted entry made it look like `- key: value`, and the
-	// entry was parsed as a mapping instead of a scalar.
+	// The `: ` inside the quoted entry is content: the entry is a scalar, not a
+	// `- key: value` mapping.
 	root, err := parse("list:\n  - \"a\\\": b\"\n", context.temp_allocator)
 	if !testing.expectf(t, err == nil, "parse failed: %v", err) {
 		return
@@ -490,9 +489,8 @@ test_escaped_backslash_still_closes_scalar :: proc(t: ^testing.T) {
 
 @(test)
 test_block_scalar_keeps_comment_characters :: proc(t: ^testing.T) {
-	// Inside a block scalar a `#` is content, not a comment. The line scanner
-	// ran comment handling over every line before block scalars were assembled,
-	// so a whole-line comment vanished and an inline one truncated the line.
+	// Inside a block scalar a `#` is content, not a comment: neither a
+	// whole-line comment nor an inline one is stripped from the body.
 	root, err := parse("a: |\n  # not a comment\nb: |\n  text # not a comment\n", context.temp_allocator)
 	if !testing.expectf(t, err == nil, "parse failed: %v", err) {
 		return
@@ -508,8 +506,8 @@ test_block_scalar_keeps_comment_characters :: proc(t: ^testing.T) {
 
 @(test)
 test_block_scalar_keeps_blank_lines :: proc(t: ^testing.T) {
-	// Blank lines inside a block scalar are content too: they were dropped with
-	// the document's own blank lines, silently closing up the paragraphs.
+	// Blank lines inside a block scalar are content too, kept between the
+	// paragraphs rather than dropped with the document's own blank lines.
 	root, err := parse("a: |\n  one\n\n  two\n", context.temp_allocator)
 	if !testing.expectf(t, err == nil, "parse failed: %v", err) {
 		return
@@ -585,10 +583,9 @@ test_block_scalar_ends_below_its_own_indent :: proc(t: ^testing.T) {
 
 @(test)
 test_block_scalar_stops_at_its_own_indent :: proc(t: ^testing.T) {
-	// The scanner ends a block at the block's own indentation, but the read
-	// back used the key's indentation, so a content line that cleared the key
-	// while falling short of the block was swallowed into the scalar instead
-	// of ending it.
+	// The block's own indentation, not the key's, ends it when the scalar is
+	// read back as well as when it is scanned: a content line that clears the
+	// key but falls short of the block ends the scalar rather than joining it.
 	_, err := parse("a: |\n    x\n  y\nb: 2\n", context.temp_allocator)
 	testing.expectf(t, err != nil, "a line short of the block's indent should end the block")
 	if err == nil {
@@ -764,9 +761,8 @@ test_block_scalar_body_allows_tabs :: proc(t: ^testing.T) {
 
 @(test)
 test_block_scalar_blank_line_of_any_whitespace :: proc(t: ^testing.T) {
-	// A line holding only a tab is blank, not a boundary. Reading it as one
-	// ended the block early and handed the lines after it back to the comment
-	// stripper, so a `#` further down the body went missing again.
+	// A line holding only a tab is blank, not a boundary: the block goes on
+	// past it, and a `#` further down the body is still content.
 	root, err := parse("a: |\n  x\n\t\n  y # tail\nb: 2\n", context.temp_allocator)
 	if !testing.expectf(t, err == nil, "parse failed: %v", err) {
 		return
@@ -896,8 +892,7 @@ test_deep_flow_nesting_rejected :: proc(t: ^testing.T) {
 	_, err := parse(strings.to_string(b), context.temp_allocator)
 	testing.expect(t, err != nil, "deeply nested flow should be rejected")
 	if e, has := err.?; has {
-		testing.expectf(t, e.msg == "too deeply nested" || e.msg == "malformed flow collection",
-			"unexpected error: %v", e.msg)
+		testing.expect_value(t, e.msg, "too deeply nested")
 	}
 	free_all(context.temp_allocator)
 }
@@ -1215,9 +1210,13 @@ test_a_leading_byte_order_mark_is_not_content :: proc(t: ^testing.T) {
 		testing.expectf(t, ok && k == 1, "k read as %d (%v) after a BOM-led ---", k, ok)
 	}
 	// After a comment it is content: 9.1.1 puts the BOM ahead of the comments.
-	commented, _ := parse("# c\n" + BYTE_ORDER_MARK + "b: 2\n", context.temp_allocator) // lint:allow either outcome but a key named b is the point
-	_, plain_b := as_int(get(commented, "b"))
-	testing.expect(t, !plain_b, "a BOM after a comment was taken out")
+	commented, comerr := parse("# c\n" + BYTE_ORDER_MARK + "b: 2\n", context.temp_allocator)
+	if testing.expectf(t, comerr == nil, "a BOM after a comment was refused: %v", comerr) {
+		_, plain_b := as_int(get(commented, "b"))
+		testing.expect(t, !plain_b, "a BOM after a comment was taken out")
+		kept, has_kept := as_int(get(commented, BYTE_ORDER_MARK + "b"))
+		testing.expectf(t, has_kept && kept == 2, "the key with the BOM read as %d (%v)", kept, has_kept)
+	}
 	inner, ierr := parse("k: " + BYTE_ORDER_MARK + "v\n", context.temp_allocator)
 	if testing.expectf(t, ierr == nil, "a BOM in a value was refused: %v", ierr) {
 		v, ok := as_string(get(inner, "k"))

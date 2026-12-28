@@ -145,18 +145,18 @@ refusing_peer_run :: proc(p: ^Refusing_Peer) {
 
 @(private = "file")
 exchange_with_refusals :: proc(t: ^testing.T, refuse: int, allocator := context.temp_allocator) -> (err: Error, headers: int) {
-	err, headers, _ = exchange_with_peer(t, refuse, nil, nil, 0, allocator) // lint:allow a wait, not an error: only the throttling cases read it
+	err, headers, _ = exchange_with_peer(t, refuse, nil, nil, 0, allocator) // lint:allow a window, not an error: only the throttling cases read it
 	return
 }
 
 /*
 One exchange answered by the header block `head`, after the interim block
-`interim` when that is not nil, and how long a `Retry-After` it carried asks
-the upstream to wait, or zero.
+`interim` when that is not nil, and until when a `Retry-After` it carried asks
+the upstream to wait, with the moments around the exchange.
 */
 @(private)
-exchange_with_head :: proc(t: ^testing.T, interim, head: []u8, body: int, reset := false, stall := false, hang_up := false, trailers: []u8 = nil) -> (err: Error, wait: time.Duration) {
-	err, _, wait = exchange_with_peer(t, 0, interim, head, body, context.temp_allocator, reset = reset, stall = stall, hang_up = hang_up, trailers = trailers)
+exchange_with_head :: proc(t: ^testing.T, interim, head: []u8, body: int, reset := false, stall := false, hang_up := false, trailers: []u8 = nil) -> (err: Error, set: Window_Set) {
+	err, _, set = exchange_with_peer(t, 0, interim, head, body, context.temp_allocator, reset = reset, stall = stall, hang_up = hang_up, trailers = trailers)
 	return
 }
 
@@ -174,16 +174,16 @@ exchange_with_peer :: proc(
 ) -> (
 	err: Error,
 	headers: int,
-	wait: time.Duration,
+	set: Window_Set,
 ) {
 	listener, bound, listening := testkit.listen_loopback(t)
 	if !listening {
-		return .IO_Error, 0, 0
+		return .IO_Error, 0, {}
 	}
 	defer net.close(listener)
 	// Bounds the peer's accept, so a case that never dials it still joins.
 	if oerr := net.set_option(listener, .Receive_Timeout, 5 * time.Second); !testing.expectf(t, oerr == nil, "cannot bound the peer's accept: %v", oerr) {
-		return .IO_Error, 0, 0
+		return .IO_Error, 0, {}
 	}
 	p := Refusing_Peer {
 		listener = listener,
@@ -198,21 +198,21 @@ exchange_with_peer :: proc(
 	}
 	peer := thread.create_and_start_with_poly_data(&p, refusing_peer_run)
 	if !testing.expect(t, peer != nil, "cannot start the peer") {
-		return .IO_Error, 0, 0
+		return .IO_Error, 0, {}
 	}
 
 	u, made := doh_test_upstream(t, bound.port, "refusing")
 	if !made {
 		thread.join(peer)
 		thread.destroy(peer)
-		return .IO_Error, 0, 0
+		return .IO_Error, 0, {}
 	}
 
 	if _, _, connected := h2_test_conn(t, u, bound.port, 100 * time.Millisecond); !connected {
 		destroy(u)
 		thread.join(peer)
 		thread.destroy(peer)
-		return .IO_Error, 0, 0
+		return .IO_Error, 0, {}
 	}
 
 	ID :: 0x3260
@@ -220,20 +220,22 @@ exchange_with_peer :: proc(
 	body := doh_body(wire)
 
 	resp: []u8
+	set.before = loop.moment_now()
 	resp, err = exchange_doh_h2(u, wire, body, 3 * time.Second, time.tick_add(time.tick_now(), 3 * time.Second), allocator)
 	if err == .None {
 		id, has_id := dns.peek_id(resp)
 		testing.expectf(t, has_id && id == ID, "the reply came back on ID %d, not %d", id, ID)
 	}
 
-	wait = max(-loop.moment_since(u.throttled_until), 0)
+	set.after = loop.moment_now()
+	set.until = u.throttled_until
 
 	// Tears the connection down, which ends the peer's read loop.
 	destroy(u)
 	thread.join(peer)
 	thread.destroy(peer)
 	free_all(context.temp_allocator)
-	return err, sync.atomic_load(&p.headers), wait
+	return err, sync.atomic_load(&p.headers), set
 }
 
 @(test)

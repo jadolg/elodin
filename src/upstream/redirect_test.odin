@@ -55,7 +55,7 @@ hop_mock_run :: proc(m: ^Hop_Mock) {
 		}
 		delete(request)
 		sync.atomic_add(&m.served, 1)
-		_, _ = net.send_tcp(client, transmute([]u8)reply)
+		_, _ = net.send_tcp(client, transmute([]u8)reply) // lint:allow a reply lost here fails the fetch under test
 		net.close(client)
 	}
 }

@@ -117,13 +117,19 @@ core_int :: proc(s: string) -> (i64, bool) {
 	case strings.has_prefix(s, "+"):
 		s = s[1:]
 	}
-	// Guarded before each step, as `as_bytes` is: strconv wraps silently, which
-	// reads "18446744073709551617" as 1 and lets it past any range a caller
-	// checks.
+	// Bounded digit by digit rather than through strconv, which also reads `_`
+	// separators and a sign that YAML 1.2 makes strings.
+	limit := u64(max(i64)) + (1 if neg else 0)
+	if base == 10 {
+		v, in_range := netx.parse_decimal(s, limit)
+		if !in_range {
+			return 0, false
+		}
+		return -i64(v) if neg else i64(v), true
+	}
 	if s == "" {
 		return 0, false
 	}
-	limit := u64(max(i64)) + (1 if neg else 0)
 	v: u64
 	for c in transmute([]u8)s {
 		digit, is_digit := netx.hex_digit(c)
@@ -207,20 +213,11 @@ as_bytes :: proc(n: ^Node) -> (i64, bool) {
 		return 0, false
 	}
 
-	// Guarded before each step rather than after: a sum that has already wrapped
-	// is no longer a number anything can be compared against.
-	total := i64(0)
-	for i in 0 ..< digits {
-		d := i64(s[i] - '0')
-		if total > (max(i64) - d) / 10 {
-			return 0, false
-		}
-		total = total * 10 + d
-		if total > max(i64) / unit {
-			return 0, false
-		}
+	total, in_range := netx.parse_decimal(s[:digits], u64(max(i64) / unit))
+	if !in_range {
+		return 0, false
 	}
-	return total * unit, true
+	return i64(total) * unit, true
 }
 
 /*

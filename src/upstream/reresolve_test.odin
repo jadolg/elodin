@@ -22,8 +22,12 @@ Ttl_Mock :: struct {
 	ttl:    u32,
 	silent: bool,
 	asked:  int,
-	// Held before each answer, so lookups overlap.
-	delay:  time.Duration,
+	// When set, each answer waits until `done^` reaches `want`, so the lookup
+	// is still in flight while that many exchanges run; `held` is whether it
+	// got there.
+	done:   ^int,
+	want:   int,
+	held:   bool,
 	// A second A record, when set, in an order that turns with every answer.
 	also:   [4]u8,
 	// When set, the A records hang off a CNAME with this TTL.
@@ -65,8 +69,12 @@ ttl_mock_loop :: proc(m: ^Ttl_Mock) {
 		if now.silent {
 			continue
 		}
-		if now.delay > 0 {
-			time.sleep(now.delay) // lint:allow stands in for a slow bootstrap server; nothing is ordered on it
+		if now.done != nil {
+			reached :: proc(s: ^Ttl_Mock) -> bool {return sync.atomic_load(s.done) >= s.want}
+			held := testkit.wait_until(&now, reached, 5 * time.Second)
+			sync.mutex_lock(&m.mu)
+			m.held = held
+			sync.mutex_unlock(&m.mu)
 		}
 		q := msg.question[0]
 		resp := dns.make_response(msg, .Serv_Fail if now.servfail_a && q.type == .A else .No_Error, context.temp_allocator)
@@ -215,12 +223,14 @@ test_an_upstream_hostname_is_asked_again_once_its_ttl_is_past :: proc(t: ^testin
 	bootstrap := []string{net.endpoint_to_string(bound, context.temp_allocator)}
 	// A port nothing listens on at either address, so an exchange fails fast
 	// and what it dialled is all that matters.
+	making := loop.moment_now()
 	u, uerr := make_upstream(
 		config.Upstream_Spec{name = "moving", kind = .TCP, address = HOST, port = bound.port, bootstrap = bootstrap},
 		0,
 		time.Second,
 		cookies = true,
 	)
+	made := loop.moment_now()
 	if !testing.expectf(t, uerr == .None, "cannot build the member: %v", uerr) {
 		return
 	}
@@ -228,8 +238,7 @@ test_an_upstream_hostname_is_asked_again_once_its_ttl_is_past :: proc(t: ^testin
 	if !testing.expect(t, address_of(u) == net.Address(net.IP4_Address{127, 0, 0, 2}), "the hostname did not resolve at startup") {
 		return
 	}
-	left := expires_in(u)
-	testing.expectf(t, left > 299 * time.Second && left <= 300 * time.Second, "the address is held %v, where its TTL is 300s", left)
+	expect_until(t, {sync.atomic_load(&u.expires), making, made}, 300 * time.Second, "the address with a 300s TTL")
 
 	wire, _, eerr := dns.encode_message(
 		dns.Message{id = 0x6910, question = []dns.Question{{name = "example.com.", type = .A, class = .IN}}},
@@ -290,7 +299,7 @@ test_an_upstream_hostname_is_asked_again_once_its_ttl_is_past :: proc(t: ^testin
 	testing.expect(t, err != .Not_Resolved, "a failed refresh left the member unresolved")
 	testing.expect(t, ttl_mock_asked(&m) > 4, "the bootstrap was not asked past the TTL")
 	testing.expect(t, address_of(u) == net.Address(net.IP4_Address{127, 0, 0, 5}), "a failed refresh lost the address held")
-	left = expires_in(u)
+	left := expires_in(u)
 	testing.expectf(t, left > 0 && left <= BOOTSTRAP_MIN_TTL, "a failed refresh is asked again in %v", left)
 	testing.expect(t, sync.atomic_load(&u.refresh_failing), "a failed refresh was not marked, so the next would warn again")
 	// A lookup that fails while the time to ask again is still ahead, as one
@@ -310,17 +319,23 @@ test_an_upstream_hostname_is_asked_again_once_its_ttl_is_past :: proc(t: ^testin
 Refresher :: struct {
 	u:    ^Upstream,
 	wire: []u8,
+	// Exchanges returned. Atomic.
+	done: int,
 }
 
 @(private = "file")
 refresher_worker :: proc(r: ^Refresher) {
 	_, _ = exchange(r.u, r.wire, time.Second, context.temp_allocator) // lint:allow the member is a port nothing listens on; the lookups are counted
+	sync.atomic_add(&r.done, 1)
 	free_all(context.temp_allocator)
 }
 
 /*
 Exchanges that arrive together past the TTL send one lookup to the bootstrap
-servers, not one each: the rest dial the address held meanwhile.
+servers, not one each: the rest dial the address held meanwhile. The lookup is
+answered only once every other exchange has returned, so they all ran while it
+was in flight; exchanges that each waited on a lookup of their own would never
+return, and the answer would never be held for them.
 */
 @(test)
 test_one_exchange_refreshes_an_expired_address :: proc(t: ^testing.T) {
@@ -361,15 +376,15 @@ test_one_exchange_refreshes_an_expired_address :: proc(t: ^testing.T) {
 	}
 	defer delete(wire)
 
-	sync.mutex_lock(&m.mu)
-	m.addr, m.delay = {127, 0, 0, 3}, 100 * time.Millisecond
-	sync.mutex_unlock(&m.mu)
-	expire_address(u, HOST + ".")
+	workers: [8]^thread.Thread
 	r := Refresher {
 		u    = u,
 		wire = wire,
 	}
-	workers: [8]^thread.Thread
+	sync.mutex_lock(&m.mu)
+	m.addr, m.done, m.want = {127, 0, 0, 3}, &r.done, len(workers) - 1
+	sync.mutex_unlock(&m.mu)
+	expire_address(u, HOST + ".")
 	started := 0
 	for &w in workers {
 		w = thread.create_and_start_with_poly_data(&r, refresher_worker)
@@ -384,6 +399,10 @@ test_one_exchange_refreshes_an_expired_address :: proc(t: ^testing.T) {
 	// Fewer workers would be fewer exchanges arriving together.
 	testing.expect_value(t, started, len(workers))
 	testing.expect_value(t, ttl_mock_asked(&m), 2)
+	sync.mutex_lock(&m.mu)
+	held := m.held
+	sync.mutex_unlock(&m.mu)
+	testing.expect(t, held, "the other exchanges did not all return while the lookup was in flight")
 	testing.expect(t, address_of(u) == net.Address(net.IP4_Address{127, 0, 0, 3}), "the address was not refreshed")
 	testing.expect(t, !sync.atomic_load(&u.refreshing), "the refresh was left marked in progress")
 }
@@ -694,38 +713,55 @@ test_a_refresh_keeps_to_the_family_it_holds :: proc(t: ^testing.T) {
 	}
 	defer stop_udp_mock(&m, responder)
 	servers := []string{net.endpoint_to_string(bound, context.temp_allocator)}
-	deadline := time.tick_add(time.tick_now(), time.Second)
+	// A deadline of its own for each lookup, so one that ran out is not taken
+	// for a refusal; and the lookups held to A are asked one question each.
+	within :: proc() -> time.Tick {return time.tick_add(time.tick_now(), time.Second)}
+	asked := ttl_mock_asked(&m)
+	expect_asked_a_alone :: proc(t: ^testing.T, m: ^Ttl_Mock, asked: ^int, what: string, loc := #caller_location) {
+		now := ttl_mock_asked(m)
+		testing.expectf(t, now == asked^ + 1, "%s: the bootstrap was asked %d questions, not A alone", what, now - asked^, loc = loc)
+		asked^ = now
+	}
 
-	_, _, err := bootstrap_resolve(servers, "failing.invalid", deadline, net.IP4_Address{127, 0, 0, 1})
+	_, _, err := bootstrap_resolve(servers, "failing.invalid", within(), net.IP4_Address{127, 0, 0, 1})
 	testing.expect_value(t, err, Error.Not_Resolved)
+	expect_asked_a_alone(t, &m, &asked, "SERVFAIL")
 	sync.mutex_lock(&m.mu)
 	m.servfail_a, m.truncated_a = false, true
 	sync.mutex_unlock(&m.mu)
-	_, _, truncated_err := bootstrap_resolve(servers, "truncated.invalid", deadline, net.IP4_Address{127, 0, 0, 1})
+	_, _, truncated_err := bootstrap_resolve(servers, "truncated.invalid", within(), net.IP4_Address{127, 0, 0, 1})
 	testing.expectf(t, truncated_err == .Not_Resolved, "a truncated empty A answer moved the refresh to AAAA (%v)", truncated_err)
+	expect_asked_a_alone(t, &m, &asked, "truncated")
 	sync.mutex_lock(&m.mu)
 	m.truncated_a, m.cname_only = false, true
 	sync.mutex_unlock(&m.mu)
-	_, _, cname_err := bootstrap_resolve(servers, "unfollowed.invalid", deadline, net.IP4_Address{127, 0, 0, 1})
+	_, _, cname_err := bootstrap_resolve(servers, "unfollowed.invalid", within(), net.IP4_Address{127, 0, 0, 1})
 	testing.expectf(t, cname_err == .Not_Resolved, "an A answer with its CNAME unfollowed moved the refresh to AAAA (%v)", cname_err)
+	expect_asked_a_alone(t, &m, &asked, "CNAME unfollowed")
 	sync.mutex_lock(&m.mu)
 	m.cname_only, m.no_a = false, true
 	sync.mutex_unlock(&m.mu)
-	gone_addr, _, gone_err := bootstrap_resolve(servers, "gone.invalid", deadline, net.IP4_Address{127, 0, 0, 1})
+	gone_addr, _, gone_err := bootstrap_resolve(servers, "gone.invalid", within(), net.IP4_Address{127, 0, 0, 1})
 	_, gone_v6 := gone_addr.(net.IP6_Address)
 	testing.expectf(t, gone_err == .None && gone_v6, "a name with no A any more kept its refresh on A: %v (%v)", gone_addr, gone_err)
-	addr, _, first_err := bootstrap_resolve(servers, "family.invalid", deadline)
+	addr, _, first_err := bootstrap_resolve(servers, "family.invalid", within())
 	_, v6 := addr.(net.IP6_Address)
 	testing.expectf(t, first_err == .None && v6, "a first lookup did not go on to AAAA: %v (%v)", addr, first_err)
 
 	// An entry about to lapse is still held for the floor by whoever finds it.
 	sync.mutex_lock(&bootstrap_cache.mu)
-	if entry, found := &bootstrap_cache.entries["family.invalid."]; found {
+	entry, found := &bootstrap_cache.entries["family.invalid."]
+	if found {
 		entry.expires = loop.moment_add(loop.moment_now(), time.Millisecond)
 	}
 	sync.mutex_unlock(&bootstrap_cache.mu)
-	_, held, held_err := bootstrap_resolve(servers, "family.invalid", deadline)
-	testing.expectf(t, held_err == .None && held >= BOOTSTRAP_MIN_TTL, "a cached address was held %v (%v)", held, held_err)
+	if !testing.expect(t, found, "the first lookup's answer was not cached") {
+		return
+	}
+	asked = ttl_mock_asked(&m)
+	_, held, held_err := bootstrap_resolve(servers, "family.invalid", within())
+	testing.expectf(t, held_err == .None && held == BOOTSTRAP_MIN_TTL, "a cached address about to lapse was held %v (%v)", held, held_err)
+	testing.expect_value(t, ttl_mock_asked(&m), asked)
 	free_all(context.temp_allocator)
 }
 

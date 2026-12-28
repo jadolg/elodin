@@ -107,8 +107,8 @@ test_parse_prefix_refuses_what_is_not_a_network :: proc(t: ^testing.T) {
 		"192.168.0.0/16bits",
 		"192.168.0.0/1 6",
 		"192.168.0.0/",
-		// `parse_int` reads a sign and `_` separators, and wraps past 2^64: read
-		// by it, the first two are /0, every address (#640).
+		// Past 2^64, and a sign and `_` separators, which `parse_int` reads
+		// (#640): a prefix length is digits only, and at most the address's bits.
 		"0.0.0.0/18446744073709551616",
 		"::/18446744073709551616",
 		"10.0.0.0/18446744073709551624",
