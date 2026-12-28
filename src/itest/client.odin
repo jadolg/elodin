@@ -6,7 +6,6 @@ import "core:fmt"
 import "core:mem"
 import "core:net"
 import "core:strings"
-import "core:sys/posix"
 import "core:time"
 import "elodin:dns"
 import "elodin:netx"
@@ -124,8 +123,14 @@ dial_tcp :: proc(port: int, timeout := CLIENT_TIMEOUT, address: net.Address = ne
 	return Test_Conn{socket = socket}, true
 }
 
-query_tcp :: proc(tcp_port: int, query: []u8, allocator := context.allocator, timeout := CLIENT_TIMEOUT) -> Query_Result {
-	conn, ok := dial_tcp(tcp_port, timeout)
+query_tcp :: proc(
+	tcp_port: int,
+	query: []u8,
+	allocator := context.allocator,
+	timeout := CLIENT_TIMEOUT,
+	address: net.Address = net.IP4_Loopback,
+) -> Query_Result {
+	conn, ok := dial_tcp(tcp_port, timeout, address)
 	if !ok {
 		return {}
 	}
@@ -166,24 +171,46 @@ Test_Conn :: struct {
 }
 
 @(private)
-dial_tls :: proc(port: int, alpn: []string = nil) -> (conn: Test_Conn, ok: bool) {
+dial_tls :: proc(
+	port: int,
+	alpn: []string = nil,
+	ca_file := "",
+	hostname := TLS_HOSTNAME,
+) -> (
+	conn: Test_Conn,
+	ok: bool,
+) {
 	plain := dial_tcp(port) or_return
-	return tls_over(plain.socket, alpn)
+	return tls_over(plain.socket, alpn, ca_file, hostname)
 }
 
-// A TLS client session over `socket`, which is closed again if the handshake fails.
+// The name the suite's test certificate is issued for.
+TLS_HOSTNAME :: "elodin.local"
+
+/*
+A TLS client session over `socket`, which is closed again if the handshake
+fails. The peer is verified against `ca_file` under `hostname` when `ca_file`
+is set; the suite's own certificate is self-signed, so without it nothing is
+verified, and the cases are about the protocol, not the PKI.
+*/
 @(private)
-tls_over :: proc(socket: net.TCP_Socket, alpn: []string = nil) -> (conn: Test_Conn, ok: bool) {
-	// The test certificate is self-signed, so verification is off here; the
-	// point of these cases is the protocol, not the PKI.
-	ctx, cerr := tlsx.client_context(false, "", alpn, context.temp_allocator)
+tls_over :: proc(
+	socket: net.TCP_Socket,
+	alpn: []string = nil,
+	ca_file := "",
+	hostname := TLS_HOSTNAME,
+) -> (
+	conn: Test_Conn,
+	ok: bool,
+) {
+	ctx, cerr := tlsx.client_context(ca_file != "", ca_file, alpn, context.temp_allocator)
 	if cerr != .None {
 		net.close(socket)
 		return {}, false
 	}
 	defer tlsx.context_destroy(ctx)
 
-	tls_conn, terr := tlsx.client_connect(ctx, socket, "elodin.local")
+	tls_conn, terr := tlsx.client_connect(ctx, socket, hostname)
 	if terr != .None {
 		net.close(socket)
 		return {}, false
@@ -273,15 +300,6 @@ stream_read_answer :: proc(c: ^Test_Conn, allocator: mem.Allocator) -> Query_Res
 	return Query_Result{wire = out, ok = true}
 }
 
-/*
-Send `count` queries from one socket as fast as they go out, then read whatever
-comes back until the wire goes quiet.
-
-One socket and one draining pass, because the point is what the server sends in
-answer to a burst: asking query by query and waiting for each would let the
-budget refill between them, and waiting out a timeout for the ones that are
-never answered would take the rest of the afternoon.
-*/
 Flood_Result :: struct {
 	answered:  int,
 	truncated: int,
@@ -292,8 +310,18 @@ Flood_Result :: struct {
 	reset:     bool,
 }
 
-// `want` ends the drain once that many answers are in, rather than on the quiet:
-// what a caller waiting on the answers themselves passes, with `drain` its ceiling.
+/*
+Send `count` queries from one socket as fast as they go out, then read whatever
+comes back until the wire goes quiet.
+
+One socket and one draining pass, because the point is what the server sends in
+answer to a burst: asking query by query and waiting for each would let the
+budget refill between them, and waiting out a timeout for the ones that are
+never answered would take the rest of the afternoon.
+
+`want` ends the drain once that many answers are in, rather than on the quiet:
+what a caller waiting on the answers themselves passes, with `drain` its ceiling.
+*/
 udp_flood :: proc(udp_port: int, query: []u8, count: int, drain := 700 * time.Millisecond, want := 0) -> Flood_Result {
 	socket, err := net.make_unbound_udp_socket(.IP4)
 	if err != nil {
@@ -303,7 +331,7 @@ udp_flood :: proc(udp_port: int, query: []u8, count: int, drain := 700 * time.Mi
 	if net.set_option(socket, .Receive_Timeout, 50 * time.Millisecond) != nil || net.set_option(socket, .Send_Timeout, time.Second) != nil {
 		return {}
 	}
-	set_receive_buffer(socket, 4 << 20)
+	_ = netx.set_receive_buffer(socket, 4 << 20) // lint:allow a client buffer the kernel may cap; the cases do not depend on its size
 
 	send_burst(socket, query, count, net.Endpoint{address = net.IP4_Loopback, port = udp_port})
 	return drain_answers(socket, drain, want)
@@ -671,6 +699,35 @@ find_header_end :: proc(b: []u8) -> int {
 	return -1
 }
 
+// The most a mock reads of a request head before giving up on the connection.
+@(private)
+REQUEST_HEAD_MAX :: 16 * 1024
+
+// Where the head ends in `req`, -1 until it has arrived, looking only at the
+// `added` bytes the last read appended and the three before them.
+@(private)
+request_head_end :: proc(req: []u8, added: int) -> int {
+	from := max(0, len(req) - added - 3)
+	end := find_header_end(req[from:])
+	return end if end < 0 else from + end
+}
+
+// The method and target of the request line `head` starts with.
+@(private)
+request_line :: proc(head: string) -> (method, target: string, ok: bool) {
+	line_end := strings.index(head, "\r\n")
+	line := head if line_end < 0 else head[:line_end]
+	space := strings.index_byte(line, ' ')
+	if space < 0 {
+		return
+	}
+	rest := line[space + 1:]
+	if end := strings.index_byte(rest, ' '); end >= 0 {
+		rest = rest[:end]
+	}
+	return line[:space], rest, true
+}
+
 @(private)
 parse_status_line :: proc(head: string) -> (status: int, ok: bool) {
 	line_end := strings.index(head, "\r\n")
@@ -804,6 +861,14 @@ ipv6_loopback_available :: proc() -> bool {
 	return true
 }
 
+Wildcard_Flood_Result :: struct {
+	v4_answered: int,
+	v6_answered: bool,
+	// False when this machine could not send the IPv6 query at all, which the
+	// caller has to tell apart from an answer that was withheld.
+	v6_sent:     bool,
+}
+
 /*
 An IPv4 flood and then one IPv6 query, both to one port a `::` bind is serving.
 
@@ -819,14 +884,6 @@ The IPv4 side is drained first and the IPv6 reply read afterwards: it has been
 waiting in its own socket since the server sent it, so reading it last costs
 nothing and keeps the drain loop from spending its time on two timeouts.
 */
-Wildcard_Flood_Result :: struct {
-	v4_answered: int,
-	v6_answered: bool,
-	// False when this machine could not send the IPv6 query at all, which the
-	// caller has to tell apart from an answer that was withheld.
-	v6_sent:     bool,
-}
-
 wildcard_flood :: proc(udp_port: int, query: []u8, count: int, drain := 700 * time.Millisecond) -> Wildcard_Flood_Result {
 	res: Wildcard_Flood_Result
 
@@ -844,7 +901,7 @@ wildcard_flood :: proc(udp_port: int, query: []u8, count: int, drain := 700 * ti
 		if net.set_option(socket, .Receive_Timeout, 50 * time.Millisecond) != nil || net.set_option(socket, .Send_Timeout, time.Second) != nil {
 			return res
 		}
-		set_receive_buffer(socket, 4 << 20)
+		_ = netx.set_receive_buffer(socket, 4 << 20) // lint:allow a client buffer the kernel may cap; the cases do not depend on its size
 	}
 
 	out := send_burst(v4, query, count, net.Endpoint{address = net.IP4_Loopback, port = udp_port})
@@ -972,26 +1029,6 @@ raw_tls_close :: proc(conn: Raw_TLS, shutdown := true) {
 	}
 	tlsx.SSL_free(conn.ssl)
 	net.close(conn.socket)
-}
-
-/*
-Ask for a receive buffer of `bytes`, which the kernel caps at `rmem_max`, and
-say what it granted: the room datagrams are charged against on the queue, which
-Linux reports as twice what was asked for (socket(7)). 0 if it would not say.
-
-Through `setsockopt` rather than `net.set_option`: core:net's buffer-size
-option binds the value in a `case` listing several types, where it stays an
-`any`, and hands the kernel the `any`'s data pointer as the size.
-*/
-set_receive_buffer :: proc(socket: net.UDP_Socket, bytes: int) -> (granted: int) {
-	want := i32(bytes)
-	posix.setsockopt(posix.FD(socket), i32(posix.SOL_SOCKET), .RCVBUF, &want, posix.socklen_t(size_of(want)))
-	got: i32
-	size := posix.socklen_t(size_of(got))
-	if posix.getsockopt(posix.FD(socket), i32(posix.SOL_SOCKET), .RCVBUF, &got, &size) != .OK {
-		return 0
-	}
-	return int(got)
 }
 
 /*

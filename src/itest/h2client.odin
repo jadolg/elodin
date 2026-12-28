@@ -72,9 +72,9 @@ h2_over :: proc(conn: Test_Conn, settings: H2_Settings = {}, allocator := contex
 	c = new(H2_Client, allocator)
 	c.conn = conn
 	c.allocator = allocator
-	c.read_buf = make([dynamic]u8, 0, 16384, allocator)
+	c.read_buf = make([dynamic]u8, 0, h2.DEFAULT_MAX_FRAME, allocator)
 	c.results = make(map[u32]^H2_Stream_Result, 8, allocator)
-	h2.dynamic_table_init(&c.decoder, 4096, allocator)
+	h2.dynamic_table_init(&c.decoder, h2.DEFAULT_HEADER_TABLE_SIZE, allocator)
 
 	if !conn_write(&c.conn, transmute([]u8)string(h2.PREFACE)) {
 		close_conn(&c.conn)
@@ -337,7 +337,7 @@ h2_all_done :: proc(c: ^H2_Client, wanted: []u32) -> bool {
 // Read once, then consume every complete frame in the buffer.
 @(private)
 h2_pump :: proc(c: ^H2_Client) -> bool {
-	chunk: [16384]u8
+	chunk: [h2.DEFAULT_MAX_FRAME]u8
 	n, ok := conn_read(&c.conn, chunk[:])
 	if !ok {
 		return false

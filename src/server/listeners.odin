@@ -684,9 +684,11 @@ bind_udp_reader :: proc(
 		}
 	}
 	// A large receive buffer absorbs query bursts that arrive while the loop is
-	// busy. What the kernel actually granted is reported at startup:
-	// it clamps this to `net.core.rmem_max`, which is 208 KiB by default.
-	granted = set_receive_buffer(socket, buffer)
+	// busy. What the kernel actually granted is reported at startup: it clamps
+	// this to `net.core.rmem_max`, which is 208 KiB by default. Halved, because
+	// Linux reports twice what it grants, the other half being its own
+	// per-datagram bookkeeping (socket(7)).
+	granted = netx.set_receive_buffer(socket, buffer) / 2
 	// So the read loop wakes up now and then and can see `stop`.
 	if serr := net.set_option(socket, .Receive_Timeout, LISTENER_POLL); serr != nil {
 		net.close(socket)

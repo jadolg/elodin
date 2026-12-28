@@ -152,24 +152,18 @@ http_mock_conn :: proc(conn: ^Http_Mock_Conn) {
 			return
 		}
 		append(&request, ..chunk[:n])
-		if strings.contains(string(request[:]), "\r\n\r\n") {
+		if request_head_end(request[:], n) >= 0 {
 			break
 		}
-		if len(request) > 16 * 1024 {
+		if len(request) > REQUEST_HEAD_MAX {
 			return
 		}
 	}
 
-	text := string(request[:])
-	line_end := strings.index(text, "\r\n")
-	if line_end < 0 {
+	_, path, parsed := request_line(string(request[:]))
+	if !parsed {
 		return
 	}
-	parts := strings.split(text[:line_end], " ", context.temp_allocator)
-	if len(parts) < 2 {
-		return
-	}
-	path := parts[1]
 
 	body := ""
 	location := ""

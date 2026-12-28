@@ -797,10 +797,7 @@ run_h2_cases :: proc(r: ^Runner) {
 				// Each pump is bounded by the socket's read timeout.
 				hang := wait_on(&srv)
 				for !c.goaway && !stop_waiting(hang) && h2_pump(c) {}
-				res, found := h2_stream(c, 3)
-				if check(r, found, "stream 3 was never answered") {
-					check_eq_int(r, res.status, 403, "status after the reload")
-				}
+				check_eq_int(r, stream_result(r, c, 3).status, 403, "status after the reload")
 				check(r, c.goaway, "the refused connection was not sent GOAWAY")
 				check(r, c.goaway_code == .No_Error, "GOAWAY code %v, want NO_ERROR", c.goaway_code)
 				// Each read is bounded by the socket's read timeout, which ends it as an error.

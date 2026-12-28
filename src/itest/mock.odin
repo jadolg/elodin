@@ -186,6 +186,12 @@ reply_log_record :: proc(l: ^Reply_Log, reply: []u8) {
 	l.count += 1
 }
 
+// Forget every reply recorded so far, for the count; the last one stays readable.
+@(private)
+reply_log_reset :: proc(l: ^Reply_Log) {
+	l.count = 0
+}
+
 // A copy of the last reply, nil where none has gone out, and the count.
 @(private)
 reply_log_read :: proc(l: ^Reply_Log, allocator: runtime.Allocator) -> (reply: []u8, count: int) {
@@ -211,7 +217,7 @@ mock_udp_room :: proc() -> int {
 		return 0
 	}
 	defer net.close(s)
-	return set_receive_buffer(s, MOCK_UDP_RCVBUF)
+	return netx.set_receive_buffer(s, MOCK_UDP_RCVBUF)
 }
 
 mock_make :: proc(name: string, port: int) -> ^Mock {
@@ -454,7 +460,7 @@ mock_parity_all :: proc(m: ^Mock) {
 mock_reset_replies :: proc(m: ^Mock) {
 	sync.mutex_lock(&m.mu)
 	defer sync.mutex_unlock(&m.mu)
-	m.replies.count = 0
+	reply_log_reset(&m.replies)
 }
 
 @(private)
@@ -603,7 +609,7 @@ mock_start :: proc(m: ^Mock, cert_file := "", key_file := "") -> bool {
 	(#568). The kernel caps it at `net.core.rmem_max`, and `mock_hold_report`
 	names what was dropped.
 	*/
-	set_receive_buffer(udp, MOCK_UDP_RCVBUF)
+	_ = netx.set_receive_buffer(udp, MOCK_UDP_RCVBUF) // lint:allow `mock_udp_room` is what reports the room granted
 	if net.set_option(udp, .Receive_Timeout, POLL_INTERVAL) != nil || net.set_option(tcp, .Receive_Timeout, POLL_INTERVAL) != nil {
 		net.close(udp)
 		net.close(tcp)
@@ -772,11 +778,11 @@ query_cookie :: proc(query: []u8) -> (cookie: []u8, found: bool) {
 
 @(private = "file")
 cookie_is_ours :: proc(sent: []u8) -> bool {
-	if len(sent) != 8 + len(MOCK_SERVER_COOKIE) {
+	if len(sent) != dns.COOKIE_CLIENT_LEN + len(MOCK_SERVER_COOKIE) {
 		return false
 	}
 	for b, i in MOCK_SERVER_COOKIE {
-		if sent[8 + i] != b {
+		if sent[dns.COOKIE_CLIENT_LEN + i] != b {
 			return false
 		}
 	}
@@ -786,10 +792,10 @@ cookie_is_ours :: proc(sent: []u8) -> bool {
 // Echo the client half back with this mock's server cookie behind it.
 @(private = "file")
 with_cookie :: proc(sent: []u8, reply: []u8, allocator := context.allocator) -> []u8 {
-	option := make([]u8, 8 + len(MOCK_SERVER_COOKIE), context.temp_allocator)
-	copy(option[:8], sent[:min(8, len(sent))])
-	copy(option[8:], MOCK_SERVER_COOKIE)
-	out, ok := dns.ensure_edns_option(reply, .Cookie, option, 1232, allocator)
+	option := make([]u8, dns.COOKIE_CLIENT_LEN + len(MOCK_SERVER_COOKIE), context.temp_allocator)
+	copy(option[:dns.COOKIE_CLIENT_LEN], sent[:min(dns.COOKIE_CLIENT_LEN, len(sent))])
+	copy(option[dns.COOKIE_CLIENT_LEN:], MOCK_SERVER_COOKIE)
+	out, ok := dns.ensure_edns_option(reply, .Cookie, option, dns.EDNS_UDP_SIZE, allocator)
 	if !ok {
 		return reply
 	}
@@ -882,8 +888,8 @@ build_synth_a :: proc(query: []u8, addr: [4]u8, ttl: u32, allocator := context.a
 		}
 		resp.answer = answers
 	}
-	wire, _, enc_err := dns.encode_message(resp, allocator)
-	if enc_err != .None {
+	wire, truncated, enc_err := dns.encode_message(resp, allocator)
+	if enc_err != .None || truncated {
 		return build_rcode_reply(query, .Serv_Fail, allocator)
 	}
 	return wire
@@ -894,7 +900,7 @@ build_synth_a :: proc(query: []u8, addr: [4]u8, ttl: u32, allocator := context.a
 build_rcode_reply :: proc(query: []u8, rcode: dns.Rcode, allocator := context.allocator) -> []u8 {
 	if msg, err := dns.decode_message(query, context.temp_allocator); err == .None {
 		resp := dns.make_response(msg, rcode, context.temp_allocator)
-		if wire, _, enc_err := dns.encode_message(resp, allocator); enc_err == .None {
+		if wire, truncated, enc_err := dns.encode_message(resp, allocator); enc_err == .None && !truncated {
 			return wire
 		}
 	}
@@ -1269,19 +1275,7 @@ send_due :: proc(conn: ^Mock_Conn, tls: ^tlsx.Conn, held: ^[dynamic]Held_Tcp_Rep
 
 @(private = "file")
 send_framed :: proc(conn: ^Mock_Conn, tls: ^tlsx.Conn, framed: []u8) -> bool {
-	if tls != nil {
-		_, err := tlsx.write(tls, framed)
-		return err == .None
-	}
-	sent := 0
-	for sent < len(framed) {
-		n, err := net.send_tcp(conn.socket, framed[sent:])
-		if err != nil || n <= 0 {
-			return false
-		}
-		sent += n
-	}
-	return true
+	return conn_write(&Test_Conn{socket = conn.socket, tls = tls}, framed)
 }
 
 @(private = "file")

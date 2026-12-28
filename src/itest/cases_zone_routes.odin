@@ -216,7 +216,7 @@ run_route_warning_cases :: proc(r: ^Runner) {
 	{
 		// Both off: the route gives up neither, so a line naming either would be
 		// telling the operator they lost something they had already declined.
-		body := fmt.tprintf("%sdnssec:\n  enabled: false\n", ROUTE)
+		body := fmt.tprintf("%s%s", ROUTE, DNSSEC_OFF)
 		res := check_config_text(r, "route-warn-none", body)
 		if res.ok {
 			check_eq_int(r, res.exit_code, 0, "exit code")

@@ -1475,7 +1475,7 @@ pc_signed_ttl :: proc(u, e: Pw_RR, up_recs, el_recs: []Pw_RR, policy: Parity_Pol
 	if e.type == PC_RRSIG && len(e.rdata) >= 2 {
 		covered = pw_u16(e.rdata, 0)
 	}
-	now := u32(time.time_to_unix(time.now()))
+	now := u32(time.time_to_unix(time.now())) // lint:allow wall-clock: an RRSIG validity window is an instant on it
 	lo, hi := max(u32), u32(0)
 	for r in el_recs {
 		if r.type != PC_RRSIG || r.class != e.class || len(r.rdata) < 12 || !pw_names_equal_fold(r.name, e.name) {
@@ -1530,7 +1530,7 @@ cache has held it.
 */
 @(private = "file")
 pc_lapsing_ttl :: proc(c: ^Parity_Compare, u, e: Pw_RR, policy: Parity_Policy) -> string {
-	left, signed := dns.signatures_lapse(c.reference, u32(time.time_to_unix(time.now())))
+	left, signed := dns.signatures_lapse(c.reference, u32(time.time_to_unix(time.now()))) // lint:allow wall-clock: an RRSIG validity window is an instant on it
 	if !signed || left >= u.ttl {
 		return ""
 	}
@@ -1659,16 +1659,17 @@ pc_client_cookie :: proc(c: ^Parity_Compare, q: Parity_Query, el: Pw_Msg, policy
 		// where the upstream sent one - and with `cookies.upstream` off too it
 		// has none to send. A cookie here is then this server minting one it
 		// was configured not to.
-		if got, found := pw_find_option(el, u16(dns.EDNS_Option_Code.Cookie)); found {
+		if got, found := pw_option(el.opt.options, u16(dns.EDNS_Option_Code.Cookie)); found {
 			pc_add(c, .Edns, "a cookie on the answer with cookies off", "-", parity_hex(got, c.allocator), "")
 		}
 		return
 	}
-	sent, _ := pq_find_option(q, u16(dns.EDNS_Option_Code.Cookie))
-	if len(sent) < 8 {
+	// No option or a short one alike: nothing to compare a client half against.
+	sent, _ := pw_option(q.options, u16(dns.EDNS_Option_Code.Cookie)) // lint:allow absent reads as empty, which the length check refuses
+	if len(sent) < PC_COOKIE_CLIENT_LEN {
 		return
 	}
-	got, found := pw_find_option(el, u16(dns.EDNS_Option_Code.Cookie))
+	got, found := pw_option(el.opt.options, u16(dns.EDNS_Option_Code.Cookie))
 	if !found {
 		/*
 		The one answer a cookie is left off: a datagram without room for the
@@ -1827,8 +1828,8 @@ pc_opt_contents :: proc(c: ^Parity_Compare, q: Parity_Query, up, el: Pw_Msg, pol
 			values while the upstream's server cookie - the secret half - is
 			still sitting behind it.
 			*/
-			if u.code == u16(dns.EDNS_Option_Code.Cookie) && len(u.data) > 8 && len(e.data) > 8 &&
-			   slice.equal(u.data[8:], e.data[8:]) {
+			if u.code == u16(dns.EDNS_Option_Code.Cookie) && len(u.data) > PC_COOKIE_CLIENT_LEN && len(e.data) > PC_COOKIE_CLIENT_LEN &&
+			   slice.equal(u.data[PC_COOKIE_CLIENT_LEN:], e.data[PC_COOKIE_CLIENT_LEN:]) {
 				pc_add(
 					c,
 					.Edns,
@@ -1884,7 +1885,7 @@ pc_client_mintable :: proc(code: u16, q: Parity_Query, policy: Parity_Policy) ->
 		if policy.transport != .TCP && policy.transport != .DoT {
 			return false
 		}
-		_, sent := pq_find_option(q, u16(dns.EDNS_Option_Code.TCP_Keepalive))
+		_, sent := pw_option(q.options, u16(dns.EDNS_Option_Code.TCP_Keepalive))
 		return sent
 	case u16(dns.EDNS_Option_Code.Padding):
 		// Padding, sized for this client's transport (src/dns/padding.odin):
@@ -1893,7 +1894,7 @@ pc_client_mintable :: proc(code: u16, q: Parity_Query, policy: Parity_Policy) ->
 		if policy.transport != .DoT && !pg_is_doh(policy.transport) {
 			return false
 		}
-		_, sent := pq_find_option(q, u16(dns.EDNS_Option_Code.Padding))
+		_, sent := pw_option(q.options, u16(dns.EDNS_Option_Code.Padding))
 		return sent
 	case u16(dns.EDNS_Option_Code.Ext_Error): // extended DNS error, this server's own (src/server/dnssec.odin)
 		return true
@@ -1948,7 +1949,7 @@ if it falls, something started re-encoding answers that used to be forwarded.
 */
 @(private = "file")
 pc_same_but_for_id :: proc(a, b: []u8) -> bool {
-	if len(a) != len(b) || len(a) < 12 {
+	if len(a) != len(b) || len(a) < dns.HEADER_SIZE {
 		return false
 	}
 	/*
@@ -1961,13 +1962,13 @@ pc_same_but_for_id :: proc(a, b: []u8) -> bool {
 	byte inside an RDATA differs in case, and a downcased name inside RDATA is
 	exactly the kind of quiet re-encoding this statistic exists to notice.
 	*/
-	name_end, walked := pw_name_end(a, 12)
+	name_end, walked := pw_name_end(a, dns.HEADER_SIZE)
 	if !walked {
 		// No question to fold: the bytes have to match as they are.
-		name_end = 12
+		name_end = dns.HEADER_SIZE
 	}
-	header_same := slice.equal(a[2:12], b[2:12])
-	return header_same && pw_names_equal_fold(a[12:name_end], b[12:name_end]) && slice.equal(a[name_end:], b[name_end:])
+	header_same := slice.equal(a[2:dns.HEADER_SIZE], b[2:dns.HEADER_SIZE])
+	return header_same && pw_names_equal_fold(a[dns.HEADER_SIZE:name_end], b[dns.HEADER_SIZE:name_end]) && slice.equal(a[name_end:], b[name_end:])
 }
 
 /*

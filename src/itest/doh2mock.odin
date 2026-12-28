@@ -18,9 +18,10 @@ side, with elodin as the server.
 Answers over whichever protocol ALPN selects: HTTP/2 reuses the h2 package's
 own server-side Conn (the same code the doh2 listener runs), and HTTP/1.1 is a
 small POST-only responder, since httpmock.odin's is GET-only and unencrypted.
-Both paths always reply 200 with `payload`, transaction ID patched to match
-the query — elodin's own request encoding is already covered elsewhere, so
-this only needs to look like a real DoH resolver from the outside.
+By default both paths reply 200 with `payload`, transaction ID patched to match
+the query, and the fields below change that — elodin's own request encoding is
+already covered elsewhere, so this only needs to look like a real DoH resolver
+from the outside.
 */
 
 Doh2_Mock :: struct {
@@ -131,7 +132,7 @@ doh2_mock_last_reply :: proc(m: ^Doh2_Mock, allocator := context.temp_allocator)
 doh2_mock_reset_replies :: proc(m: ^Doh2_Mock) {
 	sync.mutex_lock(&m.mu)
 	defer sync.mutex_unlock(&m.mu)
-	m.replies.count = 0
+	reply_log_reset(&m.replies)
 }
 
 // Requests answered over h2 and over HTTP/1.1, so a test can tell which
@@ -256,7 +257,7 @@ doh2_handler :: proc(hc: ^h2.Conn, req: ^h2.Request) {
 		path = path[:idx]
 	}
 	if path != m.path || req.method != "POST" || len(req.body) < 2 {
-		h2.respond(hc, req.stream_id, h2.Response{status = 404})
+		_ = h2.respond(hc, req.stream_id, h2.Response{status = 404}) // lint:allow a refusal that fails leaves the client a short read, which it reports
 		return
 	}
 
@@ -284,7 +285,7 @@ doh2_handler :: proc(hc: ^h2.Conn, req: ^h2.Request) {
 		doh2_respond_raw(hc, req.stream_id, 200, body, []h2.Header_Field{{name = "age", value = m.age}}, nil, with_trailers = false)
 		return
 	}
-	h2.respond(hc, req.stream_id, h2.Response{status = 200, content_type = "application/dns-message", body = body})
+	_ = h2.respond(hc, req.stream_id, h2.Response{status = 200, content_type = "application/dns-message", body = body}) // lint:allow a reply that fails leaves the client a short read, which it reports
 }
 
 /*
@@ -316,7 +317,7 @@ doh2_respond_raw :: proc(hc: ^h2.Conn, stream_id: u32, status: int, body: []u8, 
 		append(&out, ..tail[:])
 	}
 	loop.lock(&hc.mu)
-	hc.io.write(hc.io.user, out[:])
+	_ = hc.io.write(hc.io.user, out[:]) // lint:allow frames that fail leave the client a short read, which it reports
 	loop.unlock(&hc.mu)
 }
 
@@ -336,7 +337,7 @@ doh2_respond_status :: proc(hc: ^h2.Conn, stream_id: u32, status: int, retry_aft
 	h2.write_frame_header(&out, len(head), .Headers, h2.FLAG_END_HEADERS | h2.FLAG_END_STREAM, stream_id)
 	append(&out, ..head[:])
 	loop.lock(&hc.mu)
-	hc.io.write(hc.io.user, out[:])
+	_ = hc.io.write(hc.io.user, out[:]) // lint:allow frames that fail leave the client a short read, which it reports
 	loop.unlock(&hc.mu)
 }
 
@@ -347,7 +348,8 @@ doh2_serve_http1 :: proc(conn: ^Doh2_Conn) {
 	m := conn.mock
 
 	req := make([dynamic]u8, 0, 2048, context.temp_allocator)
-	for {
+	header_end := -1
+	for header_end < 0 {
 		if sync.atomic_load(&m.stop) {
 			return
 		}
@@ -360,31 +362,19 @@ doh2_serve_http1 :: proc(conn: ^Doh2_Conn) {
 			return
 		}
 		append(&req, ..chunk[:n])
-		if strings.contains(string(req[:]), "\r\n\r\n") {
-			break
-		}
-		if len(req) > 16 * 1024 {
+		header_end = request_head_end(req[:], n)
+		if header_end < 0 && len(req) > REQUEST_HEAD_MAX {
 			return
 		}
 	}
 
-	text := string(req[:])
-	header_end := strings.index(text, "\r\n\r\n")
-	if header_end < 0 {
-		return
-	}
-	head := text[:header_end]
+	head := string(req[:header_end])
 	body := req[header_end + 4:]
 
-	line_end := strings.index(head, "\r\n")
-	if line_end < 0 {
+	method, path, parsed := request_line(head)
+	if !parsed || method != "POST" {
 		return
 	}
-	parts := strings.split(head[:line_end], " ", context.temp_allocator)
-	if len(parts) < 2 || parts[0] != "POST" {
-		return
-	}
-	path := parts[1]
 
 	content_length := header_int(head, "content-length")
 

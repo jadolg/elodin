@@ -2,6 +2,7 @@ package netx
 
 import "core:net"
 import "core:os"
+import "core:sys/posix"
 
 // The kernel's default for IPV6_V6ONLY. Unreadable is the usual default, off.
 bindv6only :: proc() -> bool {
@@ -27,4 +28,27 @@ bound_udp_socket :: proc(address: net.Address, port: int) -> (socket: net.UDP_So
 		return {}, berr
 	}
 	return socket, nil
+}
+
+/*
+Ask for a receive buffer of `bytes`, which the kernel caps at `rmem_max`, and
+say what it granted: the room datagrams are charged against on the queue, which
+Linux reports as twice what was asked for (socket(7)). 0 if it refused or would
+not say.
+
+Through `setsockopt` rather than `net.set_option`: core:net's buffer-size
+option binds the value in a `case` listing several types, where it stays an
+`any`, and hands the kernel the `any`'s data pointer as the size.
+*/
+set_receive_buffer :: proc(socket: net.UDP_Socket, bytes: int) -> (granted: int) {
+	want := i32(bytes)
+	if posix.setsockopt(posix.FD(socket), i32(posix.SOL_SOCKET), .RCVBUF, &want, posix.socklen_t(size_of(want))) != .OK {
+		return 0
+	}
+	got: i32
+	size := posix.socklen_t(size_of(got))
+	if posix.getsockopt(posix.FD(socket), i32(posix.SOL_SOCKET), .RCVBUF, &got, &size) != .OK || got <= 0 {
+		return 0
+	}
+	return int(got)
 }
