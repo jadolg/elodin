@@ -430,7 +430,7 @@ run_burst :: proc(t: ^testing.T, clients: ^[CLIENTS]Client, b: Burst = {}) -> (r
 	}
 	mock := thread.create_and_start_with_poly_data(&m, serve_mock)
 	if !testing.expect(t, mock != nil, "cannot start the mock") {
-		return {}
+		return {queries = -1}
 	}
 	key_buf: [cache.KEY_MAX]u8
 	leaders: [2]Flight
@@ -744,8 +744,9 @@ test_a_follower_is_told_whether_its_message_was_the_leaders :: proc(t: ^testing.
 	follow :: proc(leader, follower: []u8) -> bool {
 		s: Server
 		lead: Flight
+		// A setup that fails panics, as `message` does: false is a verdict.
 		if led, _ := flight_join(&s, "k", &lead); led != &lead { // lint:allow an uncounted join counts nothing
-			return false
+			panic("the first join did not lead")
 		}
 		lead.forwarded = leader
 		other: Flight
@@ -753,7 +754,7 @@ test_a_follower_is_told_whether_its_message_was_the_leaders :: proc(t: ^testing.
 		// Landed from another thread, which is what a follower waits for.
 		landing := thread.create_and_start_with_poly_data2(&s, &lead, flight_land)
 		if landing == nil {
-			return false
+			panic("cannot start the landing thread")
 		}
 		_, landed, same := flight_follow(&s, joined, 5 * time.Second, context.temp_allocator, counted = false, forwarded = follower)
 		thread.join(landing)

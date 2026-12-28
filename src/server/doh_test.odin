@@ -692,6 +692,7 @@ test_a_refusal_outlives_the_close_that_follows_it :: proc(t: ^testing.T) {
 		return
 	}
 	if !testing.expect(t, net.shutdown(client, .Send) == nil, "cannot end the stream") {
+		net.close(accepted)
 		return
 	}
 
@@ -842,6 +843,7 @@ test_a_refusal_outlives_a_body_that_is_still_arriving :: proc(t: ^testing.T) {
 	}
 	sender := thread.create_and_start_with_poly_data(&late, send_late_body)
 	if !testing.expect(t, sender != nil, "cannot start a thread") {
+		net.close(accepted)
 		return
 	}
 	defer thread.destroy(sender)
@@ -1393,6 +1395,7 @@ test_doh_a_held_connection_outside_the_allow_list_gets_nothing_but_403 :: proc(t
 		return
 	}
 	if !testing.expect(t, net.shutdown(client, .Send) == nil, "cannot end the stream") {
+		net.close(accepted)
 		return
 	}
 	if !set_wait(t, accepted, .Receive_Timeout, 500 * time.Millisecond) {

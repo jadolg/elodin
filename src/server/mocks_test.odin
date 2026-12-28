@@ -708,11 +708,13 @@ send_reply_as :: proc(socket: net.UDP_Socket, reply, query: []u8, remote: net.En
 }
 
 // `query` answered with its question and nothing else: NOERROR, no records.
-// False where it does not decode or the reply could not be built or sent.
+// False where the reply could not be built or sent. A query that does not
+// decode has no question to answer and is left unanswered, which is not a
+// failure.
 send_empty_reply :: proc(socket: net.UDP_Socket, query: []u8, remote: net.Endpoint) -> bool {
 	q, derr := dns.decode_message(query, context.temp_allocator)
 	if derr != .None {
-		return false
+		return true
 	}
 	empty, _, eerr := dns.encode_message(dns.make_response(q, .No_Error, context.temp_allocator), context.temp_allocator)
 	return eerr == .None && send_reply_as(socket, empty, query, remote)

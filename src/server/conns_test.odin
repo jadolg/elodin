@@ -337,6 +337,18 @@ start_shutdown :: proc(cm: ^Conn_Manager) -> (shutdown: ^thread.Thread, stopped:
 	return
 }
 
+// Wait for the shutdown `start_shutdown` began, or run it here where its thread
+// did not start, so every connection thread on `cm` is joined either way.
+@(private = "file")
+finish_shutdown :: proc(cm: ^Conn_Manager, shutdown: ^thread.Thread) {
+	if shutdown == nil {
+		conn_manager_shutdown(cm)
+		return
+	}
+	thread.join(shutdown)
+	thread.destroy(shutdown)
+}
+
 /*
 The gauge counts the connections the shutdown is still waiting on.
 
@@ -360,10 +372,7 @@ test_a_connection_being_joined_is_still_counted :: proc(t: ^testing.T) {
 	testing.expect_value(t, active_connections(&cm), 1)
 
 	release(&client)
-	if shutdown != nil {
-		thread.join(shutdown)
-		thread.destroy(shutdown)
-	}
+	finish_shutdown(&cm, shutdown)
 	testing.expect_value(t, active_connections(&cm), 0)
 }
 
@@ -392,10 +401,7 @@ test_a_connection_closed_during_shutdown_is_not_counted :: proc(t: ^testing.T) {
 	testing.expect_value(t, wait_for_active(&cm, 1), 1)
 
 	release(&newer)
-	if shutdown != nil {
-		thread.join(shutdown)
-		thread.destroy(shutdown)
-	}
+	finish_shutdown(&cm, shutdown)
 	testing.expect_value(t, active_connections(&cm), 0)
 }
 
