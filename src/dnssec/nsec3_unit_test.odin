@@ -107,6 +107,22 @@ n3 :: proc(owner, next: string, types: []dns.Type, flags: u8 = 0, iterations: u1
 	}
 }
 
+// The record in `zone` whose owner hashes to `owner`, one of the `H_` constants.
+@(private = "file")
+record_of :: proc(zone: []Nsec3_Rr, owner: string) -> ^Nsec3_Rr {
+	hash: [20]u8
+	n, ok := base32hex_decode(owner, hash[:])
+	if !ok {
+		panic("an NSEC3 fixture hash is not base32hex")
+	}
+	for &rec in zone {
+		if mem.compare(rec.hash, hash[:n]) == 0 {
+			return &rec
+		}
+	}
+	panic("no record in the chain has that owner hash")
+}
+
 // The whole appendix A chain, with the bit maps that zone publishes.
 @(private = "file")
 a_zone :: proc() -> []Nsec3_Rr {
@@ -309,8 +325,7 @@ test_nsec3_covering_span_wraps_at_the_end_of_the_chain :: proc(t: ^testing.T) {
 	cover, covered := nsec3_covering(zone, "w28.example.", budget_at(A_ITERATIONS))
 	testing.expect(t, covered, "a name past the last owner should fall in the wrap-around span")
 	if covered {
-		last := zone[len(zone) - 1]
-		testing.expect(t, mem.compare(cover.hash, last.hash) == 0, "the wrapping span is the last one")
+		testing.expect(t, mem.compare(cover.hash, record_of(zone, H_XX).hash) == 0, "the wrapping span is xx.example.'s")
 	}
 	free_all(context.temp_allocator)
 }
@@ -429,9 +444,8 @@ test_nsec3_opt_out_span_does_not_prove_a_name_error :: proc(t: ^testing.T) {
 	unsigned answer rather than a proven one.
 	*/
 	zone := a_zone()
-	// Index 5 is ai.example.'s record, the span holding both `nx.example.` and
-	// `*.example.`.
-	zone[5].rr.flags |= NSEC3_FLAG_OPT_OUT
+	// ai.example.'s record, the span holding both `nx.example.` and `*.example.`.
+	record_of(zone, H_AI).rr.flags |= NSEC3_FLAG_OPT_OUT
 	testing.expect_value(t, nsec3_proves_name_error(zone, "nx.example.", "example.", budget_at(A_ITERATIONS)), Proof.Opt_Out)
 	free_all(context.temp_allocator)
 }
@@ -580,7 +594,7 @@ test_nsec3_no_ds_accepts_an_opt_out_cover_and_nothing_less :: proc(t: ^testing.T
 	testing.expect_value(t, nsec3_proves_no_ds(zone, "nx.example.", "example.", budget_at(A_ITERATIONS)), Proof.Failed)
 
 	opt_out := a_zone()
-	opt_out[5].rr.flags |= NSEC3_FLAG_OPT_OUT
+	record_of(opt_out, H_AI).rr.flags |= NSEC3_FLAG_OPT_OUT
 	testing.expect_value(t, nsec3_proves_no_ds(opt_out, "nx.example.", "example.", budget_at(A_ITERATIONS)), Proof.Proven)
 	free_all(context.temp_allocator)
 }
@@ -612,7 +626,7 @@ test_nsec3_no_delegation_reads_matches_and_covers :: proc(t: ^testing.T) {
 	testing.expect(t, !absent_matched, "and nothing matched it, because the zone does not hold it")
 
 	opt_out := a_zone()
-	opt_out[5].rr.flags |= NSEC3_FLAG_OPT_OUT
+	record_of(opt_out, H_AI).rr.flags |= NSEC3_FLAG_OPT_OUT
 	covered_by_opt_out, _ := nsec3_proves_no_delegation(opt_out, "nx.example.", "example.", budget_at(A_ITERATIONS))
 	testing.expect(t, !covered_by_opt_out, "an opt-out span cannot rule a delegation out")
 	free_all(context.temp_allocator)
@@ -926,7 +940,7 @@ test_nsec3_wildcard_no_data_under_an_opt_out_cover_is_not_secure :: proc(t: ^tes
 	zone := a_zone()
 	cover, covered := nsec3_covering(zone, "foo.w.example.", budget_at(A_ITERATIONS))
 	testing.expect(t, covered, "foo.w.example. should be covered")
-	testing.expect(t, raw_data(cover.hash) != raw_data(zone[9].hash), "the cover must not be the wildcard's own record")
+	testing.expect(t, raw_data(cover.hash) != raw_data(record_of(zone, H_STAR_W).hash), "the cover must not be the wildcard's own record")
 	for &record in zone {
 		if raw_data(record.hash) == raw_data(cover.hash) {
 			record.rr.flags |= NSEC3_FLAG_OPT_OUT
@@ -945,10 +959,10 @@ test_nsec3_wildcard_no_data_reads_the_wildcard_as_the_name :: proc(t: ^testing.T
 	parent side holds. SOA is a zone apex, which says nothing about a DS.
 	*/
 	zone := a_zone()
-	zone[9].rr.types = testkit.type_bitmap(.NS) // *.w.example.
+	record_of(zone, H_STAR_W).rr.types = testkit.type_bitmap(.NS)
 	testing.expect_value(t, nsec3_proves_no_data(zone, "foo.w.example.", "example.", .A, budget_at(A_ITERATIONS)), Proof.Failed)
 	testing.expect_value(t, nsec3_proves_no_data(zone, "foo.w.example.", "example.", .DS, budget_at(A_ITERATIONS)), Proof.Proven)
-	zone[9].rr.types = testkit.type_bitmap(.NS, .SOA)
+	record_of(zone, H_STAR_W).rr.types = testkit.type_bitmap(.NS, .SOA)
 	testing.expect_value(t, nsec3_proves_no_data(zone, "foo.w.example.", "example.", .DS, budget_at(A_ITERATIONS)), Proof.Failed)
 	free_all(context.temp_allocator)
 }
@@ -963,11 +977,11 @@ test_nsec3_a_delegation_or_dname_encloses_nothing :: proc(t: ^testing.T) {
 	zone := a_zone()
 	testing.expect_value(t, nsec3_proves_no_data(zone, "foo.w.example.", "example.", .A, budget_at(A_ITERATIONS)), Proof.Proven)
 	testing.expect_value(t, nsec3_proves_name_error(zone, "nx.ai.example.", "example.", budget_at(A_ITERATIONS)), Proof.Proven)
-	zone[7].rr.types = testkit.type_bitmap(.NS) // w.example.
+	record_of(zone, H_W).rr.types = testkit.type_bitmap(.NS)
 	testing.expect_value(t, nsec3_proves_no_data(zone, "foo.w.example.", "example.", .A, budget_at(A_ITERATIONS)), Proof.Failed)
-	zone[7].rr.types = testkit.type_bitmap(.DNAME)
+	record_of(zone, H_W).rr.types = testkit.type_bitmap(.DNAME)
 	testing.expect_value(t, nsec3_proves_no_data(zone, "foo.w.example.", "example.", .A, budget_at(A_ITERATIONS)), Proof.Failed)
-	zone[5].rr.types = testkit.type_bitmap(.A, .DNAME) // ai.example.
+	record_of(zone, H_AI).rr.types = testkit.type_bitmap(.A, .DNAME)
 	testing.expect_value(t, nsec3_proves_name_error(zone, "nx.ai.example.", "example.", budget_at(A_ITERATIONS)), Proof.Failed)
 	free_all(context.temp_allocator)
 }

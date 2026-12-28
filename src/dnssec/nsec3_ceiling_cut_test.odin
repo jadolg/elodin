@@ -94,35 +94,23 @@ C3_FIXTURES := []Fixture{
 
 @(test)
 test_a_signed_cut_below_the_ceiling_is_judged_on_its_own_keys :: proc(t: ^testing.T) {
-	anchors := fixture_anchors(C3_ANCHOR)
 	now := fixture_now()
 
 	// The child's own signed answer validates: the step the ceiling could not
 	// read did not stop the walk reaching the zone that signed it.
-	v := make_validator(scenario_query, &C3_FIXTURES, Options{anchors = anchors, max_nsec3_iterations = 5})
+	v := scenario_validator(&C3_FIXTURES, C3_ANCHOR, max_nsec3_iterations = STRICT_NSEC3_ITERATIONS)
 	defer destroy_validator(v)
 	signed := validate(v, "s.e.c3test.", .A, scenario_fixture(C3_FIXTURES, "c3_answer"), now)
 	testing.expectf(t, signed.status == .Secure, "the child's signed answer should validate, got %v (%q)", signed.status, signed.reason)
 
 	// The same answer stripped of its signature is a forgery in a zone this
 	// walk read, and is called one rather than blamed on the ceiling above.
-	msg, err := dns.decode_message(scenario_fixture(C3_FIXTURES, "c3_answer"), context.temp_allocator)
-	if !testing.expect(t, err == .None, "the fixture should decode") {
-		return
-	}
-	unsigned := make([dynamic]dns.Record, context.temp_allocator)
-	for rr in msg.answer {
-		if rr.type != .RRSIG {
-			append(&unsigned, rr)
-		}
-	}
-	msg.answer = unsigned[:]
-	wire, _, encode_err := dns.encode_message(msg, context.temp_allocator)
-	if !testing.expect_value(t, encode_err, dns.Encode_Error.None) {
+	wire, stripped := without_rrsigs(t, scenario_fixture(C3_FIXTURES, "c3_answer"))
+	if !stripped {
 		return
 	}
 
-	fresh := make_validator(scenario_query, &C3_FIXTURES, Options{anchors = anchors, max_nsec3_iterations = 5})
+	fresh := scenario_validator(&C3_FIXTURES, C3_ANCHOR, max_nsec3_iterations = STRICT_NSEC3_ITERATIONS)
 	defer destroy_validator(fresh)
 	forged := validate(fresh, "s.e.c3test.", .A, wire, now)
 	testing.expectf(t, forged.status == .Bogus, "a forgery below a signed cut is bogus, got %v (%q)", forged.status, forged.reason)
@@ -153,7 +141,7 @@ telling whoever debugs a forged or broken key set to look at iteration counts.
 test_a_broken_signed_cut_below_the_ceiling_is_bogus :: proc(t: ^testing.T) {
 	anchors := fixture_anchors(C3_ANCHOR)
 
-	v := make_validator(c3_wrong_child_keys, nil, Options{anchors = anchors, max_nsec3_iterations = 5})
+	v := make_validator(c3_wrong_child_keys, nil, Options{anchors = anchors, max_nsec3_iterations = STRICT_NSEC3_ITERATIONS})
 	defer destroy_validator(v)
 	result := validate(v, "s.e.c3test.", .A, scenario_fixture(C3_FIXTURES, "c3_answer"), fixture_now())
 	testing.expectf(t, result.status == .Bogus, "a key set the signed DS does not match is bogus, got %v (%q)", result.status, result.reason)

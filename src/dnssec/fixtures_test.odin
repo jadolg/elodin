@@ -258,10 +258,35 @@ fixture_anchors :: proc(texts: ..string) -> []Trust_Anchor {
 	return anchors
 }
 
-// A validator answered from `fixtures` and anchored at `anchors`.
-scenario_validator :: proc(fixtures: ^[]Fixture, anchors: ..string) -> ^Validator {
-	return make_validator(scenario_query, fixtures, Options{anchors = fixture_anchors(..anchors)})
+// A validator answered from `fixtures` and anchored at `anchors`, with the NSEC3
+// iteration ceiling `max_nsec3_iterations` sets (zero for the default).
+scenario_validator :: proc(fixtures: ^[]Fixture, anchors: ..string, max_nsec3_iterations := 0) -> ^Validator {
+	return make_validator(scenario_query, fixtures, Options{anchors = fixture_anchors(..anchors), max_nsec3_iterations = max_nsec3_iterations})
 }
+
+/*
+`wire` with every RRSIG taken out of its answer section, re-encoded; false, with
+the failure reported, if it does not decode or encode.
+*/
+without_rrsigs :: proc(t: ^testing.T, wire: []u8, loc := #caller_location) -> (stripped: []u8, ok: bool) {
+	msg, derr := dns.decode_message(wire, context.temp_allocator)
+	if !testing.expectf(t, derr == .None, "the fixture should decode: %v", derr, loc = loc) {
+		return nil, false
+	}
+	kept := make([dynamic]dns.Record, 0, len(msg.answer), context.temp_allocator)
+	for rec in msg.answer {
+		if rec.type != .RRSIG {
+			append(&kept, rec)
+		}
+	}
+	msg.answer = kept[:]
+	enc: dns.Encode_Error
+	stripped, _, enc = dns.encode_message(msg, context.temp_allocator)
+	return stripped, testing.expectf(t, enc == .None, "the stripped answer should encode: %v", enc, loc = loc)
+}
+
+// An NSEC3 iteration ceiling under the generated zones' twelve iterations.
+STRICT_NSEC3_ITERATIONS :: 5
 
 // `wire`, the reply to `qname`'s `qtype`, validated at `now` by a fresh validator
 // answered from `fixtures` and anchored at `anchors`, gone again by the return.

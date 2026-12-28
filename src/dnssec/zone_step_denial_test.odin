@@ -68,6 +68,10 @@ nsec3_zone :: proc(nodes: []Node, salt := D_SALT, iterations: u16 = 0) -> []Nsec
 	return out
 }
 
+// An NSEC3 iteration ceiling no chain in this file is over.
+@(private = "file")
+CEILING :: 150
+
 // `denial_step`'s verdict, failing `t` if the step was cut short: a verdict cut
 // short says nothing of the denial.
 @(private = "file")
@@ -87,7 +91,7 @@ test_a_denial_of_a_name_that_is_not_there_ends_the_walk :: proc(t: ^testing.T) {
 	if !testing.expect(t, len(zone) == 2, "the chain should build") {
 		return
 	}
-	nsec3_step := uncut_step(t, nil, zone, "nx.example.", "example.", budget_at(150))
+	nsec3_step := uncut_step(t, nil, zone, "nx.example.", "example.", budget_at(CEILING))
 	testing.expect_value(t, nsec3_step, Step.Absent)
 
 	// And NSEC, where the same span answers for every name inside it, so the
@@ -97,7 +101,7 @@ test_a_denial_of_a_name_that_is_not_there_ends_the_walk :: proc(t: ^testing.T) {
 		nsec_rr("a.example.", "z.example.", {.A, .RRSIG, .NSEC}),
 		nsec_rr("z.example.", "example.", {.A, .RRSIG, .NSEC}),
 	}
-	nsec_step := uncut_step(t, nsecs, nil, "nx.example.", "example.", budget_at(150))
+	nsec_step := uncut_step(t, nsecs, nil, "nx.example.", "example.", budget_at(CEILING))
 	testing.expect_value(t, nsec_step, Step.Absent)
 	free_all(context.temp_allocator)
 }
@@ -116,7 +120,7 @@ test_a_denial_at_an_empty_non_terminal_keeps_the_walk_going :: proc(t: ^testing.
 	if !testing.expect(t, len(zone) == 3, "the chain should build") {
 		return
 	}
-	nsec3_step := uncut_step(t, nil, zone, "ent.example.", "example.", budget_at(150))
+	nsec3_step := uncut_step(t, nil, zone, "ent.example.", "example.", budget_at(CEILING))
 	testing.expect_value(t, nsec3_step, Step.No_Cut)
 
 	/*
@@ -131,7 +135,7 @@ test_a_denial_at_an_empty_non_terminal_keeps_the_walk_going :: proc(t: ^testing.
 		nsec_rr("example.", "a.ent.example.", {.NS, .SOA, .RRSIG, .NSEC, .DNSKEY}),
 		nsec_rr("a.ent.example.", "example.", {.A, .RRSIG, .NSEC}),
 	}
-	nsec_step := uncut_step(t, nsecs, nil, "ent.example.", "example.", budget_at(150))
+	nsec_step := uncut_step(t, nsecs, nil, "ent.example.", "example.", budget_at(CEILING))
 	testing.expect_value(t, nsec_step, Step.No_Cut)
 	free_all(context.temp_allocator)
 }
@@ -141,14 +145,17 @@ test_a_denial_at_an_unsigned_delegation_still_ends_the_chain :: proc(t: ^testing
 	// Neither of the two readings above: the name is there, it is delegated,
 	// and it carries no DS, which is where the chain of trust stops.
 	zone := nsec3_zone({{"example.", {.NS, .SOA, .RRSIG, .DNSKEY}}, {"sub.example.", {.NS}}})
-	nsec3_step := uncut_step(t, nil, zone, "sub.example.", "example.", budget_at(150))
+	if !testing.expect(t, len(zone) == 2, "the chain should build") {
+		return
+	}
+	nsec3_step := uncut_step(t, nil, zone, "sub.example.", "example.", budget_at(CEILING))
 	testing.expect_value(t, nsec3_step, Step.Insecure)
 
 	nsecs := []Nsec_Rr {
 		nsec_rr("example.", "sub.example.", {.NS, .SOA, .RRSIG, .NSEC, .DNSKEY}),
 		nsec_rr("sub.example.", "example.", {.NS, .NSEC}),
 	}
-	nsec_step := uncut_step(t, nsecs, nil, "sub.example.", "example.", budget_at(150))
+	nsec_step := uncut_step(t, nsecs, nil, "sub.example.", "example.", budget_at(CEILING))
 	testing.expect_value(t, nsec_step, Step.Insecure)
 	free_all(context.temp_allocator)
 }
@@ -158,7 +165,7 @@ test_a_denial_that_settles_nothing_is_refused :: proc(t: ^testing.T) {
 	// Records from some other part of the zone say nothing about this name, and
 	// "says nothing" must not be read as either answer.
 	nsecs := []Nsec_Rr{nsec_rr("a.example.", "b.example.", {.A, .RRSIG, .NSEC})}
-	out_of_zone := uncut_step(t, nsecs, nil, "q.other.", "other.", budget_at(150))
+	out_of_zone := uncut_step(t, nsecs, nil, "q.other.", "other.", budget_at(CEILING))
 	testing.expect_value(t, out_of_zone, Step.Bogus)
 	free_all(context.temp_allocator)
 }
@@ -185,14 +192,14 @@ test_a_step_whose_hashing_ran_out_is_not_read_as_an_absent_name :: proc(t: ^test
 	}
 
 	measured := Nsec3_Budget {
-		max_iterations = 150,
+		max_iterations = CEILING,
 	}
 	probe := uncut_step(t, nil, zone, "ent.example.", "example.", &measured)
 	testing.expect_value(t, probe, Step.No_Cut)
 	testing.expect(t, measured.rounds > 0, "a step that hashes nothing cannot be starved")
 
 	enough := Nsec3_Budget {
-		max_iterations = 150,
+		max_iterations = CEILING,
 		rounds         = MAX_NSEC3_ROUNDS_PER_QUERY - measured.rounds,
 	}
 	funded, funded_cut := denial_step(nil, zone, "ent.example.", "example.", &enough)
@@ -202,7 +209,7 @@ test_a_step_whose_hashing_ran_out_is_not_read_as_an_absent_name :: proc(t: ^test
 	// One round less, and the step has to say so rather than guess: `Bogus`
 	// here, which `zone_step` turns into `Indeterminate` when it sees the flag.
 	short := Nsec3_Budget {
-		max_iterations = 150,
+		max_iterations = CEILING,
 		rounds         = MAX_NSEC3_ROUNDS_PER_QUERY - measured.rounds + 1,
 	}
 	step, cut_short := denial_step(nil, zone, "ent.example.", "example.", &short)
@@ -242,8 +249,8 @@ test_a_denial_carrying_two_salts_still_fits_in_one_allowance :: proc(t: ^testing
 	old_salt := []u8{0x01, 0x02}
 	new_salt := []u8{0x11, 0x22, 0x33, 0x44}
 	iterations :: 100
-	old_chain := nsec3_zone(nodes, old_salt, iterations)
-	new_chain := nsec3_zone(nodes, new_salt, iterations)
+	old_chain := nsec3_zone(nodes, old_salt, iterations = iterations)
+	new_chain := nsec3_zone(nodes, new_salt, iterations = iterations)
 	if !testing.expect(t, len(old_chain) == len(nodes) && len(new_chain) == len(nodes), "both chains should build") {
 		return
 	}
@@ -255,7 +262,7 @@ test_a_denial_carrying_two_salts_still_fits_in_one_allowance :: proc(t: ^testing
 	}
 
 	budget := Nsec3_Budget {
-		max_iterations = 150,
+		max_iterations = CEILING,
 	}
 	// A name six labels below the apex, so the walk has ancestors to try.
 	proof := nsec3_proves_name_error(both[:], "q.r.s.t.u.v.example.", "example.", &budget)
@@ -295,7 +302,7 @@ test_a_step_that_matched_is_not_cut_short_by_someone_elses_allowance :: proc(t: 
 	// Enough for this step, and the meter already flagged by whatever came
 	// before it in the question.
 	budget := Nsec3_Budget {
-		max_iterations = 150,
+		max_iterations = CEILING,
 		spent          = 3,
 	}
 	step, cut_short := denial_step(nil, zone, "ent.example.", "example.", &budget)
@@ -330,7 +337,7 @@ test_the_deepest_walk_this_server_follows_fits_in_one_allowance :: proc(t: ^test
 		name = fmt.tprintf("n%d.%s", i, name)
 		append(&nodes, Node{name, {.A, .RRSIG}})
 	}
-	zone := nsec3_zone(nodes[:], []u8{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08}, DEFAULT_MAX_NSEC3_ITERATIONS)
+	zone := nsec3_zone(nodes[:], []u8{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08}, iterations = DEFAULT_MAX_NSEC3_ITERATIONS)
 	if !testing.expect(t, len(zone) == len(nodes), "the chain should build") {
 		return
 	}
@@ -385,8 +392,8 @@ test_a_chain_above_the_ceiling_does_not_stop_the_one_beside_it :: proc(t: ^testi
 		{"example.", {.NS, .SOA, .RRSIG, .DNSKEY}},
 		{"a.example.", {.A, .RRSIG}},
 	}
-	usable := nsec3_zone(nodes, []u8{0x0a, 0x0b}, 0)
-	leaving := nsec3_zone(nodes, []u8{0x0c, 0x0d}, 5000)
+	usable := nsec3_zone(nodes, []u8{0x0a, 0x0b}, iterations = 0)
+	leaving := nsec3_zone(nodes, []u8{0x0c, 0x0d}, iterations = 5000)
 	if !testing.expect(t, len(usable) == 2 && len(leaving) == 2, "both chains should build") {
 		return
 	}
@@ -432,7 +439,7 @@ test_a_ds_denial_above_the_ceiling_keeps_the_parents_keys :: proc(t: ^testing.T)
 		{"example.", {.NS, .SOA, .RRSIG, .DNSKEY}},
 		{"a.example.", {.A, .RRSIG}},
 	}
-	chain := nsec3_zone(nodes, []u8{0x0c, 0x0d}, 150)
+	chain := nsec3_zone(nodes, []u8{0x0c, 0x0d}, iterations = CEILING)
 	if !testing.expect(t, len(chain) == 2, "the chain should build") {
 		return
 	}
@@ -447,7 +454,7 @@ test_a_ds_denial_above_the_ceiling_keeps_the_parents_keys :: proc(t: ^testing.T)
 
 	// Readable, but the allowance is gone: undecided, as before.
 	starved := Nsec3_Budget {
-		max_iterations = 150,
+		max_iterations = CEILING,
 		rounds         = MAX_NSEC3_ROUNDS_PER_QUERY,
 	}
 	step, cut_short = denial_step(nil, chain, "sub.example.", "example.", &starved)
@@ -475,8 +482,8 @@ test_a_refused_record_does_not_downgrade_a_readable_denial :: proc(t: ^testing.T
 		{"example.", {.NS, .SOA, .RRSIG, .DNSKEY}},
 		{"sub.example.", {.NS, .DS, .RRSIG}},
 	}
-	usable := nsec3_zone(nodes, []u8{0x0a, 0x0b}, 0)
-	leaving := nsec3_zone(nodes, []u8{0x0c, 0x0d}, 5000)
+	usable := nsec3_zone(nodes, []u8{0x0a, 0x0b}, iterations = 0)
+	leaving := nsec3_zone(nodes, []u8{0x0c, 0x0d}, iterations = 5000)
 	if !testing.expect(t, len(usable) == 2 && len(leaving) == 2, "both chains should build") {
 		return
 	}

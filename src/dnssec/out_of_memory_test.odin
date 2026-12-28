@@ -268,11 +268,8 @@ test_a_key_set_the_heap_refuses_is_not_cached_short :: proc(t: ^testing.T) {
 		if refresh {
 			cache_put(v, nil, "com.", .Secure, keys[:], MAX_ZONE_TTL, loop.moment_now())
 		}
-		heap := v.allocator
-		f := testkit.Fail_Nth{backing = heap, fail_at = n, fail_for = run}
-		v.allocator = testkit.fail_nth(&f)
-		cache_put(v, nil, "com.", .Secure, keys[:], MAX_ZONE_TTL, loop.moment_now())
-		v.allocator = heap
+		f := testkit.Fail_Nth{backing = v.allocator, fail_at = n, fail_for = run}
+		cache_put_failing(v, &f, "com.", .Secure, keys[:], loop.moment_now())
 		entry, found := v.zones["com."]
 		if f.seen < n {
 			testing.expect(t, found, "the zone was not cached with nothing refused")
@@ -461,11 +458,8 @@ test_a_zone_that_cannot_be_named_evicts_nothing :: proc(t: ^testing.T) {
 	}
 	refused := 0
 	for n := 1; ; n += 1 {
-		heap := v.allocator
-		f := testkit.Fail_Nth{backing = heap, fail_at = n, fail_for = 1}
-		v.allocator = testkit.fail_nth(&f)
-		cache_put(v, nil, "new.example.", .Insecure, nil, MAX_ZONE_TTL, now)
-		v.allocator = heap
+		f := testkit.Fail_Nth{backing = v.allocator, fail_at = n, fail_for = 1}
+		cache_put_failing(v, &f, "new.example.", .Insecure, nil, now)
 		_, stored, _ := cache_get(v, "new.example.", now, context.temp_allocator) // lint:allow only whether the entry is held is under test
 		if f.seen < n {
 			testing.expect(t, stored, "the new zone was not cached with nothing refused")
@@ -516,13 +510,20 @@ test_a_zone_the_heap_cannot_cache_still_ends_its_memo :: proc(t: ^testing.T) {
 	if !testing.expect(t, remembered, "the memo did not hold the name to begin with") {
 		return
 	}
-	heap := v.allocator
-	f := testkit.Fail_Nth{backing = heap, fail_at = 1, fail_for = 1}
-	v.allocator = testkit.fail_nth(&f)
-	cache_put(v, nil, "sub.example.", .Insecure, nil, MAX_ZONE_TTL, now)
-	v.allocator = heap
+	f := testkit.Fail_Nth{backing = v.allocator, fail_at = 1, fail_for = 1}
+	cache_put_failing(v, &f, "sub.example.", .Insecure, nil, now)
 	_, cached, still := cache_get(v, "sub.example.", now, context.temp_allocator)
 	testing.expect(t, f.seen >= 1, "the cache took no copy to refuse")
 	testing.expect(t, !cached, "a zone the heap refused was cached")
 	testing.expect(t, !still, "the memo still calls a settled zone no cut")
+}
+
+// `cache_put` of `zone` for `MAX_ZONE_TTL` with `v`'s allocator refusing as `f`
+// says, `v.allocator` handed back after.
+@(private = "file")
+cache_put_failing :: proc(v: ^Validator, f: ^testkit.Fail_Nth, zone: string, status: Status, keys: []Dnskey, now: loop.Moment) {
+	heap := v.allocator
+	v.allocator = testkit.fail_nth(f)
+	cache_put(v, nil, zone, status, keys, MAX_ZONE_TTL, now)
+	v.allocator = heap
 }
