@@ -808,6 +808,22 @@ blocking: { enabled: false }
 	}
 }
 
+@(private = "file")
+GENERATION_FILES_PREFIX :: "/tmp/elodin-server-generation-test-files-"
+
+/*
+A `testkit.private_dir` for one test's files, with ended runs' swept first. On
+the heap: the caller removes it, then frees it. False, with the test failed,
+where none could be made.
+*/
+@(private = "file")
+generation_files_dir :: proc(t: ^testing.T, loc := #caller_location) -> (dir: string, ok: bool) {
+	testkit.sweep_private_dirs(GENERATION_FILES_PREFIX)
+	dir, ok = testkit.private_dir(GENERATION_FILES_PREFIX)
+	testing.expect(t, ok, "cannot make the test's directory", loc = loc)
+	return
+}
+
 @(test)
 test_a_reload_does_not_need_the_certificates_it_will_not_reopen :: proc(t: ^testing.T) {
 	/*
@@ -817,10 +833,14 @@ test_a_reload_does_not_need_the_certificates_it_will_not_reopen :: proc(t: ^test
 	refused over their files; the certificate reload says what it could not read.
 	Removing the files stands in for losing sight of them.
 	*/
-	cert := fmt.tprintf("/tmp/elodin-server-generation-test-cert-%d.pem", os.get_pid())
-	key := fmt.tprintf("/tmp/elodin-server-generation-test-key-%d.pem", os.get_pid())
-	defer os.remove(cert)
-	defer os.remove(key)
+	dir, made := generation_files_dir(t)
+	if !made {
+		return
+	}
+	defer delete(dir, runtime.heap_allocator())
+	defer os.remove_all(dir)
+	cert := fmt.tprintf("%s/cert.pem", dir)
+	key := fmt.tprintf("%s/key.pem", dir)
 	if !testing.expect(t, os.write_entire_file(cert, "not read by the loader") == nil && os.write_entire_file(key, "not read by the loader") == nil, "cannot write the certificate files") {
 		return
 	}
@@ -893,11 +913,16 @@ test_a_sighup_reads_a_list_file_again_with_the_configuration_unchanged :: proc(t
 	ask for it to be read, the way dnsmasq's SIGHUP reads its hosts files. Not
 	waiting for `blocking.refresh`, which is a day by default.
 	*/
-	list := fmt.tprintf("/tmp/elodin-server-generation-test-list-%d.txt", os.get_pid())
+	dir, made := generation_files_dir(t)
+	if !made {
+		return
+	}
+	defer delete(dir, runtime.heap_allocator())
+	defer os.remove_all(dir)
+	list := fmt.tprintf("%s/list.txt", dir)
 	if !testing.expect(t, os.write_entire_file(list, "||one.example^\n") == nil, "cannot write the list file") {
 		return
 	}
-	defer os.remove(list)
 	text := swap(BASE, "blocking: { enabled: false }", fmt.tprintf("blocking: {{ enabled: true, lists: [{{ name: own, file: %q }}] }}", list))
 	f, ok := boot_fixture(t, "list-file", text)
 	if !ok {

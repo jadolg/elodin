@@ -253,6 +253,9 @@ unhex :: proc(text: string, allocator := context.temp_allocator) -> []u8 {
 	return out
 }
 
+// The names `private_dir` tries before it gives up.
+PRIVATE_DIR_TRIES :: 8
+
 // The count in each `private_dir`'s name. The test runner seeds every test's
 // generator alike, so the random suffix alone repeats across tests at once.
 @(private = "file")
@@ -260,13 +263,13 @@ private_dirs_made: int
 
 /*
 A directory of this run's own: `prefix` (an absolute path's leading part) with
-the pid, this run's count of them and a random suffix appended, made by this call at mode 0700, so nothing
-can already be there and nobody else can plant anything in it, and the keys a
-test writes into it are this user's to read. Held for the run, on the heap; ""
-and false when none could be made.
+the pid, this run's count of them and a random suffix appended, made by this
+call at mode 0700, so nothing can already be there and nobody else can plant
+anything in it, and the keys a test writes into it are this user's to read.
+Held for the run, on the heap; "" and false when none could be made.
 */
 private_dir :: proc(prefix: string) -> (dir: string, ok: bool) {
-	for _ in 0 ..< 8 {
+	for _ in 0 ..< PRIVATE_DIR_TRIES {
 		made := sync.atomic_add(&private_dirs_made, 1)
 		dir = fmt.aprintf("%s%d-%d-%x", prefix, os.get_pid(), made, rand.uint64(), allocator = runtime.heap_allocator())
 		#partial switch linux.mkdir(strings.clone_to_cstring(dir, context.temp_allocator), {.IRUSR, .IWUSR, .IXUSR}) {

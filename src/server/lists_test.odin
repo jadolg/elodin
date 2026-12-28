@@ -26,7 +26,7 @@ once draw the same random suffixes for their directories: past
 */
 @(test)
 test_list_dirs_drawn_from_one_seed_are_each_made :: proc(t: ^testing.T) {
-	N :: 9
+	N :: testkit.PRIVATE_DIR_TRIES + 1
 	dirs: [N]string
 	defer for d in dirs {
 		if d != "" {
