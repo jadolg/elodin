@@ -180,7 +180,10 @@ file or symlink already at the name fails it and is appended to as it is.
 */
 @(private)
 open_log :: proc(path: string, guarded: bool) -> (f: ^os.File, created: bool, err: os.Error) {
-	cpath := strings.clone_to_cstring(path, context.temp_allocator)
+	cpath, cerr := strings.clone_to_cstring(path, context.temp_allocator)
+	if cerr != nil {
+		return nil, false, cerr
+	}
 	// NOCTTY as `os.open` sets it: a tty named here would otherwise become the
 	// controlling terminal of a session leader such as a systemd service, and
 	// its ^C or hangup would reach the process.

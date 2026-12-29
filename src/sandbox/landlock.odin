@@ -241,7 +241,10 @@ Grant :: struct {
 // path's doing, with why in `errno`; any other failure is Landlock's.
 @(private)
 add_rule :: proc(ruleset: linux.Fd, g: Grant, handled: Access_Set) -> (unopened: bool, errno: linux.Errno) {
-	cpath := strings.clone_to_cstring(g.path, context.temp_allocator)
+	cpath, cerr := strings.clone_to_cstring(g.path, context.temp_allocator)
+	if cerr != nil {
+		return true, .ENOMEM
+	}
 	fd, err := linux.open(cpath, {.PATH, .CLOEXEC})
 	if err != .NONE {
 		return true, err

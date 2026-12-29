@@ -254,12 +254,17 @@ sandbox_plan :: proc(
 The directory a log at `file` is made in: that of the file it resolves to, or,
 not made yet, of the directory it would be made in, resolved. Never the name's
 own directory, which for `/dev/stdout` led to a regular file is all of `/dev`:
-Landlock judges the file reached, not the name.
+Landlock judges the file reached, not the name. False, granting nothing, for a
+log there that does not resolve, for want of memory among other reasons.
 */
 @(private)
 log_dir_of :: proc(file: string, allocator := context.allocator) -> (string, bool) {
-	if target, ok := resolve(file, allocator); ok {
+	target, why := resolve_why(file, allocator)
+	if why == .NONE {
 		return filepath.dir(target), true
+	}
+	if why != .ENOENT {
+		return "", false
 	}
 	return resolve(filepath.dir(file), allocator)
 }
@@ -421,10 +426,25 @@ regular_or_missing :: proc(path: string) -> bool {
 // `path` with every symlink in it followed, or false when it does not resolve.
 @(private)
 resolve :: proc(path: string, allocator := context.allocator) -> (string, bool) {
+	real, why := resolve_why(path, allocator)
+	return real, why == .NONE
+}
+
+// `resolve`, with why it did not: ENOMEM where there was no room to spell `path`
+// or copy what it resolves to.
+@(private)
+resolve_why :: proc(path: string, allocator := context.allocator) -> (string, posix.Errno) {
 	buf: [posix.PATH_MAX]u8
-	cpath := strings.clone_to_cstring(path, context.temp_allocator)
-	if posix.realpath(cpath, raw_data(buf[:])) == nil {
-		return "", false
+	cpath, cerr := strings.clone_to_cstring(path, context.temp_allocator)
+	if cerr != nil {
+		return "", .ENOMEM
 	}
-	return strings.clone_from_cstring(cstring(raw_data(buf[:])), allocator), true
+	if posix.realpath(cpath, raw_data(buf[:])) == nil {
+		return "", posix.errno()
+	}
+	real, rerr := strings.clone_from_cstring(cstring(raw_data(buf[:])), allocator)
+	if rerr != nil {
+		return "", .ENOMEM
+	}
+	return real, .NONE
 }
