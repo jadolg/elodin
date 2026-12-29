@@ -1,6 +1,5 @@
 package itest
 
-import "core:encoding/endian"
 import "core:fmt"
 import "core:time"
 import "elodin:dns"
@@ -179,7 +178,8 @@ run_h2_stall_case :: proc(r: ^Runner) {
 	for id in ids {
 		res := stream_result(r, c, id)
 		check(r, !res.reset, "stream %d was reset", id)
-		check(r, len(res.body) > 2 && endian.unchecked_get_u16be(res.body) == STALL_ID, "stream %d's answer is not the one asked for", id)
+		got, read := dns.peek_id(res.body)
+		check(r, read && got == STALL_ID, "stream %d's answer is not the one asked for", id)
 	}
 }
 

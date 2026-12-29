@@ -28,6 +28,10 @@ config_h2 :: proc(r: ^Runner, udp_port, doh_port, upstream_port: int, upstream_s
 	)
 }
 
+// TXT records in the answer too big for one DATA frame.
+@(private = "file")
+BIG_ANSWERS :: 100
+
 // A name the upstream answers after `GOAWAY_DELAY`, for the GOAWAY case.
 @(private = "file")
 GOAWAY_QNAME :: "goaway.example."
@@ -81,8 +85,7 @@ run_h2_cases :: proc(r: ^Runner) {
 				check(r, res.status == 200, "stream 1 is a %d, not a 200", res.status)
 			}
 			// Until it comes or the connection ends; each read is bounded by the socket's own timeout.
-			hang := wait_on(&srv)
-			for !c.goaway && !stop_waiting(hang) && h2_pump(c) {}
+			h2_wait_goaway(c, &srv)
 			check(r, c.goaway && c.goaway_code == .No_Error, "no GOAWAY(NO_ERROR) answered the client's (seen %v, code %v)", c.goaway, c.goaway_code)
 		}
 	}
@@ -323,8 +326,7 @@ run_h2_cases :: proc(r: ^Runner) {
 			if tc.refused {
 				// The connection ends, so this returns as soon as the read fails;
 				// each pump is bounded by the socket's read timeout.
-				hang := wait_on(&srv)
-				for !c.goaway && !stop_waiting(hang) && h2_pump(c) {}
+				h2_wait_goaway(c, &srv)
 				check(r, c.goaway && c.goaway_code == .Protocol_Error, "goaway=%v (%v), want PROTOCOL_ERROR", c.goaway, c.goaway_code)
 			} else {
 				check(r, h2_send_request(c, 3, "POST", "/dns-query", query), "cannot send stream 3")
@@ -381,11 +383,13 @@ run_h2_cases :: proc(r: ^Runner) {
 
 	start_case(r, "h2: concurrent streams are answered in parallel, not in turn")
 	{
-		// The mock delays every answer, so serial handling would cost the sum of
-		// the delays and parallel handling only one of them.
+		// The mock holds every answer until four queries are waiting. A server
+		// handling the streams in turn reaches that count only with retries,
+		// once the first stream's budget has run out, so that stream is a
+		// SERVFAIL and every stream has to be a NOERROR.
 		slow_port := next_port(r)
 		slow := mock_make("h2-slow", slow_port)
-		mock_delay_all(slow, 300 * time.Millisecond, nil)
+		mock_delay_all(slow, 0, nil)
 		// Stopped whether or not it started: `mock_stop` frees a failed start too.
 		slow_ok := mock_start(slow)
 		defer mock_stop(slow)
@@ -407,25 +411,23 @@ run_h2_cases :: proc(r: ^Runner) {
 				if check(r, cok, "cannot open an h2 connection") {
 					defer h2_close(c)
 
-					started := time.tick_now()
 					ids := []u32{1, 3, 5, 7}
+					mock_hold_until(slow, len(ids))
 					for id, i in ids {
 						q := build_query(fmt.tprintf("s%d.parallel.test.", i), u16(dns.Type.A), id = u16(id))
 						check(r, h2_send_request(c, id, "POST", "/dns-query", q), "cannot send stream %d", id)
 					}
+					if !wait_held(slow, len(ids), &slow_srv) {
+						fail(r, "the streams were not all upstream at once: %s", mock_hold_report(slow))
+						mock_release_hold(slow)
+					}
 					if check(r, h2_collect(c, ids), "not every stream completed") {
-						elapsed := time.tick_since(started)
 						for id in ids {
 							res := stream_result(r, c, id)
-							check(r, res.status == 200, "stream %d status %d", id, res.status)
+							if check(r, res.status == 200, "stream %d status %d", id, res.status) {
+								check_eq_int(r, parse_header(r, res.body).rcode, int(dns.Rcode.No_Error), fmt.tprintf("rcode for stream %d", id))
+							}
 						}
-						// Four 300ms queries: serial would be about 1.2s.
-						check(
-							r,
-							elapsed < 900 * time.Millisecond,
-							"took %.0fms for four 300ms queries, so they were serialised",
-							time.duration_milliseconds(elapsed),
-						)
 					}
 				}
 			}
@@ -795,14 +797,13 @@ run_h2_cases :: proc(r: ^Runner) {
 				check(r, h2_send_request(c, 3, "POST", "/dns-query", query, then = pings[:]), "cannot send the request")
 				check(r, wait_for_log_count(&srv, NEEDLE, before + 1), "the refusal was never logged")
 				// Each pump is bounded by the socket's read timeout.
-				hang := wait_on(&srv)
-				for !c.goaway && !stop_waiting(hang) && h2_pump(c) {}
+				h2_wait_goaway(c, &srv)
 				check_eq_int(r, stream_result(r, c, 3).status, 403, "status after the reload")
 				check(r, c.goaway, "the refused connection was not sent GOAWAY")
 				check(r, c.goaway_code == .No_Error, "GOAWAY code %v, want NO_ERROR", c.goaway_code)
 				// Each read is bounded by the socket's read timeout, which ends it as an error.
 				end := tlsx.Error.None
-				hang = wait_on(&srv)
+				hang := wait_on(&srv)
 				for end == .None && !stop_waiting(hang) {
 					rest: [4096]u8
 					n, err := tlsx.read(c.conn.tls, rest[:])
@@ -834,7 +835,7 @@ frame size.
 run_h2_large_response_case :: proc(r: ^Runner) {
 	upstream_port := next_port(r)
 	mock := mock_make("h2-large", upstream_port)
-	big := big_txt_answer("big.test.", 100, context.allocator)
+	big := big_txt_answer("big.test.", BIG_ANSWERS, context.allocator)
 	mock_reply(mock, "big.test.", u16(dns.Type.TXT), big)
 	if !mock_start_or_skip(r, mock, "h2: large response") {
 		return
@@ -861,7 +862,7 @@ run_h2_large_response_case :: proc(r: ^Runner) {
 		c, cok := h2_connect(doh_port)
 		if check(r, cok, "cannot open an h2 connection") {
 			defer h2_close(c)
-			q := build_query("big.test.", u16(dns.Type.TXT), id = 0x33, edns_size = 4096)
+			q := build_query("big.test.", u16(dns.Type.TXT), id = 0x33, edns_size = dns.MAX_EDNS_UDP_SIZE)
 			check(r, h2_send_request(c, 1, "POST", "/dns-query", q), "cannot send")
 			if check(r, h2_collect(c, []u32{1}, 20 * time.Second), "stream 1 never completed") {
 				res := stream_result(r, c, 1)
@@ -870,7 +871,7 @@ run_h2_large_response_case :: proc(r: ^Runner) {
 				check(r, res.data_frames > 1, "a %d-byte body arrived in one DATA frame", len(res.body))
 				check_eq_int(r, len(res.body), len(big), "reassembled length")
 				h := parse_header(r, res.body)
-				check(r, h.ancount == 100, "answer count: got %d, want 100", h.ancount)
+				check(r, h.ancount == BIG_ANSWERS, "answer count: got %d, want %d", h.ancount, BIG_ANSWERS)
 			}
 		}
 	}

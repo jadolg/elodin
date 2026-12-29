@@ -1,6 +1,5 @@
 package itest
 
-import "core:encoding/endian"
 import "core:fmt"
 import "core:net"
 import "core:slice"
@@ -204,7 +203,7 @@ run_cookie_cases :: proc(r: ^Runner) {
 		if issued != nil {
 			check_primed(r, query_udp(udp_port, priming_query(issued, id = 0x5152)), .No_Error)
 			forged := slice.clone(issued, context.temp_allocator)
-			forged[23] ~= 0xff
+			forged[len(forged) - 1] ~= 0xff
 			check_primed(r, query_udp(udp_port, priming_query(forged, id = 0x5153)), .Bad_Cookie)
 		}
 		// Over TCP as well; the transport makes no difference to section 5.4.
@@ -295,7 +294,7 @@ run_cookie_rate_limit_cases :: proc(r: ^Runner, upstream_port: int) {
 				if n < dns.HEADER_SIZE {
 					continue
 				}
-				switch endian.unchecked_get_u16be(buf[:n]) {
+				switch id, _ := dns.peek_id(buf[:n]); id { // lint:allow a whole header was read, checked above
 				case 0x4245:
 					plain_answered = true
 				case 0x4246:
@@ -358,7 +357,7 @@ start_cookie_pair :: proc(
 }
 
 @(private = "file")
-config_upstream_cookies :: proc(udp_port, upstream_port: int, upstream_cookies: bool, client_cookies := true) -> string {
+config_upstream_cookies :: proc(udp_port, upstream_port: int, upstream_cookies, client_cookies: bool) -> string {
 	return base_config(
 		udp_port,
 		upstream_at(upstream_port),

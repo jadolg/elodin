@@ -334,6 +334,14 @@ h2_all_done :: proc(c: ^H2_Client, wanted: []u32) -> bool {
 	return true
 }
 
+// Pump `c` until a GOAWAY arrives (`c.goaway`), the connection ends, or the
+// wait on `srv` gives up.
+@(private)
+h2_wait_goaway :: proc(c: ^H2_Client, srv: ^Server) {
+	hang := wait_on(srv)
+	for !c.goaway && !stop_waiting(hang) && h2_pump(c) {}
+}
+
 // Read once, then consume every complete frame in the buffer.
 @(private)
 h2_pump :: proc(c: ^H2_Client) -> bool {

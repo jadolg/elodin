@@ -189,7 +189,7 @@ run_dnssec_cases :: proc(r: ^Runner) {
 		// The client's question by its type: the chain walk's own lookups and the
 		// Key Tag query it sends on a fiber of its own can land after it.
 		forwarded := mock_last_query_of(mock, u16(dns.Type.A))
-		if check(r, len(forwarded) > 12, "the mock saw no query") {
+		if check(r, len(forwarded) > dns.HEADER_SIZE, "the mock saw no query") {
 			check(r, parse_header(r, forwarded).cd, "the forwarded query does not set CD")
 
 			if msg, ok := decode_reply(r, forwarded); ok {
@@ -225,7 +225,7 @@ run_dnssec_cases :: proc(r: ^Runner) {
 		// The client's question by its type: the chain walk's own lookups and the
 		// Key Tag query it sends on a fiber of its own can land after it.
 		forwarded := mock_last_query_of(mock, u16(dns.Type.A))
-		if check(r, len(forwarded) > 12, "the mock saw no query") {
+		if check(r, len(forwarded) > dns.HEADER_SIZE, "the mock saw no query") {
 			if msg, ok := decode_reply(r, forwarded); ok {
 				asked := len(msg.question) == 1 && dns.name_equal_fold(msg.question[0].name, "cd-no-do.test.")
 				if check(r, asked, "the mock's last query is not this case's: %v", msg.question) {
@@ -354,7 +354,7 @@ run_dnssec_cases :: proc(r: ^Runner) {
 					if check(r, res.ok, "no response for %s", c.name) {
 						h := parse_header(r, res.wire)
 						check_eq_int(r, h.rcode, int(c.rcode), fmt.tprintf("rcode for %s", c.name))
-						check(r, len(res.wire) >= 12 && !h.ad, "AD for %s, which is not secure", c.name)
+						check(r, len(res.wire) >= dns.HEADER_SIZE && !h.ad, "AD for %s, which is not secure", c.name)
 						check_eq_int(r, extended_error(r, res.wire), c.ede, fmt.tprintf("extended DNS error for %s", c.name))
 					}
 				}
@@ -614,21 +614,10 @@ run_dnssec_config_cases :: proc(r: ^Runner) {
 		`corp.` insecure under an anchor that asked for it to be validated.
 		*/
 		port := next_port(r)
-		config := fmt.tprintf(
-			`listeners:
-  udp: {{enabled: true, address: 127.0.0.1, port: %d}}
-  tcp: {{enabled: false}}
-upstream:
-  servers: [udp://127.0.0.1:%d]
-dnssec:
-  enabled: true
-  trust_anchors:
-    - %q
-    - "corp. IN DS 1 200 2 0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"
-`,
+		config := dnssec_config(
 			port,
 			next_port(r),
-			ROOT_DS,
+			{ROOT_DS, "corp. IN DS 1 200 2 0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"},
 		)
 		srv, started := start_server_raw(r, config, port)
 		if check(r, started, "cannot start the binary") {
