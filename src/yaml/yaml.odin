@@ -73,6 +73,8 @@ Line :: struct {
 	num:      int,
 	// A block scalar's body line, which scan_block_scalar took verbatim.
 	verbatim: bool,
+	// The input ends on this line, with no line break after it.
+	no_break: bool,
 }
 
 @(private)
@@ -284,12 +286,19 @@ scan_block_scalar :: proc(p: ^Parser, rest: ^string, num: ^int, parent: int, hea
 
 	for len(rest^) > 0 {
 		line, after := take_line(rest^)
+		broken := strings.index_byte(rest^, '\n') >= 0
 		line_num := num^ + 1
 		body := strings.trim_right(line, "\r")
 		indent := leading_spaces(body)
 		content := indent < len(body)
 
 		if !content && (block_indent < 0 || indent <= block_indent) {
+			// An empty line is its line break (`l-empty`), so spaces that end
+			// the input without one are not a line.
+			if !broken {
+				rest^, num^ = after, line_num
+				continue
+			}
 			if pending == 0 {
 				pending_num = line_num
 			}
@@ -318,10 +327,12 @@ scan_block_scalar :: proc(p: ^Parser, rest: ^string, num: ^int, parent: int, hea
 			pending_num += 1
 		}
 		pending = 0
-		append(&p.lines, Line{indent = block_indent, text = body[block_indent:], num = line_num, verbatim = true})
+		append(&p.lines, Line{indent = block_indent, text = body[block_indent:], num = line_num, verbatim = true, no_break = !broken})
 		rest^, num^ = after, line_num
 	}
-	// The empty lines that end the block are its own, for `+` to keep.
+	// The empty lines that end the block are its own, for `+` to keep. A block
+	// with no content line has no indentation of its own, so they go just past
+	// `parent`, where every line of the block sits.
 	for _ in 0 ..< pending {
 		append(&p.lines, Line{indent = block_indent if block_indent >= 0 else parent + 1, text = "", num = pending_num, verbatim = true})
 		pending_num += 1
@@ -656,7 +667,8 @@ one (section 8.1.3 and 6.5) joins two lines of text with a space, writes the
 empty lines between them as breaks instead, and keeps every break next to a
 more-indented line, one starting with a space or tab. The last content line's
 break and the empty lines after it are chomped (section 8.1.1.2): strip drops
-both, clip keeps the break, keep keeps both.
+both, clip keeps the break, keep keeps both. A last line that ends the input
+has no break to keep (`b-chomped-last`).
 */
 @(private)
 block_text :: proc(p: ^Parser, lines: []Line, h: Block_Header) -> string {
@@ -691,14 +703,16 @@ block_text :: proc(p: ^Parser, lines: []Line, h: Block_Header) -> string {
 	switch h.chomp {
 	case '-':
 	case '+':
-		// The last content line's break, then one per empty line after it; with
-		// no content line, one per empty line.
-		kept := len(lines) - last if last >= 0 else len(lines)
+		// One per empty line after the last content line, and that line's own.
+		kept := len(lines) - last - 1
+		if last >= 0 && !lines[last].no_break {
+			kept += 1
+		}
 		for _ in 0 ..< kept {
 			strings.write_byte(&b, '\n')
 		}
 	case:
-		if last >= 0 {
+		if last >= 0 && !lines[last].no_break {
 			strings.write_byte(&b, '\n')
 		}
 	}

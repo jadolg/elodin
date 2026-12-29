@@ -840,6 +840,12 @@ test_block_scalars_read_as_yaml_1_2 :: proc(t: ^testing.T) {
 			want = "\nfolded line\nnext line\n  * bullet\n\n  * list\n  * lines\n\nlast line\n",
 		},
 		{name = "spec_8_21", doc = "literal: |2\n  value\n", key = "literal", want = "value\n"},
+		{name = "eof_fold_clip", doc = "a: >\n  x", key = "a", want = "x"},
+		{name = "eof_keep", doc = "a: |+\n  x", key = "a", want = "x"},
+		{name = "eof_keep_spaces_line", doc = "a: |+\n  x\n  ", key = "a", want = "x\n"},
+		{name = "eof_keep_empty_lines", doc = "a: |+\n  x\n \n ", key = "a", want = "x\n\n"},
+		{name = "eof_keep_only_spaces", doc = "a: |+\n  ", key = "a", want = ""},
+		{name = "eof_keep_only_an_empty_line", doc = "a: |+\n\n", key = "a", want = "\n"},
 	}
 	for row in rows {
 		root, err := parse(row.doc, context.temp_allocator)
@@ -919,14 +925,15 @@ test_block_scalar_line_endings_and_eof :: proc(t: ^testing.T) {
 	testing.expect(t, nok, "b missing")
 	testing.expect_value(t, n, i64(2))
 
-	// A body that runs to the end of input without a closing newline.
+	// A body that runs to the end of input without a closing newline has no
+	// final line break for clip to keep (YAML 1.2.2 `b-chomped-last`).
 	eof, eerr := parse("a: |\n  x # k", context.temp_allocator)
 	if !testing.expectf(t, eerr == nil, "parse failed: %v", eerr) {
 		return
 	}
 	e, eok := as_string(get(eof, "a"))
 	testing.expect(t, eok, "a missing at EOF")
-	testing.expect_value(t, e, "x # k\n")
+	testing.expect_value(t, e, "x # k")
 	free_all(context.temp_allocator)
 }
 
