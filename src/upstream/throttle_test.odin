@@ -10,6 +10,7 @@ import "elodin:logx"
 import "elodin:loop"
 
 // A time a call set, and the moments read just before and after the call.
+@(private)
 Window_Set :: struct {
 	until, before, after: loop.Moment,
 }
@@ -19,6 +20,7 @@ Expects `w.until` to lie `want` past a moment between `w.before` and `w.after`,
 less up to `early` for a length the caller cannot pin to the nanosecond. A
 `want` of zero expects `w.until` already past.
 */
+@(private)
 expect_until :: proc(t: ^testing.T, w: Window_Set, want: time.Duration, what: string, early := time.Duration(0), loc := #caller_location) -> bool {
 	if want == 0 {
 		return testing.expectf(t, w.until <= w.before, "%s: set %v ahead, where nothing was asked", what, time.Duration(w.until - w.before), loc = loc)

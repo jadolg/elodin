@@ -49,7 +49,8 @@ Ttl_Mock :: struct {
 }
 
 // How long a `Ttl_Mock` with `done` set waits for the exchanges before it
-// answers: as long as a bootstrap query may wait for it.
+// answers: a bootstrap query's whole time. A hold that runs to its end answers
+// too late for the query, which the refresh test reports either way.
 @(private = "file")
 TTL_MOCK_HOLD :: BOOTSTRAP_TIMEOUT
 
@@ -333,9 +334,8 @@ Refresher :: struct {
 @(private = "file")
 refresher_worker :: proc(r: ^Refresher) {
 	sync.sema_wait(&r.go)
-	// The refresh's share of this is the whole of a bootstrap query's time,
-	// which the mock's hold may take: it answers once every other worker has
-	// returned.
+	// The refresh's share of this is a bootstrap query's whole time, which the
+	// mock's hold, answering once every other worker has returned, spends.
 	_, _ = exchange(r.u, r.wire, REFRESH_SHARE * BOOTSTRAP_TIMEOUT, context.temp_allocator) // lint:allow the member is a port nothing listens on; the lookups are counted
 	sync.atomic_add(&r.done, 1)
 	free_all(context.temp_allocator)

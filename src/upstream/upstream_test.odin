@@ -253,9 +253,9 @@ test_race_worker_releases_its_scratch :: proc(t: ^testing.T) {
 An HTTP responder that serves exactly one connection and then returns.
 
 One connection is all any test here needs, and it keeps the mock free of the
-stop flag a long-running loop would want. Its accept is bounded by
-`start_http_mock`, so a client that never dials fails the test rather than
-hanging the join.
+stop flag a long-running loop would want. Its accept is bounded by a timeout on
+the listener - `start_http_mock` always sets one - so a client that never dials
+fails the test rather than hanging the join.
 */
 @(private)
 Http_Mock :: struct {
@@ -1125,9 +1125,10 @@ A chunk size too large to be an int must be refused, not narrowed.
 Read with `strconv.parse_u64_of_base`, a header of sixteen `F`s is a valid u64
 that turns negative on the way into `int`. A negative count slips past the
 body-size guard, walks the reader's position backwards and asks for a slice
-whose end precedes its start. `h2.parse_chunk_line` reads any size past the
-limit as `limit + 1` instead. The release build's bounds checks would stop that by killing the process a peer
-can reach; refusing the size is how it stays an error instead.
+whose end precedes its start. The release build's bounds checks would stop that
+by killing the process a peer can reach; refusing the size is how it stays an
+error instead. `h2.parse_chunk_line` reads any size past the limit as
+`limit + 1`, which the reader refuses.
 */
 @(test)
 test_chunk_size_too_large_is_refused :: proc(t: ^testing.T) {
