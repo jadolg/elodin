@@ -696,10 +696,16 @@ test_bad_block_scalar_headers_error :: proc(t: ^testing.T) {
 		"a: |x\n",
 		"a: |+x\n",
 		"a: >y\n",
+		// Each indicator at most once: neither the last one given nor the two
+		// digits read as one.
+		"a: |-+\n  x\n",
+		"a: >+-\n  x\n",
+		"a: |12\n   x\n",
+		"- |21\n   x\n",
 	}
 	for src in srcs {
 		_, err := parse(src, context.temp_allocator)
-		testing.expectf(t, err != nil, "%q: a `|`/`>` with trailing content is not a block header", src)
+		testing.expectf(t, err != nil, "%q: parsed, but it is not a block header YAML accepts", src)
 	}
 	free_all(context.temp_allocator)
 }
@@ -846,6 +852,14 @@ test_block_scalars_read_as_yaml_1_2 :: proc(t: ^testing.T) {
 		{name = "eof_keep_empty_lines", doc = "a: |+\n  x\n \n ", key = "a", want = "x\n\n"},
 		{name = "eof_keep_only_spaces", doc = "a: |+\n  ", key = "a", want = ""},
 		{name = "eof_keep_only_an_empty_line", doc = "a: |+\n\n", key = "a", want = "\n"},
+		// A lone CR is a line break (section 5.4), at the end of the input too.
+		{name = "eof_cr_literal", doc = "a: |\n  x\r", key = "a", want = "x\n"},
+		{name = "eof_cr_folded", doc = "a: >\r\n  x\r\n  y\r", key = "a", want = "x y\n"},
+		{name = "eof_cr_keep", doc = "a: |+\n  x\r", key = "a", want = "x\n"},
+		{name = "eof_cr_folded_keep", doc = "a: >+\n  x\r", key = "a", want = "x\n"},
+		{name = "eof_cr_keep_spaces_line", doc = "a: |+\n  x\n  \r", key = "a", want = "x\n\n"},
+		{name = "lone_cr_lines", doc = "a: |\r  x\r  y\r", key = "a", want = "x\ny\n"},
+		{name = "lone_cr_in_a_body", doc = "a: |\n  x\r  y\n", key = "a", want = "x\ny\n"},
 	}
 	for row in rows {
 		root, err := parse(row.doc, context.temp_allocator)
@@ -886,6 +900,39 @@ test_invalid_block_scalars_are_refused :: proc(t: ^testing.T) {
 		}
 		testing.expectf(t, e.line == row.line, "%s: refused at line %d (%s), want line %d", row.name, e.line, e.msg, row.line)
 	}
+
+	// A line of other white space is refused for what it is, not as a tab.
+	_, err := parse("a: |\n  x\n\u00a0\nb: 1\n", context.temp_allocator)
+	if e, has := err.?; testing.expect(t, has, "a no-break space line ending a block parsed") {
+		testing.expectf(t, e.line == 3 && e.msg != TAB_INDENT_MSG, "refused at line %d as %q", e.line, e.msg)
+	}
+}
+
+/*
+A lone CR is a line break, as CR LF and LF are (YAML 1.2.2 section 5.4,
+`b-break`), everywhere a line ends: between keys, in a sequence, after a
+comment. Read as text, it would join two lines into one value.
+*/
+@(test)
+test_a_lone_cr_is_a_line_break :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	root, err := parse("a: x # c\rb: 2\rc:\r- p\r- q\r", context.temp_allocator)
+	if !testing.expectf(t, err == nil, "parse failed: %v", err) {
+		return
+	}
+	a, aok := as_string(get(root, "a"))
+	testing.expectf(t, aok && a == "x", "a: %q", a)
+	b, bok := as_int(get(root, "b"))
+	testing.expectf(t, bok && b == 2, "b: %v", b)
+	c := items(get(root, "c"))
+	testing.expectf(t, len(c) == 2, "c has %d entries, want 2", len(c))
+
+	// A plain scalar does not run on to the next line, so a CR inside one is
+	// the line it ends, refused like any line that is not `key: value`.
+	_, perr := parse("a: x\ry\n", context.temp_allocator)
+	if e, has := perr.?; testing.expect(t, has, "a CR inside a plain scalar was read as text") {
+		testing.expect_value(t, e.line, 2)
+	}
 }
 
 @(test)
@@ -912,8 +959,8 @@ test_folded_scalar_keeps_a_leading_blank :: proc(t: ^testing.T) {
 
 @(test)
 test_block_scalar_line_endings_and_eof :: proc(t: ^testing.T) {
-	// The body is trimmed of `\r` only, where the rest of the document also
-	// loses trailing spaces and tabs, so CRLF input needs pinning separately.
+	// A CR LF is one line break, not a break and an empty line, and a body keeps
+	// its trailing spaces where the rest of the document loses them.
 	crlf, cerr := parse("a: |\r\n  x # k\r\nb: 2\r\n", context.temp_allocator)
 	if !testing.expectf(t, cerr == nil, "parse failed: %v", cerr) {
 		return

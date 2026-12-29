@@ -139,12 +139,23 @@ parse :: proc(src: string, allocator := context.allocator) -> (root: ^Node, err:
 	return root, nil
 }
 
+// A tab where indentation is expected (YAML 1.2.2 section 6.1).
 @(private)
-take_line :: proc(s: string) -> (line: string, rest: string) {
-	if idx := strings.index_byte(s, '\n'); idx >= 0 {
-		return s[:idx], s[idx + 1:]
+TAB_INDENT_MSG :: "tabs may not be used for indentation"
+
+// The first line of `s` and what follows its line break. A break is CR LF, CR or
+// LF (YAML 1.2.2 section 5.4, `b-break`); `broken` is false for a last line the
+// input ends without one.
+@(private)
+take_line :: proc(s: string) -> (line: string, rest: string, broken: bool) {
+	idx := strings.index_any(s, "\r\n")
+	if idx < 0 {
+		return s, "", false
 	}
-	return s, ""
+	if s[idx] == '\r' && idx + 1 < len(s) && s[idx + 1] == '\n' {
+		return s[:idx], s[idx + 2:], true
+	}
+	return s[:idx], s[idx + 1:], true
 }
 
 @(private)
@@ -165,20 +176,20 @@ scan_lines :: proc(p: ^Parser, src: string) -> Maybe(Error) {
 	for len(rest) > 0 || num == 0 {
 		num += 1
 		line: string
-		line, rest = take_line(rest)
+		line, rest, _ = take_line(rest)
 		// YAML 1.2.2 section 9.1.1: each document may open with a byte order
 		// mark, which is not content. One anywhere else is.
 		// And one may sit ahead of a `---`, as a file run on behind another
 		// with `cat` has it.
-		if document_start || is_document_marker(strings.trim_right(strings.trim_prefix(line, BYTE_ORDER_MARK), "\r \t")) {
+		if document_start || is_document_marker(strings.trim_right(strings.trim_prefix(line, BYTE_ORDER_MARK), " \t")) {
 			line = strings.trim_prefix(line, BYTE_ORDER_MARK)
 			document_start = false
 		}
-		line = strings.trim_right(line, "\r \t")
+		line = strings.trim_right(line, " \t")
 
 		indent := leading_spaces(line)
 		if indent < len(line) && line[indent] == '\t' {
-			return Error{num, "tabs may not be used for indentation"}
+			return Error{num, TAB_INDENT_MSG}
 		}
 
 		body := line[indent:]
@@ -278,66 +289,91 @@ The body runs until a content line short of that indentation, or not past
 (section 8.1.1.2) counts. A tab where indentation is expected is refused, as
 it is everywhere (section 6.1).
 */
+// Where `scan_block_scalar` is in a block: its indentation, -1 until known, and
+// the empty lines it has read but not yet placed.
+@(private)
+Block_Scan :: struct {
+	parent:       int,
+	block_indent: int,
+	pending:      int,
+	pending_num:  int,
+	deepest:      int,
+	deepest_num:  int,
+}
+
 @(private)
 scan_block_scalar :: proc(p: ^Parser, rest: ^string, num: ^int, parent: int, header: Block_Header) -> Maybe(Error) {
-	block_indent := parent + header.indent if header.indent > 0 else -1
-	pending, pending_num := 0, 0
-	deepest, deepest_num := 0, 0
-
+	b := Block_Scan {
+		parent       = parent,
+		block_indent = parent + header.indent if header.indent > 0 else -1,
+	}
 	for len(rest^) > 0 {
-		line, after := take_line(rest^)
-		broken := strings.index_byte(rest^, '\n') >= 0
+		body, after, broken := take_line(rest^)
 		line_num := num^ + 1
-		body := strings.trim_right(line, "\r")
 		indent := leading_spaces(body)
-		content := indent < len(body)
-
-		if !content && (block_indent < 0 || indent <= block_indent) {
-			// An empty line is its line break (`l-empty`), so spaces that end
-			// the input without one are not a line.
-			if !broken {
-				rest^, num^ = after, line_num
-				continue
-			}
-			if pending == 0 {
-				pending_num = line_num
-			}
-			pending += 1
-			if block_indent < 0 && indent > deepest {
-				deepest, deepest_num = indent, line_num
-			}
+		if indent == len(body) && (b.block_indent < 0 || indent <= b.block_indent) {
+			block_empty_line(&b, indent, line_num, broken)
 			rest^, num^ = after, line_num
 			continue
 		}
-		if block_indent < 0 && indent > parent {
-			block_indent = indent
-			if deepest > block_indent {
-				return Error{deepest_num, "a block scalar's leading empty line has more spaces than its first line"}
-			}
-		}
-		if block_indent < 0 || indent < block_indent {
-			if len(strings.trim_space(body)) == 0 {
-				return Error{line_num, "tabs may not be used for indentation"}
-			}
+		if block_line_ends(&b, body, indent, line_num) or_return {
 			break
 		}
-
-		for _ in 0 ..< pending {
-			append(&p.lines, Line{indent = block_indent, text = "", num = pending_num, verbatim = true})
-			pending_num += 1
-		}
-		pending = 0
-		append(&p.lines, Line{indent = block_indent, text = body[block_indent:], num = line_num, verbatim = true, no_break = !broken})
+		place_pending(p, &b, b.block_indent)
+		append(&p.lines, Line{indent = b.block_indent, text = body[b.block_indent:], num = line_num, verbatim = true, no_break = !broken})
 		rest^, num^ = after, line_num
 	}
 	// The empty lines that end the block are its own, for `+` to keep. A block
 	// with no content line has no indentation of its own, so they go just past
 	// `parent`, where every line of the block sits.
-	for _ in 0 ..< pending {
-		append(&p.lines, Line{indent = block_indent if block_indent >= 0 else parent + 1, text = "", num = pending_num, verbatim = true})
-		pending_num += 1
-	}
+	place_pending(p, &b, b.block_indent if b.block_indent >= 0 else parent + 1)
 	return nil
+}
+
+// An empty line is its line break (`l-empty`), so spaces that end the input
+// without one are not a line.
+@(private)
+block_empty_line :: proc(b: ^Block_Scan, indent, line_num: int, broken: bool) {
+	if !broken {
+		return
+	}
+	if b.pending == 0 {
+		b.pending_num = line_num
+	}
+	b.pending += 1
+	if b.block_indent < 0 && indent > b.deepest {
+		b.deepest, b.deepest_num = indent, line_num
+	}
+}
+
+// Whether a line with text ends the block, setting the block's indentation
+// from the first content line.
+@(private)
+block_line_ends :: proc(b: ^Block_Scan, body: string, indent, line_num: int) -> (ends: bool, err: Maybe(Error)) {
+	if b.block_indent < 0 && indent > b.parent {
+		b.block_indent = indent
+		if b.deepest > b.block_indent {
+			return false, Error{b.deepest_num, "a block scalar's leading empty line has more spaces than its first line"}
+		}
+	}
+	if b.block_indent >= 0 && indent >= b.block_indent {
+		return false, nil
+	}
+	// A line of no more than spaces and tabs is dropped by `scan_lines`, so a tab
+	// in its indentation is refused here, where it is still seen.
+	if body[indent] == '\t' {
+		return false, Error{line_num, TAB_INDENT_MSG}
+	}
+	return true, nil
+}
+
+@(private)
+place_pending :: proc(p: ^Parser, b: ^Block_Scan, indent: int) {
+	for _ in 0 ..< b.pending {
+		append(&p.lines, Line{indent = indent, text = "", num = b.pending_num, verbatim = true})
+		b.pending_num += 1
+	}
+	b.pending = 0
 }
 
 /*

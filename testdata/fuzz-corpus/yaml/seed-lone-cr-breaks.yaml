@@ -1,0 +1,6 @@
+a: x # cb: |  one  twoc: >+
+  folded
+  s:- p- qd: |
+  x  y
+e: |+
+  tail
