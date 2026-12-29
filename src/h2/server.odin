@@ -400,7 +400,10 @@ serve :: proc(c: ^Conn) {
 		// refuse it, given one write_timeout from here, its wait for `c.mu`
 		// included, however many other broadcasts on `c.cond` wake this first.
 		deadline := time.tick_add(loop.tick_now(), c.write_timeout)
-		for c.goaway_writing && loop.cond_wait_until(&c.cond, &c.mu, deadline) {
+		// The deadline checked here, as a wait can end before it (see
+		// `loop.cond_wait_until_loop`).
+		for c.goaway_writing && time.tick_diff(loop.tick_now(), deadline) > 0 {
+			_ = loop.cond_wait_until(&c.cond, &c.mu, deadline)
 		}
 		close_locked(c)
 		loop.unlock(&c.mu)

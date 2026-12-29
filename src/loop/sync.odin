@@ -105,7 +105,8 @@ waiter_wake :: proc(w: ^Waiter) {
 
 /*
 Wait for `w` to be woken, with `lock` released meanwhile and held again on the
-way out. False when the deadline passed or the fiber was cancelled first; the
+way out. False when the deadline passed or the fiber was cancelled first, or at
+once when the loop has no memory to arm the deadline's timer (see `park`); the
 waiter is then still on whatever list it was put on, for the caller to take off
 under the lock it now holds.
 */
@@ -254,7 +255,9 @@ cond_wait_loop :: proc(c: ^Cond, m: ^Mutex) {
 /*
 Wait on `c` until a signal, or `deadline`: one deadline, which a caller holding
 it over several waits hands to each of them. False when `deadline` passed before
-a signal arrived; a zero `deadline` is none.
+a signal arrived, or at once when the loop has no memory to arm its timer (see
+`park`), so a caller waits again until its own deadline; a zero `deadline` is
+none.
 */
 cond_wait_until_sync :: proc(c: ^Cond, m: ^sync.Mutex, deadline: Tick) -> bool {
 	return cond_block(c, m, nil, deadline)

@@ -40,6 +40,10 @@ Fiber :: struct {
 	// Socket calls completed in a row without giving the loop up; see `take_turn`.
 	turns:        int,
 	state:        Fiber_State,
+	// The kinds of post owed this fiber, and an owed interrupt's descriptor; see
+	// the owed fields at the end. Here for the padding after `state`. Under `mu`.
+	owed:              bit_set[Post_Kind; u8],
+	owed_interrupt_fd: linux.Fd,
 	/*
 	Moved on every time a park ends, so a wake meant for one park cannot end a
 	later one. Everything that may wake a parked fiber - a timer, an fd, a cond, a
@@ -73,6 +77,17 @@ Fiber :: struct {
 	// Live fibers of the loop, for `cancel_all`; the free list reuses `next`.
 	next, prev:   ^Fiber,
 	asan_fake:    rawptr,
+	// The next on the loop's spill list; see `Loop.spill_head`. Loop only.
+	ready_next:   ^Fiber,
+	/*
+	The posts owed this fiber that its loop's queue had no room for, one of each
+	kind (`owed`, beside `state`), and the next fiber owed some; see
+	`owe_locked`. Under the loop's `mu`.
+	*/
+	owed_next:         ^Fiber,
+	owed_wake:         u64,
+	owed_cancel:       u64,
+	owed_interrupt:    u64,
 }
 
 Fiber_State :: enum u8 {

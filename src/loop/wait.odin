@@ -18,8 +18,8 @@ Wait_Result :: enum u8 {
 	Cancelled,
 	// `interrupt` ended a wait to read the descriptor.
 	Interrupted,
-	// The descriptor cannot be waited on at all - not open, or not a kind epoll
-	// takes.
+	// The descriptor cannot be waited on at all - not open, not a kind epoll
+	// takes, or there is no memory to keep its waiters.
 	Failed,
 }
 
@@ -44,8 +44,9 @@ Fd_Waiter :: struct {
 }
 
 /*
-Wait until `fd` may be read or written, as `events` asks, or until `deadline`.
-The zero deadline is none.
+Wait until `fd` may be read or written, as `events` asks, or until `deadline`,
+or `.Timeout` at once when the loop has no memory to arm the deadline's timer
+(see `park`). The zero deadline is none.
 
 On a fiber this parks it on the loop's epoll; anywhere else - a plain thread, a
 test - it is `poll(2)` on the one descriptor, so code that waits through here
@@ -72,15 +73,16 @@ wait_fd :: proc(fd: linux.Fd, events: Events, deadline: Tick, interruptible := t
 		f.interrupted = false
 		return .Interrupted
 	}
-	// Kept in `fds` once made, waited on or not, so a wait that parks allocates
-	// nothing; `destroy` frees them.
-	w := l.fds[fd]
+	// Kept in `fds` once made, waited on or not, so a wait on a descriptor waited
+	// on before allocates nothing unless more wait on it at once than ever have;
+	// `destroy` frees them.
+	w := watch_of(l, fd)
 	if w == nil {
-		w = new(Fd_Watch, l.allocator)
-		w.waiters = make([dynamic]Fd_Waiter, 0, 2, l.allocator)
-		l.fds[fd] = w
+		return .Failed
 	}
-	append(&w.waiters, Fd_Waiter{f, f.token, events, interruptible})
+	if _, err := append(&w.waiters, Fd_Waiter{f, f.token, events, interruptible}); err != nil {
+		return .Failed
+	}
 	if !watch_update(l, fd, w) {
 		// Those already parked here are on a registration that may be gone with
 		// the descriptor; woken as `dispatch_event` wakes them for the same failure.
@@ -100,6 +102,28 @@ wait_fd :: proc(fd: linux.Fd, events: Events, deadline: Tick, interruptible := t
 	case .Timeout, .None:
 	}
 	return .Timeout
+}
+
+// `fd`'s watch, made if it has none; nil when there is no memory to make it.
+@(private)
+watch_of :: proc(l: ^Loop, fd: linux.Fd) -> ^Fd_Watch {
+	if w := l.fds[fd]; w != nil {
+		return w
+	}
+	w := new(Fd_Watch, l.allocator)
+	if w == nil {
+		return nil
+	}
+	waiters, err := make([dynamic]Fd_Waiter, 0, 2, l.allocator)
+	if err == nil {
+		w.waiters = waiters
+		if _, err = map_insert(&l.fds, fd, w); err == nil {
+			return w
+		}
+	}
+	delete(waiters)
+	free(w, l.allocator)
+	return nil
 }
 
 /*

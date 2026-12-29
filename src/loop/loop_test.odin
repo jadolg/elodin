@@ -27,10 +27,18 @@ Running :: struct {
 }
 
 // A loop running on a thread of its own, judging its timers by `clock` when one
-// is given.
+// is given, and allocating from `allocator`.
 @(private)
-start :: proc(t: ^testing.T, clock: proc "contextless" () -> Tick = nil, loc := #caller_location) -> (r: Running, ok: bool) {
-	l, made := make_loop()
+start :: proc(
+	t: ^testing.T,
+	clock: proc "contextless" () -> Tick = nil,
+	allocator := context.allocator,
+	loc := #caller_location,
+) -> (
+	r: Running,
+	ok: bool,
+) {
+	l, made := make_loop(allocator)
 	if !testing.expect(t, made, "no loop", loc = loc) {
 		return {}, false
 	}
@@ -90,6 +98,18 @@ wait_until_asleep :: proc(tid: linux.Pid) -> bool {
 		time.sleep(time.Millisecond) // lint:allow /proc reports a thread's state; there is no event to wait on
 	}
 	return false
+}
+
+// The fibers `l` would run next round, in order: `ready`'s, then the spilled
+// ones. In the scratch.
+@(private)
+ready_list :: proc(l: ^Loop) -> []^Fiber {
+	list := make([dynamic]^Fiber, context.temp_allocator)
+	append(&list, ..l.ready[:])
+	for f := l.spill_head; f != nil; f = f.ready_next {
+		append(&list, f)
+	}
+	return list[:]
 }
 
 @(private)
@@ -214,7 +234,7 @@ test_timers_fire_in_deadline_order_and_an_ended_park_takes_its_timer :: proc(t: 
 		f.state = .Parked
 		f.token = u64(i)
 		f.deadline = time.tick_add(base, after[i] * time.Millisecond)
-		timer_push(l, f)
+		testing.expect(t, timer_push(l, f), "a timer was not pushed")
 	}
 	defer for f in fibers {
 		free(f)
@@ -225,13 +245,15 @@ test_timers_fire_in_deadline_order_and_an_ended_park_takes_its_timer :: proc(t: 
 	testing.expect_value(t, fibers[3].heap_index, -1)
 
 	expire_timers(l, time.tick_add(base, 25 * time.Millisecond))
-	testing.expect_value(t, len(l.ready), 1)
-	testing.expect(t, l.ready[0] == fibers[1])
+	ready := ready_list(l)
+	testing.expect_value(t, len(ready), 1)
+	testing.expect(t, len(ready) == 1 && ready[0] == fibers[1])
 	testing.expect_value(t, fibers[1].wake_reason, Wake_Reason.Timeout)
 
 	expire_timers(l, time.tick_add(base, 100 * time.Millisecond))
-	testing.expect_value(t, len(l.ready), 3)
-	testing.expect(t, l.ready[1] == fibers[0] && l.ready[2] == fibers[2])
+	ready = ready_list(l)
+	testing.expect_value(t, len(ready), 3)
+	testing.expect(t, len(ready) == 3 && ready[1] == fibers[0] && ready[2] == fibers[2])
 	testing.expect_value(t, len(l.timers), 0)
 	testing.expect(t, fibers[3].state == .Parked, "the removed timer fired")
 }
@@ -256,12 +278,12 @@ test_a_stale_wake_is_dropped :: proc(t: ^testing.T) {
 	f.token = 7
 
 	wake_local(f, 6, .Ready)
-	testing.expect_value(t, len(l.ready), 0)
+	testing.expect_value(t, len(ready_list(l)), 0)
 	wake_local(f, 7, .Ready)
-	testing.expect_value(t, len(l.ready), 1)
+	testing.expect_value(t, len(ready_list(l)), 1)
 	// Already woken: a second wake for the same park does not queue it twice.
 	wake_local(f, 7, .Ready)
-	testing.expect_value(t, len(l.ready), 1)
+	testing.expect_value(t, len(ready_list(l)), 1)
 }
 
 @(test)
