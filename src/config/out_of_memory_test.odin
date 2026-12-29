@@ -1,6 +1,6 @@
 package config
 
-import "core:fmt"
+import "base:runtime"
 import "core:os"
 import "core:mem/virtual"
 import "core:strings"
@@ -184,8 +184,19 @@ refusal lands: in the read itself, which
 */
 @(test)
 test_a_file_read_without_memory_is_refused_with_out_of_memory :: proc(t: ^testing.T) {
-	path := fmt.tprintf("/tmp/elodin-oom-%d.yaml", os.get_pid())
 	defer free_all(context.temp_allocator)
+	dir, made := testkit.scratch_dir(t, "elodin-config-oom-test")
+	if !made {
+		return
+	}
+	defer {
+		os.remove_all(dir)
+		delete(dir, runtime.heap_allocator())
+	}
+	path, joined := testkit.path_in(t, dir, "oom.yaml")
+	if !joined {
+		return
+	}
 	if !testing.expect(t, os.write_entire_file(path, OOM_DOC) == nil, "cannot write the configuration") {
 		return
 	}

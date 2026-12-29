@@ -1,6 +1,5 @@
 package tlsx
 
-import "base:runtime"
 import "core:bytes"
 import "core:c"
 import "core:fmt"
@@ -61,30 +60,27 @@ ssl_ctx_sess_number :: proc(ctx: ^SSL_CTX) -> int {
 Provide a certificate, the same way the integration suite does.
 
 `certs/` is gitignored, so a developer usually has one and CI never does. When
-it is missing, each run makes its own pair in a `testkit.private_dir` under
-this prefix: no run reads a directory another is writing, and the sweep takes
-the pairs of runs that have ended.
+it is missing, each test makes its own pair in a `testkit.test_scratch_dir` of
+this name: no test reads a directory another is writing, and the pair goes when
+the test ends.
 */
 @(private = "file")
-CERT_DIR_PREFIX :: "/tmp/elodin-tlsx-test-"
+CERT_DIR_NAME :: "elodin-tlsx-test"
 
 /*
 How long a generated certificate lives.
 
-Thirty days: each run makes its own, so the length only has to outlast the run,
-and a key a sweep has not yet taken is not a permanent one.
+Thirty days: each test makes its own, so the length only has to outlast the
+test, and a key left by a run that ended early is not a permanent one.
 */
 @(private = "file")
 CERT_DAYS :: "30"
 
+// Whether the developer's own `certs/` pair is there and usable, asked once a run.
 @(private = "file")
-cert_once: sync.Once
+dev_pair_once: sync.Once
 @(private = "file")
-cert_path: string
-@(private = "file")
-key_path: string
-@(private = "file")
-cert_ok: bool
+dev_pair_ok: bool
 
 /*
 Whether a certificate on disk can still be handshaken with: a developer's own
@@ -113,26 +109,24 @@ usable_pair :: proc(cert, key: string) -> bool {
 }
 
 @(private = "file")
-generate_certs :: proc() {
-	if usable_pair("certs/cert.pem", "certs/key.pem") {
-		cert_path, key_path, cert_ok = "certs/cert.pem", "certs/key.pem", true
-		return
-	}
-
-	testkit.sweep_private_dirs(CERT_DIR_PREFIX)
-	dir, made := testkit.private_dir(CERT_DIR_PREFIX)
-	if !made {
-		return
-	}
-	cert_path = fmt.aprintf("%s/cert.pem", dir, allocator = runtime.heap_allocator())
-	key_path = fmt.aprintf("%s/key.pem", dir, allocator = runtime.heap_allocator())
-	cert_ok = self_signed(dir, cert_path, key_path, CERT_DAYS, "/CN=elodin.local", ELODIN_SAN) && usable_pair(cert_path, key_path)
+check_dev_pair :: proc() {
+	dev_pair_ok = usable_pair("certs/cert.pem", "certs/key.pem")
 }
 
 @(private)
-ensure_certs :: proc() -> (cert, key: string, ok: bool) {
-	sync.once_do(&cert_once, generate_certs)
-	return cert_path, key_path, cert_ok
+ensure_certs :: proc(t: ^testing.T, loc := #caller_location) -> (cert, key: string, ok: bool) {
+	sync.once_do(&dev_pair_once, check_dev_pair)
+	if dev_pair_ok {
+		return "certs/cert.pem", "certs/key.pem", true
+	}
+	dir: string
+	if dir, ok = testkit.test_scratch_dir(t, CERT_DIR_NAME, loc); !ok {
+		return
+	}
+	cert = fmt.tprintf("%s/cert.pem", dir)
+	key = fmt.tprintf("%s/key.pem", dir)
+	ok = self_signed(dir, cert, key, CERT_DAYS, "/CN=elodin.local", ELODIN_SAN) && usable_pair(cert, key)
+	return
 }
 
 // The receive and send timeout on each end of a fixture's connection, and the
@@ -245,7 +239,7 @@ Pair :: struct {
 // A connected, handshaken TLS pair, for `destroy_pair` to release.
 @(private = "file")
 make_pair :: proc(t: ^testing.T) -> (p: Pair, ok: bool) {
-	cert, key, have := ensure_certs()
+	cert, key, have := ensure_certs(t)
 	if !testing.expect(t, have, "no certificate available and openssl could not make one") {
 		return {}, false
 	}
@@ -490,7 +484,7 @@ name was checked.
 */
 @(private = "file")
 verified_handshake :: proc(t: ^testing.T, hostname: string, refuse_client_scratch := false) -> (err: Error, ran: bool) {
-	cert, key, have := ensure_certs()
+	cert, key, have := ensure_certs(t)
 	if !testing.expect(t, have, "no certificate available and openssl could not make one") {
 		return .None, false
 	}
@@ -831,7 +825,7 @@ own order - nothing a scribbled-over buffer could produce.
 */
 @(test)
 test_alpn_outlives_the_context_that_installed_it :: proc(t: ^testing.T) {
-	cert, key, have := ensure_certs()
+	cert, key, have := ensure_certs(t)
 	if !have {
 		testing.expect(t, false, "no certificate available and openssl could not make one")
 		return
@@ -997,7 +991,7 @@ waiting.
 */
 @(test)
 test_a_drip_fed_handshake_is_given_up_on_at_the_deadline :: proc(t: ^testing.T) {
-	cert, key, have := ensure_certs()
+	cert, key, have := ensure_certs(t)
 	if !testing.expect(t, have, "no certificate available and openssl could not make one") {
 		return
 	}
@@ -1205,7 +1199,7 @@ resume_fixture :: proc(t: ^testing.T, f: ^Resume_Fixture, version: c.long, round
 	defer if !ok {
 		resume_fixture_done(f)
 	}
-	cert, key, have := ensure_certs()
+	cert, key, have := ensure_certs(t, loc)
 	if !testing.expect(t, have, "no certificate available and openssl could not make one", loc = loc) {
 		return
 	}
@@ -1773,7 +1767,7 @@ test_a_context_without_room_is_not_built :: proc(t: ^testing.T) {
 	client, cerr := client_context(false, allocator = mem.nil_allocator())
 	testing.expectf(t, client == nil && cerr == .Out_Of_Memory, "client_context with no room: %v, %v", client, cerr)
 
-	cert, key, have := ensure_certs()
+	cert, key, have := ensure_certs(t)
 	if !testing.expect(t, have, "no certificate available and openssl could not make one") {
 		return
 	}
@@ -1790,7 +1784,7 @@ test_a_session_without_room_is_not_built :: proc(t: ^testing.T) {
 		return
 	}
 	defer context_destroy(cctx)
-	cert, key, have := ensure_certs()
+	cert, key, have := ensure_certs(t)
 	if !testing.expect(t, have, "no certificate available and openssl could not make one") {
 		return
 	}
@@ -1821,7 +1815,7 @@ test_a_session_without_room_is_not_built :: proc(t: ^testing.T) {
 // either end, rather than encoded into nil or loaded from no file.
 @(test)
 test_a_context_without_scratch_room_is_not_built :: proc(t: ^testing.T) {
-	cert, key, have := ensure_certs()
+	cert, key, have := ensure_certs(t)
 	if !testing.expect(t, have, "no certificate available and openssl could not make one") {
 		return
 	}

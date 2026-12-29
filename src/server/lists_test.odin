@@ -75,6 +75,34 @@ list_test_dir :: proc(t: ^testing.T, loc := #caller_location) -> (cfg: config.Co
 @(private = "file")
 LISTS_TEST_DIR :: "/tmp/elodin-server-lists-test-"
 
+/*
+`name` in a directory of its own under `LISTS_TEST_DIR`, so a link planted at a
+guessable path cannot redirect the write and a killed run's files go with the
+next run's sweep. The caller removes it with `remove_fixture`. The path is on
+the temp allocator. False, with the test failed, where the directory cannot be
+made.
+*/
+@(private = "file")
+list_fixture_path :: proc(t: ^testing.T, name: string, loc := #caller_location) -> (path: string, ok: bool) {
+	sync.once_do(&lists_swept, proc() {testkit.sweep_private_dirs(LISTS_TEST_DIR)})
+	made: string
+	if made, ok = testkit.private_dir(LISTS_TEST_DIR); !testing.expect(t, ok, "cannot make the fixture directory", loc = loc) {
+		return
+	}
+	dir := strings.clone(made, context.temp_allocator)
+	delete(made, runtime.heap_allocator())
+	return testkit.path_in(t, dir, name, loc = loc)
+}
+
+// A `list_fixture_path` file and the directory made for it.
+@(private = "file")
+remove_fixture :: proc(path: string) {
+	dir := path[:max(strings.last_index_byte(path, '/'), 0)]
+	if strings.has_prefix(dir, LISTS_TEST_DIR) {
+		os.remove_all(dir)
+	}
+}
+
 // A server over `cfg` with an empty filter engine, as a list reload finds one.
 @(private = "file")
 list_server :: proc(cfg: ^config.Config) -> Server {
@@ -101,10 +129,12 @@ test_a_list_badfilter_does_not_cancel_the_operators_own_rules :: proc(t: ^testin
 	`rules: ["||pl.ua^"]` has to keep blocking pl.ua whatever a list downloaded
 	tonight says. The operator's own `$badfilter` still reaches the lists.
 	*/
-	// Per process: other worktrees run this suite on the same box.
-	path := fmt.tprintf("/tmp/elodin-server-lists-test-badfilter-%d.txt", os.get_pid())
+	path, path_ok := list_fixture_path(t, "badfilter.txt")
+	if !path_ok {
+		return
+	}
+	defer remove_fixture(path)
 	testing.expect(t, os.write_entire_file(path, "||pl.ua^$badfilter\n@@||ok.example^$badfilter\n||listed.example^\n") == nil)
-	defer os.remove(path)
 
 	cfg := config.default_config()
 	cfg.blocking.rules = []string{"||pl.ua^", "||listed.example^$badfilter"}
@@ -156,8 +186,11 @@ test_a_lists_allow_rule_does_not_lift_the_operators_own_rules :: proc(t: ^testin
 	whatever the operator wrote. Only `blocking.allow` lifts an operator's rule.
 	An allowlist and a list's `@@` line, a name and a regex, alike.
 	*/
-	path := fmt.tprintf("/tmp/elodin-server-lists-test-operator-%d.txt", os.get_pid())
-	defer os.remove(path)
+	path, path_ok := list_fixture_path(t, "operator.txt")
+	if !path_ok {
+		return
+	}
+	defer remove_fixture(path)
 	Case :: struct {
 		text:      string,
 		allowlist: bool,
@@ -194,8 +227,11 @@ test_a_list_cannot_use_up_what_the_operators_rules_need :: proc(t: ^testing.T) {
 	or fills a name with `$dnstype` rules, does not leave an operator's rule
 	refused (#802).
 	*/
-	path := fmt.tprintf("/tmp/elodin-server-lists-test-budget-%d.txt", os.get_pid())
-	defer os.remove(path)
+	path, path_ok := list_fixture_path(t, "budget.txt")
+	if !path_ok {
+		return
+	}
+	defer remove_fixture(path)
 	b := strings.builder_make(context.temp_allocator)
 	for i in 0 ..< filter.MAX_REGEX_TOTAL / 8 {
 		fmt.sbprintf(&b, "/^budget-%d\\.test$/\n", i)
@@ -229,8 +265,11 @@ test_a_lists_allow_rule_on_the_question_does_not_lift_the_operators_rule_on_a_cn
 	the address of a `tracker.test` the operator blocked. The operator's own
 	allow on the question still exempts the whole answer.
 	*/
-	path := fmt.tprintf("/tmp/elodin-server-lists-test-cname-%d.txt", os.get_pid())
-	defer os.remove(path)
+	path, path_ok := list_fixture_path(t, "cname.txt")
+	if !path_ok {
+		return
+	}
+	defer remove_fixture(path)
 	cfg := config.default_config()
 	cfg.blocking.enabled = true
 	cfg.blocking.rules = []string{"||tracker.test^"}
@@ -503,9 +542,12 @@ test_a_list_says_how_many_names_are_not_ascii :: proc(t: ^testing.T) {
 test_a_deleted_file_list_is_lifted :: proc(t: ^testing.T) {
 	// A `file:` list is the operator's own: deleting it is how its blocks are
 	// lifted, so its absence does not keep them (#411 keeps a download's).
-	path := fmt.tprintf("/tmp/elodin-server-lists-test-deleted-%d.txt", os.get_pid())
+	path, path_ok := list_fixture_path(t, "deleted.txt")
+	if !path_ok {
+		return
+	}
+	defer remove_fixture(path)
 	testing.expect(t, os.write_entire_file(path, "||lifted.example^\n") == nil)
-	defer os.remove(path)
 
 	cfg := config.default_config()
 	cfg.blocking.lists = []config.Block_List{{name = "l", file = path, format = .Adblock, enabled = true}}
@@ -1132,7 +1174,11 @@ than its size said are each refused with a reason, never handed on cut short (#7
 @(test)
 test_a_cached_copy_is_read_whole_or_refused :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
-	path := fmt.tprintf("/tmp/elodin-server-lists-test-whole-%d.txt", os.get_pid())
+	path, path_ok := list_fixture_path(t, "whole.txt")
+	if !path_ok {
+		return
+	}
+	defer remove_fixture(path)
 	body := make([]u8, 40000, context.temp_allocator)
 	for &b in body {
 		b = 'a'
@@ -1140,7 +1186,6 @@ test_a_cached_copy_is_read_whole_or_refused :: proc(t: ^testing.T) {
 	if !testing.expect(t, os.write_entire_file(path, body) == nil, "cannot write the copy") {
 		return
 	}
-	defer os.remove(path)
 
 	// Room for the whole copy: read, all of it.
 	data, why, read := read_cache_file(path, context.temp_allocator)
@@ -1155,11 +1200,14 @@ test_a_cached_copy_is_read_whole_or_refused :: proc(t: ^testing.T) {
 	testing.expectf(t, !read && why == "there is no memory to read it", "a copy with no room for it: %v %q, %d of %d bytes", read, why, len(data), len(body))
 
 	// Larger than any download, as a sparse file: refused before any allocation.
-	big := fmt.tprintf("/tmp/elodin-server-lists-test-big-%d.txt", os.get_pid())
+	big, big_ok := list_fixture_path(t, "big.txt")
+	if !big_ok {
+		return
+	}
+	defer remove_fixture(big)
 	if !testing.expect(t, os.write_entire_file(big, "0.0.0.0 a.example\n") == nil, "cannot write the large copy") {
 		return
 	}
-	defer os.remove(big)
 	if !testing.expect(t, posix.truncate(strings.clone_to_cstring(big, context.temp_allocator), upstream.MAX_HTTP_BODY + 1) == .OK, "cannot grow the large copy") {
 		return
 	}
@@ -1194,7 +1242,7 @@ test_a_rebuild_without_memory_keeps_the_rules_in_effect :: proc(t: ^testing.T) {
 	if !written {
 		return
 	}
-	defer os.remove(path)
+	defer remove_fixture(path)
 
 	cfg := config.default_config()
 	cfg.blocking.lists = []config.Block_List{{name = "l", file = path, format = .Hosts, enabled = true}}
@@ -1506,7 +1554,7 @@ test_a_list_without_memory_that_never_loaded_is_left_out :: proc(t: ^testing.T) 
 		return
 	}
 	defer for p in paths {
-		os.remove(p)
+		remove_fixture(p)
 	}
 	cfg := config.default_config()
 	cfg.blocking.lists = []config.Block_List {
@@ -1579,7 +1627,7 @@ test_a_new_list_without_memory_does_not_hold_the_others_back :: proc(t: ^testing
 		return
 	}
 	defer for p in paths {
-		os.remove(p)
+		remove_fixture(p)
 	}
 	old := config.Block_List{name = "old", file = paths[0], format = .Hosts, enabled = true}
 	added := config.Block_List{name = "added", file = paths[1], format = .Hosts, enabled = true}
@@ -1719,7 +1767,7 @@ test_a_list_in_effect_that_runs_out_leaves_out_the_new_ones_first :: proc(t: ^te
 		return
 	}
 	defer for p in paths {
-		os.remove(p)
+		remove_fixture(p)
 	}
 	old := config.Block_List{name = "old", file = paths[0], format = .Hosts, enabled = true}
 	added := config.Block_List{name = "added", file = paths[1], format = .Hosts, enabled = true}
@@ -1794,7 +1842,7 @@ test_a_list_read_again_keeps_its_load :: proc(t: ^testing.T) {
 	if !written {
 		return
 	}
-	defer os.remove(path)
+	defer remove_fixture(path)
 	cfg.blocking.lists = []config.Block_List{stale, {name = "new", file = path, format = .Hosts, enabled = true}}
 	s := list_server(&cfg)
 	defer close_list_server(&s)
@@ -1841,7 +1889,7 @@ test_operator_rules_without_memory_leave_a_new_list_out :: proc(t: ^testing.T) {
 	if !written {
 		return
 	}
-	defer os.remove(path)
+	defer remove_fixture(path)
 	// Enough that they grow the table the list filled.
 	OPERATOR :: 300
 	rules: [OPERATOR]string
@@ -1898,7 +1946,7 @@ test_a_build_says_only_what_it_loaded :: proc(t: ^testing.T) {
 		return
 	}
 	defer for p in paths {
-		os.remove(p)
+		remove_fixture(p)
 	}
 	cfg := config.default_config()
 	cfg.blocking.lists = []config.Block_List {
@@ -1952,7 +2000,7 @@ test_a_list_left_out_is_retried_whatever_holds_the_refresh_back :: proc(t: ^test
 	if !written {
 		return
 	}
-	defer os.remove(path)
+	defer remove_fixture(path)
 	cfg.blocking.lists = []config.Block_List{page, {name = "new", file = path, format = .Hosts, enabled = true}}
 
 	held_back := 0
@@ -2001,7 +2049,7 @@ test_a_list_with_no_copy_to_read_again_is_downloaded_again :: proc(t: ^testing.T
 	}
 	path := strings.clone(written_at)
 	defer delete(path)
-	defer os.remove(path)
+	defer remove_fixture(path)
 
 	f: testkit.Fail_Nth
 	f.backing = context.allocator
@@ -2518,19 +2566,22 @@ test_a_move_whose_fingerprint_cannot_be_written_drops_the_key :: proc(t: ^testin
 	}
 }
 
-// `n` hosts lines, `0.0.0.0 <prefix>-<i>.example`, written to a file of this
-// process's named for `tag`; the path is on the temp allocator. False, with the
-// failure reported and whatever was written removed, when it could not be written.
+// `n` hosts lines, `0.0.0.0 <prefix>-<i>.example`, written to a file named for
+// `tag` by `list_fixture_path`, which the caller removes with `remove_fixture`.
+// The path is on the temp allocator. False, with the failure reported and
+// whatever was written removed, when it could not be written.
 @(private = "file")
 write_hosts_list :: proc(t: ^testing.T, tag, prefix: string, n: int, loc := #caller_location) -> (path: string, ok: bool) {
-	path = fmt.tprintf("/tmp/elodin-server-lists-test-%s-%d.txt", tag, os.get_pid())
+	if path, ok = list_fixture_path(t, fmt.tprintf("%s.txt", tag), loc = loc); !ok {
+		return
+	}
 	b := strings.builder_make(context.temp_allocator)
 	for i in 0 ..< n {
 		fmt.sbprintf(&b, "0.0.0.0 %s-%d.example\n", prefix, i)
 	}
 	ok = testing.expectf(t, os.write_entire_file(path, strings.to_string(b)) == nil, "cannot write %s", path, loc = loc)
 	if !ok {
-		os.remove(path)
+		remove_fixture(path)
 	}
 	return
 }
@@ -2544,7 +2595,7 @@ write_hosts_lists :: proc(t: ^testing.T, tag: string, n: int, loc := #caller_loc
 		name := fmt.tprintf("%s-%d", tag, l)
 		if path, ok = write_hosts_list(t, name, name, n, loc = loc); !ok {
 			if l > 0 {
-				os.remove(paths[0])
+				remove_fixture(paths[0])
 			}
 			return
 		}

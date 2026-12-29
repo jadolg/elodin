@@ -59,7 +59,7 @@ already needs secp256r1 offered (RFC 8422 section 4), is the itest's
 */
 @(test)
 test_only_cheap_key_exchange_groups_are_agreed :: proc(t: ^testing.T) {
-	cert, key, have := ensure_certs()
+	cert, key, have := ensure_certs(t)
 	if !testing.expect(t, have, "no test certificate") {
 		return
 	}
@@ -129,7 +129,7 @@ and a list OpenSSL reads as fewer groups than it names (OpenSSL 3.3 skipping a
 */
 @(test)
 test_every_group_list_refuses_finite_field_groups :: proc(t: ^testing.T) {
-	cert, key, have := ensure_certs()
+	cert, key, have := ensure_certs(t)
 	if !testing.expect(t, have, "no test certificate") {
 		return
 	}

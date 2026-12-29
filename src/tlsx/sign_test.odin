@@ -1,11 +1,12 @@
 package tlsx
 
+import "base:runtime"
 import "core:fmt"
 import "core:log"
 import "core:os"
 import "core:strings"
-import "core:sys/posix"
 import "core:testing"
+import "elodin:testkit"
 
 /*
 The signing identity a server context carries, exercised against a real
@@ -25,14 +26,25 @@ These tests assert on the certificate's own validity window and on the exact
 names it carries, so a pair left behind by an older revision of this file would
 not be a slow test but a wrong one. A P-256 key costs under a millisecond to make.
 
-Each test has a directory of its own, named for the process and the test, so a
-run in another checkout neither overwrites a pair under a test nor removes it.
-It goes when the test's scope ends: the system temp directory is a small tmpfs.
+Each test has a `testkit.private_dir` of its own, so a run in another checkout
+neither overwrites a pair under a test nor removes it, and nothing can be
+planted where the key is written. It goes when the test's scope ends: the system
+temp directory is a small tmpfs. A panic, failing the test, where none could be
+made: an empty directory would put the test's files at the root.
 */
 @(private, deferred_out = remove_sign_dir)
 sign_dir :: proc(loc := #caller_location) -> string {
-	return fmt.aprintf("/tmp/elodin-tlsx-sign-test-%d-%s", posix.getpid(), loc.procedure)
+	testkit.sweep_private_dirs(SIGN_DIR_PREFIX)
+	dir, made := testkit.private_dir(SIGN_DIR_PREFIX)
+	if !made {
+		panic("cannot make a directory for the test's certificates", loc)
+	}
+	return dir
 }
+
+// Where `sign_dir` makes its directories.
+@(private = "file")
+SIGN_DIR_PREFIX :: "/tmp/elodin-tlsx-sign-test-"
 
 @(private)
 remove_sign_dir :: proc(dir: string) {
@@ -40,7 +52,7 @@ remove_sign_dir :: proc(dir: string) {
 	if err := os.remove_all(dir); err != nil {
 		log.warnf("cannot remove %s: %v", dir, err)
 	}
-	delete(dir)
+	delete(dir, runtime.heap_allocator())
 }
 
 // The path of `name` in `dir`.
