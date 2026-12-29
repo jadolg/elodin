@@ -997,11 +997,11 @@ test_data_frame_cannot_touch_an_abandoned_stream :: proc(t: ^testing.T) {
 test_oversized_response_returns_connection_credit :: proc(t: ^testing.T) {
 	/*
 	The client side of `test_oversized_body_returns_connection_credit`. An
-	upstream response past the body
-	limit has its stream reset, but the bytes still came off the connection and
-	still count against a receive window every stream on it shares - and this
-	connection is shared by design, so leaking that room stalls every query
-	using it, not just the one that overran.
+	upstream response past the body limit has its stream reset, but the bytes
+	still came off the connection and still count against a receive window
+	every stream on it shares - and this connection is shared by design, so
+	leaking that room stalls every query using it, not just the one that
+	overran.
 	*/
 	track: mem.Tracking_Allocator
 	allocator := track_allocations(&track)
@@ -1024,10 +1024,10 @@ test_oversized_response_returns_connection_credit :: proc(t: ^testing.T) {
 The client side of `test_data_on_an_idle_stream_is_rejected` and
 `test_data_on_an_even_stream_is_rejected`. The client's bound is
 `next_stream_id`, not a server's `last_stream_id`, but the rule is the same:
-RFC 9113 5.1 makes any frame on a stream id past what
-this end has ever allocated a connection error of type PROTOCOL_ERROR. Left
-unchecked, an upstream drives one connection WINDOW_UPDATE write per DATA
-frame on ids this client never opened - the same amplification the server's
+RFC 9113 5.1 makes any frame on a stream id past what this end has ever
+allocated a connection error of type PROTOCOL_ERROR. Left unchecked, an
+upstream drives one connection WINDOW_UPDATE write per DATA frame on ids this
+client never opened - the same amplification the server's
 `h.stream_id > c.last_stream_id` guard exists to stop.
 */
 @(test)
@@ -1073,11 +1073,11 @@ test_client_data_on_an_even_stream_is_rejected :: proc(t: ^testing.T) {
 }
 
 /*
-The client half of `test_data_after_end_stream_is_refused`: RFC 9113 5.1 allows a stream
-that already said END_STREAM only WINDOW_UPDATE, PRIORITY, or RST_STREAM
-after that. `client_handle_data` checks `s.done` before it appends to
-`s.body`, so it adds nothing to a response the caller may already be reading as
-complete.
+The client half of `test_data_after_end_stream_is_refused`: RFC 9113 5.1
+allows a stream that already said END_STREAM only WINDOW_UPDATE, PRIORITY, or
+RST_STREAM after that. `client_handle_data` checks `s.done` before it appends
+to `s.body`, so it adds nothing to a response the caller may already be reading
+as complete.
 */
 @(test)
 test_client_data_after_end_stream_is_refused :: proc(t: ^testing.T) {
@@ -1116,9 +1116,10 @@ test_client_data_after_end_stream_is_refused :: proc(t: ^testing.T) {
 }
 
 /*
-The client half of `test_data_on_a_peer_reset_stream_is_refused`: RFC 9113 5.4.2 forbids answering
-an RST_STREAM with one of ours - that loops - so a stream the peer has
-already reset must draw no RST_STREAM back, only its connection credit.
+The client half of `test_data_on_a_peer_reset_stream_is_refused`: RFC 9113
+5.4.2 forbids answering an RST_STREAM with one of ours - that loops - so a
+stream the peer has already reset must draw no RST_STREAM back, only its
+connection credit.
 */
 @(test)
 test_client_data_on_a_peer_reset_stream_is_refused :: proc(t: ^testing.T) {

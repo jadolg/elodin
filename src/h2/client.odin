@@ -1107,8 +1107,7 @@ wait_for_slot :: proc(c: ^Client, deadline: time.Tick) -> Client_Error {
 		with streams still open is not special: those free slots as usual.
 		*/
 		if len(c.streams) == 0 {
-			sync.atomic_store(&c.closed, true)
-			loop.cond_broadcast(&c.slot_cond)
+			close_locked(c)
 			break
 		}
 		if time.tick_diff(loop.tick_now(), deadline) <= 0 {

@@ -322,7 +322,7 @@ test_a_drain_reads_on_only_from_a_frames_start :: proc(t: ^testing.T) {
 		defer serve_harness_destroy(&sh.h)
 		c := owned_conn(IO{user = &sh, read = stopping_read, write = serve_harness_write}, &released, allocator)
 		defer conn_done(t, c, &track, row.name)
-				c.stop = &sh.stop
+		c.stop = &sh.stop
 
 		serve(c)
 
@@ -542,7 +542,7 @@ test_a_drain_says_a_connection_error_with_its_code :: proc(t: ^testing.T) {
 		defer serve_harness_destroy(&sh.h)
 		c := owned_conn(IO{user = &sh, read = stopping_read, write = serve_harness_write}, &released, allocator)
 		defer conn_done(t, c, &track, row.name)
-				c.stop = &sh.stop
+		c.stop = &sh.stop
 
 		serve(c)
 
