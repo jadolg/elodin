@@ -1,6 +1,5 @@
 package itest
 
-import "core:strings"
 import "elodin:config"
 import "elodin:dns"
 
@@ -262,7 +261,7 @@ run_dnssec_reverse_cases :: proc(r: ^Runner) {
 			check_eq_int(r, h.rcode, int(dns.Rcode.Serv_Fail), "rcode for an unsigned ipv4 reverse name")
 			ds := mock_last_query_of(mock, u16(dns.Type.DS))
 			q, read := dns.peek_question(ds, context.temp_allocator)
-			check(r, read && strings.has_suffix(q.name, "in-addr.arpa."), "the walk asked for no DS under in-addr.arpa. (last DS asked: %q)", q.name)
+			check(r, read && dns.name_at_or_below(q.name, "in-addr.arpa."), "the walk asked for no DS under in-addr.arpa. (last DS asked: %q)", q.name)
 		}
 	}
 	end_case(r)

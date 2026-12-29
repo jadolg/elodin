@@ -383,8 +383,10 @@ run_h2_cases :: proc(r: ^Runner) {
 
 	start_case(r, "h2: concurrent streams are answered in parallel, not in turn")
 	{
-		// The mock holds every answer until all four queries are waiting, which
-		// a server handling the streams in turn never reaches.
+		// The mock holds every answer until four queries are waiting. A server
+		// handling the streams in turn reaches that count only with retries,
+		// once the first stream's budget has run out, so that stream is a
+		// SERVFAIL and every stream has to be a NOERROR.
 		slow_port := next_port(r)
 		slow := mock_make("h2-slow", slow_port)
 		mock_delay_all(slow, 0, nil)
@@ -422,7 +424,9 @@ run_h2_cases :: proc(r: ^Runner) {
 					if check(r, h2_collect(c, ids), "not every stream completed") {
 						for id in ids {
 							res := stream_result(r, c, id)
-							check(r, res.status == 200, "stream %d status %d", id, res.status)
+							if check(r, res.status == 200, "stream %d status %d", id, res.status) {
+								check_eq_int(r, parse_header(r, res.body).rcode, int(dns.Rcode.No_Error), fmt.tprintf("rcode for stream %d", id))
+							}
 						}
 					}
 				}
