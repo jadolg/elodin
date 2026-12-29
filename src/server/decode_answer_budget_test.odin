@@ -89,7 +89,7 @@ charged twice.
 @(test)
 test_a_near_budget_answer_read_twice_stays_within_the_pair :: proc(t: ^testing.T) {
 	// Two names a record: one reading costs two thirds of the budget.
-	records := dns.NAME_BUDGET / (3 * name_budget_bomb_name())
+	records := dns.NAME_BUDGET / (3 * name_budget_bomb_cost())
 	msg := name_budget_bomb(records = records, trailing_authority = true)
 	defer delete(msg)
 
