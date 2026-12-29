@@ -1046,11 +1046,11 @@ Stands in for a handler's fiber completing `respond` inside the window
 re-acquiring it to record the stream's final state.
 
 `handle_data` reaches here through the WINDOW_UPDATE it writes for the bytes it
-just consumed, which is where the real race lands: `io_write_locked` holds `c.mu` for
-the length of this call, so a `respond` running on a handler's fiber would be
-parked on that mutex right here and would take it the moment this returns.
-Retiring the stream inline reproduces that ordering without asking the scheduler
-to produce it.
+just consumed, which is where the real race lands: `io_write_locked` holds
+`c.mu` for the length of this call, so a `respond` running on a handler's fiber
+would be parked on that mutex right here and would take it the moment this
+returns. Retiring the stream inline reproduces that ordering without asking the
+scheduler to produce it.
 
 `close_stream` would free the stream here, and a write through the reader
 thread's stale pointer is then a use-after-free. The stream is only unhooked

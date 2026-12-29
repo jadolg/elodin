@@ -396,8 +396,8 @@ serve :: proc(c: ^Conn) {
 	defer {
 		loop.lock(&c.mu)
 		// A GOAWAY claimed on a handler's fiber goes out before the close would
-		// refuse it, bounded as any write is: one deadline, however many other
-		// broadcasts on `c.cond` wake this first.
+		// refuse it, given one write_timeout from here, its wait for `c.mu`
+		// included, however many other broadcasts on `c.cond` wake this first.
 		deadline := time.tick_add(loop.tick_now(), c.write_timeout)
 		for c.goaway_writing && loop.cond_wait_until(&c.cond, &c.mu, deadline) {
 		}
@@ -493,7 +493,8 @@ deadline and is then reset. A body given with `owned` never waits there.
 drain :: proc(c: ^Conn, framed := true) {
 	loop.lock(&c.mu)
 	// Room for every stream, so no append below allocates. Without it nothing is
-	// refused, and the connection's close behind the GOAWAY ends them instead.
+	// refused and nothing more is read, so the connection's close behind the
+	// GOAWAY ends them: a parked stream read on to its end would be dispatched.
 	refused, room := make([dynamic]^Stream, 0, len(c.streams), context.temp_allocator)
 	frame, claimed := goaway_claim_locked(c, .No_Error, acted_only = true)
 	// Only this fiber gives a stream to a handler or retires one never given,
@@ -521,7 +522,7 @@ drain :: proc(c: ^Conn, framed := true) {
 		}
 	}
 	conn_wait_idle(c)
-	if !framed || !has_deferred(c) {
+	if !framed || room != nil || !has_deferred(c) {
 		return
 	}
 	loop.interrupts_off()
@@ -1141,9 +1142,9 @@ shape_is_malformed :: proc(r: Request_Shape) -> bool {
 
 	And a scheme at all first: RFC 3986 3.1 writes it in ASCII letters, digits,
 	`+`, `-` and `.`, beginning with a letter. Anything else names no scheme and
-	would carry any `:path` past these checks as surely as an empty one would. And
-	folded in ASCII only: `strings.equal_fold` folds Unicode, where the long s
-	(U+017F) is an `s`, so `http\u017f` read as https (#432).
+	would carry any `:path` past these checks as surely as an empty one would.
+	And folded in ASCII only: `strings.equal_fold` folds Unicode, where the long
+	s (U+017F) is an `s`, so `http\u017f` read as https (#432).
 	*/
 	if !netx.is_scheme(r.scheme) {
 		return true
@@ -1687,8 +1688,8 @@ all its streams at once.
 MAX_BODY alone bounds a stream, not a connection: connection credit goes back
 as DATA arrives, and receive windows are not enforced against a peer anyway, so
 MAX_CONCURRENT streams each parked at MAX_BODY would pin 8 MiB a connection
-(#303), and a long :path on each would do as much without any body. Charged as the
-fields are decoded and the body buffered, released only when the stream is
+(#303), and a long :path on each would do as much without any body. Charged as
+the fields are decoded and the body buffered, released only when the stream is
 destroyed, so a request handed to a handler still counts until it is answered.
 Two maximal requests at once, where real DoH queries are a few hundred bytes. A
 stream that would take the connection past it is refused with REFUSED_STREAM,

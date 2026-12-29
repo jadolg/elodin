@@ -225,7 +225,7 @@ take_body_credit :: proc(c: ^Conn, stream_id: u32, rest: []u8, owned: []u8, dead
 			rst_stream(c, stream_id, .Cancel)
 			return 0, .Failed
 		}
-		loop.cond_wait_until(&c.cond, &c.mu, deadline)
+		_ = loop.cond_wait_until(&c.cond, &c.mu, deadline)
 	}
 	loop.unlock(&c.mu)
 	return chunk, .Written
@@ -280,7 +280,7 @@ send_deferred :: proc(c: ^Conn, credit: bool) -> bool {
 		if expired {
 			// Marked before the RST goes out, as `write_body` marks it: DATA
 			// landing behind it then draws no second one.
-			_ = mark_stream_closed(c, s) // lint:allow an expired body is reset below whatever this says
+			_ = mark_stream_closed(c, s) // lint:allow not cancelled: a peer reset retires a deferred stream (`handle_rst_stream`)
 			loop.unlock(&c.mu)
 			if !rst_stream(c, id, .Cancel) {
 				return false

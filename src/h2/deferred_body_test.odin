@@ -8,6 +8,7 @@ import "core:testing"
 import "core:thread"
 import "core:time"
 import "elodin:loop"
+import "elodin:testkit"
 
 /*
 A body `respond` is given with `Response.owned` and the peer's window has no
@@ -432,6 +433,59 @@ test_a_drain_leaves_no_open_header_block_on_a_stream_it_refused :: proc(t: ^test
 	testing.expect(t, c.block_stream == nil, "the open block still names the stream the drain refused")
 	delete(c.header_block)
 	c.header_block = nil
+}
+
+@(private = "file")
+Counted_Log :: struct {
+	using log: Frame_Log, // first, for `log_write`
+	reads:     int,
+}
+
+@(private = "file")
+counted_read :: proc(user: rawptr, buf: []u8) -> (n: int, ok: bool) {
+	(^Counted_Log)(user).reads += 1
+	return 0, false
+}
+
+/*
+A drain with no room for its list refuses no stream, so it reads nothing more:
+a stream left parked below the GOAWAY's last id would otherwise be given a
+handler by the DATA that completes it, after the drain's last wait for them.
+*/
+@(test)
+test_a_drain_with_no_room_to_refuse_reads_nothing :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	allocator := track_allocations(&track)
+	log: Counted_Log
+	log.frames = make([dynamic]Frame_Header, 0, 8, allocator)
+	released: Released
+	c := make_conn(IO{user = &log, read = counted_read, write = log_write}, destroying_handler, &released, allocator)
+	defer conn_done(t, c, &track, "drain with no room to refuse", &log.log)
+	c.release = count_release
+	c.peer_initial_window = 0
+	c.write_timeout = REGRESSION_WAIT
+	// Stream 1 parked for its body, stream 3 answered with a body left on it.
+	if !open_request(t, c, 1) || !open_request(t, c, 3, flags = FLAG_END_HEADERS | FLAG_END_STREAM) {
+		return
+	}
+	owned := make([]u8, 10, c.allocator)
+	if !testing.expect(t, respond(c, 3, Response{status = 200, body = owned, owned = owned}), "respond failed") ||
+	   !testing.expect(t, has_deferred(c), "the premise: no body was left on stream 3") {
+		return
+	}
+
+	f := testkit.Fail_Nth {
+		backing = context.temp_allocator,
+	}
+	arm(&f, 1, 1)
+	{
+		context.temp_allocator = testkit.fail_nth(&f)
+		drain(c)
+	}
+
+	testing.expect_value(t, f.seen, 1)
+	testing.expect_value(t, count_frames(&log.log, .Rst_Stream, 1), 0)
+	testing.expect_value(t, log.reads, 0)
 }
 
 /*

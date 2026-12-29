@@ -90,8 +90,9 @@ trim_ows :: proc(value: string) -> string {
 
 /*
 An HTTP/1 `Content-Length` value, which is `1*DIGIT` (RFC 9110 8.6) and nothing
-else, with `OWS` around it. One parser for every length and delay this tree
-reads off the wire, since two that disagree are the request-smuggling bug.
+else, with `OWS` around it. One parser for every decimal length and delay this
+tree reads off the wire (chunk sizes are hex: `parse_chunk_line`), since two
+that disagree are the request-smuggling bug.
 
 `strconv.parse_int` with its default base reads a good deal more: the base comes
 from a prefix, so `0x10` is 16 and `0b1010` is 10; `_` between digits is
