@@ -141,6 +141,10 @@ run_drain_cases :: proc(r: ^Runner) {
 	}
 
 	h2_collect(h2c, {1}, DRAIN_CLIENT_TIMEOUT)
+	// The GOAWAY can follow the answer: the hold is released once the listeners
+	// close, which may be before this connection's drain writes it.
+	hang := wait_on(&srv)
+	for !h2c.goaway && !stop_waiting(hang) && h2_pump(h2c) {}
 	res := stream_result(r, h2c, 1)
 	check(r, res.done && res.status == 200, "the stream in flight over DoH/2 ended with status %d (done %v)", res.status, res.done)
 	// RFC 9113 section 6.8: GOAWAY(NO_ERROR) naming the stream that was answered.
