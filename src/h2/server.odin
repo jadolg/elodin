@@ -493,7 +493,7 @@ deadline and is then reset. A body given with `owned` never waits there.
 drain :: proc(c: ^Conn, framed := true) {
 	loop.lock(&c.mu)
 	// Room for every stream the connection holds: MAX_HELD_STREAMS, and one
-	// more refused at `open_stream` with its header block still open. So a
+	// more refused at `open_request_stream` with its header block still open. So a
 	// drain allocates nothing and has no failure to leave a stream unrefused.
 	refused: [MAX_HELD_STREAMS + 1]^Stream
 	n := 0

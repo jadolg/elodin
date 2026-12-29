@@ -484,6 +484,7 @@ test_a_drain_refuses_and_reads_on_with_no_memory :: proc(t: ^testing.T) {
 		drain(c)
 	}
 
+	testing.expect_value(t, f.seen, 0)
 	testing.expect_value(t, count_frames(&log.log, .Rst_Stream, 1), 1)
 	testing.expect_value(t, log.rst_code, Error_Code.Refused_Stream)
 	testing.expect_value(t, log.reads, 1)
@@ -491,7 +492,7 @@ test_a_drain_refuses_and_reads_on_with_no_memory :: proc(t: ^testing.T) {
 
 /*
 A drain takes every stream it may have to refuse into its list: MAX_CONCURRENT
-parked, and one more refused at `open_stream` with its header block still open.
+parked, and one more refused at `open_request_stream` with its header block still open.
 */
 @(test)
 test_a_drain_holds_every_stream_it_refuses :: proc(t: ^testing.T) {
@@ -512,8 +513,11 @@ test_a_drain_holds_every_stream_it_refuses :: proc(t: ^testing.T) {
 	}
 	// The premise: one stream more than MAX_CONCURRENT, the last refused and
 	// its block's, none of them given to a handler.
-	testing.expect_value(t, len(c.streams), MAX_CONCURRENT + 1)
-	testing.expect(t, c.streams[last].refused && c.block_stream == c.streams[last], "the last stream is not refused with its block open")
+	s, held := c.streams[last]
+	if !testing.expect_value(t, len(c.streams), MAX_CONCURRENT + 1) ||
+	   !testing.expect(t, held && s.refused && c.block_stream == s, "the last stream is not refused with its block open") {
+		return
+	}
 
 	drain(c)
 
