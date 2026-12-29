@@ -11,7 +11,8 @@ A pragmatic YAML subset, sized for configuration files.
 Supported: block mappings and sequences, nested structures by indentation,
 plain / single-quoted / double-quoted scalars, flow sequences and mappings
 ([a, b] and {k: v}), block scalars (| and >, with the - and + chomping
-indicators), and comments.
+indicators and an indentation indicator, read as YAML 1.2.2 section 8.1 reads
+them), and comments.
 
 Not supported: anchors and aliases, tags, multiple documents in one stream,
 complex (?) keys, and multi-line plain scalars.
@@ -67,9 +68,11 @@ OUT_OF_MEMORY :: "there is no memory to read the document"
 
 @(private)
 Line :: struct {
-	indent: int,
-	text:   string,
-	num:    int,
+	indent:   int,
+	text:     string,
+	num:      int,
+	// A block scalar's body line, which scan_block_scalar took verbatim.
+	verbatim: bool,
 }
 
 @(private)
@@ -194,8 +197,8 @@ scan_lines :: proc(p: ^Parser, src: string) -> Maybe(Error) {
 
 		// Everything above treats the line as YAML. A block scalar's body is
 		// not YAML but content, so it is taken verbatim instead.
-		if parent, opens := opens_block_scalar(body, indent); opens {
-			scan_block_scalar(p, &rest, &num, parent)
+		if parent, header, opens := opens_block_scalar(body, indent); opens {
+			scan_block_scalar(p, &rest, &num, parent, header) or_return
 		}
 		if len(rest) == 0 {
 			break
@@ -204,89 +207,126 @@ scan_lines :: proc(p: ^Parser, src: string) -> Maybe(Error) {
 	return nil
 }
 
-// Whether `s` is a block scalar header: `|` or `>` with at most one chomping
-// indicator, the same shapes parse_block_scalar accepts.
 @(private)
-is_block_header :: proc(s: string) -> bool {
-	if len(s) == 0 || (s[0] != '|' && s[0] != '>') {
-		return false
-	}
-	return len(s) == 1 || (len(s) == 2 && (s[1] == '-' || s[1] == '+'))
+Block_Header :: struct {
+	folded: bool,
+	// `-`, `+`, or 0 for clip.
+	chomp:  byte,
+	// The indentation indicator, 1-9, or 0 where the content's own first line
+	// sets the indentation.
+	indent: int,
 }
 
-// Reports the indentation a block scalar's body must exceed, when `body` is a
-// line whose value opens one. `- key: |` nests the block under the entry's
-// content column, which is the same rewrite parse_sequence performs, while
-// `- |` nests it under the dash itself: the block is the entry's own value.
+// `s` read as a block scalar header (YAML 1.2.2 section 8.1.1): `|` or `>`, then
+// at most one chomping indicator and at most one indentation indicator, in
+// either order. Its comment is already stripped.
 @(private)
-opens_block_scalar :: proc(body: string, indent: int) -> (parent: int, opens: bool) {
+block_header :: proc(s: string) -> (h: Block_Header, ok: bool) {
+	if len(s) == 0 || (s[0] != '|' && s[0] != '>') || len(s) > 3 {
+		return {}, false
+	}
+	h.folded = s[0] == '>'
+	for c in transmute([]byte)s[1:] {
+		switch {
+		case (c == '-' || c == '+') && h.chomp == 0:
+			h.chomp = c
+		case c >= '1' && c <= '9' && h.indent == 0:
+			h.indent = int(c - '0')
+		case:
+			return {}, false
+		}
+	}
+	return h, true
+}
+
+// Reports the indentation a block scalar's body must exceed, and its header,
+// when `body` is a line whose value opens one. `- key: |` nests the block under
+// the entry's content column, which is the same rewrite parse_sequence
+// performs, while `- |` nests it under the dash itself: the block is the
+// entry's own value.
+@(private)
+opens_block_scalar :: proc(body: string, indent: int) -> (parent: int, header: Block_Header, opens: bool) {
 	text, col := body, indent
 	dash_col := -1
 	for is_sequence_entry(text) {
 		dash_col = col
 		text, col = strings.trim_space(text[1:]), entry_content_col(text, col)
 	}
-	if is_block_header(text) {
-		return dash_col if dash_col >= 0 else 0, dash_col >= 0
+	if h, ok := block_header(text); ok {
+		return dash_col if dash_col >= 0 else 0, h, dash_col >= 0
 	}
 	colon := find_key_colon(text) or_return
-	value := strings.trim_space(text[colon + 1:])
-	if !is_block_header(value) {
-		return 0, false
-	}
-	return col, true
+	h := block_header(strings.trim_space(text[colon + 1:])) or_return
+	return col, h, true
 }
 
 /*
 Takes a block scalar's body verbatim: a `#` in it is text rather than a
 comment, and a blank line is a blank line rather than a separator to drop.
 
-The body runs until a line indented no further than the key that opened it,
-which is what parse_block_scalar goes on to read it back at. Blank lines are
-held until content proves they sit inside the block, so the ones that merely
-trail it stay with the document.
+Each body line goes into `p.lines` at the block's indentation with that much
+stripped, so what follows it - more spaces, a tab, trailing spaces - is its
+text. An empty line, one with no more than the block's indentation of spaces,
+is a line of no text (YAML 1.2.2 section 8.1.1.1 and `l-empty`). The block's
+indentation is the header's indicator past `parent`, else the first content
+line's, and a leading empty line deeper than that line is refused.
+
+The body runs until a content line short of that indentation, or not past
+`parent`; the empty lines before it are the block's own, which keep chomping
+(section 8.1.1.2) counts. A tab where indentation is expected is refused, as
+it is everywhere (section 6.1).
 */
 @(private)
-scan_block_scalar :: proc(p: ^Parser, rest: ^string, num: ^int, parent: int) {
-	block_indent := -1
+scan_block_scalar :: proc(p: ^Parser, rest: ^string, num: ^int, parent: int, header: Block_Header) -> Maybe(Error) {
+	block_indent := parent + header.indent if header.indent > 0 else -1
 	pending, pending_num := 0, 0
+	deepest, deepest_num := 0, 0
 
 	for len(rest^) > 0 {
 		line, after := take_line(rest^)
 		line_num := num^ + 1
 		body := strings.trim_right(line, "\r")
 		indent := leading_spaces(body)
+		content := indent < len(body)
 
-		// A line carrying no content is blank whatever it is made of. Counting
-		// only spaces would let a lone tab fall through to the boundary test,
-		// end the block on the spot, and hand the rest of the body back to the
-		// comment stripper this whole procedure exists to keep it away from.
-		if len(strings.trim_space(body)) == 0 {
+		if !content && (block_indent < 0 || indent <= block_indent) {
 			if pending == 0 {
 				pending_num = line_num
 			}
 			pending += 1
+			if block_indent < 0 && indent > deepest {
+				deepest, deepest_num = indent, line_num
+			}
 			rest^, num^ = after, line_num
 			continue
 		}
-		// Once the first body line has set the block's own indentation, that is
-		// the boundary rather than the key's: a line short of it is outside the
-		// block even though it clears the key that opened it.
-		if indent <= parent || (block_indent >= 0 && indent < block_indent) {
+		if block_indent < 0 && indent > parent {
+			block_indent = indent
+			if deepest > block_indent {
+				return Error{deepest_num, "a block scalar's leading empty line has more spaces than its first line"}
+			}
+		}
+		if block_indent < 0 || indent < block_indent {
+			if len(strings.trim_space(body)) == 0 {
+				return Error{line_num, "tabs may not be used for indentation"}
+			}
 			break
 		}
 
-		if block_indent < 0 {
-			block_indent = indent
-		}
 		for _ in 0 ..< pending {
-			append(&p.lines, Line{indent = block_indent, text = "", num = pending_num})
+			append(&p.lines, Line{indent = block_indent, text = "", num = pending_num, verbatim = true})
 			pending_num += 1
 		}
 		pending = 0
-		append(&p.lines, Line{indent = indent, text = body[indent:], num = line_num})
+		append(&p.lines, Line{indent = block_indent, text = body[block_indent:], num = line_num, verbatim = true})
 		rest^, num^ = after, line_num
 	}
+	// The empty lines that end the block are its own, for `+` to keep.
+	for _ in 0 ..< pending {
+		append(&p.lines, Line{indent = block_indent if block_indent >= 0 else parent + 1, text = "", num = pending_num, verbatim = true})
+		pending_num += 1
+	}
+	return nil
 }
 
 /*
@@ -541,14 +581,13 @@ parse_sequence :: proc(p: ^Parser, indent: int) -> ^Node {
 			continue
 		}
 
-		// `- |` and `- >`: the entry's value is a block scalar, read back at
-		// the sequence's indentation like the value of any other key. A line
-		// that merely starts with `|` or `>` — `- |x` — is not a valid block
-		// header, and parse_block_scalar rejects it rather than reading it as
-		// the plain scalar "|x".
+		// `- |` and `- >`: the entry's value is a block scalar, like the value
+		// of any other key. A line that merely starts with `|` or `>` — `- |x` —
+		// is not a valid block header, and parse_block_scalar rejects it rather
+		// than reading it as the plain scalar "|x".
 		if len(rest) > 0 && (rest[0] == '|' || rest[0] == '>') {
 			p.pos += 1
-			append(&node.seq, parse_block_scalar(p, rest, indent, line.num))
+			append(&node.seq, parse_block_scalar(p, rest, line.num))
 			if _, has := p.err.?; has {
 				return node
 			}
@@ -589,101 +628,88 @@ parse_value :: proc(p: ^Parser, rest: string, indent: int, line_num: int) -> ^No
 		return new_scalar(p, "", false)
 	}
 	if rest[0] == '|' || rest[0] == '>' {
-		return parse_block_scalar(p, rest, indent, line_num)
+		return parse_block_scalar(p, rest, line_num)
 	}
 	return parse_flow_or_scalar(p, rest, line_num)
 }
 
 @(private)
-parse_block_scalar :: proc(p: ^Parser, header: string, indent: int, line_num: int) -> ^Node {
-	// The header is `|` or `>` with at most one chomping indicator, the same
-	// shapes the scanner recognizes. Anything else — `|x`, `|+x`, `| x` — is
-	// invalid YAML and is rejected here rather than misread, `|+x` as `|+`
-	// with the trailing byte dropped. An indentation indicator (`|2`) is valid
-	// YAML this parser does not take, so the message names both remedies.
-	if !is_block_header(header) {
-		return fail(p, line_num, "unsupported block scalar header: this parser takes `|` or `>` with at most one of `-` or `+` and no indentation indicator; drop the indicator, or quote a value that only starts with `|` or `>`")
+parse_block_scalar :: proc(p: ^Parser, header: string, line_num: int) -> ^Node {
+	// Anything but a header - `|x`, `|+x`, `| x`, `|0` - is invalid YAML, and is
+	// refused here rather than misread, `|+x` as `|+` with a byte dropped.
+	h, ok := block_header(header)
+	if !ok {
+		return fail(p, line_num, "invalid block scalar header: `|` or `>` takes at most one of `-` or `+` and one indentation indicator 1-9; quote a value that only starts with `|` or `>`")
 	}
-	folded := header[0] == '>'
-	chomp := byte(0)
-	if len(header) > 1 {
-		chomp = header[1]
+	start := p.pos
+	for p.pos < len(p.lines) && p.lines[p.pos].verbatim {
+		p.pos += 1
 	}
-	s := block_text(p, indent, folded)
-	switch chomp {
-	case '-':
-		s = strings.trim_right(s, "\n ")
-	case '+':
-	// keep: leave the trailing newline as written
-	case:
-		s = strings.trim_right(s, "\n ")
-		if !folded && len(s) > 0 {
-			s = strings.concatenate({s, "\n"}, p.allocator)
-		}
-	}
-	return new_scalar(p, s, true)
+	return new_scalar(p, block_text(p, p.lines[start:p.pos], h), true)
 }
 
 /*
-The text of the block scalar whose lines start at `p.pos` and sit deeper than
-`indent`, before chomping: folded into paragraphs when `folded`, else each line
-with its newline. Leaves `p.pos` past the block.
+The value of a block scalar whose body is `lines` (as scan_block_scalar left
+them: stripped of the block's indentation, an empty line being one of no text),
+per YAML 1.2.2 section 8.1. A literal block keeps every line break. A folded
+one (section 8.1.3 and 6.5) joins two lines of text with a space, writes the
+empty lines between them as breaks instead, and keeps every break next to a
+more-indented line, one starting with a space or tab. The last content line's
+break and the empty lines after it are chomped (section 8.1.1.2): strip drops
+both, clip keeps the break, keep keeps both.
 */
 @(private)
-block_text :: proc(p: ^Parser, indent: int, folded: bool) -> string {
+block_text :: proc(p: ^Parser, lines: []Line, h: Block_Header) -> string {
+	last := len(lines) - 1
+	for last >= 0 && lines[last].text == "" {
+		last -= 1
+	}
 	b := strings.builder_make(p.allocator)
-	block_indent := -1
-	// Folding joins consecutive lines with a space, but a blank line between
-	// them is a paragraph break and stays a newline. Blank lines reach here
-	// because the scanner keeps them, so folding has to account for them.
-	blanks, wrote := 0, false
-	for p.pos < len(p.lines) {
-		l := p.lines[p.pos]
-		if l.indent <= indent {
-			break
-		}
-		// A line short of the block's own indentation ends it, the same rule
-		// the scanner applies: it clears the key yet sits outside the block.
-		if block_indent >= 0 && l.indent < block_indent {
-			break
-		}
-		if block_indent < 0 {
-			block_indent = l.indent
-		}
-		p.pos += 1
-
-		if folded && len(l.text) == 0 {
-			blanks += 1
+	empties := 0
+	prev := ""
+	for l, i in lines[:last + 1] {
+		if l.text == "" {
+			empties += 1
 			continue
 		}
-		if folded {
-			// Only the space that joins two lines needs a line before it; the
-			// breaks a blank line stands for are written either way, so a block
-			// that opens on a blank keeps it as the literal form does.
-			if wrote && blanks == 0 {
-				strings.write_byte(&b, ' ')
-			}
-			for _ in 0 ..< blanks {
-				strings.write_byte(&b, '\n')
-			}
-		}
-		blanks = 0
-
-		if l.indent > block_indent {
-			for _ in 0 ..< l.indent - block_indent {
-				strings.write_byte(&b, ' ')
+		breaks := empties
+		if i > empties {
+			breaks += 1
+			if h.folded && !more_indented(prev) && !more_indented(l.text) {
+				breaks -= 1
+				if empties == 0 {
+					strings.write_byte(&b, ' ')
+				}
 			}
 		}
-		strings.write_string(&b, l.text)
-		if !folded {
+		for _ in 0 ..< breaks {
 			strings.write_byte(&b, '\n')
 		}
-		wrote = true
+		strings.write_string(&b, l.text)
+		prev, empties = l.text, 0
 	}
-	// No flush of a trailing `blanks` run: the scanner drops the blank lines
-	// that merely trail a block, so the last line it hands over is always
-	// content. `|+` therefore keeps only the final line's own newline.
+	switch h.chomp {
+	case '-':
+	case '+':
+		// The last content line's break, then one per empty line after it; with
+		// no content line, one per empty line.
+		kept := len(lines) - last if last >= 0 else len(lines)
+		for _ in 0 ..< kept {
+			strings.write_byte(&b, '\n')
+		}
+	case:
+		if last >= 0 {
+			strings.write_byte(&b, '\n')
+		}
+	}
 	return strings.to_string(b)
+}
+
+// A folded block's more-indented line (YAML 1.2.2 `s-nb-spaced-text`), whose
+// line breaks are kept rather than folded.
+@(private)
+more_indented :: proc(text: string) -> bool {
+	return len(text) > 0 && (text[0] == ' ' || text[0] == '\t')
 }
 
 @(private)

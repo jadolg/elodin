@@ -1,0 +1,43 @@
+# Block scalar shapes from YAML 1.2.2 section 8.1: indentation indicators in
+# either order with chomping, keep with trailing empty lines, a folded block
+# with more-indented lines, and lines of spaces past the block indentation.
+
+- | # Empty header
+ literal
+- >1 # Indentation indicator
+  folded
+- |+ # Chomping indicator
+ keep
+
+- >1- # Both indicators
+  strip
+- |-2
+   deeper by one
+- >
+
+ folded
+ line
+
+ next
+ line
+   * bullet
+
+   * list
+   * lines
+
+ last
+ line
+
+# Comment
+- |
+ 
+  
+  literal
+   
+  
+  text
+
+ # Comment
+- |+
+
+
