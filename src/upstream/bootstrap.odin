@@ -108,108 +108,175 @@ bootstrap_resolve :: proc(
 	if !canonical {
 		return nil, 0, .Out_Of_Memory
 	}
-	sync.mutex_lock(&bootstrap_cache.mu)
-	// An entry that gives another address than `keep` may be one of several
-	// the name has; the bootstrap servers say whether `keep` is still one.
-	if entry, found := bootstrap_cache.entries[key]; found && (keep == nil || netx.addresses_equal(entry.address, keep)) {
-		if left := -loop.moment_since(entry.expires); left > 0 {
-			sync.mutex_unlock(&bootstrap_cache.mu)
-			return entry.address, max(left, BOOTSTRAP_MIN_TTL), .None
-		}
+	if cached, left, found := bootstrap_cached(key, keep); found {
+		return cached, left, .None
 	}
-	sync.mutex_unlock(&bootstrap_cache.mu)
 
 	if len(servers) == 0 {
 		return nil, 0, .Not_Resolved
 	}
 
 	for server, i in servers {
-		/*
-		Each server gets its share of what is left, so a dead first server
-		cannot spend the lot and leave the rest of the list unasked. Its A and
-		AAAA spend that share between them, rather than each being held to half
-		of it: a live server answers A with the whole share to do it in, and
-		one that has only AAAA for the name answers A at once and leaves AAAA
-		the rest. The last server gets all that is left.
-		*/
-		share_end := deadline
-		if deadline != {} {
-			now := loop.tick_now()
-			left := time.tick_diff(now, deadline)
-			if left <= 0 {
-				return nil, 0, .Not_Resolved
-			}
-			share_end = time.tick_add(now, left / time.Duration(len(servers) - i))
+		share_end, live := bootstrap_share_end(deadline, len(servers) - i)
+		if !live {
+			return nil, 0, .Not_Resolved
 		}
-		// A refresh asks the family it holds first, and the other only when
-		// the name has none of that one any more (`empty`): a failure to answer
-		// is not a reason to change family.
-		qtypes := []dns.Type{.A, .AAAA}
-		if _, v6 := keep.(net.IP6_Address); v6 {
-			qtypes = []dns.Type{.AAAA, .A}
+		addr, ttl, err = bootstrap_ask(server, hostname, keep, deadline, share_end)
+		if err == .Out_Of_Memory {
+			return nil, 0, err
 		}
-		gone := true
-		for qtype, q in qtypes {
-			if keep != nil && q > 0 && !gone {
-				break
-			}
-			// Handed down as a deadline, not as what is left of it: one worked
-			// out again inside the query would run past the share by the time
-			// between the two readings of the clock.
-			now := loop.tick_now()
-			query_end := time.tick_add(now, BOOTSTRAP_TIMEOUT)
-			if deadline != {} {
-				if time.tick_diff(now, share_end) <= 0 {
-					break
-				}
-				if time.tick_diff(share_end, query_end) > 0 {
-					query_end = share_end
-				}
-			}
-			result, held, empty, qerr := bootstrap_query(server, hostname, qtype, query_end, keep)
-			if qerr == .Out_Of_Memory {
-				return nil, 0, qerr
-			}
-			if qerr != .None {
-				gone = empty
-				continue
-			}
-			entry := Bootstrap_Entry {
-				address = result,
-				expires = loop.moment_add(loop.moment_now(), held),
-			}
-			sync.mutex_lock(&bootstrap_cache.mu)
-			if bootstrap_cache.entries == nil {
-				// Takes nothing until the first insert.
-				bootstrap_cache.entries = make(map[string]Bootstrap_Entry)
-			}
-			// Storing under a key the map already holds keeps the key it has, so
-			// cloning unconditionally would orphan a string every time an expired
-			// entry is refreshed.
-			if key in bootstrap_cache.entries {
-				bootstrap_cache.entries[key] = entry
-			} else {
-				/*
-				A new key sweeps out the expired ones first, so the map holds
-				only what is still within its TTL (#530).
-				The hostnames are not only the configured upstreams': every
-				redirect a blocklist download follows is resolved here, under
-				names the list host picks.
-				*/
-				bootstrap_prune()
-				if len(bootstrap_cache.entries) < BOOTSTRAP_MAX_ENTRIES {
-					// A key that could not be copied would be stored as "", which
-					// no lookup asks for, and hold an entry until it expired.
-					if owned, cerr := strings.clone(key, bootstrap_cache.entries.allocator); cerr == nil {
-						bootstrap_cache.entries[owned] = entry
-					}
-				}
-			}
-			sync.mutex_unlock(&bootstrap_cache.mu)
-			return result, held, .None
+		if err == .None {
+			bootstrap_store(key, addr, ttl)
+			return
 		}
 	}
 	return nil, 0, .Not_Resolved
+}
+
+/*
+The cached address for the canonical name `key` and how much longer it may be
+used, if one is held and still within its TTL. An entry that gives another
+address than `keep` may be one of several the name has, so it is not `found`:
+the bootstrap servers say whether `keep` is still one.
+*/
+@(private)
+bootstrap_cached :: proc(key: string, keep: net.Address) -> (addr: net.Address, ttl: time.Duration, found: bool) {
+	sync.mutex_lock(&bootstrap_cache.mu)
+	defer sync.mutex_unlock(&bootstrap_cache.mu)
+	entry, held := bootstrap_cache.entries[key]
+	if !held || (keep != nil && !netx.addresses_equal(entry.address, keep)) {
+		return nil, 0, false
+	}
+	left := -loop.moment_since(entry.expires)
+	if left <= 0 {
+		return nil, 0, false
+	}
+	return entry.address, max(left, BOOTSTRAP_MIN_TTL), true
+}
+
+/*
+When the next of `servers_left` servers must be done by: an equal share of what
+is left of `deadline`, so a dead first server cannot spend the lot and leave the
+rest of the list unasked; the last server gets all that is left. `live` is false
+once nothing is. A zero `deadline` is none, and so is the share.
+*/
+@(private)
+bootstrap_share_end :: proc(deadline: time.Tick, servers_left: int) -> (share_end: time.Tick, live: bool) {
+	if deadline == {} {
+		return {}, true
+	}
+	now := loop.tick_now()
+	left := time.tick_diff(now, deadline)
+	if left <= 0 {
+		return {}, false
+	}
+	return time.tick_add(now, left / time.Duration(servers_left)), true
+}
+
+/*
+Ask one bootstrap server for `hostname`'s address, within `share_end`.
+
+A and AAAA spend the share between them, rather than each being held to half of
+it: a live server answers A with the whole share to do it in, and one that has
+only AAAA for the name answers A at once and leaves AAAA the rest. A refresh asks
+the family it holds (`keep`) first, and the other only when the name has none of
+that one any more: a failure to answer is not a reason to change family.
+`Not_Resolved` where the server gave nothing usable.
+*/
+@(private)
+bootstrap_ask :: proc(
+	server, hostname: string,
+	keep: net.Address,
+	deadline, share_end: time.Tick,
+) -> (
+	addr: net.Address,
+	ttl: time.Duration,
+	err: Error,
+) {
+	qtypes := []dns.Type{.A, .AAAA}
+	if _, v6 := keep.(net.IP6_Address); v6 {
+		qtypes = []dns.Type{.AAAA, .A}
+	}
+	gone := true
+	for qtype, q in qtypes {
+		if keep != nil && q > 0 && !gone {
+			break
+		}
+		query_end, live := bootstrap_query_end(deadline, share_end)
+		if !live {
+			break
+		}
+		result, held, empty, qerr := bootstrap_query(server, hostname, qtype, query_end, keep)
+		if qerr == .Out_Of_Memory {
+			return nil, 0, qerr
+		}
+		if qerr != .None {
+			gone = empty
+			continue
+		}
+		return result, held, .None
+	}
+	return nil, 0, .Not_Resolved
+}
+
+/*
+One bootstrap query's deadline: `BOOTSTRAP_TIMEOUT` from now, cut to the
+server's `share_end` when there is a `deadline`. `live` is false once the share
+is spent. Handed down as a deadline, not as what is left of it: one worked out
+again inside the query would run past the share by the time between the two
+readings of the clock.
+*/
+@(private)
+bootstrap_query_end :: proc(deadline, share_end: time.Tick) -> (query_end: time.Tick, live: bool) {
+	now := loop.tick_now()
+	query_end = time.tick_add(now, BOOTSTRAP_TIMEOUT)
+	if deadline == {} {
+		return query_end, true
+	}
+	if time.tick_diff(now, share_end) <= 0 {
+		return {}, false
+	}
+	if time.tick_diff(share_end, query_end) > 0 {
+		query_end = share_end
+	}
+	return query_end, true
+}
+
+/*
+Hold `address` for `hostname`'s canonical `key` for `held`. A new key sweeps
+out the expired entries first, so the map holds only what is still within its
+TTL (#530), and is not stored once the map is full: the hostnames are not only
+the configured upstreams', since every redirect a blocklist download follows is
+resolved here, under names the list host picks.
+*/
+@(private)
+bootstrap_store :: proc(key: string, address: net.Address, held: time.Duration) {
+	entry := Bootstrap_Entry {
+		address = address,
+		expires = loop.moment_add(loop.moment_now(), held),
+	}
+	sync.mutex_lock(&bootstrap_cache.mu)
+	defer sync.mutex_unlock(&bootstrap_cache.mu)
+	if bootstrap_cache.entries == nil {
+		// Takes nothing until the first insert.
+		bootstrap_cache.entries = make(map[string]Bootstrap_Entry)
+	}
+	// Storing under a key the map already holds keeps the key it has, so
+	// cloning unconditionally would orphan a string every time an expired
+	// entry is refreshed.
+	if key in bootstrap_cache.entries {
+		bootstrap_cache.entries[key] = entry
+		return
+	}
+	bootstrap_prune()
+	if len(bootstrap_cache.entries) >= BOOTSTRAP_MAX_ENTRIES {
+		return
+	}
+	// A key that could not be copied would be stored as "", which no lookup
+	// asks for, and hold an entry until it expired.
+	if owned, cerr := strings.clone(key, bootstrap_cache.entries.allocator); cerr == nil {
+		bootstrap_cache.entries[owned] = entry
+	}
 }
 
 /*

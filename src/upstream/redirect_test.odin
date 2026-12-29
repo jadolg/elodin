@@ -191,3 +191,32 @@ test_split_http_url_folds_the_scheme_and_keeps_the_query :: proc(t: ^testing.T) 
 	testing.expect(t, !ok, "another scheme split")
 	free_all(context.temp_allocator)
 }
+
+/*
+A later hop is held to the first hop's origin: no downgrade from https, and no
+move from a public address to a private one. `fetch_endpoint` only resolves, so
+port 1 is never dialled.
+*/
+@(test)
+test_fetch_endpoint_holds_a_later_hop_to_the_origin :: proc(t: ^testing.T) {
+	// The downgrade alone: a private https origin, an http hop on loopback.
+	origin := Fetch_Origin{scheme = "https", public = false, set = true}
+	_, _, _, _, _, err := fetch_endpoint("http://127.0.0.1:1/list.txt", nil, &origin)
+	testing.expect_value(t, err, Error.HTTP_Error)
+	// The retarget alone: a public http origin, an http hop on loopback.
+	origin = {scheme = "http", public = true, set = true}
+	_, _, _, _, _, err = fetch_endpoint("http://127.0.0.1:1/list.txt", nil, &origin)
+	testing.expect_value(t, err, Error.HTTP_Error)
+	// Allowed: a private http origin, an http hop on loopback.
+	origin = {scheme = "http", public = false, set = true}
+	_, _, _, _, _, err = fetch_endpoint("http://127.0.0.1:1/list.txt", nil, &origin)
+	testing.expect_value(t, err, Error.None)
+	// The first hop fills the origin in.
+	first: Fetch_Origin
+	_, _, _, _, _, err = fetch_endpoint("https://127.0.0.1:1/x", nil, &first)
+	testing.expect_value(t, err, Error.None)
+	testing.expect(t, first == Fetch_Origin{scheme = "https", public = false, set = true}, "the first hop did not set the origin")
+	// An empty target, from a resolve with no room, is refused.
+	_, _, _, _, _, err = fetch_endpoint("", nil, &origin)
+	testing.expect_value(t, err, Error.HTTP_Error)
+}

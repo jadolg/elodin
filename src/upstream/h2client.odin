@@ -104,15 +104,9 @@ get_h2_conn :: proc(
 ) {
 	sync.mutex_lock(&u.mu)
 	for {
-		if u.proto == .H1 {
+		if shared, h2_ok, found := shared_h2_conn_locked(u); found {
 			sync.mutex_unlock(&u.mu)
-			return nil, false, .None
-		}
-		if u.h2 != nil && !h2.client_closed(u.h2.client) && !h2.client_going_away(u.h2.client) && dialled_current_locked(u, u.h2.stream) {
-			conn = u.h2.client
-			h2.client_ref(conn)
-			sync.mutex_unlock(&u.mu)
-			return conn, true, .None
+			return shared, h2_ok, .None
 		}
 		// Bounded by this caller's own deadline, for the reason `get_pipe`
 		// gives: a dial against an upstream that is not answering takes the
@@ -130,21 +124,7 @@ get_h2_conn :: proc(
 		wait_for_dial_locked(u, deadline)
 	}
 	u.connecting = true
-	stale := u.h2
-	u.h2 = nil
-	// One from before a move, or one the peer sent GOAWAY on, still carrying
-	// streams: left to finish them.
-	if stale != nil && !h2.client_closed(stale.client) && (h2.client_going_away(stale.client) || !dialled_current_locked(u, stale.stream)) {
-		if _, busy := h2.client_idle_for(stale.client); busy {
-			if u.h2_draining == nil {
-				u.h2_draining = make([dynamic]^H2_Conn, u.allocator)
-			}
-			// With no room it is retired at once.
-			if _, aerr := append(&u.h2_draining, stale); aerr == nil {
-				stale = nil
-			}
-		}
-	}
+	stale := take_stale_h2_locked(u)
 	sync.mutex_unlock(&u.mu)
 
 	// Handed to its reader rather than joined here (#454): the reader only
@@ -169,24 +149,103 @@ get_h2_conn :: proc(
 	*/
 	hc: ^H2_Conn
 	if derr == .None && proto == .H2 {
-		// Overrides the connect/handshake timeout `open_stream` applied: the
-		// reader now lives for as long as the connection does, and normal
-		// idle time between queries must not look like a read failure.
-		_ = net.set_option(stream.socket, .Receive_Timeout, H2_POLL_INTERVAL) // lint:allow a poll interval, not a deadline
-		if stream.tls != nil {
-			// A TLS connection stops taking its deadlines from the socket once the
-			// handshake is done - it waits outside the lock rather than in the
-			// kernel, so that a reader between queries does not hold the lock a
-			// writer needs - and has to be told separately.
-			tlsx.set_timeouts(stream.tls, H2_POLL_INTERVAL, timeout) // lint:allow a poll interval and the connection's figure, not a deadline
-		}
-		hc = make_h2_conn(u, stream)
-		if hc == nil {
-			stream_close(&stream)
-			derr = .Out_Of_Memory
-		}
+		hc, derr = build_h2_conn(u, &stream, timeout)
 	}
+	return finish_h2_dial(u, stream, proto, hc, derr, timeout)
+}
 
+/*
+What `get_h2_conn` can answer without dialling, under `u.mu`: `found` with `ok`
+false for an upstream known to speak HTTP/1.1, and with a new reference to the
+shared connection where that is still usable - open, not going away, and dialled
+to the current address.
+*/
+@(private)
+shared_h2_conn_locked :: proc(u: ^Upstream) -> (conn: ^h2.Client, ok: bool, found: bool) {
+	if u.proto == .H1 {
+		return nil, false, true
+	}
+	if u.h2 == nil || h2.client_closed(u.h2.client) || h2.client_going_away(u.h2.client) || !dialled_current_locked(u, u.h2.stream) {
+		return nil, false, false
+	}
+	conn = u.h2.client
+	h2.client_ref(conn)
+	return conn, true, true
+}
+
+/*
+Take the shared connection out of `u` for a new dial, under `u.mu`. One from
+before a move, or one the peer sent GOAWAY on, still carrying streams is left to
+finish them on `u.h2_draining`; anything else is returned for the caller to
+retire, outside the lock. With no room on the list it is retired at once.
+*/
+@(private)
+take_stale_h2_locked :: proc(u: ^Upstream) -> (stale: ^H2_Conn) {
+	stale = u.h2
+	u.h2 = nil
+	if stale == nil || h2.client_closed(stale.client) {
+		return
+	}
+	if !h2.client_going_away(stale.client) && dialled_current_locked(u, stale.stream) {
+		return
+	}
+	if _, busy := h2.client_idle_for(stale.client); !busy {
+		return
+	}
+	if u.h2_draining == nil {
+		u.h2_draining = make([dynamic]^H2_Conn, u.allocator)
+	}
+	if _, aerr := append(&u.h2_draining, stale); aerr == nil {
+		stale = nil
+	}
+	return
+}
+
+/*
+The shared connection over `stream`, which ALPN made h2, with the poll and
+write timeouts its reader keeps for the connection's life. `stream` is closed
+where there is no room for it. Not under `u.mu`: building it writes the preface.
+*/
+@(private)
+build_h2_conn :: proc(u: ^Upstream, stream: ^Stream, timeout: time.Duration) -> (hc: ^H2_Conn, err: Error) {
+	// Overrides the connect/handshake timeout `open_stream` applied: the
+	// reader now lives for as long as the connection does, and normal
+	// idle time between queries must not look like a read failure.
+	_ = net.set_option(stream.socket, .Receive_Timeout, H2_POLL_INTERVAL) // lint:allow a poll interval, not a deadline
+	if stream.tls != nil {
+		// A TLS connection stops taking its deadlines from the socket once the
+		// handshake is done - it waits outside the lock rather than in the
+		// kernel, so that a reader between queries does not hold the lock a
+		// writer needs - and has to be told separately.
+		tlsx.set_timeouts(stream.tls, H2_POLL_INTERVAL, timeout) // lint:allow a poll interval and the connection's figure, not a deadline
+	}
+	hc = make_h2_conn(u, stream^)
+	if hc == nil {
+		stream_close(stream)
+		return nil, .Out_Of_Memory
+	}
+	return hc, .None
+}
+
+/*
+End a dial `get_h2_conn` started: wake the callers queued behind it, and record
+what ALPN chose. An h2 connection `hc` becomes the shared one, and the caller
+gets a reference to it; an HTTP/1.1 `stream` goes in the pool, and `ok` is
+false.
+*/
+@(private)
+finish_h2_dial :: proc(
+	u: ^Upstream,
+	stream: Stream,
+	proto: Protocol,
+	hc: ^H2_Conn,
+	derr: Error,
+	timeout: time.Duration,
+) -> (
+	conn: ^h2.Client,
+	ok: bool,
+	err: Error,
+) {
 	sync.mutex_lock(&u.mu)
 	u.connecting = false
 	if derr != .None {
@@ -202,21 +261,7 @@ get_h2_conn :: proc(
 	if proto != .H2 {
 		loop.cond_broadcast(&u.conn_cond)
 		sync.mutex_unlock(&u.mu)
-		/*
-		Back to the configured timeout before this goes in the pool.
-
-		The dial above was held to its caller's deadline, which may be a sliver
-		away, and `open_stream` puts what was left of it on the socket. A pooled
-		connection carrying it would give every later request on it a deadline
-		belonging to the query that happened to open it - the same confusion
-		`Pipe_Conn.timeout` exists to avoid. The h2 branch above overrides both
-		already, for its own reasons.
-		*/
-		set_socket_timeouts(stream.socket, timeout) // lint:allow the connection's own figure, which per-wait deadlines override
-		if stream.tls != nil {
-			tlsx.set_timeouts(stream.tls, timeout, timeout) // lint:allow the connection's own figure, which per-wait deadlines override
-		}
-		put_idle(u, stream)
+		pool_h1_stream(u, stream, timeout)
 		return nil, false, .None
 	}
 
@@ -228,6 +273,25 @@ get_h2_conn :: proc(
 	loop.cond_broadcast(&u.conn_cond)
 	sync.mutex_unlock(&u.mu)
 	return conn, true, .None
+}
+
+/*
+Put a stream ALPN made HTTP/1.1 in the pool, back on the configured timeout.
+
+The dial was held to its caller's deadline, which may be a sliver away, and
+`open_stream` puts what was left of it on the socket. A pooled connection
+carrying it would give every later request on it a deadline belonging to the
+query that happened to open it - the same confusion `Pipe_Conn.timeout` exists
+to avoid. `build_h2_conn` overrides both for an h2 connection, for its own
+reasons.
+*/
+@(private)
+pool_h1_stream :: proc(u: ^Upstream, stream: Stream, timeout: time.Duration) {
+	set_socket_timeouts(stream.socket, timeout) // lint:allow the connection's own figure, which per-wait deadlines override
+	if stream.tls != nil {
+		tlsx.set_timeouts(stream.tls, timeout, timeout) // lint:allow the connection's own figure, which per-wait deadlines override
+	}
+	put_idle(u, stream)
 }
 
 // The connection and its client, which writes the preface, or nil where there
