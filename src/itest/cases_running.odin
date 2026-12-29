@@ -403,7 +403,6 @@ run_one_loop_cases :: proc(r: ^Runner, cert_ok: bool) {
 					}
 				}
 				check_eq_int(r, unsent, 0, "burst queries the client could not send")
-				// Only on a failure: the report reads `/proc/net/udp`.
 				if !wait_held(burst_mock, HELD_BURST) {
 					fail(r, "the hold of %d was not reached: %s", HELD_BURST, mock_hold_report(burst_mock))
 				}

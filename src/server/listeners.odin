@@ -372,16 +372,6 @@ in the receive queue - where no configuration and no budget can reach them. See
 */
 Udp_Reader :: struct {
 	socket:   net.UDP_Socket,
-	/*
-	This socket's inode, as `/proc/net/udp` names it, or 0 when it could not be
-	read.
-
-	Kept so the drop counter the kernel keeps for this socket can be found
-	again: the file is keyed by inode, and matching on the bound address instead
-	would pick up every other socket on the port - which, with `SO_REUSEPORT`,
-	is precisely the other readers.
-	*/
-	inode:    u64,
 	// Datagrams this reader has taken off its socket, whatever became of them.
 	// Read by the metrics endpoint; incremented by the loop.
 	received: u64,
@@ -390,8 +380,9 @@ Udp_Reader :: struct {
 	ctx:      ^Udp_Context,
 	/*
 	Who still uses `socket`: the reader itself, until `stop_listeners` lets go of
-	it, and one for each query it started, until that query has answered. The
-	one that takes it to zero closes the socket (`release_udp_reader`).
+	it, one for each query it started, until that query has answered, and a
+	scrape reading its drop counter (`udp_reader_drops`). The one that takes it
+	to zero closes the socket (`release_udp_reader`).
 
 	So the socket closes as soon as nothing will read or answer on it - at
 	shutdown, once the reader has stopped and its last query has answered,
@@ -402,6 +393,23 @@ Udp_Reader :: struct {
 	closed under it goes to the next socket opened.
 	*/
 	holds:    int,
+}
+
+/*
+Take one more use of `r.socket`, unless it has been let go of already and so
+may be closed. See `Udp_Reader.holds`.
+*/
+@(private)
+take_udp_reader :: proc(r: ^Udp_Reader) -> bool {
+	for {
+		n := sync.atomic_load(&r.holds)
+		if n <= 0 {
+			return false
+		}
+		if _, ok := sync.atomic_compare_exchange_weak(&r.holds, n, n + 1); ok {
+			return true
+		}
+	}
 }
 
 /*
@@ -584,7 +592,6 @@ start_udp :: proc(s: ^Server, l: ^Listeners) -> bool {
 	l.udp = make([]Udp_Reader, len(sockets))
 	for socket, i in sockets {
 		l.udp[i].socket = socket
-		l.udp[i].inode = metrics.socket_inode(int(socket))
 		// The reader's own; see `Udp_Reader.holds`.
 		l.udp[i].holds = 1
 	}
@@ -714,7 +721,12 @@ One place, because both callers ask the same question of the same sockets and
 differ only in what they do with the answer: the scrape publishes a sample per
 reader and the five-minute line adds them up. `false` is "cannot be measured
 here" and not "none" - see `metrics.socket_drops`, which is where the counter
-comes from and where the difference is argued out.
+comes from and where the difference is argued out. One reader that cannot be
+read, its socket let go of during shutdown included, makes the whole answer
+unknown: a total that quietly left it out would be too small.
+
+Each socket is read under a hold of its own, so it cannot close, and its number
+go to another socket, during the read.
 */
 @(private)
 udp_reader_drops :: proc(l: ^Listeners, allocator := context.temp_allocator) -> (drops: []u64, ok: bool) {
@@ -722,12 +734,16 @@ udp_reader_drops :: proc(l: ^Listeners, allocator := context.temp_allocator) -> 
 		return nil, false
 	}
 	drops = make([]u64, len(l.udp), allocator)
-	inodes := make([]u64, len(l.udp), allocator)
-	for reader, i in l.udp {
-		inodes[i] = reader.inode
-	}
-	if !metrics.socket_drops(inodes, drops) {
-		return nil, false
+	for &reader, i in l.udp {
+		if !take_udp_reader(&reader) {
+			return nil, false
+		}
+		n, read := metrics.socket_drops(int(reader.socket))
+		release_udp_reader(&reader)
+		if !read {
+			return nil, false
+		}
+		drops[i] = n
 	}
 	return drops, true
 }
