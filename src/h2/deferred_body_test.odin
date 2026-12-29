@@ -554,10 +554,10 @@ test_a_drain_retires_every_stream_past_a_refused_write :: proc(t: ^testing.T) {
 		testing.expectf(t, !held, "stream %d, which the drain refused, is still held", id)
 	}
 	// The DATA a drain reads on for, ending each stream a reset may not have.
+	// Each is probed: on the closed connection a frame's answer is refused, and
+	// what counts is that no stream is given a handler.
 	for id in ([]u32{1, 3, 5}) {
-		if !handle_frame(c, Frame_Header{type = .Data, flags = FLAG_END_STREAM, stream_id = id}, nil) {
-			break
-		}
+		_ = handle_frame(c, Frame_Header{type = .Data, flags = FLAG_END_STREAM, stream_id = id}, nil) // lint:allow its answer is refused on the closed connection
 	}
 	testing.expect_value(t, requests.dispatched, 1)
 }
