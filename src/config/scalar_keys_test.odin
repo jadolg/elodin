@@ -41,7 +41,8 @@ test_non_string_scalar_keys_are_refused :: proc(t: ^testing.T) {
 		{"blocking:\n  custom_ipv6: %s\n", "blocking.custom_ipv6: expected a string"},
 	}
 	for c in cases {
-		for v in ([]string{"[x]", "{x: y}"}) {
+		// `[tls]` as well as `[x]`: a list holding a word the key knows is refused too.
+		for v in ([]string{"[x]", "[tls]", "{x: y}"}) {
 			src, replaced := strings.replace_all(c.src, "%s", v, context.temp_allocator)
 			testing.expectf(t, replaced, "no %%s to put the value in: %q", c.src)
 			expect_refused(t, src, c.want, exact = true)
