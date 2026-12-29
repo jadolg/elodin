@@ -302,7 +302,11 @@ serve_metrics :: proc(s: ^Server, l: ^Listeners, socket: net.TCP_Socket, client:
 		return
 	}
 
-	body := render_metrics(s, l, context.temp_allocator)
+	body, rendered := render_metrics(s, l, context.temp_allocator)
+	if !rendered {
+		_ = send_http_error(conn, "metrics", 503, "metrics unavailable", keep_alive = false, head = req.method == "HEAD")
+		return
+	}
 	// Nothing here may be cached: a scraper that re-read a stored copy would
 	// draw a flat line over a server that had stopped answering.
 	_ = send_http_ok(
@@ -324,11 +328,19 @@ Read straight from the live counters rather than from a snapshot taken on a
 timer: a scrape is the snapshot. Each counter is read on its own, so two of them
 can be a query apart - which is what every Prometheus exporter does, and what
 `rate()` over a counter is already tolerant of.
+
+`ok` is false where the page could not be built whole: a page built short would
+read as series that stopped.
 */
-render_metrics :: proc(s: ^Server, l: ^Listeners, allocator := context.allocator) -> string {
+render_metrics :: proc(s: ^Server, l: ^Listeners, allocator := context.allocator) -> (page: string, ok: bool) #optional_ok {
 	// One generation for the whole scrape, so its figures add up.
 	pin_scope(s)
-	b := strings.builder_make(allocator)
+	// A builder refused a growth drops that write and carries on.
+	dry := false
+	held := dns.Dry_Watch{allocator, &dry}
+	temp := dns.Dry_Watch{context.temp_allocator, &dry}
+	context.temp_allocator = dns.dry_watch_allocator(&temp)
+	b := strings.builder_make(dns.dry_watch_allocator(&held))
 
 	metrics.family(&b, "elodin_build_info", .Gauge, "The version of the running binary, as a label.")
 	metrics.sample(&b, "elodin_build_info", u64(1), metrics.Label{"version", VERSION})
@@ -524,9 +536,10 @@ render_metrics :: proc(s: ^Server, l: ^Listeners, allocator := context.allocator
 
 	Two failure series rather than one, because the two are answered differently.
 	`refused` is the endpoint declining to work: a certificate outside its
-	validity window, or a spent signing budget. `unknown` is a request naming a
-	host the certificate does not cover, which is a 400 and usually means a
-	renewal dropped a name that devices are still asking for. Both sit at zero on
+	validity window, a spent signing budget, or no memory to build or sign a
+	profile. `unknown` is a request naming a host the certificate does not
+	cover, which is a 400 and usually means a renewal dropped a name that
+	devices are still asking for. Both sit at zero on
 	a healthy server and both can start climbing with nobody having touched
 	anything, which is what makes them worth an alert.
 	*/
@@ -543,7 +556,7 @@ render_metrics :: proc(s: ^Server, l: ^Listeners, allocator := context.allocator
 			&b,
 			"elodin_mobileconfig_refused_total",
 			.Counter,
-			"Profile requests answered 503: the certificate was outside its validity window, or the signing budget was spent.",
+			"Profile requests answered 503: the certificate was outside its validity window, the signing budget was spent, or this server had no memory to build or sign one.",
 			refused,
 		)
 		metrics.scalar(
@@ -603,7 +616,7 @@ render_metrics :: proc(s: ^Server, l: ^Listeners, allocator := context.allocator
 	render_loop_metrics(&b, s)
 	render_process_metrics(&b, s.started)
 
-	return strings.to_string(b)
+	return strings.to_string(b), !dry
 }
 
 /*

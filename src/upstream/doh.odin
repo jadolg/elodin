@@ -407,10 +407,10 @@ fetch_url :: proc(
 		if time.tick_diff(loop.tick_now(), deadline) <= 0 {
 			return nil, .Timeout
 		}
-		scheme, host, path, port, host_only, purl_ok := split_http_url(current)
+		scheme, host, path, port, host_only := split_fetch_url(current) or_return
 		// Before the lookup and the dial, not only where `http_exchange` writes
 		// the request line: a redirect's host is also a DNS query and an SNI.
-		if !purl_ok || !h2.target_is_valid(current) || !h2.authority_is_valid(host) {
+		if !h2.target_is_valid(current) || !h2.authority_is_valid(host) {
 			return nil, .HTTP_Error
 		}
 
@@ -483,13 +483,52 @@ fetch_url :: proc(
 			}
 			// RFC 9110 10.2.2: a URI-reference, resolved against the target it
 			// answered (RFC 3986 5.2), then checked as any url at the top.
-			current = netx.resolve_reference(current, resp.location)
+			resolved := resolve_redirect(current, resp.location) or_return
+			current = resolved
 			continue
 		case:
 			return nil, .HTTP_Error
 		}
 	}
 	return nil, .HTTP_Error
+}
+
+/*
+`location` resolved against `current`, in the temp arena; `.Out_Of_Memory` where
+it could not be resolved whole, since a target resolved short would be fetched
+as some other path.
+*/
+@(private)
+resolve_redirect :: proc(current, location: string) -> (target: string, err: Error) {
+	dry := false
+	watch := dns.Dry_Watch{context.temp_allocator, &dry}
+	context.temp_allocator = dns.dry_watch_allocator(&watch)
+	target = netx.resolve_reference(current, location)
+	if dry {
+		return "", .Out_Of_Memory
+	}
+	return target, .None
+}
+
+/*
+`split_http_url` of `url`: `.HTTP_Error` where it is no url to fetch, and
+`.Out_Of_Memory` where its request target could not be built whole, since a
+target built short would be fetched as some other path, or as none.
+*/
+@(private)
+split_fetch_url :: proc(url: string) -> (scheme, host, path: string, port: int, host_only: string, err: Error) {
+	dry := false
+	watch := dns.Dry_Watch{context.temp_allocator, &dry}
+	context.temp_allocator = dns.dry_watch_allocator(&watch)
+	ok: bool
+	scheme, host, path, port, host_only, ok = split_http_url(url)
+	switch {
+	case dry:
+		return "", "", "", 0, "", .Out_Of_Memory
+	case !ok:
+		return "", "", "", 0, "", .HTTP_Error
+	}
+	return
 }
 
 /*

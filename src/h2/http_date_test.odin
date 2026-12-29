@@ -3,6 +3,7 @@ package h2
 import "core:mem"
 import "core:testing"
 import dt "core:time/datetime"
+import "elodin:testkit"
 
 /*
 RFC 9110 10.2.3 and 5.6.7: `Retry-After` is delay-seconds or an HTTP-date in
@@ -129,6 +130,35 @@ test_a_formatted_http_date_reads_back :: proc(t: ^testing.T) {
 	testing.expect(t, ok, "the formatted date did not parse")
 	testing.expect_value(t, back, at)
 	free_all(context.temp_allocator)
+}
+
+/*
+Issue #905: a date the allocator cannot hold whole is "", never a date cut short
+or with a hole in it, which a Date field would carry to the client. Each
+allocation is refused in turn, alone, until one is not.
+*/
+@(test)
+test_a_date_without_room_is_empty :: proc(t: ^testing.T) {
+	at, err := dt.components_to_datetime(2026, 11, 16, 14, 41, 3)
+	if !testing.expectf(t, err == .None, "cannot build the date: %v", err) {
+		return
+	}
+	refused := 0
+	// Far past what one date asks for.
+	MOST_ALLOCATIONS :: 16
+	for n in 1 ..= MOST_ALLOCATIONS {
+		f := testkit.Fail_Nth{backing = context.temp_allocator, fail_at = n, fail_for = 1}
+		text := format_http_date(at, testkit.fail_nth(&f))
+		if f.seen < n {
+			testing.expectf(t, refused > 0, "no refusal reached the date")
+			testing.expect_value(t, text, "Mon, 16 Nov 2026 14:41:03 GMT")
+			free_all(context.temp_allocator)
+			return
+		}
+		testing.expectf(t, text == "", "allocation %d refused: the date came back as %q", n, text)
+		refused += 1
+	}
+	testing.expectf(t, false, "still refused with its first %d allocations granted", MOST_ALLOCATIONS)
 }
 
 /*

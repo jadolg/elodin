@@ -69,7 +69,7 @@ that is 29 bytes long.
 */
 @(private = "file")
 is_current_date :: proc(value: string) -> bool {
-	if len(value) != len("Sun, 06 Nov 1994 08:49:37 GMT") {
+	if len(value) != h2.IMF_FIXDATE_LEN {
 		return false
 	}
 	moment, parsed := h2.parse_http_date(value, {})

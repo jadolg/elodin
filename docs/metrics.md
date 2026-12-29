@@ -17,6 +17,9 @@ scrape_configs:
 
 - Off by default; nothing is bound until it is enabled.
 - Plain HTTP, Prometheus text exposition format, one request per connection.
+  A scrape the server has no memory to render whole is answered **503**. The
+  one exception is `process_open_fds`, counted through libc's `opendir`: when
+  that call has no memory, the series is left out of the scrape.
 - Binds loopback by default, since there is no authentication in front of it. A
   wider bind is logged as a warning at startup.
 - **Not on the query path.** Every figure is a counter elodin already keeps for
@@ -73,7 +76,7 @@ scrape_configs:
 | `elodin_queries_inflight` / `_max` | gauge | queries in flight on fibers of their own (UDP, DoH/2, TCP and DoT queries beyond a connection's first in flight, refreshes) until their answer is built, and `server.max_pending`; sitting at the maximum while `elodin_queries_dropped_total` rises is the server turning queries away |
 | `elodin_decode_heavy_requests` / `_max` | gauge | requests decoding past the ordinary allowance, and the slots there are for them; see [heavy decodes](sizing.md#heavy-decodes) |
 | `elodin_mobileconfig_signed_total` | counter | Apple configuration profiles signed, one per authority per certificate. Present only while the profile endpoint exists |
-| `elodin_mobileconfig_refused_total` | counter | profile requests answered 503: the certificate was outside its validity window, or the signing budget was spent. The only sign that a lapsed certificate took the endpoint down |
+| `elodin_mobileconfig_refused_total` | counter | profile requests answered 503: the certificate was outside its validity window, the signing budget was spent, or this server had no memory to build or sign one. The only sign that a lapsed certificate took the endpoint down |
 | `elodin_mobileconfig_unknown_host_total` | counter | profile requests answered 400 for an authority the certificate or listener port does not cover. Climbing usually means a renewal dropped a name devices still use |
 | `process_cpu_seconds_total` | counter | user plus system CPU |
 | `process_resident_memory_bytes` / `_virtual_memory_bytes` | gauge | from `/proc/self/stat` |
