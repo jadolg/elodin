@@ -214,13 +214,17 @@ answer is simply short, for as long as the rule stands.
 
 The estimate is deliberately pessimistic. The owner name is the name the client
 asked for, which is not known here, so every record is charged the longest one
-there can be (255 bytes) plus its ten-byte header; in a real message that name
-is written once and pointed at thereafter. A rule that this refuses is a rule
-with hundreds of records at one name, which is not an answer any client can use.
+there can be (255 bytes) plus its ten-byte header, and the sum is held to
+`MAX_ANSWER_BYTES`, what the message has once its header and question are
+written; in a real message that name is written once and pointed at thereafter.
+A record within `MAX_RECORD_RDATA` fits on its own, so what this refuses takes
+hundreds of small records at one name, or a few TXT records tens of kilobytes
+long.
 */
 @(private)
 answers_fit_a_message :: proc(l: ^Loader, answers: []Rewrite_Answer, path: string) -> bool {
 	total := 0
+	records := 0
 	for a in answers {
 		rdata := 0
 		switch a.kind {
@@ -237,17 +241,21 @@ answers_fit_a_message :: proc(l: ^Loader, answers: []Rewrite_Answer, path: strin
 				rdata += 1 + len(s)
 			}
 		case .Block:
+			// Not a record: `apply_rewrite` answers a `block` rule as listed and
+			// sends none of its records, as `answers_agree` says.
+			continue
 		}
-		total += dns.MAX_NAME_WIRE + 10 + rdata
+		records += 1
+		total += dns.MAX_NAME_WIRE + dns.RECORD_FIXED_WIRE + rdata
 	}
-	if total > MAX_RECORD_RDATA {
+	if total > MAX_ANSWER_BYTES {
 		errorf(
 			l,
 			"%s: these %d records come to about %d bytes, and one answer may be at most %d",
 			path,
-			len(answers),
+			records,
 			total,
-			MAX_RECORD_RDATA,
+			MAX_ANSWER_BYTES,
 		)
 		return false
 	}
@@ -572,10 +580,16 @@ quoted_txt_strings :: proc(l: ^Loader, rest, path: string, strs: ^[dynamic]strin
 	return true
 }
 
+// See `answers_fit_a_message`: the bytes a 65535-byte message has for its answer
+// records, headers included, once the header and a question of the longest name
+// there can be are written.
+@(private)
+MAX_ANSWER_BYTES :: dns.MAX_MESSAGE - dns.HEADER_SIZE - (dns.MAX_NAME_WIRE + 4)
+
 // See `parse_txt_strings`: the largest RDATA that always leaves room for the
 // header, the question and the record's own header in a 65535-byte message.
 @(private)
-MAX_RECORD_RDATA :: dns.MAX_MESSAGE - dns.HEADER_SIZE - (dns.MAX_NAME_WIRE + 4) - (dns.MAX_NAME_WIRE + 10)
+MAX_RECORD_RDATA :: MAX_ANSWER_BYTES - (dns.MAX_NAME_WIRE + dns.RECORD_FIXED_WIRE)
 
 // The bytes of an IPv6 literal, in the order the wire wants them.
 @(private)
