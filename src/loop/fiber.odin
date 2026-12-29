@@ -35,9 +35,6 @@ Fiber :: struct {
 	// The stack pointer this fiber switched out with; meaningless while it runs.
 	sp:           rawptr,
 	stack:        Stack,
-	// The next on the loop's ready list; see `Loop.ready_head`. Loop only. Beside
-	// `sp`, which the switch to the fiber reads anyway.
-	ready_next:   ^Fiber,
 	fn:           proc(data: rawptr),
 	data:         rawptr,
 	// Socket calls completed in a row without giving the loop up; see `take_turn`.
@@ -76,6 +73,8 @@ Fiber :: struct {
 	// Live fibers of the loop, for `cancel_all`; the free list reuses `next`.
 	next, prev:   ^Fiber,
 	asan_fake:    rawptr,
+	// The next on the loop's spill list; see `Loop.spill_head`. Loop only.
+	ready_next:   ^Fiber,
 	/*
 	The posts owed this fiber that its loop's queue had no room for, one of each
 	kind, and the next fiber owed some; see `owe_locked`. Under the loop's `mu`.

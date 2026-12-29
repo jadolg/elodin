@@ -152,7 +152,11 @@ test_posts_the_queue_cannot_take_are_kept_and_drained :: proc(t: ^testing.T) {
 
 	ready := ready_list(l)
 	testing.expect_value(t, len(ready), 2)
-	testing.expect(t, starting.ready_next == &parked || parked.ready_next == &starting, "the owed start and wake were not both made ready")
+	testing.expect(
+		t,
+		len(ready) == 2 && (ready[0] == &starting || ready[1] == &starting) && (ready[0] == &parked || ready[1] == &parked),
+		"the owed start and wake were not both made ready",
+	)
 	testing.expect(t, l.live == &starting, "the owed start was not put among the live fibers")
 	testing.expect_value(t, parked.state, Fiber_State.Ready)
 	testing.expect_value(t, parked.wake_reason, Wake_Reason.Ready)
@@ -302,4 +306,73 @@ test_a_wait_refused_its_watch_or_waiter_fails :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, p.ran, 1)
 	testing.expect_value(t, p.result, Wait_Result.Failed)
+}
+
+@(private = "file")
+Spill_Probe :: struct {
+	using probe: Probe,
+	refuser:     ^Refuser,
+	woken:       ^Fiber,
+	token:       u64,
+	parked:      sync.Sema,
+	spilled:     bool,
+	resumed:     Wake_Reason,
+}
+
+/*
+A fiber woken when the ready list cannot grow goes on the spill list and runs
+next round, rather than being dropped while marked ready, where nothing would
+ever run it.
+*/
+@(test)
+test_a_wake_the_ready_list_cannot_take_runs_from_the_spill_list :: proc(t: ^testing.T) {
+	r: Refuser
+	run, started := start(t, allocator = refuser(&r))
+	if !started {
+		return
+	}
+	p := Spill_Probe {
+		refuser = &r,
+	}
+	h, ok := spawn(run.l, proc(data: rawptr) {
+			p := (^Spill_Probe)(data)
+			defer sync.sema_post(&p.done)
+			p.woken = current()
+			p.token = p.woken.token
+			sync.sema_post(&p.parked)
+			p.resumed = park({})
+		}, &p)
+	if !testing.expect(t, ok, "no fiber to wake") {
+		finish(run)
+		return
+	}
+	if !testing.expect(t, sync.sema_wait_with_timeout(&p.parked, WAIT), "the fiber to wake never ran") {
+		cancel(h)
+		finish(run)
+		return
+	}
+	_, waker := spawn(run.l, proc(data: rawptr) {
+			p := (^Spill_Probe)(data)
+			l := current_loop()
+			// Nothing kept to grow into, so the wake must allocate.
+			shrink(&l.ready, 0)
+			sync.atomic_store(&p.refuser.refusing, true)
+			wake(p.woken, p.token)
+			sync.atomic_store(&p.refuser.refusing, false)
+			p.spilled = l.spill_head == p.woken
+		}, &p)
+	if !testing.expect(t, waker, "no waking fiber") {
+		cancel(h)
+		finish(run)
+		return
+	}
+	// Bounds only a wake that was lost. A fiber lost while marked ready cannot
+	// be cancelled out of it, so its loop is left running rather than joined.
+	if !testing.expect(t, sync.sema_wait_with_timeout(&p.done, WAIT), "the woken fiber never ran") {
+		testing.expect(t, p.spilled, "the wake was not put on the spill list")
+		return
+	}
+	testing.expect(t, p.spilled, "the wake was not put on the spill list")
+	testing.expect_value(t, p.resumed, Wake_Reason.Ready)
+	finish(run)
 }

@@ -100,11 +100,13 @@ wait_until_asleep :: proc(tid: linux.Pid) -> bool {
 	return false
 }
 
-// The fibers on `l`'s ready list, in order, in the scratch.
+// The fibers `l` would run next round, in order: `ready`'s, then the spilled
+// ones. In the scratch.
 @(private)
 ready_list :: proc(l: ^Loop) -> []^Fiber {
 	list := make([dynamic]^Fiber, context.temp_allocator)
-	for f := l.ready_head; f != nil; f = f.ready_next {
+	append(&list, ..l.ready[:])
+	for f := l.spill_head; f != nil; f = f.ready_next {
 		append(&list, f)
 	}
 	return list[:]

@@ -38,14 +38,18 @@ Loop :: struct {
 	// The scheduler's stack pointer while a fiber runs.
 	sched_sp:            rawptr,
 	current:             ^Fiber,
+	ready:               [dynamic]^Fiber,
+	// What `ready` is swapped into while a round runs it, so a fiber woken during
+	// the round waits for the next one.
+	running:             [dynamic]^Fiber,
 	/*
-	The fibers to run next round, in order, linked through `Fiber.ready_next`. A
-	list through the fibers rather than an array, so making one ready never
-	allocates: a wake that could fail for want of memory would leave its fiber
-	parked for good.
+	The ready fibers `ready` had no room for, in order, linked through
+	`Fiber.ready_next`: a list through the fibers never needs memory, and a
+	wake that failed for want of it would leave its fiber parked for good. Run
+	after `ready`'s. Loop thread only.
 	*/
-	ready_head:          ^Fiber,
-	ready_tail:          ^Fiber,
+	spill_head:          ^Fiber,
+	spill_tail:          ^Fiber,
 	timers:              [dynamic]^Fiber,
 	fds:                 map[linux.Fd]^Fd_Watch,
 	// Live fibers, for `cancel_all`.
@@ -158,6 +162,8 @@ make_loop :: proc(allocator := context.allocator) -> (l: ^Loop, ok: bool) {
 	l.allocator = allocator
 	l.ctx.allocator = allocator
 	l.fds = make(map[linux.Fd]^Fd_Watch, allocator)
+	l.ready = make([dynamic]^Fiber, allocator)
+	l.running = make([dynamic]^Fiber, allocator)
 	l.timers = make([dynamic]^Fiber, allocator)
 	l.posted = make([dynamic]Post, allocator)
 	l.draining = make([dynamic]Post, allocator)
@@ -201,6 +207,8 @@ destroy :: proc(l: ^Loop) {
 		free(w)
 	}
 	delete(l.fds)
+	delete(l.ready)
+	delete(l.running)
 	delete(l.timers)
 	delete(l.posted)
 	delete(l.draining)
@@ -239,7 +247,7 @@ run :: proc(l: ^Loop) {
 		ever, as a UDP reader under a flood does, would otherwise keep every
 		descriptor and timer on this loop from being looked at.
 		*/
-		busy := l.ready_head != nil
+		busy := len(l.ready) > 0 || l.spill_head != nil
 		if !busy && stop_reached(l) {
 			return
 		}
@@ -653,35 +661,49 @@ run_post :: proc(l: ^Loop, p: Post) {
 }
 
 /*
-Run the fibers that were ready when the round began. One made ready during the
-round goes on a fresh list and waits for the next: nothing puts a fiber still on
-the round's list there again, since only a parked fiber is woken, and the next
-is read before each runs.
+Run the fibers that were ready when the round began, `ready`'s and then the
+spilled ones. One made ready during the round waits for the next: it goes on the
+other array or a fresh spill list, and nothing puts a fiber still waiting its turn
+in this round on either again, since only a parked fiber is woken.
 */
 @(private)
 run_ready :: proc(l: ^Loop) {
-	f := l.ready_head
-	l.ready_head, l.ready_tail = nil, nil
-	for f != nil {
+	l.ready, l.running = l.running, l.ready
+	spilled := l.spill_head
+	l.spill_head, l.spill_tail = nil, nil
+	for f in l.running {
+		run_one(l, f)
+	}
+	clear(&l.running)
+	for f := spilled; f != nil; {
 		next := f.ready_next
-		switch_to_fiber(l, f)
-		if f.state == .Done {
-			fiber_recycle(l, f)
-		}
+		run_one(l, f)
 		f = next
 	}
 }
 
-// Put `f` last on the ready list. Loop thread only.
+@(private)
+run_one :: proc(l: ^Loop, f: ^Fiber) {
+	switch_to_fiber(l, f)
+	if f.state == .Done {
+		fiber_recycle(l, f)
+	}
+}
+
+// Put `f` last on the ready list, or on the spill list when `ready` cannot grow.
+// Loop thread only.
 @(private)
 ready_push :: proc(l: ^Loop, f: ^Fiber) {
-	f.ready_next = nil
-	if l.ready_tail != nil {
-		l.ready_tail.ready_next = f
-	} else {
-		l.ready_head = f
+	if _, err := append(&l.ready, f); err == nil {
+		return
 	}
-	l.ready_tail = f
+	f.ready_next = nil
+	if l.spill_tail != nil {
+		l.spill_tail.ready_next = f
+	} else {
+		l.spill_head = f
+	}
+	l.spill_tail = f
 }
 
 @(private)
