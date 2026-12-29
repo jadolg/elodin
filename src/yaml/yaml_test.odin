@@ -577,7 +577,7 @@ test_block_scalar_ends_below_its_own_indent :: proc(t: ^testing.T) {
 	}
 	f, fok := as_string(get(froot, "a"))
 	testing.expect(t, fok, "folded a missing")
-	testing.expect_value(t, f, "deep")
+	testing.expect_value(t, f, "deep\n")
 	free_all(context.temp_allocator)
 }
 
@@ -641,7 +641,7 @@ test_block_scalar_as_sequence_entry :: proc(t: ^testing.T) {
 	}
 	f0, fok := as_string(fseq[0])
 	testing.expect(t, fok, "folded item missing")
-	testing.expect_value(t, f0, "one two")
+	testing.expect_value(t, f0, "one two\n")
 	f1, f1ok := as_int(fseq[1])
 	testing.expect(t, f1ok, "folded int missing")
 	testing.expect_value(t, f1, i64(2))
@@ -683,10 +683,11 @@ test_block_scalar_as_sequence_entry :: proc(t: ^testing.T) {
 
 @(test)
 test_bad_block_scalar_headers_error :: proc(t: ^testing.T) {
-	// A block header is `|` or `>` alone or with one chomping indicator, and a
-	// plain scalar may not start with `|` or `>`. Reading `- |x` as the scalar
-	// "|x", or `|+x` as `|+` with the trailing byte dropped, would accept what
-	// is invalid YAML. All of these error, as they do in PyYAML.
+	// A block header is `|` or `>` with at most one chomping indicator and one
+	// indentation indicator, and a plain scalar may not start with `|` or `>`.
+	// Reading `- |x` as the scalar "|x", or `|+x` as `|+` with the trailing byte
+	// dropped, would accept what is invalid YAML. All of these error, as they do
+	// in PyYAML.
 	srcs := []string{
 		"- |x\n",
 		"- |+x\n",
@@ -695,10 +696,16 @@ test_bad_block_scalar_headers_error :: proc(t: ^testing.T) {
 		"a: |x\n",
 		"a: |+x\n",
 		"a: >y\n",
+		// Each indicator at most once: neither the last one given nor the two
+		// digits read as one.
+		"a: |-+\n  x\n",
+		"a: >+-\n  x\n",
+		"a: |12\n   x\n",
+		"- |21\n   x\n",
 	}
 	for src in srcs {
 		_, err := parse(src, context.temp_allocator)
-		testing.expectf(t, err != nil, "%q: a `|`/`>` with trailing content is not a block header", src)
+		testing.expectf(t, err != nil, "%q: parsed, but it is not a block header YAML accepts", src)
 	}
 	free_all(context.temp_allocator)
 }
@@ -714,7 +721,7 @@ test_folded_scalar_blank_line_is_a_break :: proc(t: ^testing.T) {
 	}
 	a, ok := as_string(get(root, "a"))
 	testing.expect(t, ok, "a missing")
-	testing.expect_value(t, a, "one two\nthree")
+	testing.expect_value(t, a, "one two\nthree\n")
 	free_all(context.temp_allocator)
 }
 
@@ -759,35 +766,173 @@ test_block_scalar_body_allows_tabs :: proc(t: ^testing.T) {
 	free_all(context.temp_allocator)
 }
 
-@(test)
-test_block_scalar_blank_line_of_any_whitespace :: proc(t: ^testing.T) {
-	// A line holding only a tab is blank, not a boundary: the block goes on
-	// past it, and a `#` further down the body is still content.
-	root, err := parse("a: |\n  x\n\t\n  y # tail\nb: 2\n", context.temp_allocator)
-	if !testing.expectf(t, err == nil, "parse failed: %v", err) {
-		return
-	}
-	a, ok := as_string(get(root, "a"))
-	testing.expect(t, ok, "a missing")
-	testing.expect_value(t, a, "x\n\ny # tail\n")
-	n, nok := as_int(get(root, "b"))
-	testing.expect(t, nok, "b missing")
-	testing.expect_value(t, n, i64(2))
-	free_all(context.temp_allocator)
+// A block scalar row: the document, where its value sits (a top-level key, or
+// with `key` empty an index into a top-level sequence) and what YAML 1.2.2
+// reads there.
+@(private = "file")
+Block_Row :: struct {
+	name:  string,
+	doc:   string,
+	key:   string,
+	index: int,
+	want:  string,
 }
 
+@(private = "file")
+block_value :: proc(root: ^Node, row: Block_Row) -> (string, bool) {
+	if row.key != "" {
+		return as_string(get(root, row.key))
+	}
+	seq := items(root)
+	if row.index >= len(seq) {
+		return "", false
+	}
+	return as_string(seq[row.index])
+}
+
+/*
+Block scalars read as YAML 1.2.2 section 8.1 reads them: chomping acts on line
+breaks only (8.1.1.2), an indentation indicator sets the content's column
+(8.1.1.1), and a folded block keeps the breaks around a more-indented line
+(8.1.3, 6.5). The `spec_8_*` rows are the spec's own examples; the others are
+#909's, with the value PyYAML 6.0.3 reads.
+*/
 @(test)
-test_block_scalar_keeps_interior_trailing_spaces :: proc(t: ^testing.T) {
-	// Trailing spaces on a body line are content. Only the last line loses
-	// them, to chomping, which trims spaces along with the newlines.
-	root, err := parse("a: |\n  one  \n  two\n", context.temp_allocator)
+test_block_scalars_read_as_yaml_1_2 :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	SPEC_8_1 :: "- | # Empty header\n literal\n- >1 # Indentation indicator\n  folded\n- |+ # Chomping indicator\n keep\n\n- >1- # Both indicators\n  strip\n"
+	SPEC_8_2 :: "- |\n detected\n- >\n \n  \n  # detected\n- |1\n  explicit\n- >\n \t\n detected\n"
+	SPEC_8_4 :: "strip: |-\n  text\nclip: |\n  text\nkeep: |+\n  text\n"
+	SPEC_8_5 :: " # Strip\n  # Comments:\nstrip: |-\n  # text\n  \n # Clip\n  # comments:\n\nclip: |\n  # text\n \n # Keep\n  # comments:\n\nkeep: |+\n  # text\n\n # Trail\n  # comments.\n"
+	SPEC_8_6 :: "strip: >-\n\nclip: >\n\nkeep: |+\n\n"
+	rows := []Block_Row {
+		{name = "fold_clip", doc = "a: >\n  one\n  two\n", key = "a", want = "one two\n"},
+		{name = "fold_keep", doc = "a: >+\n  one\n  two\n\n", key = "a", want = "one two\n\n"},
+		{name = "lit_keep_trailing_blank", doc = "a: |+\n  one\n\nb: 2\n", key = "a", want = "one\n\n"},
+		{name = "lit_clip_trailing_spaces", doc = "a: |\n  one  \n  two  \n", key = "a", want = "one  \ntwo  \n"},
+		{name = "lit_strip_trailing_spaces", doc = "a: |-\n  two  \n", key = "a", want = "two  "},
+		{name = "fold_more_indented", doc = "a: >\n  one\n    two\n  three\n", key = "a", want = "one\n  two\nthree\n"},
+		{name = "indicator_then_chomp", doc = "a: |1-\n  x\n", key = "a", want = " x"},
+		{name = "chomp_then_indicator", doc = "a: |-1\n  x\n", key = "a", want = " x"},
+		{name = "spec_8_1 literal", doc = SPEC_8_1, index = 0, want = "literal\n"},
+		{name = "spec_8_1 folded", doc = SPEC_8_1, index = 1, want = " folded\n"},
+		{name = "spec_8_1 keep", doc = SPEC_8_1, index = 2, want = "keep\n\n"},
+		{name = "spec_8_1 strip", doc = SPEC_8_1, index = 3, want = " strip"},
+		{name = "spec_8_2 detected", doc = SPEC_8_2, index = 0, want = "detected\n"},
+		{name = "spec_8_2 leading blanks", doc = SPEC_8_2, index = 1, want = "\n\n# detected\n"},
+		{name = "spec_8_2 explicit", doc = SPEC_8_2, index = 2, want = " explicit\n"},
+		{name = "spec_8_2 tab", doc = SPEC_8_2, index = 3, want = "\t\ndetected\n"},
+		{name = "spec_8_4 strip", doc = SPEC_8_4, key = "strip", want = "text"},
+		{name = "spec_8_4 clip", doc = SPEC_8_4, key = "clip", want = "text\n"},
+		{name = "spec_8_4 keep", doc = SPEC_8_4, key = "keep", want = "text\n"},
+		{name = "spec_8_5 strip", doc = SPEC_8_5, key = "strip", want = "# text"},
+		{name = "spec_8_5 clip", doc = SPEC_8_5, key = "clip", want = "# text\n"},
+		{name = "spec_8_5 keep", doc = SPEC_8_5, key = "keep", want = "# text\n\n"},
+		{name = "spec_8_6 strip", doc = SPEC_8_6, key = "strip", want = ""},
+		{name = "spec_8_6 clip", doc = SPEC_8_6, key = "clip", want = ""},
+		{name = "spec_8_6 keep", doc = SPEC_8_6, key = "keep", want = "\n"},
+		{name = "spec_8_7", doc = "a: |\n literal\n \ttext\n\n", key = "a", want = "literal\n\ttext\n"},
+		{
+			name = "spec_8_8",
+			doc = "a: |\n \n  \n  literal\n   \n  \n  text\n\n # Comment\n",
+			key = "a",
+			want = "\n\nliteral\n \n\ntext\n",
+		},
+		{name = "spec_8_9", doc = "a: >\n folded\n text\n\n", key = "a", want = "folded text\n"},
+		{
+			name = "spec_8_10",
+			doc = "a: >\n\n folded\n line\n\n next\n line\n   * bullet\n\n   * list\n   * lines\n\n last\n line\n\n# Comment\n",
+			key = "a",
+			want = "\nfolded line\nnext line\n  * bullet\n\n  * list\n  * lines\n\nlast line\n",
+		},
+		{name = "spec_8_21", doc = "literal: |2\n  value\n", key = "literal", want = "value\n"},
+		{name = "eof_fold_clip", doc = "a: >\n  x", key = "a", want = "x"},
+		{name = "eof_keep", doc = "a: |+\n  x", key = "a", want = "x"},
+		{name = "eof_keep_spaces_line", doc = "a: |+\n  x\n  ", key = "a", want = "x\n"},
+		{name = "eof_keep_empty_lines", doc = "a: |+\n  x\n \n ", key = "a", want = "x\n\n"},
+		{name = "eof_keep_only_spaces", doc = "a: |+\n  ", key = "a", want = ""},
+		{name = "eof_keep_only_an_empty_line", doc = "a: |+\n\n", key = "a", want = "\n"},
+		// A lone CR is a line break (section 5.4), at the end of the input too.
+		{name = "eof_cr_literal", doc = "a: |\n  x\r", key = "a", want = "x\n"},
+		{name = "eof_cr_folded", doc = "a: >\r\n  x\r\n  y\r", key = "a", want = "x y\n"},
+		{name = "eof_cr_keep", doc = "a: |+\n  x\r", key = "a", want = "x\n"},
+		{name = "eof_cr_folded_keep", doc = "a: >+\n  x\r", key = "a", want = "x\n"},
+		{name = "eof_cr_keep_spaces_line", doc = "a: |+\n  x\n  \r", key = "a", want = "x\n\n"},
+		{name = "lone_cr_lines", doc = "a: |\r  x\r  y\r", key = "a", want = "x\ny\n"},
+		{name = "lone_cr_in_a_body", doc = "a: |\n  x\r  y\n", key = "a", want = "x\ny\n"},
+	}
+	for row in rows {
+		root, err := parse(row.doc, context.temp_allocator)
+		if !testing.expectf(t, err == nil, "%s: %v", row.name, err) {
+			continue
+		}
+		got, ok := block_value(root, row)
+		testing.expectf(t, ok && got == row.want, "%s: read %q, YAML reads %q", row.name, got, row.want)
+	}
+}
+
+// What YAML 1.2.2 refuses in a block scalar is refused here too, naming the
+// line: a leading blank line deeper than the content (8.1.1.1, example 8.3), a
+// content line short of the block's indentation (example 8.3), an indentation
+// indicator out of [1-9], and a tab where the indentation is (6.1).
+@(test)
+test_invalid_block_scalars_are_refused :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	Row :: struct {
+		name: string,
+		doc:  string,
+		line: int,
+	}
+	rows := []Row {
+		{"spec_8_3 leading blank deeper", "- |\n  \n text\n", 2},
+		{"spec_8_3 short line", "- >\n  text\n text\n", 3},
+		{"spec_8_3 short of the indicator", "- |2\n text\n", 2},
+		{"indicator 0", "a: |0\n  x\n", 1},
+		{"indicator of two digits", "a: |10\n  x\n", 1},
+		{"tab in the indentation", "a: |\n  x\n\t\n  y\nb: 2\n", 3},
+		{"tab before the content is found", "a: |\n\t\n  y\n", 2},
+	}
+	for row in rows {
+		_, err := parse(row.doc, context.temp_allocator)
+		e, has := err.?
+		if !testing.expectf(t, has, "%s: parsed, YAML refuses it", row.name) {
+			continue
+		}
+		testing.expectf(t, e.line == row.line, "%s: refused at line %d (%s), want line %d", row.name, e.line, e.msg, row.line)
+	}
+
+	// A line of other white space is refused for what it is, not as a tab.
+	_, err := parse("a: |\n  x\n\u00a0\nb: 1\n", context.temp_allocator)
+	if e, has := err.?; testing.expect(t, has, "a no-break space line ending a block parsed") {
+		testing.expectf(t, e.line == 3 && e.msg != TAB_INDENT_MSG, "refused at line %d as %q", e.line, e.msg)
+	}
+}
+
+/*
+A lone CR is a line break, as CR LF and LF are (YAML 1.2.2 section 5.4,
+`b-break`), everywhere a line ends: between keys, in a sequence, after a
+comment. Read as text, it would join two lines into one value.
+*/
+@(test)
+test_a_lone_cr_is_a_line_break :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	root, err := parse("a: x # c\rb: 2\rc:\r- p\r- q\r", context.temp_allocator)
 	if !testing.expectf(t, err == nil, "parse failed: %v", err) {
 		return
 	}
-	a, ok := as_string(get(root, "a"))
-	testing.expect(t, ok, "a missing")
-	testing.expect_value(t, a, "one  \ntwo\n")
-	free_all(context.temp_allocator)
+	a, aok := as_string(get(root, "a"))
+	testing.expectf(t, aok && a == "x", "a: %q", a)
+	b, bok := as_int(get(root, "b"))
+	testing.expectf(t, bok && b == 2, "b: %v", b)
+	c := items(get(root, "c"))
+	testing.expectf(t, len(c) == 2, "c has %d entries, want 2", len(c))
+
+	// A plain scalar does not run on to the next line, so a CR inside one is
+	// the line it ends, refused like any line that is not `key: value`.
+	_, perr := parse("a: x\ry\n", context.temp_allocator)
+	if e, has := perr.?; testing.expect(t, has, "a CR inside a plain scalar was read as text") {
+		testing.expect_value(t, e.line, 2)
+	}
 }
 
 @(test)
@@ -814,8 +959,8 @@ test_folded_scalar_keeps_a_leading_blank :: proc(t: ^testing.T) {
 
 @(test)
 test_block_scalar_line_endings_and_eof :: proc(t: ^testing.T) {
-	// The body is trimmed of `\r` only, where the rest of the document also
-	// loses trailing spaces and tabs, so CRLF input needs pinning separately.
+	// A CR LF is one line break, not a break and an empty line, and a body keeps
+	// its trailing spaces where the rest of the document loses them.
 	crlf, cerr := parse("a: |\r\n  x # k\r\nb: 2\r\n", context.temp_allocator)
 	if !testing.expectf(t, cerr == nil, "parse failed: %v", cerr) {
 		return
@@ -827,14 +972,15 @@ test_block_scalar_line_endings_and_eof :: proc(t: ^testing.T) {
 	testing.expect(t, nok, "b missing")
 	testing.expect_value(t, n, i64(2))
 
-	// A body that runs to the end of input without a closing newline.
+	// A body that runs to the end of input without a closing newline has no
+	// final line break for clip to keep (YAML 1.2.2 `b-chomped-last`).
 	eof, eerr := parse("a: |\n  x # k", context.temp_allocator)
 	if !testing.expectf(t, eerr == nil, "parse failed: %v", eerr) {
 		return
 	}
 	e, eok := as_string(get(eof, "a"))
 	testing.expect(t, eok, "a missing at EOF")
-	testing.expect_value(t, e, "x # k\n")
+	testing.expect_value(t, e, "x # k")
 	free_all(context.temp_allocator)
 }
 
