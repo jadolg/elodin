@@ -75,6 +75,33 @@ list_test_dir :: proc(t: ^testing.T, loc := #caller_location) -> (cfg: config.Co
 @(private = "file")
 LISTS_TEST_DIR :: "/tmp/elodin-server-lists-test-"
 
+// The run's directory for list fixture files, made on first use.
+@(private = "file")
+lists_fixture_dir: string
+
+@(private = "file")
+lists_fixture_made: sync.Once
+
+/*
+`name` in a directory of this run's own under `LISTS_TEST_DIR`, so a link
+planted at a guessable path cannot redirect the write and a killed run's files
+go with the next run's sweep. The path is on the temp allocator. False, with the
+test failed, where the directory cannot be made.
+*/
+@(private = "file")
+list_fixture_path :: proc(t: ^testing.T, name: string, loc := #caller_location) -> (path: string, ok: bool) {
+	sync.once_do(&lists_swept, proc() {testkit.sweep_private_dirs(LISTS_TEST_DIR)})
+	sync.once_do(&lists_fixture_made, proc() {
+		if dir, made := testkit.private_dir(LISTS_TEST_DIR); made {
+			lists_fixture_dir = dir
+		}
+	})
+	if !testing.expect(t, lists_fixture_dir != "", "cannot make the fixture directory", loc = loc) {
+		return
+	}
+	return testkit.path_in(t, lists_fixture_dir, name, loc = loc)
+}
+
 // A server over `cfg` with an empty filter engine, as a list reload finds one.
 @(private = "file")
 list_server :: proc(cfg: ^config.Config) -> Server {
@@ -101,8 +128,10 @@ test_a_list_badfilter_does_not_cancel_the_operators_own_rules :: proc(t: ^testin
 	`rules: ["||pl.ua^"]` has to keep blocking pl.ua whatever a list downloaded
 	tonight says. The operator's own `$badfilter` still reaches the lists.
 	*/
-	// Per process: other worktrees run this suite on the same box.
-	path := fmt.tprintf("/tmp/elodin-server-lists-test-badfilter-%d.txt", os.get_pid())
+	path, path_ok := list_fixture_path(t, "badfilter.txt")
+	if !path_ok {
+		return
+	}
 	testing.expect(t, os.write_entire_file(path, "||pl.ua^$badfilter\n@@||ok.example^$badfilter\n||listed.example^\n") == nil)
 	defer os.remove(path)
 
@@ -156,7 +185,10 @@ test_a_lists_allow_rule_does_not_lift_the_operators_own_rules :: proc(t: ^testin
 	whatever the operator wrote. Only `blocking.allow` lifts an operator's rule.
 	An allowlist and a list's `@@` line, a name and a regex, alike.
 	*/
-	path := fmt.tprintf("/tmp/elodin-server-lists-test-operator-%d.txt", os.get_pid())
+	path, path_ok := list_fixture_path(t, "operator.txt")
+	if !path_ok {
+		return
+	}
 	defer os.remove(path)
 	Case :: struct {
 		text:      string,
@@ -194,7 +226,10 @@ test_a_list_cannot_use_up_what_the_operators_rules_need :: proc(t: ^testing.T) {
 	or fills a name with `$dnstype` rules, does not leave an operator's rule
 	refused (#802).
 	*/
-	path := fmt.tprintf("/tmp/elodin-server-lists-test-budget-%d.txt", os.get_pid())
+	path, path_ok := list_fixture_path(t, "budget.txt")
+	if !path_ok {
+		return
+	}
 	defer os.remove(path)
 	b := strings.builder_make(context.temp_allocator)
 	for i in 0 ..< filter.MAX_REGEX_TOTAL / 8 {
@@ -229,7 +264,10 @@ test_a_lists_allow_rule_on_the_question_does_not_lift_the_operators_rule_on_a_cn
 	the address of a `tracker.test` the operator blocked. The operator's own
 	allow on the question still exempts the whole answer.
 	*/
-	path := fmt.tprintf("/tmp/elodin-server-lists-test-cname-%d.txt", os.get_pid())
+	path, path_ok := list_fixture_path(t, "cname.txt")
+	if !path_ok {
+		return
+	}
 	defer os.remove(path)
 	cfg := config.default_config()
 	cfg.blocking.enabled = true
@@ -503,7 +541,10 @@ test_a_list_says_how_many_names_are_not_ascii :: proc(t: ^testing.T) {
 test_a_deleted_file_list_is_lifted :: proc(t: ^testing.T) {
 	// A `file:` list is the operator's own: deleting it is how its blocks are
 	// lifted, so its absence does not keep them (#411 keeps a download's).
-	path := fmt.tprintf("/tmp/elodin-server-lists-test-deleted-%d.txt", os.get_pid())
+	path, path_ok := list_fixture_path(t, "deleted.txt")
+	if !path_ok {
+		return
+	}
 	testing.expect(t, os.write_entire_file(path, "||lifted.example^\n") == nil)
 	defer os.remove(path)
 
@@ -1132,7 +1173,10 @@ than its size said are each refused with a reason, never handed on cut short (#7
 @(test)
 test_a_cached_copy_is_read_whole_or_refused :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
-	path := fmt.tprintf("/tmp/elodin-server-lists-test-whole-%d.txt", os.get_pid())
+	path, path_ok := list_fixture_path(t, "whole.txt")
+	if !path_ok {
+		return
+	}
 	body := make([]u8, 40000, context.temp_allocator)
 	for &b in body {
 		b = 'a'
@@ -1155,7 +1199,10 @@ test_a_cached_copy_is_read_whole_or_refused :: proc(t: ^testing.T) {
 	testing.expectf(t, !read && why == "there is no memory to read it", "a copy with no room for it: %v %q, %d of %d bytes", read, why, len(data), len(body))
 
 	// Larger than any download, as a sparse file: refused before any allocation.
-	big := fmt.tprintf("/tmp/elodin-server-lists-test-big-%d.txt", os.get_pid())
+	big, big_ok := list_fixture_path(t, "big.txt")
+	if !big_ok {
+		return
+	}
 	if !testing.expect(t, os.write_entire_file(big, "0.0.0.0 a.example\n") == nil, "cannot write the large copy") {
 		return
 	}
@@ -2518,12 +2565,14 @@ test_a_move_whose_fingerprint_cannot_be_written_drops_the_key :: proc(t: ^testin
 	}
 }
 
-// `n` hosts lines, `0.0.0.0 <prefix>-<i>.example`, written to a file of this
-// process's named for `tag`; the path is on the temp allocator. False, with the
+// `n` hosts lines, `0.0.0.0 <prefix>-<i>.example`, written to a file named for
+// `tag` in the run's fixture directory; the path is on the temp allocator. False, with the
 // failure reported and whatever was written removed, when it could not be written.
 @(private = "file")
 write_hosts_list :: proc(t: ^testing.T, tag, prefix: string, n: int, loc := #caller_location) -> (path: string, ok: bool) {
-	path = fmt.tprintf("/tmp/elodin-server-lists-test-%s-%d.txt", tag, os.get_pid())
+	if path, ok = list_fixture_path(t, fmt.tprintf("%s.txt", tag), loc = loc); !ok {
+		return
+	}
 	b := strings.builder_make(context.temp_allocator)
 	for i in 0 ..< n {
 		fmt.sbprintf(&b, "0.0.0.0 %s-%d.example\n", prefix, i)

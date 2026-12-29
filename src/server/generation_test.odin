@@ -30,6 +30,7 @@ Gen_Fixture :: struct {
 	arena: virtual.Arena,
 	cfg:   config.Config,
 	path:  string,
+	dir:   string,
 }
 
 @(private)
@@ -66,9 +67,13 @@ boot_fixture :: proc(t: ^testing.T, name: string, text: string) -> (f: ^Gen_Fixt
 		free(f)
 		return nil, false
 	}
-	// Per process: other worktrees run this suite on the same box. Made last, so
-	// no failure above has it to free.
-	f.path = fmt.aprintf("/tmp/elodin-server-generation-test-%s-%d.yaml", name, os.get_pid())
+	// In a directory of the fixture's own, since other worktrees run this suite
+	// on the same box.
+	if f.dir, ok = generation_files_dir(t); !ok {
+		close_fixture(f)
+		return nil, false
+	}
+	f.path = fmt.aprintf("%s/%s.yaml", f.dir, name)
 	return f, true
 }
 
@@ -78,8 +83,12 @@ close_fixture :: proc(f: ^Gen_Fixture) {
 	filter.engine_destroy(f.s.filters)
 	delete(f.s.lists_loaded)
 	virtual.arena_destroy(&f.arena)
-	os.remove(f.path)
-	delete(f.path)
+	if f.dir != "" {
+		os.remove(f.path)
+		delete(f.path)
+		os.remove_all(f.dir)
+		delete(f.dir, runtime.heap_allocator())
+	}
 	free(f)
 }
 
