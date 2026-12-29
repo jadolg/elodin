@@ -629,10 +629,11 @@ VERIFY_NEEDS_TLS :: "only a tls or https upstream has a certificate to verify"
 @(private)
 BOOTSTRAP_NEEDS_A_NAME :: "the address is an IP, so there is no name for bootstrap to look up"
 
-// The keys of a server in the map form; false where `port` is out of range or
-// `bootstrap` is refused.
+// The keys of a server in the map form; false where one is refused, so the
+// server is refused once rather than again for what that key left unset.
 @(private)
 load_upstream_fields :: proc(l: ^Loader, n: ^yaml.Node, path: string, spec: ^Upstream_Spec) -> bool {
+	reported := len(l.errors)
 	opt_string(l, n, "name", &spec.name, path)
 	spec.named = spec.name != ""
 	opt_string(l, n, "address", &spec.address, path)
@@ -646,14 +647,9 @@ load_upstream_fields :: proc(l: ^Loader, n: ^yaml.Node, path: string, spec: ^Ups
 	}
 	opt_bool(l, n, "verify", &spec.verify, path)
 	if b := yaml.get(n, "bootstrap"); !yaml.is_null(b) {
-		reported := len(l.errors)
 		spec.bootstrap = load_bootstrap(l, b, fmt.tprintf("%s.bootstrap", path))
-		// One refusal per server: the address is not also held to a list refused.
-		if len(l.errors) > reported {
-			return false
-		}
 	}
-	return true
+	return len(l.errors) == reported
 }
 
 // The certificate name and SNI: a port there is a name no certificate has.

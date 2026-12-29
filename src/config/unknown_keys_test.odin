@@ -85,6 +85,22 @@ test_a_key_its_kind_ignores_is_refused :: proc(t: ^testing.T) {
 	for c in refused {
 		expect_refused(t, fmt.tprintf(SERVER, c[0]), c[1], exact = true)
 	}
+	// A route's servers are loaded as the default group's are.
+	expect_refused(
+		t,
+		"upstream:\n  servers: [1.1.1.1]\n  zones:\n    - domains: [corp.example]\n      servers: [{address: 10.0.0.1, verify: false}]\n",
+		"upstream.zones[0].servers[0].verify: " + VERIFY_NEEDS_TLS,
+		exact = true,
+	)
+	// A key of the wrong shape on a kind that ignores it is one refusal, for
+	// its shape.
+	for c in ([][2]string {
+			{"{type: udp, address: 1.1.1.1, verify: [x]}", "upstream.servers[0].verify: expected true or false"},
+			{"{type: udp, address: 1.1.1.1, url: [x]}", "upstream.servers[0].url: expected a string"},
+			{"{type: tcp, address: 1.1.1.1, hostname: {a: b}}", "upstream.servers[0].hostname: expected a string"},
+		}) {
+		expect_refused(t, fmt.tprintf(SERVER, c[0]), c[1], exact = true, count = 1)
+	}
 	// The same keys where they are read.
 	for server in ([]string {
 			`{type: https, url: "https://dns.google/dns-query", address: 8.8.8.8, hostname: dns.google, verify: false}`,
