@@ -113,7 +113,8 @@ test_resolve_bare_numeric_uid_needs_a_group :: proc(t: ^testing.T) {
 	UID :: 60999
 	// Through the same reentrant lookup `resolve` uses; `posix.getpwuid` answers
 	// out of a buffer the other tests in this package are reading at the time.
-	if _, taken := group_of_uid(posix.uid_t(UID)); taken {
+	account := Account{uid = UID}
+	if found, lerr := look_up(passwd_by_uid, &account); found || lerr != .None {
 		log.info("uid 60999 has a passwd entry here; skipping")
 		return
 	}
@@ -394,6 +395,106 @@ test_a_name_with_no_room_to_spell_it_is_refused :: proc(t: ^testing.T) {
 	testing.expectf(t, user_err == .Out_Of_Memory, "a user name with no room: %v", user_err)
 	testing.expectf(t, group_err == .Out_Of_Memory, "a group name with no room: %v", group_err)
 	testing.expect(t, explain(.Out_Of_Memory) != explain(.Unknown_User), "the refusal reads as no such user")
+}
+
+// A database that answers `ERANGE` until the buffer holds `needs` bytes, then
+// `answer` and `found`, together even where `answer` is an error; `sizes` is
+// every buffer it was given.
+@(private = "file")
+Fake_Db :: struct {
+	needs:  int,
+	answer: posix.Errno,
+	found:  bool,
+	sizes:  [dynamic]int,
+}
+
+@(private = "file")
+fake_call :: proc(state: rawptr, buf: []byte) -> (found: bool, errno: posix.Errno) {
+	db := (^Fake_Db)(state)
+	append(&db.sizes, len(buf))
+	if len(buf) < db.needs {
+		return false, .ERANGE
+	}
+	return db.found, db.answer
+}
+
+/*
+An entry too big for the first buffer is read with a bigger one, not reported
+as a name nobody has (#948). The buffer doubles from 4 KiB and stops at 1 MiB,
+so a database that keeps answering `ERANGE` costs a bounded allocation and ends
+in its own refusal.
+*/
+@(test)
+test_a_lookup_grows_its_buffer_to_a_bound :: proc(t: ^testing.T) {
+	cases := []struct {
+		needs: int,
+		found: bool,
+		err:   Error,
+		calls: int,
+	}{
+		{needs = 0, found = true, err = .None, calls = 1},
+		{needs = LOOKUP_BUF + 1, found = true, err = .None, calls = 2},
+		{needs = 300_000, found = true, err = .None, calls = 8},
+		{needs = LOOKUP_MAX, found = true, err = .None, calls = 9},
+		{needs = LOOKUP_MAX + 1, found = false, err = .Entry_Too_Large, calls = 9},
+	}
+	for c in cases {
+		db := Fake_Db{needs = c.needs, found = true, sizes = make([dynamic]int, context.temp_allocator)}
+		found, err := look_up(fake_call, &db)
+		testing.expectf(t, found == c.found && err == c.err, "needs %d: found %v, %v", c.needs, found, err)
+		testing.expectf(t, len(db.sizes) == c.calls, "needs %d: %d calls %v, want %d", c.needs, len(db.sizes), db.sizes[:], c.calls)
+		for size, i in db.sizes {
+			testing.expectf(t, size == LOOKUP_BUF << uint(i), "needs %d: call %d had %d bytes", c.needs, i, size)
+		}
+	}
+	testing.expect(t, explain(.Entry_Too_Large) != explain(.Unknown_Group), "an outsized entry reads as no such group")
+}
+
+/*
+A database that cannot be read is not a name it lacks: the start is refused
+either way, but "no such user" sends the operator after a typo in a name that is
+right (#948). Not found is the zero errno with no entry, and an entry handed back
+with an errno is not believed.
+*/
+@(test)
+test_a_lookup_error_is_not_a_missing_name :: proc(t: ^testing.T) {
+	for errno in ([]posix.Errno{.EIO, .EMFILE, .ENOMEM, .EAGAIN}) {
+		db := Fake_Db{answer = errno, found = true, sizes = make([dynamic]int, context.temp_allocator)}
+		found, err := look_up(fake_call, &db)
+		testing.expectf(t, !found && err == .Lookup_Failed, "%v: found %v, %v", errno, found, err)
+		testing.expectf(t, len(db.sizes) == 1, "%v was retried %d times", errno, len(db.sizes))
+	}
+	missing := Fake_Db{answer = .NONE, found = false, sizes = make([dynamic]int, context.temp_allocator)}
+	found, err := look_up(fake_call, &missing)
+	testing.expectf(t, !found && err == .None, "a missing name: found %v, %v", found, err)
+	testing.expect(t, explain(.Lookup_Failed) != explain(.Unknown_User), "a failed lookup reads as no such user")
+	testing.expect(t, explain(.Lookup_Failed) != explain(.Unknown_Group), "a failed lookup reads as no such group")
+}
+
+// Every error has words of its own, and a value past the last is said to be
+// none of them rather than read out of the table's bounds.
+@(test)
+test_every_error_is_explained :: proc(t: ^testing.T) {
+	for err in Error {
+		testing.expectf(t, explain(err) != "unknown error", "%v has no words", err)
+	}
+	testing.expect_value(t, explain(Error(max(u8))), "unknown error")
+}
+
+// A buffer the allocator refuses ends the lookup for want of memory, with no
+// call made into a buffer that is not there.
+@(test)
+test_a_lookup_with_no_room_for_its_buffer_is_refused :: proc(t: ^testing.T) {
+	db := Fake_Db{needs = LOOKUP_BUF + 1, found = true, sizes = make([dynamic]int, context.temp_allocator)}
+	refused := testkit.Fail_Nth{fail_at = 2, fail_for = max(int)}
+	found: bool
+	err: Error
+	{
+		context.allocator = testkit.fail_nth(&refused)
+		found, err = look_up(fake_call, &db)
+	}
+	testing.expectf(t, !found && err == .Out_Of_Memory, "found %v, %v", found, err)
+	testing.expectf(t, len(db.sizes) == 1, "%d calls, want the one before the refusal", len(db.sizes))
 }
 
 // A path the temp allocator has no room to spell cannot be opened again for want

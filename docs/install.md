@@ -285,7 +285,9 @@ server:
 Supplementary groups go first, then the gid, then the uid — real, effective and
 saved — and the real and effective ids are read back from the kernel before the
 drop is reported. A drop that was configured and did not happen ends the
-process. A misspelt account name fails `--check`; running as root with no
+process. A misspelt account name fails `--check`, and so do an account or group
+database that answers with an error and an entry in it over 1 MiB, each named
+as what it is rather than as no such user; running as root with no
 `server.user` logs a warning. `blocking.cache_dir` is made if it is missing and changes owner before the
 drop, since the account downloads and caches the lists after it: the directory
 itself, and nothing in it, since a chown as root of a hard link the account put
