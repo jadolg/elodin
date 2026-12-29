@@ -944,10 +944,7 @@ open_stream :: proc(
 	stream: Stream,
 	err: Error,
 ) {
-	dial := dial_tcp_until
-	if u != nil && u.dial != nil {
-		dial = u.dial
-	}
+	dial := dialler_of(u)
 	for attempt in 0 ..< 2 {
 		socket, derr := dial(endpoint, deadline)
 		if derr != .None {
@@ -979,18 +976,35 @@ open_stream :: proc(
 			continue
 		}
 		ferr := handshake_failure(terr)
-		// Said once a window per upstream per kind, and at `debug` between: the
-		// reason is the whole diagnosis of a failing DoT or DoH upstream and
-		// `Error` has nowhere to carry it, so an operator who never sees this
-		// line has `TLS_Failed` and nothing else to go on.
-		if loud, held := handshake_failure_due(u, ferr); loud {
-			logx.warnf_held(held, "upstream %s: TLS handshake with %q failed: %s", u.spec.name, quote.Quoted(hostname), detail)
-		} else if u != nil {
-			logx.debugf("upstream %s: TLS handshake with %q failed: %s", u.spec.name, quote.Quoted(hostname), detail)
-		} else {
-			logx.debugf("TLS handshake with %q failed: %s", quote.Quoted(hostname), detail)
-		}
+		log_handshake_failure(u, hostname, detail, ferr)
 		return {}, ferr
 	}
 	return {}, .TLS_Failed
+}
+
+// How `u` dials: through `Upstream.dial` when that is set, else `dial_tcp_until`.
+@(private)
+dialler_of :: proc(u: ^Upstream) -> type_of(dial_tcp_until) {
+	if u != nil && u.dial != nil {
+		return u.dial
+	}
+	return dial_tcp_until
+}
+
+/*
+Say why a handshake with `hostname` failed: once a window per upstream per kind
+of failure, and at `debug` between. The reason is the whole diagnosis of a
+failing DoT or DoH upstream and `Error` has nowhere to carry it, so an operator
+who never sees this line has `TLS_Failed` and nothing else to go on. With no
+upstream `u` to name - the bootstrap resolver, a download - it is `debug` only.
+*/
+@(private)
+log_handshake_failure :: proc(u: ^Upstream, hostname, detail: string, ferr: Error) {
+	if loud, held := handshake_failure_due(u, ferr); loud {
+		logx.warnf_held(held, "upstream %s: TLS handshake with %q failed: %s", u.spec.name, quote.Quoted(hostname), detail)
+	} else if u != nil {
+		logx.debugf("upstream %s: TLS handshake with %q failed: %s", u.spec.name, quote.Quoted(hostname), detail)
+	} else {
+		logx.debugf("TLS handshake with %q failed: %s", quote.Quoted(hostname), detail)
+	}
 }

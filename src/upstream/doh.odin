@@ -95,91 +95,156 @@ exchange_doh_h2 :: proc(
 			}
 			return nil, .Timeout
 		}
-		if !is_h2 {
-			resp, herr := exchange_doh_h1(u, query, body, deadline, allocator)
-			sync.mutex_lock(&u.mu)
-			renegotiate := herr == .Peer_Closed && u.proto == .Unknown
-			sync.mutex_unlock(&u.mu)
-			if renegotiate && attempt == 0 {
-				continue
-			}
-			return resp, herr
+		again: bool
+		if is_h2 {
+			response, err, again = doh_h2_post(u, conn, query, body, deadline, allocator)
+		} else {
+			response, err, again = doh_h1_fallback(u, query, body, deadline, allocator)
 		}
-
-		resp, herr := h2.client_request(
-			conn,
-			h2.Client_Request {
-				method = "POST",
-				scheme = "https",
-				authority = u.authority,
-				path = u.spec.path,
-				content_type = "application/dns-message",
-				accept = "application/dns-message",
-				body = body,
-			},
-			deadline,
-			allocator,
-		)
-		h2.client_unref(conn)
-
-		switch herr {
-		case .None:
-			if resp.status != 200 || len(resp.body) < dns.HEADER_SIZE {
-				if len(resp.body) > 0 {
-					delete(resp.body, allocator)
-				}
-				return nil, doh_refusal(u, resp.status, resp.retry_after)
-			}
-			if !doh_reply_matches(query, resp.body) {
-				delete(resp.body, allocator)
-				return nil, .Bad_Response
-			}
-			// RFC 8484 section 5.1: "DoH clients MUST account for the Age response
-			// header field's value [RFC7234] when calculating the DNS TTL".
-			dns.age_ttls(resp.body, resp.age)
-			return resp.body, .None
-		case .Closed, .Refused:
-			// A refusal's head that came before the connection went is the
-			// server's word, not a stale connection to ask again on. A refused
-			// stream is never one: RFC 9113 8.7 has it unprocessed.
-			if herr == .Closed && h2.status_asks_to_wait(resp.status) {
-				return nil, doh_refusal(u, resp.status, resp.retry_after)
-			}
-			/*
-			REFUSED_STREAM is a server at its stream limit saying it never
-			processed the request (RFC 9113 8.7), so it is asked again the same
-			way. The client already keeps under the advertised limit, so this
-			mostly catches streams opened before the peer's SETTINGS arrived,
-			or a limit the peer lowered with streams already open.
-			*/
-			if attempt == 0 {
-				continue
-			}
-			// Both attempts hung up or were turned away. Still the peer under
-			// load rather than the upstream being down - a server sending GOAWAY
-			// or refusing streams does this - so it is reported as such and does
-			// not park it.
-			return nil, .Peer_Closed
-		case .Reset:
-			// A refusal's head that came before the reset is still the
-			// server's word, as on HTTP/1.1.
-			return nil, doh_refusal(u, resp.status, resp.retry_after)
-		case .Out_Of_Memory:
-			return nil, .Out_Of_Memory
-		case .Too_Large:
-			// Reported as HTTP/1.1 reports it, so health and the failure kind do
-			// not depend on what ALPN chose: a non-200 is the server's answer
-			// whatever the size of the body nobody reads.
-			return nil, .Too_Large if resp.status == 200 else doh_refusal(u, resp.status, resp.retry_after)
-		case .Timeout:
-			if h2.status_asks_to_wait(resp.status) {
-				return nil, doh_refusal(u, resp.status, resp.retry_after)
-			}
-			return nil, .Timeout
+		if !again || attempt > 0 {
+			return
 		}
 	}
 	// Unreachable: the second attempt always returns above.
 	return nil, .IO_Error
+}
+
+/*
+`exchange_doh_h1` for an upstream that turned out to speak HTTP/1.1. `again` is
+a connection the peer closed before the protocol was settled: the next attempt
+asks ALPN afresh.
+*/
+@(private)
+doh_h1_fallback :: proc(
+	u: ^Upstream,
+	query: []u8,
+	body: []u8,
+	deadline: time.Tick,
+	allocator: mem.Allocator,
+) -> (
+	response: []u8,
+	err: Error,
+	again: bool,
+) {
+	response, err = exchange_doh_h1(u, query, body, deadline, allocator)
+	sync.mutex_lock(&u.mu)
+	again = err == .Peer_Closed && u.proto == .Unknown
+	sync.mutex_unlock(&u.mu)
+	return
+}
+
+/*
+POST `body` on the shared h2 connection `conn`, whose reference this gives up.
+`again` is a stream the connection lost or the server refused unprocessed: one
+more attempt is due, and `err` is what a last attempt reports.
+*/
+@(private)
+doh_h2_post :: proc(
+	u: ^Upstream,
+	conn: ^h2.Client,
+	query: []u8,
+	body: []u8,
+	deadline: time.Tick,
+	allocator: mem.Allocator,
+) -> (
+	response: []u8,
+	err: Error,
+	again: bool,
+) {
+	resp, herr := h2.client_request(
+		conn,
+		h2.Client_Request {
+			method = "POST",
+			scheme = "https",
+			authority = u.authority,
+			path = u.spec.path,
+			content_type = "application/dns-message",
+			accept = "application/dns-message",
+			body = body,
+		},
+		deadline,
+		allocator,
+	)
+	h2.client_unref(conn)
+	if herr == .None {
+		response, err = doh_h2_answer(u, query, resp, allocator)
+		return response, err, false
+	}
+	err, again = doh_h2_failure(u, resp, herr)
+	return nil, err, again
+}
+
+/*
+What an h2 exchange that ended in `herr` reports, from the head `resp` carries
+if one came. `again` is a stream lost with its connection or refused
+unprocessed, which one more attempt may ask again; `err` is what a last attempt
+reports.
+*/
+@(private)
+doh_h2_failure :: proc(u: ^Upstream, resp: h2.Client_Response, herr: h2.Client_Error) -> (err: Error, again: bool) {
+	#partial switch herr {
+	case .Closed, .Refused:
+		// A refusal's head that came before the connection went is the
+		// server's word, not a stale connection to ask again on. A refused
+		// stream is never one: RFC 9113 8.7 has it unprocessed.
+		if herr == .Closed && h2.status_asks_to_wait(resp.status) {
+			return doh_refusal(u, resp.status, resp.retry_after), false
+		}
+		/*
+		REFUSED_STREAM is a server at its stream limit saying it never
+		processed the request (RFC 9113 8.7), so it is asked again the same
+		way. The client already keeps under the advertised limit, so this
+		mostly catches streams opened before the peer's SETTINGS arrived,
+		or a limit the peer lowered with streams already open.
+
+		Both attempts hung up or were turned away: still the peer under load
+		rather than the upstream being down - a server sending GOAWAY or
+		refusing streams does this - so it is reported as such and does not
+		park it.
+		*/
+		return .Peer_Closed, true
+	case .Reset:
+		// A refusal's head that came before the reset is still the
+		// server's word, as on HTTP/1.1.
+		return doh_refusal(u, resp.status, resp.retry_after), false
+	case .Out_Of_Memory:
+		return .Out_Of_Memory, false
+	case .Too_Large:
+		// Reported as HTTP/1.1 reports it, so health and the failure kind do
+		// not depend on what ALPN chose: a non-200 is the server's answer
+		// whatever the size of the body nobody reads.
+		return .Too_Large if resp.status == 200 else doh_refusal(u, resp.status, resp.retry_after), false
+	case .Timeout:
+		if h2.status_asks_to_wait(resp.status) {
+			return doh_refusal(u, resp.status, resp.retry_after), false
+		}
+		return .Timeout, false
+	}
+	// `.None` is `doh_h2_answer`'s, and every other `h2.Client_Error` is a case above.
+	return .IO_Error, false
+}
+
+/*
+A completed h2 exchange's reply to `query`, its TTLs aged by the response's
+`Age`; or the refusal a non-200 or a short body is, or `Bad_Response` for a
+reply to another question. A body not returned is freed.
+*/
+@(private)
+doh_h2_answer :: proc(u: ^Upstream, query: []u8, resp: h2.Client_Response, allocator: mem.Allocator) -> (response: []u8, err: Error) {
+	if resp.status != 200 || len(resp.body) < dns.HEADER_SIZE {
+		if len(resp.body) > 0 {
+			delete(resp.body, allocator)
+		}
+		return nil, doh_refusal(u, resp.status, resp.retry_after)
+	}
+	if !doh_reply_matches(query, resp.body) {
+		delete(resp.body, allocator)
+		return nil, .Bad_Response
+	}
+	// RFC 8484 section 5.1: "DoH clients MUST account for the Age response
+	// header field's value [RFC7234] when calculating the DNS TTL".
+	dns.age_ttls(resp.body, resp.age)
+	return resp.body, .None
 }
 
 @(private)
@@ -394,12 +459,7 @@ fetch_url :: proc(
 ) {
 	deadline := time.tick_add(loop.tick_now(), total)
 	current := url
-	// What the operator configured, which is what every later hop is judged
-	// against - rather than the hop before it, so a chain cannot walk itself
-	// down one step at a time.
-	origin_scheme: string
-	origin_public: bool
-	have_origin := false
+	origin: Fetch_Origin
 
 	for _ in 0 ..< MAX_REDIRECTS {
 		// Before the lookup, so a spent budget does not start one. The lookup
@@ -407,88 +467,12 @@ fetch_url :: proc(
 		if time.tick_diff(loop.tick_now(), deadline) <= 0 {
 			return nil, .Timeout
 		}
-		scheme, host, path, port, host_only := split_fetch_url(current) or_return
-		// Before the lookup and the dial, not only where `http_exchange` writes
-		// the request line: a redirect's host is also a DNS query and an SNI.
-		if !h2.target_is_valid(current) || !h2.authority_is_valid(host) {
-			return nil, .HTTP_Error
+		next: string
+		body, next, err = fetch_hop(current, bootstrap, &origin, timeout, deadline, allocator)
+		if err != .None || next == "" {
+			return
 		}
-
-		addr, resolved := resolve_address(host_only, bootstrap)
-		if !resolved {
-			return nil, .Not_Resolved
-		}
-
-		if !have_origin {
-			origin_scheme = scheme
-			origin_public = config.origin_is_public(addr)
-			have_origin = true
-		} else if !redirect_allowed(origin_scheme, origin_public, scheme, addr) {
-			return nil, .HTTP_Error
-		}
-		endpoint := net.Endpoint {
-			address = addr,
-			port    = port,
-		}
-
-		tls_ctx: ^tlsx.Context
-		if scheme == "https" {
-			ctx, terr := tlsx.client_context(true, "", []string{"http/1.1"}, context.temp_allocator)
-			if terr != .None {
-				logx.warnf("fetch %s: cannot create TLS context: %s", host_only, tlsx.describe_error(terr, context.temp_allocator))
-				return nil, .TLS_Failed
-			}
-			tls_ctx = ctx
-		}
-		defer if tls_ctx != nil {
-			tlsx.context_destroy(tls_ctx)
-		}
-
-		// The fetch's total, or `timeout` from now if that ends first: the
-		// connect and the handshake are each a wait on the host.
-		now := loop.tick_now()
-		if time.tick_diff(now, deadline) <= 0 {
-			return nil, .Timeout
-		}
-		dial_by := deadline
-		if timeout < time.tick_diff(now, deadline) {
-			dial_by = time.tick_add(now, timeout)
-		}
-		stream := open_stream(endpoint, tls_ctx, host_only, dial_by) or_return
-		defer stream_close(&stream)
-
-		resp, herr := http_exchange(
-			&stream,
-			Http_Request{method = "GET", path = path, host = host, accept = "text/plain, */*"},
-			allocator,
-			deadline = deadline,
-			idle = timeout,
-		)
-		if herr != .None {
-			return nil, herr
-		}
-
-		if resp.status == 200 {
-			return resp.body, .None
-		}
-		// Every other status is turned away or followed, and its body came from
-		// the caller's allocator, which for a list refresh is the heap.
-		if len(resp.body) > 0 {
-			delete(resp.body, allocator)
-		}
-		switch resp.status {
-		case 301, 302, 303, 307, 308:
-			if resp.location == "" {
-				return nil, .HTTP_Error
-			}
-			// RFC 9110 10.2.2: a URI-reference, resolved against the target it
-			// answered (RFC 3986 5.2), then checked as any url at the top.
-			resolved := resolve_redirect(current, resp.location) or_return
-			current = resolved
-			continue
-		case:
-			return nil, .HTTP_Error
-		}
+		current = next
 	}
 	return nil, .HTTP_Error
 }
@@ -529,6 +513,147 @@ split_fetch_url :: proc(url: string) -> (scheme, host, path: string, port: int, 
 		return "", "", "", 0, "", .HTTP_Error
 	}
 	return
+}
+
+/*
+What the operator configured, which is what every later hop is judged against -
+rather than the hop before it, so a chain cannot walk itself down one step at a
+time. `set` once the first hop has filled it in.
+*/
+@(private)
+Fetch_Origin :: struct {
+	scheme: string,
+	public: bool,
+	set:    bool,
+}
+
+/*
+One hop of `fetch_url`: `current` asked once. A 200 gives its `body`; a redirect
+gives the target to ask next as `next`, resolved against `current`; anything
+else is an error.
+*/
+@(private)
+fetch_hop :: proc(
+	current: string,
+	bootstrap: []string,
+	origin: ^Fetch_Origin,
+	timeout: time.Duration,
+	deadline: time.Tick,
+	allocator: mem.Allocator,
+) -> (
+	body: []u8,
+	next: string,
+	err: Error,
+) {
+	scheme, host, path, host_only, endpoint := fetch_endpoint(current, bootstrap, origin) or_return
+
+	tls_ctx: ^tlsx.Context
+	if scheme == "https" {
+		tls_ctx = fetch_tls_context(host_only) or_return
+	}
+	defer if tls_ctx != nil {
+		tlsx.context_destroy(tls_ctx)
+	}
+
+	dial_by, live := fetch_dial_by(timeout, deadline)
+	if !live {
+		return nil, "", .Timeout
+	}
+	stream := open_stream(endpoint, tls_ctx, host_only, dial_by) or_return
+	defer stream_close(&stream)
+
+	resp := http_exchange(
+		&stream,
+		Http_Request{method = "GET", path = path, host = host, accept = "text/plain, */*"},
+		allocator,
+		deadline = deadline,
+		idle = timeout,
+	) or_return
+
+	if resp.status == 200 {
+		return resp.body, "", .None
+	}
+	// Every other status is turned away or followed, and its body came from
+	// the caller's allocator, which for a list refresh is the heap.
+	if len(resp.body) > 0 {
+		delete(resp.body, allocator)
+	}
+	switch resp.status {
+	case 301, 302, 303, 307, 308:
+		if resp.location == "" {
+			return nil, "", .HTTP_Error
+		}
+		// RFC 9110 10.2.2: a URI-reference, resolved against the target it
+		// answered (RFC 3986 5.2), then checked as any url at the top.
+		target := resolve_redirect(current, resp.location) or_return
+		return nil, target, .None
+	}
+	return nil, "", .HTTP_Error
+}
+
+/*
+Where `current` is to be asked: its parts, checked, and its host resolved. The
+first hop fills in `origin`; a later one is refused unless `redirect_allowed`
+lets it follow from there.
+*/
+@(private)
+fetch_endpoint :: proc(
+	current: string,
+	bootstrap: []string,
+	origin: ^Fetch_Origin,
+) -> (
+	scheme, host, path, host_only: string,
+	endpoint: net.Endpoint,
+	err: Error,
+) {
+	port: int
+	scheme, host, path, port, host_only = split_fetch_url(current) or_return
+	// Before the lookup and the dial, not only where `http_exchange` writes
+	// the request line: a redirect's host is also a DNS query and an SNI.
+	if !h2.target_is_valid(current) || !h2.authority_is_valid(host) {
+		return "", "", "", "", {}, .HTTP_Error
+	}
+
+	addr, resolved := resolve_address(host_only, bootstrap)
+	if !resolved {
+		return "", "", "", "", {}, .Not_Resolved
+	}
+
+	if !origin.set {
+		origin^ = {scheme = scheme, public = config.origin_is_public(addr), set = true}
+	} else if !redirect_allowed(origin.scheme, origin.public, scheme, addr) {
+		return "", "", "", "", {}, .HTTP_Error
+	}
+	return scheme, host, path, host_only, net.Endpoint{address = addr, port = port}, .None
+}
+
+// A TLS context for one hop of a download, offering HTTP/1.1.
+@(private)
+fetch_tls_context :: proc(host_only: string) -> (ctx: ^tlsx.Context, err: Error) {
+	c, terr := tlsx.client_context(true, "", []string{"http/1.1"}, context.temp_allocator)
+	if terr != .None {
+		logx.warnf("fetch %s: cannot create TLS context: %s", host_only, tlsx.describe_error(terr, context.temp_allocator))
+		return nil, .TLS_Failed
+	}
+	return c, .None
+}
+
+/*
+The deadline a hop's connect and handshake are held to: the fetch's total, or
+`timeout` from now if that ends first, since each is a wait on the host. `live`
+is false once the total is spent.
+*/
+@(private)
+fetch_dial_by :: proc(timeout: time.Duration, deadline: time.Tick) -> (dial_by: time.Tick, live: bool) {
+	now := loop.tick_now()
+	left := time.tick_diff(now, deadline)
+	if left <= 0 {
+		return {}, false
+	}
+	if timeout < left {
+		return time.tick_add(now, timeout), true
+	}
+	return deadline, true
 }
 
 /*
