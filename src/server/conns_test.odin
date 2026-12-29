@@ -468,3 +468,38 @@ test_stopping_the_listener_loops_cancels_them :: proc(t: ^testing.T) {
 	conn_manager_shutdown(&cm)
 	stop_test_loop(&tl)
 }
+
+/*
+A spawn whose entry, or the table's room for it, cannot be had is refused as
+`Spawn_Failed` with nothing listed, and the next spawn, with room, starts: a
+table left holding an entry it could not list would count a connection that
+does not exist, or trip on it when another leaves.
+*/
+@(test)
+test_a_spawn_without_memory_is_refused_and_lists_nothing :: proc(t: ^testing.T) {
+	cm: Conn_Manager
+	conn_manager_init(&cm, 4, 0)
+	defer conn_manager_shutdown(&cm)
+
+	// The entry itself refused.
+	entry := testkit.Fail_Nth{backing = context.allocator, fail_at = 1, fail_for = 1}
+	refused: Spawn_Result
+	{
+		context.allocator = testkit.fail_nth(&entry)
+		refused = conn_spawn(&cm, nil, returns_immediately)
+	}
+	testing.expect_value(t, refused, Spawn_Result.Spawn_Failed)
+	testing.expect(t, entry.seen >= 1, "premise: the entry's allocation was refused")
+
+	// The table's room refused: emptied of its reserve, so the spawn must grow it.
+	room := testkit.Fail_Nth{backing = context.allocator, fail_at = 1, fail_for = 1}
+	delete(cm.entries)
+	cm.entries = make([dynamic]^Conn_Entry, 0, 0, testkit.fail_nth(&room))
+	testing.expect_value(t, conn_spawn(&cm, nil, returns_immediately), Spawn_Result.Spawn_Failed)
+	testing.expect(t, room.seen >= 1, "premise: the table's growth was refused")
+	testing.expect_value(t, active_connections(&cm), 0)
+
+	// With room, the same spawn starts and is listed until it leaves.
+	testing.expect_value(t, conn_spawn(&cm, nil, returns_immediately), Spawn_Result.Started)
+	testing.expect_value(t, wait_for_active(&cm, 0), 0)
+}

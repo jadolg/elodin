@@ -527,8 +527,8 @@ build_live :: proc(s: ^Server, l: ^Live, prev: ^Live) -> (built, carried: Parts,
 		return
 	}
 
-	if cfg.cache.enabled {
-		build_cache(l, prev, &built, &carried)
+	if cfg.cache.enabled && !build_cache(l, prev, &built, &carried) {
+		return
 	}
 
 	if prev != nil {
@@ -565,17 +565,22 @@ build_live :: proc(s: ^Server, l: ^Live, prev: ^Live) -> (built, carried: Parts,
 /*
 Make `l`'s cache, or take `prev`'s, which the caller resizes once the build has
 succeeded, adding what it did to `built` or `carried` as `build_live` counts
-them.
+them. False if it cannot be made.
 */
 @(private)
-build_cache :: proc(l: ^Live, prev: ^Live, built, carried: ^Parts) {
+build_cache :: proc(l: ^Live, prev: ^Live, built, carried: ^Parts) -> bool {
 	if prev == nil || prev.answers == nil {
 		l.answers = cache.make_cache(cache_options(l.cfg.cache))
+		if l.answers == nil {
+			logx.errorf("cache: no memory for the cache")
+			return false
+		}
 		built^ += {.Answers}
 	} else {
 		l.answers = prev.answers
 		carried^ += {.Answers}
 	}
+	return true
 }
 
 /*
@@ -761,6 +766,10 @@ started with. The caller keeps `cfg` for as long as the server runs.
 */
 boot_generation :: proc(s: ^Server, cfg: ^config.Config) -> bool {
 	g := new(Generation)
+	if g == nil {
+		logx.errorf("no memory for the first generation")
+		return false
+	}
 	g.cfg = cfg
 	built, _, ok := build_live(s, &g.live, nil)
 	if !ok {

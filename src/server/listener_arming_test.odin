@@ -122,3 +122,123 @@ accepted_one :: proc(l: ^Listeners) -> bool {
 	defer sync.mutex_unlock(&cm.mu)
 	return len(cm.entries) > cm.permanent
 }
+
+/*
+Arming with one allocation refused, at each in turn: a refusal fails the arm and
+leaves nothing that `stop_listeners` and `destroy_listeners` do not release,
+and the run where nothing is refused arms every listener.
+*/
+@(test)
+test_listeners_armed_without_memory_are_refused :: proc(t: ^testing.T) {
+	READERS :: 2
+	SWEEP_LIMIT :: 1_000
+	cfg := arming_config(READERS)
+	for at in 1 ..= SWEEP_LIMIT {
+		tl: Test_Loop
+		if !testing.expect(t, start_test_loop(&tl), "no loop") {
+			return
+		}
+		s := Server {
+			cfg   = &cfg,
+			loops = tl.loops[:],
+		}
+		l: Listeners
+		f := testkit.Fail_Nth{backing = context.allocator, fail_at = at, fail_for = 1}
+		started := start_listeners(&s, &l)
+		armed: bool
+		if started {
+			context.allocator = testkit.fail_nth(&f)
+			armed = arm_listeners(&s, &l)
+		}
+		stop_listeners(&l)
+		stop_metrics(&l)
+		stop_test_loop(&tl)
+		destroy_listeners(&l)
+		if !testing.expect(t, started, "could not bind the listeners") {
+			return
+		}
+		if f.seen < at {
+			testing.expectf(t, armed, "nothing refused, and the listeners were not armed (%d allocations)", f.seen)
+			// A context for each reader and the accept loop, and their entries.
+			testing.expectf(t, at > READERS + 1, "arming made %d allocations, fewer than its loops", at - 1)
+			return
+		}
+		testing.expectf(t, !armed, "allocation %d refused, and the listeners were armed", at)
+	}
+	testing.fail_now(t, "the listeners were never armed")
+}
+
+/*
+A connection accepted with no memory for its job is closed and counted failed,
+as one whose fiber cannot be started is, and the accept loop goes on. The loop
+runs on the allocator it was started under, which refuses everything from the
+moment the listeners are armed, so the job is the first thing it is refused.
+*/
+@(test)
+test_a_connection_accepted_without_memory_for_its_job_is_closed :: proc(t: ^testing.T) {
+	cfg := arming_config(1)
+	f := testkit.Fail_Nth{backing = context.allocator, fail_at = max(int)}
+	tl: Test_Loop
+	started_loop: bool
+	{
+		context.allocator = testkit.fail_nth(&f)
+		started_loop = start_test_loop(&tl)
+	}
+	if !testing.expect(t, started_loop, "no loop") {
+		return
+	}
+	s := Server {
+		cfg   = &cfg,
+		loops = tl.loops[:],
+	}
+	l: Listeners
+	started := start_listeners(&s, &l)
+	defer {
+		stop_listeners(&l)
+		stop_metrics(&l)
+		stop_test_loop(&tl)
+		destroy_listeners(&l)
+	}
+	if !testing.expect(t, started, "could not bind the listeners") {
+		return
+	}
+	if !testing.expect(t, arm_listeners(&s, &l), "could not arm the listeners") {
+		return
+	}
+	// Once every listener's fiber has parked on its socket, the loop holds all it
+	// needs to accept and allocates nothing until a connection arrives.
+	if !testing.expect(t, testkit.wait_until(&l, listeners_parked, 5 * time.Second), "the listeners' fibers did not park") {
+		return
+	}
+	f.fail_at, f.fail_for = f.seen + 1, max(int)
+	stream, dialled := dial_listener(t, &l)
+	if !dialled {
+		return
+	}
+	defer net.close(stream)
+	if !testing.expect(t, net.set_option(stream, .Receive_Timeout, 5 * time.Second) == nil, "cannot bound the read") {
+		return
+	}
+	buf: [16]u8
+	n, rerr := net.recv_tcp(stream, buf[:])
+	testing.expectf(t, n == 0 && rerr == nil, "the connection was not closed: read %d bytes, %v", n, rerr)
+	testing.expect_value(t, sync.atomic_load(&s.stats.conn_failed), u64(1))
+	testing.expect(t, f.seen >= f.fail_at, "premise: the loop was refused an allocation")
+}
+
+// Whether every loop `l` started is parked, waiting on its socket.
+@(private = "file")
+listeners_parked :: proc(l: ^Listeners) -> bool {
+	cm := &l.conns
+	sync.mutex_lock(&cm.mu)
+	defer sync.mutex_unlock(&cm.mu)
+	if len(cm.entries) != cm.permanent || cm.permanent == 0 {
+		return false
+	}
+	for e in cm.entries {
+		if sync.atomic_load(&e.handle.fiber.state) != .Parked {
+			return false
+		}
+	}
+	return true
+}

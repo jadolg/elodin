@@ -51,13 +51,23 @@ reload_config :: proc(s: ^Server, path: string) -> (out: Reload_Outcome) {
 	assert(pinned.server == nil, "reload_config runs with no generation pinned")
 	cur := s.gens.current
 
-	arena := new(virtual.Arena)
-	if err := virtual.arena_init_growing(arena); err != nil {
-		free(arena)
-		logx.errorf("reload: cannot reserve memory for the configuration (%v); keeping the configuration already in effect", err)
+	arena, arena_err := new(virtual.Arena)
+	if arena_err == nil {
+		if arena_err = virtual.arena_init_growing(arena); arena_err != nil {
+			free(arena)
+		}
+	}
+	if arena_err != nil {
+		logx.errorf("reload: cannot reserve memory for the configuration (%v); keeping the configuration already in effect", arena_err)
 		return
 	}
-	g := new(Generation)
+	g, g_err := new(Generation)
+	if g_err != nil {
+		virtual.arena_destroy(arena)
+		free(arena)
+		logx.errorf("reload: cannot reserve memory for the configuration (%v); keeping the configuration already in effect", g_err)
+		return
+	}
 	g.arena = arena
 	keep := false
 	defer if !keep {

@@ -606,6 +606,10 @@ start_udp :: proc(s: ^Server, l: ^Listeners) -> bool {
 arm_udp :: proc(s: ^Server, l: ^Listeners) -> bool {
 	for i in 0 ..< len(l.udp) {
 		ctx := new(Udp_Context)
+		if ctx == nil {
+			logx.errorf("listeners.udp: no memory for read loop %d of %d", i + 1, len(l.udp))
+			return false
+		}
 		ctx.server = s
 		ctx.listeners = l
 		ctx.reader = &l.udp[i]
@@ -1625,9 +1629,20 @@ start_stream_listener :: proc(
 arm_stream_listener :: proc(s: ^Server, l: ^Listeners, proto: Protocol) -> bool {
 	name := proto_name(proto)
 	ctx := new(Stream_Context)
+	if ctx == nil {
+		logx.errorf("listeners.%s: no memory for the accept loop", name)
+		return false
+	}
 	ctx.server = s
 	ctx.listeners = l
 	ctx.proto = proto
+	// Listed before it starts, so a list that cannot grow leaves nothing running
+	// that `destroy_listeners` would not release.
+	if _, err := append(&l.stream_loop_ctx, ctx); err != nil {
+		logx.errorf("listeners.%s: no memory for the accept loop", name)
+		free(ctx)
+		return false
+	}
 	/*
 	One accept loop per listener, each listener on a loop of its own in turn, so
 	that a UDP flood landing on one loop's reader holds up the accepts of at most
@@ -1635,14 +1650,14 @@ arm_stream_listener :: proc(s: ^Server, l: ^Listeners, proto: Protocol) -> bool 
 	and the connections it accepts are spread over every loop from there - see
 	`next_loop` - which is where their TLS handshakes and their queries run.
 	*/
-	at := server_loop(s, len(l.stream_loop_ctx))
+	at := server_loop(s, len(l.stream_loop_ctx) - 1)
 	if conn_spawn(&l.conns, ctx, accept_loop, counted = false, on = at) != .Started {
 		logx.errorf("listeners.%s: cannot start the accept loop", name)
 		// Nothing was ever handed it, so it is ours to release.
+		pop(&l.stream_loop_ctx)
 		free(ctx)
 		return false
 	}
-	append(&l.stream_loop_ctx, ctx)
 	return true
 }
 
@@ -1962,6 +1977,12 @@ accept_loop :: proc(data: rawptr) {
 		}
 
 		job := new(Stream_Job)
+		if job == nil {
+			sync.atomic_add(&ctx.server.stats.conn_failed, 1)
+			report_spawn_failure(ctx.proto, .Spawn_Failed, &l.conns)
+			net.close(client_socket)
+			continue
+		}
 		job.ctx = ctx
 		job.socket = client_socket
 		job.client = client

@@ -257,6 +257,13 @@ question, or shed it once `max_pending` queries are in flight.
 @(private)
 h2_start :: proc(ctx: ^H2_Context, hc: ^h2.Conn, req: ^h2.Request, asked: bool, max_pending: int) {
 	job := new(H2_Job)
+	if job == nil {
+		// Shed as a stack that could not be mapped is: nothing is counted or
+		// referenced yet.
+		h2_shed(ctx, hc, req, max_pending, spawn_failed = true)
+		report_query_spawn_failure(.DoH)
+		return
+	}
 	job.ctx = ctx
 	job.h2conn = hc
 	job.req = req

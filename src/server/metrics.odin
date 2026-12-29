@@ -181,6 +181,10 @@ start_metrics :: proc(s: ^Server, l: ^Listeners) -> bool {
 @(private)
 arm_metrics :: proc(s: ^Server, l: ^Listeners) -> bool {
 	ctx := new(Metrics_Context)
+	if ctx == nil {
+		logx.errorf("metrics: no memory for the accept loop")
+		return false
+	}
 	ctx.server = s
 	ctx.listeners = l
 	// Not `conn_spawn`: that would put it in `l.conns`, waited on by
@@ -433,7 +437,7 @@ render_metrics :: proc(s: ^Server, l: ^Listeners, allocator := context.allocator
 		&b,
 		"elodin_connections_failed_total",
 		.Counter,
-		"Connections turned away because the OS would not map a stack for one.",
+		"Connections turned away because the OS would not map a stack for one, or give the memory to track it.",
 		st.conn_failed,
 	)
 	metrics.scalar(
