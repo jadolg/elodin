@@ -335,7 +335,7 @@ mock_hold_report :: proc(m: ^Mock) -> string {
 	received := m.udp_queries - m.udp_before_hold
 	sync.mutex_unlock(&m.mu)
 	drops, known := mock_drops(m)
-	// Unknown rather than 0 when `/proc` would not say, so it is not read as none.
+	// Unknown rather than 0 when the kernel would not say, so it is not read as none.
 	dropped := fmt.tprint(drops) if known else "unknown"
 	return fmt.tprintf(
 		"mock %s held %d, received %d since the hold, dropped at its socket %s since it opened, failed thread starts %d",
@@ -412,19 +412,15 @@ wait_held :: proc(m: ^Mock, want: int, srv: ^Server = nil) -> bool {
 // socket, or left without the thread that would have held it.
 @(private = "file")
 mock_lost :: proc(m: ^Mock) -> bool {
-	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
 	drops, known := mock_drops(m)
 	return sync.atomic_load(&m.failed_starts) > 0 || known && drops > 0
 }
 
 // The datagrams `m`'s UDP socket has dropped since it opened; `known` is false
-// where `/proc` does not say.
+// where the kernel does not say.
 @(private = "file")
 mock_drops :: proc(m: ^Mock) -> (n: u64, known: bool) {
-	inode := [1]u64{metrics.socket_inode(int(m.udp_socket))}
-	drops: [1]u64
-	known = metrics.socket_drops(inode[:], drops[:])
-	return drops[0], known
+	return metrics.socket_drops(int(m.udp_socket))
 }
 
 // Whether `m` has received more than `count` queries over any transport; for

@@ -90,14 +90,46 @@ test_every_reader_binds_the_same_port :: proc(t: ^testing.T) {
 			testing.expectf(t, reader.socket != l.udp[0].socket, "reader %d shares reader 0's socket", i)
 		}
 		testing.expectf(t, reader.ctx != nil, "reader %d was given no context", i)
-		// Not on Darwin, where there is no /proc to read it from; this suite
-		// runs on Linux, where a socket this process holds always has one.
-		when ODIN_OS == .Linux {
-			testing.expectf(t, reader.inode != 0, "reader %d has no inode, so its drops cannot be counted", i)
-		}
 	}
 
 	testing.expect_value(t, active_connections(&l.conns), 0)
+}
+
+/*
+Every reader's drop counter is read, each under a hold of its own that is given
+back, and a reader already let go of makes the answer unknown.
+
+Let go of is shutdown's state between `stop_listeners` and the last query
+answering: the socket may close at any moment and its number go to another
+socket, so it is not read. Faked here with the socket still open, which is what
+makes a read that skipped the hold show: it would succeed.
+*/
+@(test)
+test_reader_drops_are_read_under_a_hold :: proc(t: ^testing.T) {
+	cfg := udp_listener_config(READERS)
+	s: Server
+	l: Listeners
+	tl: Test_Loop
+	if !start_test_listeners(t, &s, &l, &tl, &cfg) {
+		return
+	}
+	defer stop_test_listeners(&l, &tl)
+	defer free_all(context.temp_allocator)
+
+	drops, ok := udp_reader_drops(&l)
+	if testing.expect(t, ok, "the readers' drop counters could not be read") {
+		testing.expect_value(t, len(drops), READERS)
+	}
+	for &reader, i in l.udp {
+		holds := sync.atomic_load(&reader.holds)
+		testing.expectf(t, holds == 1, "reader %d holds %d after the read, not its own 1", i, holds)
+	}
+
+	last := &l.udp[READERS - 1]
+	sync.atomic_store(&last.holds, 0)
+	_, read := udp_reader_drops(&l)
+	sync.atomic_store(&last.holds, 1)
+	testing.expect(t, !read, "a reader already let go of was read as if its socket were still its own")
 }
 
 /*
