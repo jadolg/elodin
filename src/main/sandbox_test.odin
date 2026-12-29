@@ -44,19 +44,19 @@ make_tree :: proc(t: ^testing.T, loc := #caller_location) -> (tree: Tree, ok: bo
 	return tree, true
 }
 
-// Where `scratch_dir` makes its directories.
+// The name of the directories `scratch_dir` makes.
 @(private = "file")
-SCRATCH_PREFIX :: "/tmp/elodin-main-sandbox-test-"
+SCRATCH_NAME :: "elodin-main-sandbox-test"
 
 /*
-A `testkit.private_test_dir` for one test, its path on the temp allocator; the
+A `testkit.scratch_dir` for one test, its path on the temp allocator; the
 caller removes it with `remove_tree`. False, with the test failed, where none
 could be made.
 */
 @(private = "file")
 scratch_dir :: proc(t: ^testing.T, loc := #caller_location) -> (dir: string, ok: bool) {
 	made: string
-	if made, ok = testkit.private_test_dir(t, SCRATCH_PREFIX, loc = loc); !ok {
+	if made, ok = testkit.scratch_dir(t, SCRATCH_NAME, loc = loc); !ok {
 		return
 	}
 	dir = strings.clone(made, context.temp_allocator)

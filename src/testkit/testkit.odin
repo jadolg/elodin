@@ -316,9 +316,12 @@ private_dir :: proc(prefix: string) -> (dir: string, ok: bool) {
 }
 
 /*
-A `private_dir` under the temporary directory, named for `name`. The directory
-is resolved first: a guarded open refuses a symlink anywhere on the path, and
-$TMPDIR may hold one. A failure fails the test.
+A `private_dir` under the temporary directory, named for `name`, with ended
+runs' directories of that name swept the first time this run asks for one. The
+directory is resolved first: a guarded open refuses a symlink anywhere on the
+path, and $TMPDIR may hold one. On the heap: the caller removes it, then frees
+it with the heap allocator. "" and false, with the test failed, where none could
+be made.
 */
 scratch_dir :: proc(t: ^testing.T, name: string, loc := #caller_location) -> (dir: string, ok: bool) {
 	tmp, terr := os.temp_directory(context.temp_allocator)
@@ -329,9 +332,33 @@ scratch_dir :: proc(t: ^testing.T, name: string, loc := #caller_location) -> (di
 	if real, rerr := os.get_absolute_path(tmp, context.temp_allocator); rerr == nil {
 		tmp = real
 	}
-	dir, ok = private_dir(fmt.tprintf("%s/%s-", tmp, name))
+	prefix := fmt.tprintf("%s/%s-", tmp, name)
+	sweep_once(prefix)
+	dir, ok = private_dir(prefix)
 	testing.expectf(t, ok, "cannot make a directory under %s", tmp, loc = loc)
 	return
+}
+
+// The prefixes `scratch_dir` has swept this run, on the heap, so that no
+// test's tracking allocator sees them.
+@(private = "file")
+swept_prefixes: map[string]struct{}
+
+@(private = "file")
+swept_lock: sync.Mutex
+
+// `sweep_private_dirs(prefix)`, once a run for each prefix.
+@(private = "file")
+sweep_once :: proc(prefix: string) {
+	sync.guard(&swept_lock)
+	if swept_prefixes == nil {
+		swept_prefixes = make(map[string]struct{}, runtime.heap_allocator())
+	}
+	if prefix in swept_prefixes {
+		return
+	}
+	swept_prefixes[strings.clone(prefix, runtime.heap_allocator())] = {}
+	sweep_private_dirs(prefix)
 }
 
 // `name` under `dir`; a join that cannot allocate fails the test.
@@ -386,18 +413,6 @@ sweep_private_dirs :: proc(prefix: string) {
 		}
 		_ = os.remove_all(e.fullpath) // lint:allow a directory left behind is only the next sweep's
 	}
-}
-
-/*
-A `private_dir` under `prefix` for one test, with ended runs' swept first. On
-the heap: the caller removes it, then frees it with the heap allocator. "" and
-false, with the test failed, where none could be made.
-*/
-private_test_dir :: proc(t: ^testing.T, prefix: string, loc := #caller_location) -> (dir: string, ok: bool) {
-	sweep_private_dirs(prefix)
-	dir, ok = private_dir(prefix)
-	testing.expect(t, ok, "cannot make the test's directory", loc = loc)
-	return
 }
 
 // Fails `t` for every allocation `track` still holds and for any bad free,

@@ -33,11 +33,11 @@ temp directory is a small tmpfs. A panic, failing the test, where none could be
 made: an empty directory would put the test's files at the root.
 */
 @(private, deferred_out = remove_sign_dir)
-sign_dir :: proc() -> string {
+sign_dir :: proc(loc := #caller_location) -> string {
 	testkit.sweep_private_dirs(SIGN_DIR_PREFIX)
 	dir, made := testkit.private_dir(SIGN_DIR_PREFIX)
 	if !made {
-		panic("cannot make a directory for the test's certificates")
+		panic("cannot make a directory for the test's certificates", loc)
 	}
 	return dir
 }

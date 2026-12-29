@@ -69,7 +69,7 @@ boot_fixture :: proc(t: ^testing.T, name: string, text: string) -> (f: ^Gen_Fixt
 	}
 	// In a directory of the fixture's own, since other worktrees run this suite
 	// on the same box.
-	if f.dir, ok = generation_files_dir(t); !ok {
+	if f.dir, ok = testkit.scratch_dir(t, GENERATION_FILES); !ok {
 		close_fixture(f)
 		return nil, false
 	}
@@ -84,7 +84,6 @@ close_fixture :: proc(f: ^Gen_Fixture) {
 	delete(f.s.lists_loaded)
 	virtual.arena_destroy(&f.arena)
 	if f.dir != "" {
-		os.remove(f.path)
 		delete(f.path)
 		os.remove_all(f.dir)
 		delete(f.dir, runtime.heap_allocator())
@@ -734,7 +733,7 @@ test_a_reload_that_adds_a_list_keeps_each_lists_history :: proc(t: ^testing.T) {
 	that loaded before is then unavailable. Its rules stay in effect, which is
 	what `reload_filters` does for a list it has a record of loading.
 	*/
-	dir, made := generation_files_dir(t)
+	dir, made := testkit.scratch_dir(t, GENERATION_FILES)
 	if !made {
 		return
 	}
@@ -815,18 +814,9 @@ blocking: { enabled: false }
 	}
 }
 
+// The name of each test's `testkit.scratch_dir` for its files.
 @(private = "file")
-GENERATION_FILES_PREFIX :: "/tmp/elodin-server-generation-test-files-"
-
-/*
-A `testkit.private_dir` for one test's files, with ended runs' swept first. On
-the heap: the caller removes it, then frees it. False, with the test failed,
-where none could be made.
-*/
-@(private = "file")
-generation_files_dir :: proc(t: ^testing.T, loc := #caller_location) -> (dir: string, ok: bool) {
-	return testkit.private_test_dir(t, GENERATION_FILES_PREFIX, loc = loc)
-}
+GENERATION_FILES :: "elodin-server-generation-test-files"
 
 @(test)
 test_a_reload_does_not_need_the_certificates_it_will_not_reopen :: proc(t: ^testing.T) {
@@ -837,7 +827,7 @@ test_a_reload_does_not_need_the_certificates_it_will_not_reopen :: proc(t: ^test
 	refused over their files; the certificate reload says what it could not read.
 	Removing the files stands in for losing sight of them.
 	*/
-	dir, made := generation_files_dir(t)
+	dir, made := testkit.scratch_dir(t, GENERATION_FILES)
 	if !made {
 		return
 	}
@@ -917,7 +907,7 @@ test_a_sighup_reads_a_list_file_again_with_the_configuration_unchanged :: proc(t
 	ask for it to be read, the way dnsmasq's SIGHUP reads its hosts files. Not
 	waiting for `blocking.refresh`, which is a day by default.
 	*/
-	dir, made := generation_files_dir(t)
+	dir, made := testkit.scratch_dir(t, GENERATION_FILES)
 	if !made {
 		return
 	}

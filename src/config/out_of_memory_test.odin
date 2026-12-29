@@ -176,10 +176,6 @@ test_an_unread_file_is_refused_with_its_reason_or_out_of_memory :: proc(t: ^test
 	testing.expect(t, refused > 0, "no request was refused")
 }
 
-// Where the file-read test writes its configuration.
-@(private = "file")
-OOM_DIR_PREFIX :: "/tmp/elodin-config-oom-test-"
-
 /*
 A file read whole into an allocator that refuses from some request on is refused
 with `out_of_memory` alone, refused once or from there on, wherever the
@@ -189,7 +185,7 @@ refusal lands: in the read itself, which
 @(test)
 test_a_file_read_without_memory_is_refused_with_out_of_memory :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
-	dir, made := testkit.private_test_dir(t, OOM_DIR_PREFIX)
+	dir, made := testkit.scratch_dir(t, "elodin-config-oom-test")
 	if !made {
 		return
 	}
