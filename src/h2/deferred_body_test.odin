@@ -448,19 +448,20 @@ counted_read :: proc(user: rawptr, buf: []u8) -> (n: int, ok: bool) {
 }
 
 /*
-A drain with no room for its list refuses no stream, so it reads nothing more:
-a stream left parked below the GOAWAY's last id would otherwise be given a
-handler by the DATA that completes it, after the drain's last wait for them.
+A drain allocates nothing, so no failed allocation leaves a stream parked below
+the GOAWAY's last id unrefused, for the DATA that completes it to give it a
+handler after the drain's last wait for them; and it still reads on for a body
+left on a stream the GOAWAY names.
 */
 @(test)
-test_a_drain_with_no_room_to_refuse_reads_nothing :: proc(t: ^testing.T) {
+test_a_drain_refuses_and_reads_on_with_no_memory :: proc(t: ^testing.T) {
 	track: mem.Tracking_Allocator
 	allocator := track_allocations(&track)
 	log: Counted_Log
 	log.frames = make([dynamic]Frame_Header, 0, 8, allocator)
 	released: Released
 	c := make_conn(IO{user = &log, read = counted_read, write = log_write}, destroying_handler, &released, allocator)
-	defer conn_done(t, c, &track, "drain with no room to refuse", &log.log)
+	defer conn_done(t, c, &track, "drain with no memory", &log.log)
 	c.release = count_release
 	c.peer_initial_window = 0
 	c.write_timeout = REGRESSION_WAIT
@@ -477,15 +478,50 @@ test_a_drain_with_no_room_to_refuse_reads_nothing :: proc(t: ^testing.T) {
 	f := testkit.Fail_Nth {
 		backing = context.temp_allocator,
 	}
-	arm(&f, 1, 1)
+	arm(&f, 1, max(int))
 	{
 		context.temp_allocator = testkit.fail_nth(&f)
 		drain(c)
 	}
 
-	testing.expect_value(t, f.seen, 1)
-	testing.expect_value(t, count_frames(&log.log, .Rst_Stream, 1), 0)
-	testing.expect_value(t, log.reads, 0)
+	testing.expect_value(t, count_frames(&log.log, .Rst_Stream, 1), 1)
+	testing.expect_value(t, log.rst_code, Error_Code.Refused_Stream)
+	testing.expect_value(t, log.reads, 1)
+}
+
+/*
+A drain takes every stream it may have to refuse into its list: MAX_CONCURRENT
+parked, and one more refused at `open_stream` with its header block still open.
+*/
+@(test)
+test_a_drain_holds_every_stream_it_refuses :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	allocator := track_allocations(&track)
+	log: Frame_Log
+	c := logged_conn(&log, destroying_handler, allocator)
+	defer conn_done(t, c, &track, "drain at the stream limit", &log)
+	for i in 0 ..< MAX_CONCURRENT {
+		if !open_request(t, c, u32(2 * i + 1)) {
+			return
+		}
+	}
+	block := request_block()
+	last := u32(2 * MAX_CONCURRENT + 1)
+	if !testing.expect(t, handle_headers(c, Frame_Header{length = len(block) / 2, type = .Headers, stream_id = last}, block[:len(block) / 2]), "a frame the case builds on was refused") {
+		return
+	}
+	// The premise: one stream more than MAX_CONCURRENT, the last refused and
+	// its block's, none of them given to a handler.
+	testing.expect_value(t, len(c.streams), MAX_CONCURRENT + 1)
+	testing.expect(t, c.streams[last].refused && c.block_stream == c.streams[last], "the last stream is not refused with its block open")
+
+	drain(c)
+
+	// A second GOAWAY, and resets cut at the control budget, are #906's.
+	testing.expect(t, count_frames(&log, .Goaway) >= 1, "no GOAWAY")
+	testing.expect(t, c.block_stream == nil, "the open block still names a stream the drain refused")
+	delete(c.header_block)
+	c.header_block = nil
 }
 
 /*

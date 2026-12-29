@@ -463,6 +463,19 @@ handle_ping :: proc(c: ^$C, h: Frame_Header, payload: []u8) -> bool {
 	return io_write_locked(c, ack[:])
 }
 
+// Adds `n` to `owed` and, once CREDIT_BATCH has built up, is `due` with the
+// connection WINDOW_UPDATE that pays it all back. Server and client alike.
+@(private)
+owe_connection_credit :: proc(owed: ^int, n: int) -> (frame: [FRAME_HEADER_SIZE + WINDOW_UPDATE_SIZE]u8, due: bool) {
+	owed^ += n
+	if owed^ < CREDIT_BATCH {
+		return {}, false
+	}
+	frame = window_update_frame(owed^)
+	owed^ = 0
+	return frame, true
+}
+
 // Owe connection-level receive window for bytes read off the wire, whatever
 // became of the stream they belonged to, and hand it back once CREDIT_BATCH has
 // built up (`owe_connection_credit`). Server and client alike.

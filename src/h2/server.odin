@@ -492,19 +492,19 @@ deadline and is then reset. A body given with `owned` never waits there.
 @(private)
 drain :: proc(c: ^Conn, framed := true) {
 	loop.lock(&c.mu)
-	// Room for every stream, so no append below allocates. Without it nothing is
-	// refused and nothing more is read, so the connection's close behind the
-	// GOAWAY ends them: a parked stream read on to its end would be dispatched.
-	refused, room := make([dynamic]^Stream, 0, len(c.streams), context.temp_allocator)
+	// Room for every stream the connection holds: MAX_HELD_STREAMS, and one
+	// more refused at `open_stream` with its header block still open. So a
+	// drain allocates nothing and has no failure to leave a stream unrefused.
+	refused: [MAX_HELD_STREAMS + 1]^Stream
+	n := 0
 	frame, claimed := goaway_claim_locked(c, .No_Error, acted_only = true)
 	// Only this fiber gives a stream to a handler or retires one never given,
 	// so these stay as they are once the lock goes.
 	for _, s in c.streams {
 		// A body left in `owned` is a stream that was answered.
 		if !s.dispatched && s.owned == nil && s.state != .Closed {
-			if room == nil {
-				_, _ = append(&refused, s) // lint:allow inside the capacity made above, so it allocates nothing
-			}
+			refused[n] = s
+			n += 1
 			// A block it has open is still decoded, keeping HPACK in step, for
 			// no stream; see `finish_headers`.
 			if s == c.block_stream {
@@ -516,13 +516,13 @@ drain :: proc(c: ^Conn, framed := true) {
 	if claimed {
 		goaway_write(c, frame[:])
 	}
-	for s in refused {
+	for s in refused[:n] {
 		if !refuse_stream(c, s) {
 			break
 		}
 	}
 	conn_wait_idle(c)
-	if !framed || room != nil || !has_deferred(c) {
+	if !framed || !has_deferred(c) {
 		return
 	}
 	loop.interrupts_off()
@@ -1696,19 +1696,6 @@ stream that would take the connection past it is refused with REFUSED_STREAM,
 which a client may retry (RFC 9113 8.7).
 */
 MAX_CONN_REQUEST :: 2 * (MAX_BODY + MAX_HEADER_LIST)
-
-// Adds `n` to `owed` and, once CREDIT_BATCH has built up, is `due` with the
-// connection WINDOW_UPDATE that pays it all back. Server and client alike.
-@(private)
-owe_connection_credit :: proc(owed: ^int, n: int) -> (frame: [FRAME_HEADER_SIZE + WINDOW_UPDATE_SIZE]u8, due: bool) {
-	owed^ += n
-	if owed^ < CREDIT_BATCH {
-		return {}, false
-	}
-	frame = window_update_frame(owed^)
-	owed^ = 0
-	return frame, true
-}
 
 // A RST_STREAM the peer drew without a handler behind it, charged against
 // MAX_CONTROL_FRAMES_PER_SECOND like a PING.
