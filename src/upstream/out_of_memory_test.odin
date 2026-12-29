@@ -889,3 +889,16 @@ test_a_redirect_without_room_is_not_followed :: proc(t: ^testing.T) {
 	}
 	testing.expectf(t, false, "still refused with its first %d allocations granted", MOST_ALLOCATIONS)
 }
+
+/*
+A redirect whose target cannot be built is refused as `.Out_Of_Memory` by
+`resolve_redirect`, never followed and never read as the end of the fetch. The
+location starts with `/`, so `resolve_reference` takes no merge with the base
+path.
+*/
+@(test)
+test_fetch_outcome_refuses_an_unbuilt_target :: proc(t: ^testing.T) {
+	context.temp_allocator = mem.nil_allocator()
+	body, next, follow, err := fetch_outcome("http://127.0.0.1/a/b", Http_Response{status = 302, location = "/c"}, context.allocator)
+	testing.expectf(t, body == nil && next == "" && !follow && err == .Out_Of_Memory, "an unbuilt redirect target: body %v, next %q, follow %v, err %v", body, next, follow, err)
+}

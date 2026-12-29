@@ -220,7 +220,9 @@ doh_h2_failure :: proc(u: ^Upstream, resp: h2.Client_Response, herr: h2.Client_E
 		}
 		return .Timeout, false
 	}
-	// `.None` is `doh_h2_answer`'s, and every other `h2.Client_Error` is a case above.
+	// `.None` is `doh_h2_answer`'s. The switch is partial to stay within the
+	// complexity limit, so a new `h2.Client_Error` must be given a case above.
+	#assert(len(h2.Client_Error) == 7)
 	return .IO_Error, false
 }
 
