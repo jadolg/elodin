@@ -417,7 +417,6 @@ says so rather than guessing either way.
 */
 @(test)
 test_a_forged_unsigned_answer_past_the_ceiling_is_not_served :: proc(t: ^testing.T) {
-
 	msg, decoded := n3_message(t)
 	if !decoded {
 		return

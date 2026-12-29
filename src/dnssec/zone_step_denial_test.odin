@@ -68,7 +68,7 @@ nsec3_zone :: proc(nodes: []Node, salt := D_SALT, iterations: u16 = 0) -> []Nsec
 	return out
 }
 
-// An NSEC3 iteration ceiling no chain in this file is over.
+// An NSEC3 iteration ceiling that every chain read under it is at or below.
 @(private = "file")
 CEILING :: 150
 
