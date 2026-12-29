@@ -411,7 +411,7 @@ test_a_cookie_strip_without_memory_is_not_the_upstreams :: proc(t: ^testing.T) {
 	u := Upstream {
 		spec = config.Upstream_Spec{name = "strip", kind = .UDP},
 	}
-	option := [dns.COOKIE_CLIENT_LEN + dns.COOKIE_SERVER_MIN]u8{}
+	option := [dns.COOKIE_MIN_LEN]u8{}
 	msg := dns.Message {
 		id         = 0x0636,
 		flags      = {qr = true},

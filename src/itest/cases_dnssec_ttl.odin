@@ -292,7 +292,7 @@ parity_signed_ttl_case :: proc(r: ^Runner, udp_port: int, reference: []u8, origi
 	*/
 	up := make([]u8, len(reference), context.temp_allocator)
 	copy(up, reference)
-	up[0], up[1] = u8(q.id >> 8), u8(q.id)
+	dns.set_id_in_place(up, q.id)
 	up[3] |= 0x20
 	policy := Parity_Policy {
 		mode              = .Mock,

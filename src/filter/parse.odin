@@ -39,12 +39,8 @@ BOM :: yaml.BYTE_ORDER_MARK
 
 @(private)
 is_housekeeping_name :: proc(s: string) -> bool {
-	for n in LOCALHOST_NAMES {
-		if dns.name_equal_fold(s, n) {
-			return true
-		}
-	}
-	return false
+	names := LOCALHOST_NAMES
+	return dns.name_listed(names[:], s)
 }
 
 /*

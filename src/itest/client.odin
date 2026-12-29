@@ -275,7 +275,7 @@ conn_read_full :: proc(c: ^Test_Conn, buf: []u8) -> bool {
 frame_all :: proc(queries: [][]u8) -> []u8 {
 	out := make([dynamic]u8, 0, 64 * len(queries), context.temp_allocator)
 	for q in queries {
-		append(&out, u8(len(q) >> 8), u8(len(q)))
+		dns.append_u16(&out, u16(len(q)))
 		append(&out, ..q)
 	}
 	return out[:]
@@ -354,7 +354,7 @@ send_burst :: proc(socket: net.UDP_Socket, query: []u8, count: int, to: net.Endp
 	out := make([]u8, len(query), context.temp_allocator)
 	copy(out, query)
 	for i in 0 ..< count {
-		out[0], out[1] = u8(i >> 8), u8(i)
+		dns.set_id_in_place(out, u16(i))
 		if _, serr := net.send_udp(socket, out, to); serr != nil {
 			break
 		}
@@ -417,7 +417,8 @@ tcp_pipeline_flood :: proc(tcp_port: int, query: []u8, count: int, drain := 700 
 	copies := make([][]u8, count, context.temp_allocator)
 	for i in 0 ..< count {
 		// A transaction ID of its own per query, as a real client would.
-		copies[i] = clone_with_id(query, []u8{u8(i >> 8), u8(i)}, context.temp_allocator)
+		copies[i] = clone_with_id(query, nil, context.temp_allocator)
+		dns.set_id_in_place(copies[i], u16(i))
 	}
 	// What did not go out is read as what was not answered.
 	_, _ = net.send_tcp(socket, frame_all(copies)) // lint:allow a send that fails is read as the answers that never came

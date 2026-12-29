@@ -139,7 +139,7 @@ truncated_response :: proc(query_bytes: []u8, udp_size: u16, allocator := contex
 	end := HEADER_SIZE
 	questions: u16 = 0
 	// A pointer has nothing to point back to in a question's first name.
-	if query_bytes[4] == 0 && query_bytes[5] == 1 {
+	if qdcount, counted := peek_qdcount(query_bytes); counted && qdcount == 1 {
 		if p, named := skip_name(query_bytes, HEADER_SIZE, pointers = false); named && p + 4 <= len(query_bytes) {
 			end = p + 4
 			questions = 1
@@ -340,7 +340,8 @@ name_is_root :: proc(msg: []u8, pos: int) -> bool {
 	if pos < len(msg) && msg[pos] == 0 {
 		return true
 	}
-	fixed: Fixed_Fields
+	fixed: Fixed_Fields = ---
+	fixed.next = 0
 	p, start, limit := pos, pos, len(msg)
 	for jumps := 0; p < len(msg) && msg[p] & 0xc0 == 0xc0; jumps += 1 {
 		target, err := follow_pointer(msg, p, &start, &limit, &fixed)
@@ -655,7 +656,8 @@ referred_past_alias :: proc(msg: []u8, authority_at, nscount: int) -> bool {
 		return false
 	}
 	pos := authority_at
-	fields: Fixed_Fields
+	fields: Fixed_Fields = ---
+	fields.next = 0
 	for _ in 0 ..< nscount {
 		type, _, next, ok := skip_record(msg, pos)
 		// A record that does not walk leaves the rest unread: "cannot tell".
@@ -1183,7 +1185,7 @@ copy_question_case :: proc(resp: []u8, query: []u8) {
 	if len(resp) < HEADER_SIZE || len(query) < HEADER_SIZE {
 		return
 	}
-	if qd, _ := peek_qdcount(resp); qd == 0 {
+	if qd, counted := peek_qdcount(resp); !counted || qd == 0 {
 		return
 	}
 	q_end, q_ok := skip_name(query, HEADER_SIZE)
@@ -1211,9 +1213,9 @@ same_question :: proc(a, b: []u8) -> bool {
 	if len(a) < HEADER_SIZE || len(b) < HEADER_SIZE {
 		return false
 	}
-	a_qd, _ := peek_qdcount(a)
-	b_qd, _ := peek_qdcount(b)
-	if a_qd == 0 || b_qd == 0 {
+	a_qd, a_counted := peek_qdcount(a)
+	b_qd, b_counted := peek_qdcount(b)
+	if !a_counted || !b_counted || a_qd == 0 || b_qd == 0 {
 		return false
 	}
 	p := HEADER_SIZE

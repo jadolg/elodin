@@ -292,7 +292,7 @@ w_record :: proc(w: ^Writer, rec: Record) -> Encode_Error {
 		the worse thing to hand out - but it is a whole answer, not a degraded
 		one.
 		*/
-		if layout, known := raw_rdata_layout(rec.type, d.data); known && raw_rdata_holds_pointer(layout, d.data) {
+		if raw_rdata_points(rec.type, d.data) {
 			return .Bad_Rdata
 		}
 		w_bytes(w, d.data)
@@ -831,10 +831,10 @@ encode_message :: proc(
 
 	put_be16(w.buf[:], 0, m.id)
 	put_be16(w.buf[:], 2, fv)
-	put_be16(w.buf[:], 4, u16(qdcount))
-	put_be16(w.buf[:], 6, u16(counts[0]))
-	put_be16(w.buf[:], 8, u16(counts[1]))
-	put_be16(w.buf[:], 10, u16(counts[2]))
+	put_be16(w.buf[:], 4, qdcount)
+	put_be16(w.buf[:], 6, counts[0])
+	put_be16(w.buf[:], 8, counts[1])
+	put_be16(w.buf[:], 10, counts[2])
 
 	return w.buf[:], truncated, .None
 }

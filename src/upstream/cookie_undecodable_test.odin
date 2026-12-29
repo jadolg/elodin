@@ -128,7 +128,7 @@ probe_query :: proc(with_cookie := true) -> []u8 {
 	// What this resolver sends to an upstream it holds a server cookie for.
 	// The checks below are about a reply to such a query, so the query has
 	// to be one: a cookie is only owed back when one went out.
-	sent: [dns.COOKIE_CLIENT_LEN + dns.COOKIE_SERVER_MIN]u8
+	sent: [dns.COOKIE_MIN_LEN]u8
 	copy(sent[:dns.COOKIE_CLIENT_LEN], CLIENT_COOKIE)
 	copy(sent[dns.COOKIE_CLIENT_LEN:], SERVER_COOKIE)
 	out, ok := dns.set_edns_option(wire, .Cookie, sent[:], context.temp_allocator)

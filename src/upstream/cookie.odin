@@ -96,7 +96,7 @@ attach_cookie :: proc(
 	ok: bool,
 	dry: bool,
 ) {
-	option: [dns.COOKIE_CLIENT_LEN + dns.COOKIE_SERVER_MAX]u8
+	option: [dns.COOKIE_MAX_LEN]u8
 	n := 0
 
 	sync.mutex_lock(&u.mu)
@@ -209,7 +209,7 @@ cookie_matches :: proc(u: ^Upstream, query, response: []u8) -> bool {
 		copy(echoed[:], sent[:dns.COOKIE_CLIENT_LEN])
 	}
 	if len(raw) != dns.COOKIE_CLIENT_LEN &&
-	   (len(raw) < dns.COOKIE_CLIENT_LEN + dns.COOKIE_SERVER_MIN || len(raw) > dns.COOKIE_CLIENT_LEN + dns.COOKIE_SERVER_MAX) {
+	   (len(raw) < dns.COOKIE_MIN_LEN || len(raw) > dns.COOKIE_MAX_LEN) {
 		return false
 	}
 	for i in 0 ..< dns.COOKIE_CLIENT_LEN {

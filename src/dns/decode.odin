@@ -862,8 +862,7 @@ peek_question :: proc(msg: []u8, allocator := context.allocator) -> (q: Question
 	if len(msg) < HEADER_SIZE {
 		return {}, false
 	}
-	qdcount := be16(msg, 4)
-	if qdcount == 0 {
+	if qdcount, counted := peek_qdcount(msg); !counted || qdcount == 0 {
 		return {}, false
 	}
 	r := Reader{msg = msg, pos = HEADER_SIZE}

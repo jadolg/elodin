@@ -50,11 +50,6 @@ COOKIE_HEAD_LEN :: COOKIE_TIME_AT + 4
 // The longest client address a cookie is bound to: an IPv6 one.
 COOKIE_IP_MAX :: size_of(net.IP6_Address)
 
-// Shortest and longest a COOKIE option may legally be with a server cookie in
-// it (RFC 7873 section 5.2.2).
-COOKIE_MIN_LEN :: dns.COOKIE_CLIENT_LEN + dns.COOKIE_SERVER_MIN
-COOKIE_MAX_LEN :: dns.COOKIE_CLIENT_LEN + dns.COOKIE_SERVER_MAX
-
 /*
 How far either side of now a timestamp may sit, in seconds (RFC 9018 section
 4.3). An hour of history keeps a client that asks something once an hour from
@@ -279,7 +274,7 @@ inspect_cookie :: proc(k: ^Cookie_Keeper, m: dns.Message, client: string) -> (re
 	if !found || k == nil {
 		return {}
 	}
-	if len(raw) != dns.COOKIE_CLIENT_LEN && (len(raw) < COOKIE_MIN_LEN || len(raw) > COOKIE_MAX_LEN) {
+	if len(raw) != dns.COOKIE_CLIENT_LEN && (len(raw) < dns.COOKIE_MIN_LEN || len(raw) > dns.COOKIE_MAX_LEN) {
 		return Cookie_Request{verdict = .Malformed}
 	}
 

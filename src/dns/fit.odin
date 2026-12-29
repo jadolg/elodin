@@ -60,6 +60,7 @@ cut_to_fit :: proc(
 		return msg, len(msg)
 	}
 
+	// One `Fixed_Fields` serves every name read from `msg` (see the type).
 	owners: Owners
 	n := keep
 	if keep > ahead {
@@ -77,7 +78,7 @@ cut_to_fit :: proc(
 	// Only a cut in the additional section leaves the authority whole to judge.
 	if sections.answer == 0 && keep > ahead {
 		listed: bool
-		left.glue, listed = referral_glue(msg, start, sections.authority, allocator, spent)
+		left.glue, listed = referral_glue(msg, start, sections.authority, &owners.fixed, allocator, spent)
 		if !listed {
 			return msg, len(msg)
 		}
@@ -86,7 +87,7 @@ cut_to_fit :: proc(
 		return msg, len(msg)
 	}
 	built: bool
-	out, built = assemble_cut(msg, end, n, sections, &left, allocator, spent)
+	out, built = assemble_cut(msg, end, n, sections, &left, &owners.fixed, allocator, spent)
 	if !built {
 		return msg, len(msg)
 	}
@@ -115,11 +116,11 @@ walk_kept :: proc(msg: []u8, start, ahead, keep: int) -> (end, additional_at: in
 	return end, additional_at, opt_kept, true
 }
 
-// `glue_targets` of the `count` authority records at `start` of `msg`.
+// `glue_targets` of the `count` authority records at `start` of `msg`, reading
+// names with `fixed`, `msg`'s own.
 @(private = "file")
-referral_glue :: proc(msg: []u8, start, count: int, allocator: mem.Allocator, spent: ^int) -> (glue: map[string]struct{}, ok: bool) {
-	fields: Fixed_Fields
-	r := Reader{msg = msg, pos = start, spent = spent, fixed = &fields}
+referral_glue :: proc(msg: []u8, start, count: int, fixed: ^Fixed_Fields, allocator: mem.Allocator, spent: ^int) -> (glue: map[string]struct{}, ok: bool) {
+	r := Reader{msg = msg, pos = start, spent = spent, fixed = fixed}
 	authority, err := decode_records(&r, count, allocator)
 	if err != .None {
 		return nil, false
@@ -193,6 +194,7 @@ assemble_cut :: proc(
 	end, n: int,
 	sections: Section_Counts,
 	l: ^Left_Out,
+	fixed: ^Fixed_Fields,
 	allocator: mem.Allocator,
 	spent: ^int,
 ) -> (
@@ -202,8 +204,7 @@ assemble_cut :: proc(
 	owner: [MAX_NAME_WIRE]u8
 	owner_len := 0
 	if l.opt_at >= 0 {
-		fields: Fixed_Fields
-		name, _, err := decode_name(msg, l.opt_at, allocator, &fields)
+		name, _, err := decode_name(msg, l.opt_at, allocator, fixed)
 		if err != .None || !request_charge(spent, len(name)) {
 			return nil, false
 		}
