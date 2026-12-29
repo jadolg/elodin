@@ -825,10 +825,7 @@ where none could be made.
 */
 @(private = "file")
 generation_files_dir :: proc(t: ^testing.T, loc := #caller_location) -> (dir: string, ok: bool) {
-	testkit.sweep_private_dirs(GENERATION_FILES_PREFIX)
-	dir, ok = testkit.private_dir(GENERATION_FILES_PREFIX)
-	testing.expect(t, ok, "cannot make the test's directory", loc = loc)
-	return
+	return testkit.private_test_dir(t, GENERATION_FILES_PREFIX, loc = loc)
 }
 
 @(test)

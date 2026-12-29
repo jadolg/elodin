@@ -619,16 +619,23 @@ test_the_filter_lets_threads_start_under_the_processs_policy :: proc(t: ^testing
 	}
 }
 
+// Where the rmdir test makes the directory it removes.
+@(private = "file")
+RMDIR_PREFIX :: "/tmp/elodin-sandbox-rmdir-test-"
+
 // `os.remove` on a directory is rmdir, on x86_64 a call of its own.
 @(test)
 test_the_filter_lets_a_directory_be_removed :: proc(t: ^testing.T) {
-	dir := fmt.tprintf("/tmp/elodin-sandbox-rmdir-%d", posix.getpid())
-	if !testing.expect(t, os.make_directory(dir) == nil, "cannot make the directory") {
+	dir, made := testkit.private_test_dir(t, RMDIR_PREFIX)
+	if !made {
 		return
 	}
-	defer if os.exists(dir) {
-		err := os.remove(dir)
-		testing.expectf(t, err == nil, "cannot remove %s: %v", dir, err)
+	defer {
+		if os.exists(dir) {
+			err := os.remove(dir)
+			testing.expectf(t, err == nil, "cannot remove %s: %v", dir, err)
+		}
+		delete(dir, runtime.heap_allocator())
 	}
 	body :: proc(dirs: []string) -> u8 {
 		if !install_filter() {

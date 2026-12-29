@@ -388,6 +388,18 @@ sweep_private_dirs :: proc(prefix: string) {
 	}
 }
 
+/*
+A `private_dir` under `prefix` for one test, with ended runs' swept first. On
+the heap: the caller removes it, then frees it with the heap allocator. "" and
+false, with the test failed, where none could be made.
+*/
+private_test_dir :: proc(t: ^testing.T, prefix: string, loc := #caller_location) -> (dir: string, ok: bool) {
+	sweep_private_dirs(prefix)
+	dir, ok = private_dir(prefix)
+	testing.expect(t, ok, "cannot make the test's directory", loc = loc)
+	return
+}
+
 // Fails `t` for every allocation `track` still holds and for any bad free,
 // each message led by `what`. `dns`'s tests keep their own copy (see the
 // package doc).

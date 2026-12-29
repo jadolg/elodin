@@ -1,6 +1,8 @@
 package main
 
+import "base:runtime"
 import "core:fmt"
+import "core:math/rand"
 import "core:os"
 import "core:path/filepath"
 import "core:slice"
@@ -11,8 +13,9 @@ import "core:testing"
 import "elodin:config"
 import "elodin:testkit"
 
-// A scratch tree under /tmp: `dir`, a file `dir/real/file` and a symlink
-// `dir/link` to it, so a test sees a name and its target in two directories.
+// A scratch tree in a test directory of its own: `dir`, a file `dir/real/file`
+// and a symlink `dir/link` to it, so a test sees a name and its target in two
+// directories.
 @(private = "file")
 Tree :: struct {
 	dir, real_dir, real_file, link: string,
@@ -20,7 +23,9 @@ Tree :: struct {
 
 @(private = "file")
 make_tree :: proc(t: ^testing.T, loc := #caller_location) -> (tree: Tree, ok: bool) {
-	tree.dir = fmt.tprintf("/tmp/elodin-main-sandbox-%d-%s", posix.getpid(), loc.procedure)
+	if tree.dir, ok = scratch_dir(t, loc = loc); !ok {
+		return
+	}
 	tree.real_dir = strings.concatenate({tree.dir, "/real"}, context.temp_allocator)
 	tree.real_file = strings.concatenate({tree.real_dir, "/file"}, context.temp_allocator)
 	tree.link = strings.concatenate({tree.dir, "/link"}, context.temp_allocator)
@@ -37,6 +42,41 @@ make_tree :: proc(t: ^testing.T, loc := #caller_location) -> (tree: Tree, ok: bo
 		return
 	}
 	return tree, true
+}
+
+// Where `scratch_dir` makes its directories.
+@(private = "file")
+SCRATCH_PREFIX :: "/tmp/elodin-main-sandbox-test-"
+
+/*
+A `testkit.private_test_dir` for one test, its path on the temp allocator; the
+caller removes it with `remove_tree`. False, with the test failed, where none
+could be made.
+*/
+@(private = "file")
+scratch_dir :: proc(t: ^testing.T, loc := #caller_location) -> (dir: string, ok: bool) {
+	made: string
+	if made, ok = testkit.private_test_dir(t, SCRATCH_PREFIX, loc = loc); !ok {
+		return
+	}
+	dir = strings.clone(made, context.temp_allocator)
+	delete(made, runtime.heap_allocator())
+	return
+}
+
+/*
+`name` in a `private_dir` made and removed again, so nothing is there: its name
+ends in a random suffix, which nobody else can guess to plant something at. On
+the temp allocator. False, with the test failed, where none could be made.
+*/
+@(private = "file")
+absent_path :: proc(t: ^testing.T, name: string, loc := #caller_location) -> (path: string, ok: bool) {
+	dir: string
+	if dir, ok = scratch_dir(t, loc = loc); !ok {
+		return
+	}
+	remove_tree(t, Tree{dir = dir})
+	return testkit.path_in(t, dir, name, loc = loc)
 }
 
 @(private = "file")
@@ -389,10 +429,15 @@ test_a_pinned_log_is_named_by_the_file_it_is :: proc(t: ^testing.T) {
 	if !ok {
 		return
 	}
-	target := fmt.tprintf("/tmp/elodin-pinned-log-%d.log", posix.getpid())
-	if !testing.expect(t, os.write_entire_file(target, nil) == nil, "cannot make the log") {
+	// Directly in /tmp, a pinned directory, which is the case under test. Named
+	// with a random part and made with O_EXCL, so a link planted at the name
+	// fails the test rather than being followed.
+	target := fmt.tprintf("/tmp/elodin-pinned-log-%d-%x.log", posix.getpid(), rand.uint64())
+	made, oerr := os.open(target, {.Write, .Create, .Excl}, {.Read_User, .Write_User})
+	if !testing.expectf(t, oerr == nil, "cannot make the log %s: %v", target, oerr) {
 		return
 	}
+	os.close(made)
 	defer {
 		err := os.remove(target)
 		testing.expectf(t, err == nil, "cannot remove %s: %v", target, err)
@@ -413,7 +458,11 @@ test_a_pinned_log_is_named_by_the_file_it_is :: proc(t: ^testing.T) {
 test_a_missing_resolver_file_is_not_granted :: proc(t: ^testing.T) {
 	out := make([dynamic]string, context.temp_allocator)
 	pins := make([dynamic]string, context.temp_allocator)
-	add_file_rule(&out, &pins, fmt.tprintf("/tmp/elodin-absent-hosts-%d", posix.getpid()), context.temp_allocator)
+	absent, ok := absent_path(t, "hosts")
+	if !ok {
+		return
+	}
+	add_file_rule(&out, &pins, absent, context.temp_allocator)
 	testing.expectf(t, len(out) == 0 && len(pins) == 0, "grants %v, pins %v", out, pins)
 }
 
@@ -451,7 +500,10 @@ test_system_resolved_list_host_is_the_first_named_url :: proc(t: ^testing.T) {
 // Each warning is said where a reload would hit it, and only there.
 @(test)
 test_unreachable_later_warnings :: proc(t: ^testing.T) {
-	missing := fmt.tprintf("/tmp/elodin-main-no-cache-%d", posix.getpid())
+	missing, ok := absent_path(t, "cache")
+	if !ok {
+		return
+	}
 	cfg := config.default_config()
 	cfg.server.sandbox = .Strict
 	cfg.blocking.enabled = false
