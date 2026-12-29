@@ -255,8 +255,9 @@ The directory a log at `file` is made in: that of the file it resolves to, or,
 not made yet, of the directory it would be made in, resolved. Never the name's
 own directory, which for `/dev/stdout` led to a regular file is all of `/dev`:
 Landlock judges the file reached, not the name. False, granting nothing, where
-resolving `file` fails for any reason but there being nothing there: no room to
-spell it, for one.
+resolving `file` fails for any reason but there being nothing at the name: no
+room to spell it, or a name that is there and leads to no path - a dangling
+symlink, or a descriptor link to a deleted file or a memfd.
 */
 @(private)
 log_dir_of :: proc(file: string, allocator := context.allocator) -> (string, bool) {
@@ -264,10 +265,21 @@ log_dir_of :: proc(file: string, allocator := context.allocator) -> (string, boo
 	if why == .NONE {
 		return filepath.dir(target), true
 	}
-	if why != .ENOENT {
+	if why != .ENOENT || !nothing_at(file) {
 		return "", false
 	}
 	return resolve(filepath.dir(file), allocator)
+}
+
+// Whether `path` names nothing, not even a symlink: false where it cannot be told.
+@(private)
+nothing_at :: proc(path: string) -> bool {
+	cpath, cerr := strings.clone_to_cstring(path, context.temp_allocator)
+	if cerr != nil {
+		return false
+	}
+	st: posix.stat_t
+	return posix.lstat(cpath, &st) != .OK && posix.errno() == .ENOENT
 }
 
 /*
