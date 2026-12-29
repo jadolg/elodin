@@ -541,3 +541,43 @@ test_distinct_stats_covers_every_counter :: proc(t: ^testing.T) {
 	}
 	free_all(context.temp_allocator)
 }
+
+/*
+Issue #905's metrics page: one built short, which would read as series that
+stopped, is reported as not built. Each allocation a render makes is refused in
+turn, alone, and each time `render_metrics` says so.
+*/
+@(test)
+test_a_metrics_page_without_room_says_so :: proc(t: ^testing.T) {
+	// An upstream, whose series are gathered in scratch of their own.
+	g, gok := one_upstream_group(t, config.Upstream_Spec{name = "counted", kind = .UDP, address = "127.0.0.1", port = 5353})
+	if !gok {
+		return
+	}
+	defer destroy_one_upstream_group(&g)
+	cfg: config.Config
+	s := metrics_fixture(&cfg, Stats{})
+	s.group = &g
+	listeners: Listeners
+	counted := testkit.Fail_Nth{backing = context.temp_allocator, fail_at = max(int)}
+	page: string
+	ok: bool
+	{
+		context.temp_allocator = testkit.fail_nth(&counted)
+		page, ok = render_metrics(&s, &listeners, context.temp_allocator)
+	}
+	if !testing.expect(t, ok && strings.has_suffix(page, "\n"), "with room, the page was not built") ||
+	   !testing.expect(t, counted.seen > 0, "a render asked for no memory") {
+		return
+	}
+	for n in 1 ..= counted.seen {
+		f := testkit.Fail_Nth{backing = context.temp_allocator, fail_at = n, fail_for = 1}
+		context.temp_allocator = testkit.fail_nth(&f)
+		_, ok = render_metrics(&s, &listeners, context.temp_allocator)
+		context.temp_allocator = f.backing
+		if !testing.expectf(t, !ok, "allocation %d of %d refused: the page was reported whole", n, counted.seen) {
+			break
+		}
+	}
+	free_all(context.temp_allocator)
+}

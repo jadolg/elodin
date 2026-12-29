@@ -203,13 +203,19 @@ http_date_moment :: proc(year, month, day: i64, clock: string) -> (moment: dt.Da
 
 /*
 `at` as an RFC 9110 5.6.7 IMF-fixdate, the form a sender generates. `at` is a
-valid date in years 0 to 9999, which is what the four digits hold.
+valid date in years 0 to 9999, which is what the four digits hold. "" where
+`allocator` has no room for it, rather than a date cut short.
 */
 format_http_date :: proc(at: dt.DateTime, allocator := context.allocator) -> string {
 	ordinal, err := dt.date_to_ordinal(at.date)
 	assert(err == nil, "format_http_date was given a date that is not one")
 	day_names, month_names := DAY_NAMES, MONTH_NAMES
-	return fmt.aprintf(
+	buf, berr := make([]u8, len("Sun, 06 Nov 1994 08:49:37 GMT"), allocator)
+	if berr != nil {
+		return ""
+	}
+	return fmt.bprintf(
+		buf,
 		"%s, %02d %s %04d %02d:%02d:%02d GMT",
 		day_names[int(dt.day_of_week(ordinal))],
 		at.day,
@@ -218,7 +224,6 @@ format_http_date :: proc(at: dt.DateTime, allocator := context.allocator) -> str
 		at.hour,
 		at.minute,
 		at.second,
-		allocator = allocator,
 	)
 }
 

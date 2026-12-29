@@ -1,6 +1,7 @@
 package server
 
 import "core:encoding/base64"
+import "core:fmt"
 import "core:strings"
 import "core:sync"
 import "core:time"
@@ -1244,13 +1245,15 @@ doh_profile :: proc(
 }
 
 // The `Cache-Control` value for an answer `doh_max_age` gave `max_age`, over
-// either HTTP version.
+// either HTTP version: `no-store` where there is no room to spell it, rather
+// than a value cut short.
 @(private)
 doh_cache_control :: proc(max_age: u32) -> string {
-	b := strings.builder_make(context.temp_allocator)
-	strings.write_string(&b, "max-age=")
-	strings.write_int(&b, int(max_age))
-	return strings.to_string(b)
+	buf, err := make([]u8, len("max-age=4294967295"), context.temp_allocator)
+	if err != nil {
+		return "no-store"
+	}
+	return fmt.bprintf(buf, "max-age=%d", max_age)
 }
 
 /*
@@ -1457,6 +1460,9 @@ written (`answer_off_scratch`), and the fiber waits on the client as idle, so a
 client that stops reading holds the response and not the scratch and stack that
 built it (#801); with no room to move it, it is written from the scratch. That
 frees the scratch, so only where nothing on it is needed after.
+
+False, with nothing written, where the head could not be built whole: a head cut
+short would go out as a reply the client cannot read.
 */
 @(private)
 send_http_ok :: proc(
@@ -1470,7 +1476,11 @@ send_http_ok :: proc(
 	head := false,
 	off_scratch := false,
 ) -> bool {
-	b := strings.builder_make(context.temp_allocator)
+	// A builder refused a growth drops that write and carries on.
+	dry := false
+	watch := dns.Dry_Watch{context.temp_allocator, &dry}
+	scratch := dns.dry_watch_allocator(&watch)
+	b := strings.builder_make(scratch)
 	strings.write_string(&b, "HTTP/1.1 200 OK\r\nContent-Type: ")
 	strings.write_string(&b, content_type)
 	strings.write_string(&b, "\r\nContent-Length: ")
@@ -1480,7 +1490,7 @@ send_http_ok :: proc(
 	strings.write_string(&b, ": ")
 	strings.write_string(&b, value)
 	strings.write_string(&b, "\r\nDate: ")
-	strings.write_string(&b, now_http_date(context.temp_allocator))
+	strings.write_string(&b, now_http_date(scratch))
 	if server := server_field(s); server != "" {
 		strings.write_string(&b, "\r\nServer: ")
 		strings.write_string(&b, server)
@@ -1488,6 +1498,9 @@ send_http_ok :: proc(
 	strings.write_string(&b, "\r\nConnection: ")
 	strings.write_string(&b, http_connection_field(conn, keep_alive))
 	strings.write_string(&b, "\r\n\r\n")
+	if dry {
+		return false
+	}
 	fields := transmute([]u8)strings.to_string(b)
 	if off_scratch {
 		moving := body
@@ -1522,7 +1535,8 @@ http_connection_field :: proc(conn: Conn, keep_alive: bool) -> string {
 // the start of the next reply on the connection. It carries no Content-Length
 // either, which RFC 9110 8.6 allows only when it is what GET would have sent.
 // Every refusal carries a Date, which RFC 9110 6.6.1 requires on a 4xx from a
-// server with a clock, and allows on a 5xx.
+// server with a clock, and allows on a 5xx. Nothing is written, and the
+// connection is not kept, where the reply could not be built whole.
 @(private)
 send_http_error :: proc(
 	conn: Conn,
@@ -1533,7 +1547,11 @@ send_http_error :: proc(
 	allow := "",
 	head := false,
 ) -> bool {
-	b := strings.builder_make(context.temp_allocator)
+	// A builder refused a growth drops that write and carries on.
+	dry := false
+	watch := dns.Dry_Watch{context.temp_allocator, &dry}
+	scratch := dns.dry_watch_allocator(&watch)
+	b := strings.builder_make(scratch)
 	strings.write_string(&b, "HTTP/1.1 ")
 	strings.write_int(&b, status)
 	strings.write_byte(&b, ' ')
@@ -1544,7 +1562,7 @@ send_http_error :: proc(
 		strings.write_int(&b, len(message) + 1)
 	}
 	strings.write_string(&b, "\r\nDate: ")
-	strings.write_string(&b, now_http_date(context.temp_allocator))
+	strings.write_string(&b, now_http_date(scratch))
 	strings.write_string(&b, "\r\nConnection: ")
 	strings.write_string(&b, http_connection_field(conn, keep_alive))
 	if allow != "" {
@@ -1555,6 +1573,9 @@ send_http_error :: proc(
 	if !head {
 		strings.write_string(&b, message)
 		strings.write_byte(&b, '\n')
+	}
+	if dry {
+		return false
 	}
 
 	logx.debugf("%s: replying %d %s", who, status, message)

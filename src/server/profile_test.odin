@@ -217,6 +217,48 @@ test_profile_is_signed_once_per_authority :: proc(t: ^testing.T) {
 	testing.expect_value(t, sync.atomic_load(&p.signed_total), u64(1))
 }
 
+/*
+Issue #905's profile: one built short, which could name another host's URL, is
+neither signed nor cached. Each allocation the build makes is refused in turn,
+alone, and each time the profile is refused or comes back whole.
+*/
+@(test)
+test_a_profile_without_room_is_not_signed :: proc(t: ^testing.T) {
+	p, ctx, ok := make_test_signer(t)
+	if !ok {
+		return
+	}
+	defer tlsx.context_destroy(ctx)
+	defer destroy_profile_signer(p)
+	want := build_doh_mobileconfig("elodin.local", "/dns-query", context.temp_allocator)
+
+	// Far past the build's allocations, and within the signer's burst.
+	MOST_ALLOCATIONS :: 48
+	#assert(MOST_ALLOCATIONS < PROFILE_SIGN_BURST)
+	refused := 0
+	for n in 1 ..= MOST_ALLOCATIONS {
+		f := testkit.Fail_Nth{backing = context.temp_allocator, fail_at = n, fail_for = 1}
+		profile: []u8
+		status: Profile_Status
+		{
+			context.temp_allocator = testkit.fail_nth(&f)
+			profile, status = profile_for_host(p, "elodin.local", at(0), context.allocator)
+		}
+		if status == .Unavailable {
+			testing.expectf(t, sync.atomic_load(&p.signed_total) == 0, "allocation %d refused: a profile was signed", n)
+			refused += 1
+			continue
+		}
+		defer delete(profile)
+		testing.expect_value(t, status, Profile_Status.OK)
+		testing.expectf(t, refused > 0, "no refusal reached the build")
+		testing.expect(t, bytes.contains(profile, transmute([]u8)want), "with room, the profile signed is not the one built whole")
+		break
+	}
+	testing.expect_value(t, sync.atomic_load(&p.signed_total), u64(1))
+	free_all(context.temp_allocator)
+}
+
 // A signer the allocator has no room for is nil, which `start_doh` refuses to
 // start on, rather than a nil pointer written through.
 @(test)

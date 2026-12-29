@@ -32,10 +32,14 @@ listeners:
 - `Cache-Control: max-age` is the smallest TTL in the response as sent, after
   `cache.max_ttl` (7 days with the cache off). For a denial (NXDOMAIN, NODATA, or NODATA after a CNAME) it
   is also capped by the SOA's MINIMUM (RFC 8484 section 5.1), and it is 0 when
-  there is no SOA.
+  there is no SOA. A server with no memory left to write the figure sends
+  `no-store` instead.
 - Every final response, on either version and from the metrics endpoint too,
   carries a `Date` (RFC 9110 section 6.6.1), refusals included. The interim
-  `100 Continue` does not; the RFC leaves that optional.
+  `100 Continue` does not; the RFC leaves that optional. A server with no
+  memory left to build a response's fields whole sends none of it: over
+  HTTP/1.1 it closes the connection, and over HTTP/2 the stream is reset; a
+  `Date` it has no room to format is left out of an HTTP/2 response.
 
 HTTP/2 limits, per connection:
 
@@ -205,7 +209,8 @@ The device checks the signer against its own trust store:
 - a self-signed certificate: *Not Verified*, but it still installs.
 
 While the certificate is outside its validity window the endpoint answers
-**503**.
+**503**, and so it does when the server has no memory to build or sign a
+profile whole.
 
 Signed profiles are cached and signing is rate limited. Given the host, port and
 spelling rules above, an ordinary certificate allows only a handful of

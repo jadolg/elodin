@@ -9,6 +9,7 @@ import "core:thread"
 import "core:time"
 import "elodin:config"
 import "elodin:dns"
+import "elodin:testkit"
 
 /*
 The HTTP/1.1 grammar a DoH request is read under (RFC 9112): the request line,
@@ -1165,4 +1166,122 @@ test_an_absolute_form_host_survives_the_buffer_growing :: proc(t: ^testing.T) {
 		testing.expect_value(t, req.host, "dns.example")
 		testing.expect_value(t, req.path, "/dns-query")
 	}
+}
+
+/*
+Issue #905's server side: a reply whose head this server cannot build whole is
+not written. Each allocation the 200 and the refusal make is refused in turn,
+alone and with every one after it, and each time the client reads either
+nothing, with the connection given up, or the whole reply.
+*/
+@(test)
+test_a_reply_head_without_room_is_not_written :: proc(t: ^testing.T) {
+	cfg: config.Config
+	s := local_server(&cfg)
+	for which in Http_Reply {
+		for refusing in Refusing {
+			// Far past the builder's growths for a head this size.
+			MOST_ALLOCATIONS :: 64
+			refused := 0
+			whole := ""
+			for n in 1 ..= MOST_ALLOCATIONS {
+				got, sent, ok := reply_written_refusing(t, &s, which, refusing, n)
+				if !ok {
+					return
+				}
+				if !sent {
+					testing.expectf(t, got == "", "%v, %v allocation %d: %q went out", which, refusing, n, got)
+					refused += 1
+					continue
+				}
+				whole = got
+				break
+			}
+			testing.expectf(t, refused > 0, "%v, %v: no refusal reached the head", which, refusing)
+			want := "\r\nConnection: keep-alive\r\n\r\nabc" if which == .Ok else "\r\nConnection: keep-alive\r\n\r\nnot found\n"
+			testing.expectf(
+				t,
+				strings.has_prefix(whole, "HTTP/1.1 ") && strings.has_suffix(whole, want) && len(date_value(whole)) == len(IMF_FIXDATE),
+				"%v, %v: with room, the reply went out as %q",
+				which,
+				refusing,
+				whole,
+			)
+		}
+	}
+	free_all(context.temp_allocator)
+}
+
+@(private = "file")
+Http_Reply :: enum {
+	Ok,
+	Error,
+}
+
+// What a client reads of `which` reply written with the temp allocator refusing
+// its `n`th allocation, as `refusing` says, and whether the writer said it was
+// sent (for a refusal, that the connection is kept).
+@(private = "file")
+reply_written_refusing :: proc(t: ^testing.T, s: ^Server, which: Http_Reply, refusing: Refusing, n: int) -> (got: string, sent: bool, ok: bool) {
+	client, accepted, paired := loopback_tcp_pair(t)
+	if !paired {
+		return
+	}
+	defer net.close(client)
+	{
+		f := testkit.Fail_Nth{backing = context.temp_allocator, fail_at = n, fail_for = 1 if refusing == .Only_It else max(int)}
+		context.temp_allocator = testkit.fail_nth(&f)
+		switch which {
+		case .Ok:
+			sent = send_http_ok(s, Conn{socket = accepted}, DOH_CONTENT_TYPE, transmute([]u8)string("abc"), true, "Cache-Control", "no-store")
+		case .Error:
+			sent = send_http_error(Conn{socket = accepted}, "doh", 404, "not found", keep_alive = true)
+		}
+	}
+	net.close(accepted)
+	rerr: net.Network_Error
+	got, rerr = read_until_close(client, 3 * time.Second)
+	if !testing.expectf(t, rerr == nil, "%v, allocation %d refused: the read did not end at the close: %v", which, n, rerr) {
+		return
+	}
+	return got, sent, true
+}
+
+// RFC 9110 5.6.7's form of a Date, which a value cut short is not as long as.
+@(private = "file")
+IMF_FIXDATE :: "Sun, 06 Nov 1994 08:49:37 GMT"
+
+// The value of `reply`'s Date field, or "" where it has none.
+@(private = "file")
+date_value :: proc(reply: string) -> string {
+	at := strings.index(reply, "\r\nDate: ")
+	if at < 0 {
+		return ""
+	}
+	rest := reply[at + len("\r\nDate: "):]
+	end := strings.index(rest, "\r\n")
+	return rest[:end] if end >= 0 else ""
+}
+
+// Which allocations a write is refused: the `n`th alone, a growth the ones after
+// it could paper over, or that one and every one after.
+@(private = "file")
+Refusing :: enum {
+	Only_It,
+	It_And_After,
+}
+
+// With no room for its digits, an answer's Cache-Control says not to store it
+// rather than carrying a value cut short.
+@(test)
+test_a_cache_control_without_room_is_no_store :: proc(t: ^testing.T) {
+	testing.expect_value(t, doh_cache_control(300), "max-age=300")
+	testing.expect_value(t, doh_cache_control(max(u32)), "max-age=4294967295")
+	f := testkit.Fail_Nth{backing = context.temp_allocator, fail_at = 1, fail_for = max(int)}
+	{
+		context.temp_allocator = testkit.fail_nth(&f)
+		testing.expect_value(t, doh_cache_control(300), "no-store")
+	}
+	testing.expect_value(t, f.seen, 1)
+	free_all(context.temp_allocator)
 }

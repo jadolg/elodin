@@ -261,7 +261,19 @@ profile_for_host :: proc(
 		return nil, .Unavailable
 	}
 
-	plist := build_doh_mobileconfig(key, p.doh_path, context.temp_allocator)
+	// A builder refused a growth drops that write and carries on, and a profile
+	// built short could name another host's URL, signed and cached as this one.
+	plist: string
+	dry := false
+	{
+		watch := dns.Dry_Watch{context.temp_allocator, &dry}
+		context.temp_allocator = dns.dry_watch_allocator(&watch)
+		plist = build_doh_mobileconfig(key, p.doh_path, context.temp_allocator)
+	}
+	if dry {
+		sync.atomic_add(&p.refused_total, 1)
+		return nil, .Unavailable
+	}
 	signed, ok := tlsx.sign_cms(p.signer, transmute([]u8)plist, p.allocator)
 	if !ok {
 		sync.atomic_add(&p.refused_total, 1)

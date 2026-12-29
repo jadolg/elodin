@@ -2,6 +2,7 @@ package upstream
 
 import "core:mem"
 import "core:net"
+import "core:strings"
 import "core:sync"
 import "core:sys/linux"
 import "core:testing"
@@ -708,4 +709,101 @@ test_a_group_without_room_is_not_built :: proc(t: ^testing.T) {
 	// The group, its server list, and each server's own.
 	testing.expectf(t, refused >= 4, "only %d allocations were refused", refused)
 	testkit.expect_no_leaks(t, &track, "a group refused an allocation")
+}
+
+/*
+Issue #905: a request head this server cannot build whole is not sent. Each
+allocation `write_http_request` makes is refused in turn, alone (a growth the
+ones after it could paper over) and with every one after it, and each time the
+peer reads either nothing, with `Out_Of_Memory` returned, or the whole request
+(RFC 9112 2.1: a head ends at its empty line).
+*/
+@(test)
+test_a_request_head_without_room_is_not_sent :: proc(t: ^testing.T) {
+	req := Http_Request {
+		method       = "POST",
+		path         = "/dns-query",
+		host         = "dns.example",
+		body         = {1, 2, 3},
+		content_type = "application/dns-message",
+		accept       = "application/dns-message",
+	}
+	for fail_for in ([]int{1, max(int)}) {
+		// Far past the builder's growths for a head this size.
+		MOST_ALLOCATIONS :: 64
+		refused := 0
+		whole := ""
+		for n in 1 ..= MOST_ALLOCATIONS {
+			sent, err, ok := request_written_refusing(t, req, n, fail_for)
+			if !ok {
+				return
+			}
+			if err == .Out_Of_Memory {
+				testing.expectf(t, sent == "", "allocation %d refused for %d: %q went out", n, fail_for, sent)
+				refused += 1
+				continue
+			}
+			testing.expectf(t, err == .None, "allocation %d refused for %d: %v", n, fail_for, err)
+			whole = sent
+			break
+		}
+		testing.expectf(t, refused > 0, "refused for %d: no refusal reached the head", fail_for)
+		testing.expectf(
+			t,
+			strings.has_prefix(whole, "POST /dns-query HTTP/1.1\r\n") && strings.has_suffix(whole, "\r\n\r\n\x01\x02\x03"),
+			"refused for %d: with room, the request went out as %q",
+			fail_for,
+			whole,
+		)
+	}
+}
+
+// What a peer reads of `req` written by `write_http_request` with the temp
+// allocator refusing `fail_for` allocations from its `n`th, and what the write
+// returned. `sent` is in the temp arena.
+@(private = "file")
+request_written_refusing :: proc(t: ^testing.T, req: Http_Request, n, fail_for: int) -> (sent: string, err: Error, ok: bool) {
+	listener, bound := testkit.listen_loopback(t) or_return
+	defer net.close(listener)
+	client, derr := net.dial_tcp(bound)
+	if !testing.expectf(t, derr == nil, "dial: %v", derr) {
+		return
+	}
+	defer net.close(client)
+	server, _, aerr := net.accept_tcp(listener)
+	if !testing.expectf(t, aerr == nil, "accept: %v", aerr) {
+		return
+	}
+	defer net.close(server)
+	// A bound on a peer that never ends the request, not a wait on it: the
+	// client's shutdown below ends every read.
+	if !testing.expect(t, net.set_option(server, .Receive_Timeout, 5 * time.Second) == nil, "cannot bound the read") {
+		return
+	}
+
+	stream := Stream{socket = client}
+	{
+		f := testkit.Fail_Nth{backing = context.temp_allocator, fail_at = n, fail_for = fail_for}
+		context.temp_allocator = testkit.fail_nth(&f)
+		err = write_http_request(&stream, req, {}, 0)
+	}
+	if !testing.expect(t, net.shutdown(client, .Send) == nil, "cannot end the request") {
+		return
+	}
+	out := make([dynamic]u8, context.temp_allocator)
+	buf: [1024]u8
+	for {
+		got, rerr := net.recv_tcp(server, buf[:])
+		if !testing.expectf(t, rerr == nil, "read: %v", rerr) {
+			return
+		}
+		if got == 0 {
+			break
+		}
+		_, aerr := append(&out, ..buf[:got])
+		if !testing.expectf(t, aerr == nil, "cannot keep what was read: %v", aerr) {
+			return
+		}
+	}
+	return string(out[:]), err, true
 }

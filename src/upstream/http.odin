@@ -522,7 +522,8 @@ http_exchange :: proc(
 
 /*
 Write `req` onto `stream`: the request line, its fields, and its body.
-`.HTTP_Error`, with nothing written, for a field the wire cannot carry as given.
+`.HTTP_Error`, with nothing written, for a field the wire cannot carry as given;
+`.Out_Of_Memory`, with nothing written, where the head could not be built whole.
 */
 @(private)
 write_http_request :: proc(stream: ^Stream, req: Http_Request, deadline: time.Tick, idle: time.Duration) -> Error {
@@ -542,7 +543,11 @@ write_http_request :: proc(stream: ^Stream, req: Http_Request, deadline: time.Ti
 	   !request_field_value_is_valid(req.content_type) {
 		return .HTTP_Error
 	}
-	b := strings.builder_make(context.temp_allocator)
+	// A builder refused a growth drops that write and carries on, so a head
+	// built short would go out as a prefix the server cannot read.
+	dry := false
+	watch := dns.Dry_Watch{context.temp_allocator, &dry}
+	b := strings.builder_make(dns.dry_watch_allocator(&watch))
 	strings.write_string(&b, req.method)
 	strings.write_byte(&b, ' ')
 	strings.write_string(&b, req.path)
@@ -565,6 +570,9 @@ write_http_request :: proc(stream: ^Stream, req: Http_Request, deadline: time.Ti
 		strings.write_string(&b, "\r\n")
 	}
 	strings.write_string(&b, "\r\n")
+	if dry {
+		return .Out_Of_Memory
+	}
 
 	stream_write(stream, transmute([]u8)strings.to_string(b), deadline, idle) or_return
 	if len(req.body) > 0 {
