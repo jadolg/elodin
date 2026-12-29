@@ -537,9 +537,9 @@ render_metrics :: proc(s: ^Server, l: ^Listeners, allocator := context.allocator
 	Two failure series rather than one, because the two are answered differently.
 	`refused` is the endpoint declining to work: a certificate outside its
 	validity window, a spent signing budget, or no memory to build or sign a
-	profile. `unknown` is a request naming a
-	host the certificate does not cover, which is a 400 and usually means a
-	renewal dropped a name that devices are still asking for. Both sit at zero on
+	profile. `unknown` is a request naming a host the certificate does not
+	cover, which is a 400 and usually means a renewal dropped a name that
+	devices are still asking for. Both sit at zero on
 	a healthy server and both can start climbing with nobody having touched
 	anything, which is what makes them worth an alert.
 	*/

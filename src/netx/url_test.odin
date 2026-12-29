@@ -124,3 +124,12 @@ test_dot_segments_cost_their_own_bytes :: proc(t: ^testing.T) {
 	testing.expect_value(t, resolve_reference("http://a/b/c", strings.repeat("../", 1000, context.temp_allocator)), "http://a/")
 	free_all(context.temp_allocator)
 }
+
+// A merge with no room to be built comes to "", which is no path rather than one
+// read past its end (#905).
+@(test)
+test_dot_segments_of_no_path_are_no_path :: proc(t: ^testing.T) {
+	testing.expect_value(t, remove_dot_segments(""), "")
+	testing.expect_value(t, remove_dot_segments("/a/./b/../c"), "/a/c")
+	free_all(context.temp_allocator)
+}

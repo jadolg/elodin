@@ -807,3 +807,36 @@ request_written_refusing :: proc(t: ^testing.T, req: Http_Request, n, fail_for: 
 	}
 	return string(out[:]), err, true
 }
+
+/*
+Nor is a redirect's target resolved short, which `fetch_url` would fetch as some
+other path. Each allocation the resolution makes is refused in turn, alone, and
+each time it says so or the target comes back whole.
+*/
+@(test)
+test_a_redirect_without_room_is_not_followed :: proc(t: ^testing.T) {
+	CURRENT :: "https://lists.example/a/b/list.txt"
+	LOCATION :: "../c/./other.txt"
+	WANT :: "https://lists.example/a/c/other.txt"
+	// Far past what one resolution asks for.
+	MOST_ALLOCATIONS :: 16
+	refused := 0
+	for n in 1 ..= MOST_ALLOCATIONS {
+		f := testkit.Fail_Nth{backing = context.temp_allocator, fail_at = n, fail_for = 1}
+		target: string
+		err: Error
+		{
+			context.temp_allocator = testkit.fail_nth(&f)
+			target, err = resolve_redirect(CURRENT, LOCATION)
+		}
+		if err == .Out_Of_Memory {
+			refused += 1
+			continue
+		}
+		testing.expect_value(t, err, Error.None)
+		testing.expectf(t, refused > 0, "no refusal reached the resolution")
+		testing.expect_value(t, target, WANT)
+		break
+	}
+	free_all(context.temp_allocator)
+}

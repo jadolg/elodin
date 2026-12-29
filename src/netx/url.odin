@@ -136,11 +136,21 @@ resolve_reference :: proc(base, ref: string) -> string {
 /*
 RFC 3986 5.2.4, for a path that begins with `/`: `.` segments go, and `..` takes
 the segment before it with it, never past the root. One pass into one buffer the
-size of the input, so a long run of `/./` or `/..` costs what its bytes do.
+size of the input, so a long run of `/./` or `/..` costs what its bytes do. ""
+for "", which is what a merge with no room to be built comes to, and "" where
+there is no room for the buffer.
 */
 @(private)
 remove_dot_segments :: proc(path: string) -> string {
-	b := strings.builder_make(0, len(path), context.temp_allocator)
+	if path == "" {
+		return ""
+	}
+	// A builder whose make was refused has no allocator, and its writes would
+	// go to `context.allocator` and stay there.
+	b, err := strings.builder_make(0, len(path), context.temp_allocator)
+	if err != nil {
+		return ""
+	}
 	rest := path[1:]
 	for {
 		end := strings.index_byte(rest, '/')

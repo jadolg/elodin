@@ -483,13 +483,31 @@ fetch_url :: proc(
 			}
 			// RFC 9110 10.2.2: a URI-reference, resolved against the target it
 			// answered (RFC 3986 5.2), then checked as any url at the top.
-			current = netx.resolve_reference(current, resp.location)
+			resolved := resolve_redirect(current, resp.location) or_return
+			current = resolved
 			continue
 		case:
 			return nil, .HTTP_Error
 		}
 	}
 	return nil, .HTTP_Error
+}
+
+/*
+`location` resolved against `current`, in the temp arena; `.Out_Of_Memory` where
+it could not be resolved whole, since a target resolved short would be fetched
+as some other path.
+*/
+@(private)
+resolve_redirect :: proc(current, location: string) -> (target: string, err: Error) {
+	dry := false
+	watch := dns.Dry_Watch{context.temp_allocator, &dry}
+	context.temp_allocator = dns.dry_watch_allocator(&watch)
+	target = netx.resolve_reference(current, location)
+	if dry {
+		return "", .Out_Of_Memory
+	}
+	return target, .None
 }
 
 /*
