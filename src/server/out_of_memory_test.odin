@@ -646,7 +646,7 @@ test_an_http_request_without_room_is_not_read_short :: proc(t: ^testing.T) {
 		}
 		defer delete(buf)
 		r := Http_Reader {
-			conn = Conn{socket = accepted, peer = net.Endpoint{address = net.IP4_Loopback, port = 1}},
+			conn = loopback_conn(accepted),
 			buf  = buf,
 		}
 		temp := context.temp_allocator

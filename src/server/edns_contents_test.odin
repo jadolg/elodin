@@ -58,13 +58,13 @@ UPSTREAM_NSID :: "probe-upstream"
 // The client's own advertised buffer, larger than the shipped ceiling so that
 // its figure and this server's are never the same number.
 @(private = "file")
-CLIENT_ADVERTISED :: u16(4096)
+CLIENT_ADVERTISED :: u16(dns.MAX_EDNS_UDP_SIZE)
 
 // Version 0 and no options: the client asks in the one version this server
 // implements, and asks for nothing else.
 @(private = "file")
 client_query :: proc(do_bit := false, advertised := CLIENT_ADVERTISED) -> []u8 {
-	return test_query(QNAME, id = CLIENT_ID, opt = opt_record(advertised, do_bit = do_bit))
+	return test_query(QNAME, id = CLIENT_ID, opt = opt_record(udp_size = advertised, do_bit = do_bit))
 }
 
 /*
@@ -74,8 +74,8 @@ its own version, its own flag bits, and whatever options it chose to write.
 @(private = "file")
 mock_reply :: proc(version: u8, do_bit: bool, options: []dns.EDNS_Option) -> []u8 {
 	additional := make([]dns.Record, 1, context.temp_allocator)
-	additional[0] = opt_record(4096, version = version, do_bit = do_bit, options = options)
-	return test_reply(QNAME, .A, a_record(QNAME, ANSWER_ADDR, 300), additional = additional)
+	additional[0] = opt_record(udp_size = dns.MAX_EDNS_UDP_SIZE, version = version, do_bit = do_bit, options = options)
+	return test_reply(QNAME, .A, a_record(QNAME, ANSWER_ADDR, ttl = 300), additional = additional)
 }
 
 // An upstream reply carrying nothing but an NSID, which is the measured case.
@@ -358,7 +358,7 @@ grows_on_rebuild_reply :: proc() -> []u8 {
 	*/
 	append(&b, 0)
 	dns.append_u16(&b, u16(dns.Type.OPT))
-	dns.append_u16(&b, 4096)
+	dns.append_u16(&b, dns.MAX_EDNS_UDP_SIZE)
 	dns.append_u16(&b, 0)
 	dns.append_u16(&b, 0)
 	dns.append_u16(&b, u16(4 + len(UPSTREAM_NSID)))

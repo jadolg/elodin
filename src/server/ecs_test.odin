@@ -81,11 +81,11 @@ answer_addr :: proc(wire: []u8) -> (addr: [4]u8, found: bool) {
 }
 
 /*
-Every case runs on a cached harness. The one about the DNSSEC rewrite also
-validates; the verdict is not what this file is about - a chain for a name the
-mock invented could not be built from anything it would answer - and the
-harness's `no_chain` reaches the assertion, which is about what went out on the
-wire before any of that happened.
+The cases that go through the server run on a harness. The one about the
+DNSSEC rewrite also validates; the verdict is not what this file is about - a
+chain for a name the mock invented could not be built from anything it would
+answer - and the harness's `no_chain` reaches the assertion, which is about what
+went out on the wire before any of that happened.
 */
 
 @(test)

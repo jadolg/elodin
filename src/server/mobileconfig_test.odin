@@ -168,7 +168,7 @@ mc_roundtrip :: proc(t: ^testing.T, request: string, signer: ^Profile_Signer = n
 
 	session := Doh_Session {
 		server = &s,
-		conn   = Conn{socket = accepted, peer = net.Endpoint{address = net.IP4_Loopback, port = 1}},
+		conn   = loopback_conn(accepted),
 	}
 	handler := thread.create_and_start_with_poly_data(&session, run_serve_doh)
 	defer {

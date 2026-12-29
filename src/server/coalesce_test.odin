@@ -136,9 +136,8 @@ serve_mock :: proc(m: ^Mock) {
 			// query, a stray would fail a burst on a name it never asked.
 			if m.others {
 				m.lookups += 1
-				buf[2] |= 0x80 // QR
-				buf[3] |= 0x80 // RA
-				if _, serr := net.send_udp(m.socket, buf[:n], remote); serr != nil {
+				defer free_all(context.temp_allocator)
+				if !send_empty_reply(m.socket, buf[:n], remote) {
 					m.unsent += 1
 				}
 			}
@@ -200,7 +199,7 @@ ask :: proc(c: ^Client) {
 	defer free_all(context.temp_allocator)
 	opt: Maybe(dns.Record)
 	if c.edns {
-		opt = dns.make_opt(UPSTREAM_UDP_SIZE, false)
+		opt = opt_record(udp_size = UPSTREAM_UDP_SIZE)
 	}
 	query := test_query(QNAME, id = c.id, opt = opt)
 	started := time.tick_now()
@@ -350,9 +349,10 @@ lead_by_hand :: proc(t: ^testing.T, srv: ^Server, b: Burst, ttl: u32, leader: ^F
 }
 
 // Start `asking` clients on threads of their own, the first registered as the
-// leader before the rest ask when `b.mixed`.
+// leader before the rest ask when `b.mixed`. How many started: fewer where a
+// thread could not be, which fails the test.
 @(private = "file")
-start_clients :: proc(t: ^testing.T, srv: ^Server, b: Burst, clients: ^[CLIENTS]Client, threads: ^[CLIENTS]^thread.Thread, asking: int) {
+start_clients :: proc(t: ^testing.T, srv: ^Server, b: Burst, clients: ^[CLIENTS]Client, threads: ^[CLIENTS]^thread.Thread, asking: int) -> (started: int) {
 	for i in 0 ..< asking {
 		clients[i] = Client {
 			srv  = srv,
@@ -360,12 +360,16 @@ start_clients :: proc(t: ^testing.T, srv: ^Server, b: Burst, clients: ^[CLIENTS]
 			edns = !b.plain if !b.mixed || i == 0 else b.plain,
 		}
 		threads[i] = thread.create_and_start_with_poly_data(&clients[i], ask)
+		if !testing.expect(t, threads[i] != nil, "cannot start a client thread") {
+			return i
+		}
 		// Let the leader register before anybody else asks.
 		if b.mixed && i == 0 {
 			registered := testkit.wait_until(srv, flight_open, HOLD_LIMIT)
 			testing.expect(t, registered, "the leader never registered its flight")
 		}
 	}
+	return asking
 }
 
 // Land the hand-made leaders once every client is waiting on them: once, or
@@ -425,17 +429,20 @@ run_burst :: proc(t: ^testing.T, clients: ^[CLIENTS]Client, b: Burst = {}) -> (r
 		others     = b.validating,
 	}
 	mock := thread.create_and_start_with_poly_data(&m, serve_mock)
+	if !testing.expect(t, mock != nil, "cannot start the mock") {
+		return {queries = -1}
+	}
 	key_buf: [cache.KEY_MAX]u8
 	leaders: [2]Flight
 	leading := lead_by_hand(t, &f.srv, b, ttl, &leaders[0], key_buf[:])
 	threads: [CLIENTS]^thread.Thread
 	// The clients are joined before this returns; through `rawptr` so the escape
 	// analysis takes that.
-	start_clients(t, (^Server)(rawptr(&f.srv)), b, clients, &threads, asking)
+	started := start_clients(t, (^Server)(rawptr(&f.srv)), b, clients, &threads, asking)
 	if leading {
-		land_by_hand(t, &f.srv, b, &leaders, asking)
+		land_by_hand(t, &f.srv, b, &leaders, started)
 	}
-	for th in threads[:asking] {
+	for th in threads[:started] {
 		thread.join(th)
 		thread.destroy(th)
 	}
@@ -724,7 +731,7 @@ test_a_follower_is_told_whether_its_message_was_the_leaders :: proc(t: ^testing.
 		msg := dns.Message {
 			id         = id,
 			question   = []dns.Question{{name = name, type = .A, class = .IN}},
-			additional = []dns.Record{dns.make_opt(UPSTREAM_UDP_SIZE, false)},
+			additional = []dns.Record{opt_record(udp_size = UPSTREAM_UDP_SIZE)},
 		}
 		msg.flags.rd = true
 		msg.flags.ad = ad
@@ -737,12 +744,18 @@ test_a_follower_is_told_whether_its_message_was_the_leaders :: proc(t: ^testing.
 	follow :: proc(leader, follower: []u8) -> bool {
 		s: Server
 		lead: Flight
-		_, _ = flight_join(&s, "k", &lead)
+		// A setup that fails panics, as `message` does: false is a verdict.
+		if led, _ := flight_join(&s, "k", &lead); led != &lead { // lint:allow an uncounted join counts nothing
+			panic("the first join did not lead")
+		}
 		lead.forwarded = leader
 		other: Flight
 		joined, _ := flight_join(&s, "k", &other)
 		// Landed from another thread, which is what a follower waits for.
 		landing := thread.create_and_start_with_poly_data2(&s, &lead, flight_land)
+		if landing == nil {
+			panic("cannot start the landing thread")
+		}
 		_, landed, same := flight_follow(&s, joined, 5 * time.Second, context.temp_allocator, counted = false, forwarded = follower)
 		thread.join(landing)
 		thread.destroy(landing)
@@ -789,13 +802,16 @@ test_counted_followers_stop_at_the_ceiling :: proc(t: ^testing.T) {
 	fd, cd := flight_join(&s, "k", &d, counted_query = false, ceiling = 2)
 	testing.expect(t, fd == &lead && !cd, "a follower on a connection was turned away or counted")
 
-	_, _, _ = flight_follow(&s, fa, 0, context.temp_allocator, ca)
+	// No patience, before anything has landed: each follower leaves unanswered.
+	_, landed_a, _ := flight_follow(&s, fa, 0, context.temp_allocator, counted = ca) // lint:allow an unlanded follow has no result to read
+	testing.expect(t, !landed_a, "a follower was answered by a flight that never landed")
 	testing.expect_value(t, s.inflight.followers, 1)
 	fe, ce := flight_join(&s, "k", &c, counted_query = true, ceiling = 2)
 	testing.expect(t, fe == &lead, "the slot a follower left was not free again")
-	_, _, _ = flight_follow(&s, fb, 0, context.temp_allocator, cb)
-	_, _, _ = flight_follow(&s, fe, 0, context.temp_allocator, ce)
-	_, _, _ = flight_follow(&s, fd, 0, context.temp_allocator, cd)
+	_, landed_b, _ := flight_follow(&s, fb, 0, context.temp_allocator, counted = cb) // lint:allow an unlanded follow has no result to read
+	_, landed_e, _ := flight_follow(&s, fe, 0, context.temp_allocator, counted = ce) // lint:allow an unlanded follow has no result to read
+	_, landed_d, _ := flight_follow(&s, fd, 0, context.temp_allocator, counted = cd) // lint:allow an unlanded follow has no result to read
+	testing.expect(t, !landed_b && !landed_e && !landed_d, "a follower was answered by a flight that never landed")
 	testing.expect_value(t, s.inflight.followers, 0)
 	flight_land(&s, &lead)
 }
@@ -1066,6 +1082,10 @@ test_a_follower_still_takes_an_answer_landing_just_past_its_deadline :: proc(t: 
 	// take the moment between this and its join.
 	late := Late_Leader{srv = srv, flight = &leader, answer = answer, at = time.tick_add(time.tick_now(), 7 * TIMEOUT / 2)}
 	lander := thread.create_and_start_with_poly_data(&late, land_late)
+	if !testing.expect(t, lander != nil, "cannot start the lander") {
+		flight_land(srv, &leader)
+		return
+	}
 
 	out, outcome, ok := handle_query(srv, test_query(QNAME, id = 0x4462), .UDP, TEST_CLIENT, context.temp_allocator)
 	thread.join(lander)

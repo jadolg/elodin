@@ -79,6 +79,9 @@ test_doh_request_survives_a_buffer_that_grows :: proc(t: ^testing.T) {
 		request  = request,
 	}
 	client := thread.create_and_start_with_poly_data(&sender, send_request)
+	if !testing.expect(t, client != nil, "cannot start a thread") {
+		return
+	}
 	defer {
 		thread.join(client)
 		thread.destroy(client)
@@ -141,10 +144,7 @@ expect_request_survives :: proc(t: ^testing.T, accepted: net.TCP_Socket) {
 	context.temp_allocator = poisoning_allocator(&poison)
 	defer context.temp_allocator = saved
 
-	r := Http_Reader {
-		conn = Conn{socket = accepted, peer = net.Endpoint{address = net.IP4_Loopback, port = 1}},
-		buf  = make([dynamic]u8, 0, HTTP_BUF_SIZE, context.temp_allocator),
-	}
+	r := test_reader(loopback_conn(accepted), allocator = context.temp_allocator)
 	defer delete(r.buf)
 
 	req, _, ok := read_http_request(&r)
@@ -197,15 +197,19 @@ test_doh_answers_a_pipelined_pair :: proc(t: ^testing.T) {
 	}
 	// Nothing follows the pair, so the end of the stream ends the handler: it
 	// stands in for `client_timeout` on a connection kept open.
-	net.shutdown(client, .Send)
+	if !testing.expect(t, net.shutdown(client, .Send) == nil, "cannot end the stream") {
+		return
+	}
 
 	cfg := config.default_config()
 	s := Server {
 		cfg = &cfg,
 	}
-	serve_doh(&s, Conn{socket = accepted, peer = net.Endpoint{address = net.IP4_Loopback, port = 1}}, "test")
+	serve_doh(&s, loopback_conn(accepted), "test")
 	// The listener's close, so the read below ends at the FIN.
-	net.shutdown(accepted, .Send)
+	if !testing.expect(t, net.shutdown(accepted, .Send) == nil, "cannot end the stream") {
+		return
+	}
 
 	answers, rerr := read_until_close(client, 500 * time.Millisecond)
 	testing.expectf(t, rerr == nil, "the read did not end at the FIN: %v", rerr)
@@ -251,6 +255,9 @@ test_doh_reader_gives_back_an_oversized_buffer :: proc(t: ^testing.T) {
 		request  = strings.to_string(b),
 	}
 	client := thread.create_and_start_with_poly_data(&sender, send_request)
+	if !testing.expect(t, client != nil, "cannot start a thread") {
+		return
+	}
 	defer {
 		thread.join(client)
 		thread.destroy(client)
@@ -267,10 +274,7 @@ test_doh_reader_gives_back_an_oversized_buffer :: proc(t: ^testing.T) {
 		return
 	}
 
-	r := Http_Reader {
-		conn = Conn{socket = accepted, peer = net.Endpoint{address = net.IP4_Loopback, port = 1}},
-		buf  = make([dynamic]u8, 0, HTTP_BUF_SIZE),
-	}
+	r := test_reader(loopback_conn(accepted))
 	defer delete(r.buf)
 
 	req, _, ok := read_http_request(&r)
@@ -314,9 +318,12 @@ test_doh_answers_a_request_that_arrives_split :: proc(t: ^testing.T) {
 	}
 	session := Doh_Session {
 		server = &s,
-		conn   = Conn{socket = accepted, peer = net.Endpoint{address = net.IP4_Loopback, port = 1}},
+		conn   = loopback_conn(accepted),
 	}
 	handler := thread.create_and_start_with_poly_data(&session, run_serve_doh)
+	if !testing.expect(t, handler != nil, "cannot start a thread") {
+		return
+	}
 	defer {
 		thread.join(handler)
 		thread.destroy(handler)
@@ -346,7 +353,9 @@ test_doh_answers_a_request_that_arrives_split :: proc(t: ^testing.T) {
 	testing.expect_value(t, strings.count(answers, "HTTP/1.1 404"), 2)
 	// Ends the handler: with nothing more to read it returns instead of sitting
 	// out its receive timeout.
-	net.shutdown(client, .Send)
+	if !testing.expect(t, net.shutdown(client, .Send) == nil, "cannot end the stream") {
+		return
+	}
 	free_all(context.temp_allocator)
 }
 
@@ -426,7 +435,9 @@ test_doh_refuses_a_query_over_the_rate_limit :: proc(t: ^testing.T) {
 	// The refusal keeps the connection, so what ends `serve_doh` is the end of the
 	// stream rather than the refusal: without this the handler waits for a second
 	// request until `client_timeout`.
-	net.shutdown(client, .Send)
+	if !testing.expect(t, net.shutdown(client, .Send) == nil, "cannot end the stream") {
+		return
+	}
 
 	cfg: config.Config
 	s, peer := spent_limiter_server(t, &cfg)
@@ -434,7 +445,9 @@ test_doh_refuses_a_query_over_the_rate_limit :: proc(t: ^testing.T) {
 
 	serve_doh(&s, Conn{socket = accepted, peer = peer}, "test")
 	// The listener's close, so the read below ends at the FIN.
-	net.shutdown(accepted, .Send)
+	if !testing.expect(t, net.shutdown(accepted, .Send) == nil, "cannot end the stream") {
+		return
+	}
 
 	head, rerr := read_until_close(client, 500 * time.Millisecond)
 	testing.expectf(t, rerr == nil, "the read did not end at the FIN: %v", rerr)
@@ -496,7 +509,9 @@ test_doh_keeps_the_connection_after_a_429 :: proc(t: ^testing.T) {
 	if _, serr := net.send_tcp(client, body.buf[:]); !testing.expectf(t, serr == nil, "cannot send: %v", serr) {
 		return
 	}
-	net.shutdown(client, .Send)
+	if !testing.expect(t, net.shutdown(client, .Send) == nil, "cannot end the stream") {
+		return
+	}
 
 	cfg: config.Config
 	s, peer := spent_limiter_server(t, &cfg)
@@ -504,7 +519,9 @@ test_doh_keeps_the_connection_after_a_429 :: proc(t: ^testing.T) {
 
 	serve_doh(&s, Conn{socket = accepted, peer = peer}, "test")
 	// The listener's close, so the read below ends at the FIN.
-	net.shutdown(accepted, .Send)
+	if !testing.expect(t, net.shutdown(accepted, .Send) == nil, "cannot end the stream") {
+		return
+	}
 
 	head, rerr := read_until_close(client, 500 * time.Millisecond)
 	testing.expectf(t, rerr == nil, "the read did not end at the FIN: %v", rerr)
@@ -559,7 +576,9 @@ test_doh_429_honours_connection_close :: proc(t: ^testing.T) {
 	if _, serr := net.send_tcp(client, body.buf[:]); !testing.expectf(t, serr == nil, "cannot send: %v", serr) {
 		return
 	}
-	net.shutdown(client, .Send)
+	if !testing.expect(t, net.shutdown(client, .Send) == nil, "cannot end the stream") {
+		return
+	}
 
 	cfg: config.Config
 	s, peer := spent_limiter_server(t, &cfg)
@@ -567,7 +586,9 @@ test_doh_429_honours_connection_close :: proc(t: ^testing.T) {
 
 	serve_doh(&s, Conn{socket = accepted, peer = peer}, "test")
 	// The listener's close, so the read below ends at the FIN.
-	net.shutdown(accepted, .Send)
+	if !testing.expect(t, net.shutdown(accepted, .Send) == nil, "cannot end the stream") {
+		return
+	}
 
 	head, rerr := read_until_close(client, 500 * time.Millisecond)
 	testing.expectf(t, rerr == nil, "the read did not end at the FIN: %v", rerr)
@@ -670,7 +691,10 @@ test_a_refusal_outlives_the_close_that_follows_it :: proc(t: ^testing.T) {
 		net.close(accepted)
 		return
 	}
-	_ = net.shutdown(client, .Send)
+	if !testing.expect(t, net.shutdown(client, .Send) == nil, "cannot end the stream") {
+		net.close(accepted)
+		return
+	}
 
 	if !set_wait(t, accepted, .Receive_Timeout, 3 * time.Second) {
 		net.close(accepted)
@@ -680,10 +704,7 @@ test_a_refusal_outlives_the_close_that_follows_it :: proc(t: ^testing.T) {
 		socket = accepted,
 	}
 
-	r := Http_Reader {
-		conn = conn,
-		buf  = make([dynamic]u8, 0, HTTP_BUF_SIZE, context.temp_allocator),
-	}
+	r := test_reader(conn, allocator = context.temp_allocator)
 	_, status, parsed := read_http_request(&r)
 	testing.expect(t, !parsed, "a JUNK version was accepted")
 	testing.expectf(t, status == 400, "answered %d, expected 400", status)
@@ -821,6 +842,10 @@ test_a_refusal_outlives_a_body_that_is_still_arriving :: proc(t: ^testing.T) {
 		delay  = 50 * time.Millisecond,
 	}
 	sender := thread.create_and_start_with_poly_data(&late, send_late_body)
+	if !testing.expect(t, sender != nil, "cannot start a thread") {
+		net.close(accepted)
+		return
+	}
 	defer thread.destroy(sender)
 
 	// Wait for it to be alive and waiting before anything below is timed against
@@ -997,10 +1022,7 @@ junk_head_pair :: proc(t: ^testing.T) -> (client, accepted: net.TCP_Socket, head
 // rest of its head, `head_len` bytes, read along with it. Returns the status.
 @(private = "file")
 expect_junk_refused_alone :: proc(t: ^testing.T, conn: Conn, head_len: int) -> int {
-	r := Http_Reader {
-		conn = conn,
-		buf  = make([dynamic]u8, 0, HTTP_BUF_SIZE, context.temp_allocator),
-	}
+	r := test_reader(conn, allocator = context.temp_allocator)
 	_, status, parsed := read_http_request(&r)
 	testing.expect(t, !parsed, "a JUNK version was accepted")
 	testing.expectf(t, status == 400, "answered %d, expected 400", status)
@@ -1133,6 +1155,9 @@ test_doh_reader_gives_up_on_a_drip_fed_request :: proc(t: ^testing.T) {
 		request  = "GET /dns-query?dns=AAABAAABAAAAAAAA HTTP/1.1\r\nHost: dns.example\r\n\r\n",
 	}
 	client := thread.create_and_start_with_poly_data(&dripper, drip_request)
+	if !testing.expect(t, client != nil, "cannot start a thread") {
+		return
+	}
 	defer {
 		sync.atomic_store(&dripper.stop, true)
 		thread.join(client)
@@ -1148,11 +1173,8 @@ test_doh_reader_gives_up_on_a_drip_fed_request :: proc(t: ^testing.T) {
 		return
 	}
 
-	r := Http_Reader {
-		conn   = Conn{socket = accepted, peer = net.Endpoint{address = net.IP4_Loopback, port = 1}},
-		buf    = make([dynamic]u8, 0, HTTP_BUF_SIZE),
-		budget = Read_Budget{idle = 400 * time.Millisecond},
-	}
+	r := test_reader(loopback_conn(accepted))
+	r.budget = Read_Budget{idle = 400 * time.Millisecond}
 	defer delete(r.buf)
 
 	start := time.tick_now()
@@ -1220,6 +1242,9 @@ test_doh_lets_go_of_a_connection_that_asks_nothing :: proc(t: ^testing.T) {
 		socket = client,
 	}
 	asker := thread.create_and_start_with_poly_data(&peer, ask_the_wrong_path)
+	if !testing.expect(t, asker != nil, "cannot start a thread") {
+		return
+	}
 	// Only there to end the case when the server never hangs up, which is the bug.
 	stopper := thread.create_and_start_with_poly_data(&peer, proc(p: ^Wrong_Path_Peer) {
 		if !sync.sema_wait_with_timeout(&p.returned, time.Second) {
@@ -1228,13 +1253,20 @@ test_doh_lets_go_of_a_connection_that_asks_nothing :: proc(t: ^testing.T) {
 		sync.atomic_store(&p.stop, true)
 		net.shutdown(p.socket, .Both)
 	})
+	if !testing.expect(t, stopper != nil, "cannot start a thread") {
+		sync.atomic_store(&peer.stop, true)
+		net.shutdown(client, .Both)
+		thread.join(asker)
+		thread.destroy(asker)
+		return
+	}
 
 	cfg := config.default_config()
 	cfg.server.client_timeout = 150 * time.Millisecond
 	s := Server {
 		cfg = &cfg,
 	}
-	serve_doh(&s, Conn{socket = accepted, peer = net.Endpoint{address = net.IP4_Loopback, port = 1}}, "test")
+	serve_doh(&s, loopback_conn(accepted), "test")
 	sync.sema_post(&peer.returned)
 
 	sync.atomic_store(&peer.stop, true)
@@ -1293,10 +1325,12 @@ test_doh_a_slow_answer_does_not_count_against_the_connection :: proc(t: ^testing
 		return
 	}
 	// What ends `serve_doh` once both are answered.
-	net.shutdown(client, .Send)
+	if !testing.expect(t, net.shutdown(client, .Send) == nil, "cannot end the stream") {
+		return
+	}
 
 	// From loopback, which `server.allow_from` is read against per request.
-	serve_doh(&h.srv, Conn{socket = accepted, peer = net.Endpoint{address = net.IP4_Loopback, port = 1}}, "test")
+	serve_doh(&h.srv, loopback_conn(accepted), "test")
 	// Closed now so the read below ends at EOF, not at its timeout.
 	net.close(accepted)
 	accepted_open = false
@@ -1360,7 +1394,10 @@ test_doh_a_held_connection_outside_the_allow_list_gets_nothing_but_403 :: proc(t
 		net.close(accepted)
 		return
 	}
-	net.shutdown(client, .Send)
+	if !testing.expect(t, net.shutdown(client, .Send) == nil, "cannot end the stream") {
+		net.close(accepted)
+		return
+	}
 	if !set_wait(t, accepted, .Receive_Timeout, 500 * time.Millisecond) {
 		net.close(accepted)
 		return
@@ -1415,6 +1452,9 @@ test_doh_reader_stops_a_header_that_never_ends_within_one_read :: proc(t: ^testi
 		request  = strings.to_string(b),
 	}
 	client := thread.create_and_start_with_poly_data(&sender, send_request)
+	if !testing.expect(t, client != nil, "cannot start a thread") {
+		return
+	}
 	accepted, _, aerr := net.accept_tcp(listener)
 	// Sent whole before anything is read: the sender returns once it has.
 	thread.join(client)
@@ -1429,10 +1469,7 @@ test_doh_reader_stops_a_header_that_never_ends_within_one_read :: proc(t: ^testi
 		return
 	}
 
-	r := Http_Reader {
-		conn = Conn{socket = accepted, peer = net.Endpoint{address = net.IP4_Loopback, port = 1}},
-		buf  = make([dynamic]u8, 0, HTTP_BUF_SIZE),
-	}
+	r := test_reader(loopback_conn(accepted))
 	defer delete(r.buf)
 	_, _, ok := read_http_request(&r)
 	testing.expect(t, !ok, "a header with no end was read as a request")

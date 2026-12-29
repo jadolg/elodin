@@ -707,6 +707,19 @@ send_reply_as :: proc(socket: net.UDP_Socket, reply, query: []u8, remote: net.En
 	return err == nil
 }
 
+// `query` answered with its question and nothing else: NOERROR, no records.
+// False where the reply could not be built or sent. A query that does not
+// decode has no question to answer and is left unanswered, which is not a
+// failure.
+send_empty_reply :: proc(socket: net.UDP_Socket, query: []u8, remote: net.Endpoint) -> bool {
+	q, derr := dns.decode_message(query, context.temp_allocator)
+	if derr != .None {
+		return true
+	}
+	empty, _, eerr := dns.encode_message(dns.make_response(q, .No_Error, context.temp_allocator), context.temp_allocator)
+	return eerr == .None && send_reply_as(socket, empty, query, remote)
+}
+
 /*
 The next datagram on `socket` that asks `question`'s question, read into `buf`.
 A runt, or another case's question, is skipped rather than taken as the end of
@@ -860,7 +873,7 @@ cname_record :: proc(name, target: string, ttl: u32 = 60) -> dns.Record {
 opt_with :: proc(code: dns.EDNS_Option_Code, data: []u8, udp_size: u16 = config.DEFAULT_MAX_UDP_RESPONSE, do_bit := false, version: u8 = 0) -> dns.Record {
 	options := make([]dns.EDNS_Option, 1, context.temp_allocator)
 	options[0] = dns.EDNS_Option{code = u16(code), data = data}
-	return opt_record(udp_size, version = version, do_bit = do_bit, options = options)
+	return opt_record(udp_size = udp_size, version = version, do_bit = do_bit, options = options)
 }
 
 // An OPT record in EDNS `version` carrying `options`, with the DO bit as given.
@@ -1078,6 +1091,20 @@ loopback_tcp_pair :: proc(
 		return {}, {}, false
 	}
 	return dialled, taken, true
+}
+
+// The server's end of a loopback connection as the handlers take it. The peer
+// is a loopback address, which no test's ACL or rate limiter refuses.
+@(private)
+loopback_conn :: proc(socket: net.TCP_Socket) -> Conn {
+	return Conn{socket = socket, peer = net.Endpoint{address = net.IP4_Loopback, port = 1}}
+}
+
+// An `Http_Reader` over `conn` with an empty buffer of `HTTP_BUF_SIZE`, taken
+// from `allocator`.
+@(private)
+test_reader :: proc(conn: Conn, allocator := context.allocator) -> Http_Reader {
+	return Http_Reader{conn = conn, buf = make([dynamic]u8, 0, HTTP_BUF_SIZE, allocator)}
 }
 
 // Everything `client` reads until the peer closes, an error, or `timeout` passes

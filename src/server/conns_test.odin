@@ -321,16 +321,32 @@ test_spawn_after_shutdown_is_refused :: proc(t: ^testing.T) {
 
 // Shutdown started on a thread of its own, returned once it has marked the
 // manager stopped, so the caller can look at the table while it waits.
-// `stopped` is false if it had not within two seconds.
+// `stopped` is false if it had not within two seconds, and `shutdown` nil, with
+// the test failed, where the thread could not be started.
 @(private = "file")
-start_shutdown :: proc(cm: ^Conn_Manager) -> (shutdown: ^thread.Thread, stopped: bool) {
+start_shutdown :: proc(t: ^testing.T, cm: ^Conn_Manager) -> (shutdown: ^thread.Thread, stopped: bool) {
 	shutdown = thread.create_and_start_with_poly_data(cm, conn_manager_shutdown)
+	if !testing.expect(t, shutdown != nil, "cannot start the shutdown") {
+		return nil, false
+	}
 	stopped = testkit.wait_until(cm, proc(cm: ^Conn_Manager) -> bool {
 			sync.mutex_lock(&cm.mu)
 			defer sync.mutex_unlock(&cm.mu)
 			return cm.stopped
 		}, 2 * time.Second)
 	return
+}
+
+// Wait for the shutdown `start_shutdown` began, or run it here where its thread
+// did not start, so every connection thread on `cm` is joined either way.
+@(private = "file")
+finish_shutdown :: proc(cm: ^Conn_Manager, shutdown: ^thread.Thread) {
+	if shutdown == nil {
+		conn_manager_shutdown(cm)
+		return
+	}
+	thread.join(shutdown)
+	thread.destroy(shutdown)
 }
 
 /*
@@ -351,13 +367,12 @@ test_a_connection_being_joined_is_still_counted :: proc(t: ^testing.T) {
 	client := Held{}
 	testing.expect_value(t, conn_spawn(&cm, &client, holds_until_released), Spawn_Result.Started)
 
-	shutdown, stopped := start_shutdown(&cm)
+	shutdown, stopped := start_shutdown(t, &cm)
 	testing.expect(t, stopped, "the shutdown never marked the manager stopped")
 	testing.expect_value(t, active_connections(&cm), 1)
 
 	release(&client)
-	thread.join(shutdown)
-	thread.destroy(shutdown)
+	finish_shutdown(&cm, shutdown)
 	testing.expect_value(t, active_connections(&cm), 0)
 }
 
@@ -380,14 +395,13 @@ test_a_connection_closed_during_shutdown_is_not_counted :: proc(t: ^testing.T) {
 	testing.expect_value(t, conn_spawn(&cm, &older, holds_until_released), Spawn_Result.Started)
 	testing.expect_value(t, conn_spawn(&cm, &newer, holds_until_released), Spawn_Result.Started)
 
-	shutdown, stopped := start_shutdown(&cm)
+	shutdown, stopped := start_shutdown(t, &cm)
 	testing.expect(t, stopped, "the shutdown never marked the manager stopped")
 	release(&older)
 	testing.expect_value(t, wait_for_active(&cm, 1), 1)
 
 	release(&newer)
-	thread.join(shutdown)
-	thread.destroy(shutdown)
+	finish_shutdown(&cm, shutdown)
 	testing.expect_value(t, active_connections(&cm), 0)
 }
 
@@ -434,6 +448,14 @@ test_stopping_the_listener_loops_cancels_them :: proc(t: ^testing.T) {
 		conn_manager_stop_permanent(st.cm)
 		sync.sema_post(&st.done)
 	})
+	if !testing.expect(t, stopper != nil, "cannot start the stopper") {
+		// Done here instead, so the fiber, the manager and the loop end with
+		// the case.
+		conn_manager_stop_permanent(&cm)
+		conn_manager_shutdown(&cm)
+		stop_test_loop(&tl)
+		return
+	}
 	// On a failure the loop is not stopped, the manager not shut down and the
 	// stopper not joined: each waits for the parked fiber, which is what failed
 	// to end, and the case would hang for its hour instead of failing.
