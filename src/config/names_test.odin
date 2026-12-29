@@ -77,7 +77,7 @@ test_a_default_name_names_one_thing :: proc(t: ^testing.T) {
 		// third: it is held against every server of its name, not the first alone.
 		{"upstream:\n  bootstrap: [1.1.1.1]\n  servers: [{name: \"https://dns.example/q\", url: \"https://dns.example/q?a=1\"}, \"https://dns.example/q?a=1\", {name: \"https://dns.example/q\", url: \"https://other.example/z\"}]\n", SHARED_NAME},
 		{"upstream:\n  servers: [{name: cf, address: 1.1.1.1}, {name: cf, address: 1.0.0.1}]\n", ""},
-		{"upstream:\n  servers: [\"1.1.1.1\"]\n  zones:\n    - domains: [corp.example]\n      servers: [{address: 1.1.1.1, verify: false, hostname: x.example}]\n", ""},
+		{"upstream:\n  servers: [\"tls://1.1.1.1#one.one.one.one\"]\n  zones:\n    - domains: [corp.example]\n      servers: [{type: tls, address: 1.1.1.1, verify: false, hostname: x.example}]\n", ""},
 		{MINIMAL + "blocking:\n  lists: [\"https://l.example/h?k=1\"]\n  allowlists: [\"https://l.example/h?k=2\"]\n", SHARED_FILE},
 		{MINIMAL + "blocking:\n  lists: [{name: \"https://l.example/h\", url: \"https://l.example/x\"}]\n  allowlists: [\"https://l.example/h\"]\n", SHARED_FILE},
 		{MINIMAL + "blocking:\n  lists: [{name: x, url: \"https://l.example/a\"}, {name: x, url: \"https://l.example/b\"}]\n", SHARED_FILE},

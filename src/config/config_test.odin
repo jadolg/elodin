@@ -1429,7 +1429,7 @@ test_an_address_or_port_out_of_shape_is_a_config_error :: proc(t: ^testing.T) {
 		{MINIMAL + "  bootstrap: [\"a]:]:53\"]\n", "upstream.bootstrap: \"a]:]:53\" is not an IP address"},
 		{MINIMAL + "  bootstrap: [dns.example]\n", "upstream.bootstrap: \"dns.example\" is not an IP address"},
 		{"upstream:\n  servers:\n    - { address: 1.1.1.1, bootstrap: [\"]:53\"] }\n", "upstream.servers[0].bootstrap: \"]:53\" is not an IP address"},
-		{MINIMAL + "  zones:\n    - domains: [corp.example]\n      servers: [10.0.0.1]\n      bootstrap: [\"]:53\"]\n", "upstream.zones[0].bootstrap: \"]:53\" is not an IP address"},
+		{MINIMAL + "  zones:\n    - domains: [corp.example]\n      servers: [dc.corp.example]\n      bootstrap: [\"]:53\"]\n", "upstream.zones[0].bootstrap: \"]:53\" is not an IP address"},
 		{MINIMAL + "rewrites:\n  - domain: example.com\n    answers: \"A ]:1.2.3.4\"\n", "rewrites[0].answers: A needs an IPv4 address, got \"]:1.2.3.4\""},
 		{MINIMAL + "rewrites:\n  - domain: example.com\n    answers: \"AAAA ]::1\"\n", "rewrites[0].answers: AAAA needs an IPv6 address, got \"]::1\""},
 		{MINIMAL + "metrics:\n  enabled: true\n  address: \"]:\"\n", "metrics.address: \"]:\" is not an IP address"},

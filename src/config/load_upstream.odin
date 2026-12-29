@@ -72,7 +72,8 @@ load_upstream :: proc(l: ^Loader, cfg: ^Config) {
 		"zones",
 	)
 	load_group_fields(l, n, &cfg.upstream, "upstream")
-	_, kept := load_servers(l, n, &cfg.upstream, "upstream")
+	// The section's bootstrap also serves list downloads, so it is never unread.
+	_, kept, _ := load_servers(l, n, &cfg.upstream, "upstream")
 	l.servers_refused = !kept
 	load_upstream_zones(l, cfg, n)
 }
@@ -100,13 +101,15 @@ empty, `dst.servers` keeps what it held. `listed` is false when the key holds
 something other than a list: as in `load_block_lists`, `items` answers nil for
 one server written without its "-", which would be reported as no server at
 all. `kept` is false too when it lists servers and every one is refused: each is
-reported here, and a group with none left is not worth a second line.
+reported here, and a group with none left is not worth a second line. `asking`
+counts the kept servers that would ask the group's bootstrap: a name to look up,
+and no `bootstrap` of their own.
 */
 @(private)
-load_servers :: proc(l: ^Loader, n: ^yaml.Node, dst: ^Upstream_Config, path: string) -> (listed, kept: bool) {
+load_servers :: proc(l: ^Loader, n: ^yaml.Node, dst: ^Upstream_Config, path: string) -> (listed, kept: bool, asking: int) {
 	if s := yaml.get(n, "servers"); !yaml.is_null(s) && s.kind != .Sequence {
 		errorf(l, "%s.servers: expected a list of servers, with a \"-\" in front of each one", path)
-		return false, false
+		return false, false, 0
 	}
 	if servers := yaml.items(yaml.get(n, "servers")); len(servers) > 0 {
 		out := make([dynamic]Upstream_Spec, 0, len(servers), l.allocator)
@@ -114,12 +117,15 @@ load_servers :: proc(l: ^Loader, n: ^yaml.Node, dst: ^Upstream_Config, path: str
 			spec, ok := load_upstream_spec(l, sn, fmt.tprintf("%s.servers[%d]", path, i), dst.bootstrap)
 			if ok {
 				append(&out, spec)
+				if netx.parse_address(spec.address) == nil && (sn.kind != .Mapping || yaml.is_null(yaml.get(sn, "bootstrap"))) {
+					asking += 1
+				}
 			}
 		}
 		dst.servers = out[:]
-		return true, len(out) > 0
+		return true, len(out) > 0, asking
 	}
-	return true, true
+	return true, true, 0
 }
 
 /*
@@ -186,9 +192,14 @@ load_upstream_zones :: proc(l: ^Loader, cfg: ^Config, n: ^yaml.Node) {
 		// appended to be reported by `validate` as a route with no servers. One
 		// whose every server is refused is kept, so `validate` still reports
 		// the route's other mistakes, but not that it has no servers.
-		listed, kept := load_servers(l, entry, &route.upstream, path)
+		listed, kept, asking := load_servers(l, entry, &route.upstream, path)
 		if !listed {
 			continue
+		}
+		// A route's own bootstrap only seeds its servers': with none to ask it,
+		// it would load and be ignored (#908).
+		if kept && asking == 0 && !yaml.is_null(yaml.get(entry, "bootstrap")) {
+			errorf(l, "%s.bootstrap: %s", path, ROUTE_BOOTSTRAP_UNASKED)
 		}
 		if !kept {
 			append(&l.routes_refused, len(routes))
@@ -560,7 +571,7 @@ load_upstream_spec :: proc(
 		return {}, false
 	}
 
-	if !load_upstream_fields(l, n, path, &spec) || !load_upstream_kind(l, n, path, &spec) {
+	if !load_upstream_fields(l, n, path, &spec) || !load_upstream_kind(l, n, path, &spec) || !check_kind_keys(l, n, path, spec.kind) {
 		return {}, false
 	}
 
@@ -582,15 +593,62 @@ load_upstream_spec :: proc(
 	if !check_spec_hostname(l, spec, path) || !check_verify_has_a_name(l, spec, path) {
 		return {}, false
 	}
+	// An IP address is dialled as written, so nothing asks the bootstrap servers.
+	if !yaml.is_null(yaml.get(n, "bootstrap")) && netx.parse_address(spec.address) != nil {
+		errorf(l, "%s.bootstrap: %s", path, BOOTSTRAP_NEEDS_A_NAME)
+		return {}, false
+	}
 	if spec.name == "" {
 		spec.name = describe_upstream(spec, l.allocator)
 	}
 	return spec, true
 }
 
-// The keys of a server in the map form; false where `port` is out of range.
+/*
+Refuse a key the server's kind never reads, which `check_keys` cannot: the list
+it holds a server to is every kind's. A `url` on anything but https, and a
+certificate name or `verify` where there is no certificate, would otherwise load
+and be ignored (#908).
+*/
+@(private)
+check_kind_keys :: proc(l: ^Loader, n: ^yaml.Node, path: string, kind: Upstream_Kind) -> (ok := true) {
+	Only :: struct {
+		key:    string,
+		kinds:  bit_set[Upstream_Kind],
+		reason: string,
+	}
+	for only in ([]Only {
+			{"url", {.HTTPS}, URL_NEEDS_HTTPS},
+			{"hostname", {.TLS, .HTTPS}, NAME_NEEDS_TLS},
+			{"verify", {.TLS, .HTTPS}, VERIFY_NEEDS_TLS},
+		}) {
+		if kind not_in only.kinds && !yaml.is_null(yaml.get(n, only.key)) {
+			errorf(l, "%s.%s: %s", path, only.key, only.reason)
+			ok = false
+		}
+	}
+	return
+}
+
+// The reasons a key is refused where nothing reads it.
+@(private)
+URL_NEEDS_HTTPS :: "only an https upstream has a url; set 'type: https', or remove it"
+@(private)
+NAME_NEEDS_TLS :: "only a tls or https upstream has a certificate name to check"
+@(private)
+VERIFY_NEEDS_TLS :: "only a tls or https upstream has a certificate to verify"
+@(private)
+BOOTSTRAP_NEEDS_A_NAME :: "the address dialled (address, or an https url's host) is an IP, so there is no name for bootstrap to look up"
+@(private)
+ROUTE_BOOTSTRAP_UNASKED :: "no server of this route asks it: each is an IP address or has its own bootstrap"
+@(private)
+SHORTHAND_NAME_NEEDS_TLS :: "a '#name' is the certificate name of a tls:// server; write tls://, or drop it"
+
+// The keys of a server in the map form; false where one is refused, so the
+// server is refused once rather than again for what that key left unset.
 @(private)
 load_upstream_fields :: proc(l: ^Loader, n: ^yaml.Node, path: string, spec: ^Upstream_Spec) -> bool {
+	reported := len(l.errors)
 	opt_string(l, n, "name", &spec.name, path)
 	spec.named = spec.name != ""
 	opt_string(l, n, "address", &spec.address, path)
@@ -606,7 +664,7 @@ load_upstream_fields :: proc(l: ^Loader, n: ^yaml.Node, path: string, spec: ^Ups
 	if b := yaml.get(n, "bootstrap"); !yaml.is_null(b) {
 		spec.bootstrap = load_bootstrap(l, b, fmt.tprintf("%s.bootstrap", path))
 	}
-	return true
+	return len(l.errors) == reported
 }
 
 // The certificate name and SNI: a port there is a name no certificate has.
@@ -769,8 +827,8 @@ parse_upstream_shorthand :: proc(
 
 /*
 The udp, tcp or tls shorthand `s`, which is `raw` trimmed, into `spec`: its
-scheme, `#hostname`, address and port. False where it does not parse, which is
-said against `raw`.
+scheme, `#hostname`, address and port. False where it does not parse, or holds a
+`#hostname` on a scheme with no certificate; either is said against `raw`.
 */
 @(private)
 parse_plain_shorthand :: proc(l: ^Loader, raw, s: string, path: string, spec: ^Upstream_Spec) -> bool {
@@ -790,6 +848,10 @@ parse_plain_shorthand :: proc(l: ^Loader, raw, s: string, path: string, spec: ^U
 
 	// A trailing #hostname pins the certificate name for DoT.
 	if idx := strings.index_byte(s, '#'); idx >= 0 {
+		if spec.kind != .TLS {
+			errorf(l, "%s: %q: %s", path, quote.Quoted(raw), SHORTHAND_NAME_NEEDS_TLS)
+			return false
+		}
 		spec.hostname = s[idx + 1:]
 		s = s[:idx]
 	}
