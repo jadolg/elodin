@@ -268,7 +268,8 @@ Http_Mock :: struct {
 
 /*
 How long a holding `Http_Mock` keeps a connection the client leaves open, and
-the idle bound `exchange_against` reads under against one: well inside the hold,
+the idle bound `exchange_against` reads under against one (and `drain_request`
+waits on a client that sends nothing): well inside the hold,
 so a read past the end of the reply ends in `.Timeout` rather than at the
 mock's close, and far past the moment any reply takes to cross loopback.
 */
@@ -398,7 +399,11 @@ drain_request :: proc(client: net.TCP_Socket) -> (read: int, whole: bool) {
 		end = strings.index(string(head[:read]), "\r\n\r\n")
 	}
 	// What of the body is still to come.
-	left := request_content_length(string(head[:end])) - (read - end - 4)
+	length, framed := request_content_length(string(head[:end]))
+	if !framed {
+		return
+	}
+	left := length - (read - end - 4)
 	buf: [4096]u8
 	for left > 0 {
 		n, err := net.recv_tcp(client, buf[:min(left, len(buf))])
@@ -417,19 +422,20 @@ drain_request :: proc(client: net.TCP_Socket) -> (read: int, whole: bool) {
 MOCK_REQUEST_HEAD_MAX :: 16 * 1024
 
 // The `Content-Length` of the request whose head, up to its blank line, is
-// `head`; 0 when it has none, as a request with no body does.
+// `head`; 0 when it has none, as a request with no body does. Not `ok` for one
+// that is no length a DNS message has, which no drain can end at.
 @(private)
-request_content_length :: proc(head: string) -> int {
+request_content_length :: proc(head: string) -> (length: int, ok: bool) {
 	rest := head
 	for line in strings.split_lines_iterator(&rest) {
 		colon := strings.index_byte(line, ':')
 		if colon < 0 || !dns.name_equal_fold(line[:colon], "content-length") {
 			continue
 		}
-		n, ok := netx.parse_decimal(strings.trim_space(line[colon + 1:]), dns.MAX_MESSAGE)
-		return int(n) if ok else 0
+		n := netx.parse_decimal(strings.trim_space(line[colon + 1:]), dns.MAX_MESSAGE) or_return
+		return int(n), true
 	}
-	return 0
+	return 0, true
 }
 
 @(private = "file")
@@ -465,6 +471,9 @@ test_drain_request_reads_to_the_end_of_the_request :: proc(t: ^testing.T) {
 		{"one send", {POST_HEAD + "hello"}, 0, true},
 		{"no body", {GET_HEAD}, 0, true},
 		{"nothing", {}, 0, false},
+		// No length a drain can end at: not whole, so a close there is not
+		// passed off as one after the whole request.
+		{"a length past any message", {"POST / HTTP/1.1\r\nContent-Length: 70000\r\n\r\n"}, 0, false},
 	}
 	for c in cases {
 		// All of what was sent, which is all of one request.
