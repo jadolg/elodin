@@ -54,7 +54,17 @@ jobs:
           install: true
           cache: true
       - run: sudo sysctl -w net.core.rmem_max=4194304
+      # The outsized passwd and group cases bind copies in a private user
+      # namespace, which Ubuntu's AppArmor refuses to an unprivileged user;
+      # ELODIN_ITEST_NEED_USERNS fails them, rather than skipping, if it still is.
+      - name: Allow unprivileged user namespaces
+        run: |
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
       - run: mise run itest-release
+        env:
+          ELODIN_ITEST_NEED_USERNS: "1"
         timeout-minutes: 30
       - if: failure()
         uses: ./.github/actions/core-dumps
@@ -102,7 +112,17 @@ jobs:
       # Room for the itest's burst of 500 at a mock upstream (#568); the
       # runner's default caps a socket's receive buffer at 208 KiB.
       - run: sudo sysctl -w net.core.rmem_max=4194304
+      # The outsized passwd and group cases bind copies in a private user
+      # namespace, which Ubuntu's AppArmor refuses to an unprivileged user;
+      # ELODIN_ITEST_NEED_USERNS fails them, rather than skipping, if it still is.
+      - name: Allow unprivileged user namespaces
+        run: |
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
       - run: mise run itest
+        env:
+          ELODIN_ITEST_NEED_USERNS: "1"
         timeout-minutes: 30
       # The optimised build's frames against the fiber stack guard, on this
       # architecture: `itest-release` checks amd64's, and this is the only
@@ -267,7 +287,17 @@ jobs:
           install: true
           cache: true
       - run: sudo sysctl -w net.core.rmem_max=4194304
+      # The outsized passwd and group cases bind copies in a private user
+      # namespace, which Ubuntu's AppArmor refuses to an unprivileged user;
+      # ELODIN_ITEST_NEED_USERNS fails them, rather than skipping, if it still is.
+      - name: Allow unprivileged user namespaces
+        run: |
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
       - run: mise run leakcheck
+        env:
+          ELODIN_ITEST_NEED_USERNS: "1"
       - if: failure()
         uses: ./.github/actions/core-dumps
         with:

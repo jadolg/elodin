@@ -62,34 +62,36 @@ Error :: enum u8 {
 	Setuid_Failed,
 	// Every call reported success and the process is still not who it should be.
 	Still_Privileged,
-	// No room to spell a user or group name for the lookup.
+	// No room to spell a user or group name, or to read its entry, for the lookup.
 	Out_Of_Memory,
+	// The entry, or a line read past on the way to it, does not fit `LOOKUP_MAX`.
+	Entry_Too_Large,
+	// The user or group database gave an error rather than an answer.
+	Lookup_Failed,
 }
 
 explain :: proc(err: Error) -> string {
-	switch err {
-	case .None:
-		return "no error"
-	case .Unknown_User:
-		return "no such user"
-	case .Unknown_Group:
-		return "no such group"
-	case .Id_Out_Of_Range:
-		return "a numeric user or group id is at most 4294967294"
-	case .Not_Permitted:
-		return "not running as root, so the identity cannot be changed"
-	case .Setgroups_Failed:
-		return "cannot clear the supplementary groups"
-	case .Setgid_Failed:
-		return "cannot change group"
-	case .Setuid_Failed:
-		return "cannot change user"
-	case .Still_Privileged:
-		return "the identity did not change despite every call reporting success"
-	case .Out_Of_Memory:
-		return "there is no memory to look the user or group up"
+	if err > max(Error) {
+		return "unknown error"
 	}
-	return "unknown error"
+	return EXPLANATIONS[err]
+}
+
+// Every `Error` must have one: the literal does not compile with any missing.
+@(private, rodata)
+EXPLANATIONS := [Error]string {
+	.None             = "no error",
+	.Unknown_User     = "no such user",
+	.Unknown_Group    = "no such group",
+	.Id_Out_Of_Range  = "a numeric user or group id is at most 4294967294",
+	.Not_Permitted    = "not running as root, so the identity cannot be changed",
+	.Setgroups_Failed = "cannot clear the supplementary groups",
+	.Setgid_Failed    = "cannot change group",
+	.Setuid_Failed    = "cannot change user",
+	.Still_Privileged = "the identity did not change despite every call reporting success",
+	.Out_Of_Memory    = "there is no memory to look the user or group up",
+	.Entry_Too_Large  = "an entry in the user or group database is over 1 MiB",
+	.Lookup_Failed    = "the user or group database could not be read",
 }
 
 is_root :: proc() -> bool {
@@ -124,13 +126,6 @@ resolve :: proc(user: string, group: string) -> (id: Identity, err: Error) {
 			return {}, .Id_Out_Of_Range
 		}
 		id.uid = posix.uid_t(uid)
-		// A numeric uid is allowed to have no account behind it — containers do
-		// this — but then there is no primary group to read, and picking one
-		// would be a silent decision about what the process can reach.
-		if gid, found := group_of_uid(id.uid); found {
-			id.gid = gid
-			have_gid = true
-		}
 	} else {
 		uid, gid, lerr := account_of_name(user)
 		if lerr != .None {
@@ -158,8 +153,16 @@ resolve :: proc(user: string, group: string) -> (id: Identity, err: Error) {
 		have_gid = true
 	}
 
+	// Only a numeric uid with no group comes here. It is allowed to have no
+	// account behind it — containers do this — but then there is no primary
+	// group to read, and picking one would be a silent decision about what the
+	// process can reach.
 	if !have_gid {
-		return {}, .Unknown_Group
+		gid, lerr := group_of_uid(id.uid)
+		if lerr != .None {
+			return {}, lerr
+		}
+		id.gid = gid
 	}
 	return id, .None
 }
@@ -188,60 +191,146 @@ into the wrong group, which is the one mistake this package exists to avoid, and
 one that leaves no trace of having happened.
 
 elodin resolves once at startup, before any event loop exists, so nothing in the
-running server races here today. The `_r` forms cost a stack buffer and remove
+running server races here. The `_r` forms cost a buffer and remove
 the possibility, rather than leaving it resting on the order the startup path
 happens to run in.
 
-A buffer too small for the entry is reported as not found: the caller turns that
-into `Unknown_User` or `Unknown_Group` and refuses to start, which is the right
-end for a lookup whose answer could not be read in full. Guessing a gid instead
-is what the whole file is written to avoid.
+Each call reads the entry into a buffer it is given, and says `ERANGE` when
+the entry does not fit, or when a longer line it reads past on the way does:
+glibc's `files` backend gives `ERANGE` for a name that is not there at all once
+one group in the file outgrows the buffer. About 240 members fill 4 KiB, which
+a site-wide `users` group or a directory-backed one passes. So the buffer starts
+at `LOOKUP_BUF` and doubles on `ERANGE` up to `LOOKUP_MAX`, which bounds what a
+hostile or broken database can make the process allocate; past it the answer is
+`Entry_Too_Large`. Any other errno is `Lookup_Failed`. Both refuse the start, as
+a missing name does, but neither reads as "no such user": the name is right and
+the operator should be looking at the database. Guessing a gid instead is what
+the whole file is written to avoid.
 */
 @(private)
 LOOKUP_BUF :: 4096
-
 @(private)
-group_of_uid :: proc(uid: posix.uid_t) -> (gid: posix.gid_t, found: bool) {
-	buf: [LOOKUP_BUF]byte
-	pw: posix.passwd
-	result: ^posix.passwd
-	if posix.getpwuid_r(uid, &pw, raw_data(buf[:]), len(buf), &result) != .NONE || result == nil {
-		return 0, false
+LOOKUP_MAX :: 1 << 20
+// `explain(.Entry_Too_Large)` spells it out.
+#assert(LOOKUP_MAX == 1024 * 1024)
+
+// One `_r` call into `buf`, keeping what it read in `state`: whether it found
+// the entry, or the errno it gave.
+@(private)
+Lookup_Call :: #type proc(state: rawptr, buf: []byte) -> (found: bool, errno: posix.Errno)
+
+// Run `call` with room enough for the entry, or say why not. Not found is
+// `found` false with `.None`; the caller knows which kind of name it was.
+@(private)
+look_up :: proc(call: Lookup_Call, state: rawptr) -> (found: bool, err: Error) {
+	for size := LOOKUP_BUF; ; size *= 2 {
+		buf, merr := make([]byte, size)
+		if merr != nil {
+			return false, .Out_Of_Memory
+		}
+		hit, errno := call(state, buf)
+		delete(buf)
+		switch {
+		case errno == .NONE:
+			return hit, .None
+		case errno != .ERANGE:
+			return false, .Lookup_Failed
+		case size >= LOOKUP_MAX:
+			return false, .Entry_Too_Large
+		}
 	}
-	return pw.pw_gid, true
 }
 
-// `.Unknown_User`, or `.Out_Of_Memory` with no room to spell `name`: glibc's
-// getpwnam_r crashes on a nil name.
+// The name or uid asked about, and what the entry said. The entry's strings
+// live in a buffer `look_up` frees, so only the ids are kept.
 @(private)
-account_of_name :: proc(name: string) -> (uid: posix.uid_t, gid: posix.gid_t, err: Error) {
-	buf: [LOOKUP_BUF]byte
+Account :: struct {
+	name: cstring,
+	uid:  posix.uid_t,
+	gid:  posix.gid_t,
+}
+
+@(private)
+passwd_by_uid :: proc(state: rawptr, buf: []byte) -> (found: bool, errno: posix.Errno) {
+	a := (^Account)(state)
 	pw: posix.passwd
 	result: ^posix.passwd
+	errno = posix.getpwuid_r(a.uid, &pw, raw_data(buf), len(buf), &result)
+	a.gid = pw.pw_gid
+	return result != nil, errno
+}
+
+@(private)
+passwd_by_name :: proc(state: rawptr, buf: []byte) -> (found: bool, errno: posix.Errno) {
+	a := (^Account)(state)
+	pw: posix.passwd
+	result: ^posix.passwd
+	errno = posix.getpwnam_r(a.name, &pw, raw_data(buf), len(buf), &result)
+	a.uid = pw.pw_uid
+	a.gid = pw.pw_gid
+	return result != nil, errno
+}
+
+@(private)
+group_by_name :: proc(state: rawptr, buf: []byte) -> (found: bool, errno: posix.Errno) {
+	a := (^Account)(state)
+	gr: posix.group
+	result: ^posix.group
+	errno = posix.getgrnam_r(a.name, &gr, raw_data(buf), len(buf), &result)
+	a.gid = gr.gr_gid
+	return result != nil, errno
+}
+
+// `uid`'s primary group: `.Unknown_Group` when it has no account to read one
+// from, or `look_up`'s errors.
+@(private)
+group_of_uid :: proc(uid: posix.uid_t) -> (gid: posix.gid_t, err: Error) {
+	a := Account{uid = uid}
+	found, lerr := look_up(passwd_by_uid, &a)
+	if lerr != .None {
+		return 0, lerr
+	}
+	if !found {
+		return 0, .Unknown_Group
+	}
+	return a.gid, .None
+}
+
+// `.Unknown_User`, `look_up`'s errors, or `.Out_Of_Memory` with no room to
+// spell `name`: glibc's getpwnam_r crashes on a nil name.
+@(private)
+account_of_name :: proc(name: string) -> (uid: posix.uid_t, gid: posix.gid_t, err: Error) {
 	cname, cerr := strings.clone_to_cstring(name, context.temp_allocator)
 	if cerr != nil {
 		return 0, 0, .Out_Of_Memory
 	}
-	if posix.getpwnam_r(cname, &pw, raw_data(buf[:]), len(buf), &result) != .NONE || result == nil {
+	a := Account{name = cname}
+	found, lerr := look_up(passwd_by_name, &a)
+	if lerr != .None {
+		return 0, 0, lerr
+	}
+	if !found {
 		return 0, 0, .Unknown_User
 	}
-	return pw.pw_uid, pw.pw_gid, .None
+	return a.uid, a.gid, .None
 }
 
-// `.Unknown_Group`, or `.Out_Of_Memory` as `account_of_name` gives it.
+// `.Unknown_Group`, or the errors `account_of_name` gives.
 @(private)
 gid_of_name :: proc(name: string) -> (gid: posix.gid_t, err: Error) {
-	buf: [LOOKUP_BUF]byte
-	gr: posix.group
-	result: ^posix.group
 	cname, cerr := strings.clone_to_cstring(name, context.temp_allocator)
 	if cerr != nil {
 		return 0, .Out_Of_Memory
 	}
-	if posix.getgrnam_r(cname, &gr, raw_data(buf[:]), len(buf), &result) != .NONE || result == nil {
+	a := Account{name = cname}
+	found, lerr := look_up(group_by_name, &a)
+	if lerr != .None {
+		return 0, lerr
+	}
+	if !found {
 		return 0, .Unknown_Group
 	}
-	return gr.gr_gid, .None
+	return a.gid, .None
 }
 
 /*

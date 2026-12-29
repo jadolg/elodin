@@ -222,6 +222,8 @@ run_cli_cases :: proc(r: ^Runner) {
 	}
 	end_case(r)
 
+	check_outsized_entries(r)
+
 	/*
 	`--check` opens no log file. Run as root it would otherwise create the file
 	as root, and the real start after it would find it already there and leave
@@ -508,4 +510,123 @@ run_shutdown_cases :: proc(r: ^Runner) {
 		}
 	}
 	end_case(r)
+}
+
+/*
+An account or group whose entry is over 4 KiB is still there (#948): about 240
+members fill that much. Nor is a name the database lists after such an entry
+missing, since glibc's `files` lookup reads past the long line to reach it.
+Neither is "no such user/group". An entry over the 1 MiB bound is refused as
+that, whichever lookup reads it, rather than read with an ever larger buffer.
+
+The binary reads copies of /etc/passwd and /etc/group with an outsized entry
+first, bound over the real ones in a private user and mount namespace, so the
+real files are never touched. Where that namespace cannot be made (a container
+under Docker's seccomp profile, or AppArmor refusing one to an unprivileged
+user) the cases skip, unless `NEED_USERNS_ENV` is set: CI sets it where it
+lifts AppArmor's restriction, so a runner that still refuses fails the case
+rather than passing it unrun.
+*/
+@(private = "file")
+check_outsized_entries :: proc(r: ^Runner) {
+	NAME :: "cli: --check resolves accounts past a passwd or group entry over 4 KiB"
+	mount, copied, bound := outsized_mounts(r, "elodin-big", 60123, 8000)
+	if copied && !bound && os.get_env(NEED_USERNS_ENV, context.temp_allocator) == "" {
+		skip_case(r, NAME, "cannot bind copies of /etc/passwd and /etc/group in a private user and mount namespace")
+		return
+	}
+	start_case(r, NAME)
+	ran :=
+		check(r, copied, "cannot make the copies of /etc/passwd and /etc/group") &&
+		check(r, bound, "%s is set, but a private user and mount namespace cannot bind the copies", NEED_USERNS_ENV)
+	if ran {
+		check_past_long_entries(r, mount)
+	}
+	end_case(r)
+	if ran {
+		check_entries_over_bound(r)
+	}
+}
+
+// A name before the long lines, the long entries themselves, a name after
+// them, and a bare uid whose primary group is read past them.
+@(private = "file")
+check_past_long_entries :: proc(r: ^Runner, mount: string) {
+	for server, i in ([]string{"user: root\n  group: root", "user: elodin-big\n  group: elodin-big", "user: elodin-after\n  group: elodin-after", "user: \"0\""}) {
+		res := check_in_namespace(r, mount, fmt.tprintf("outsized-%d", i), server)
+		check(r, res.ok && res.exit_code == 0, "server %q: exited %d: %q", server, res.exit_code, res.output)
+	}
+}
+
+// The bound, through each lookup: a user's name, a group's beside a bare uid
+// (whose account is then not read), and a bare uid's primary group. Each asks
+// for the outsized entry itself, which no libc can answer in less.
+@(private = "file")
+check_entries_over_bound :: proc(r: ^Runner) {
+	start_case(r, "cli: --check refuses a passwd or group entry over 1 MiB")
+	huge, copied, bound := outsized_mounts(r, "elodin-huge", 60125, 1100 * 1024)
+	if check(r, copied, "cannot make the outsized copies") && check(r, bound, "the namespace took the small copies but not these") {
+		for server, i in ([]string{"user: elodin-huge", "user: \"0\"\n  group: elodin-huge", "user: \"60125\""}) {
+			res := check_in_namespace(r, huge, fmt.tprintf("huge-%d", i), server)
+			check(r, res.ok && res.exit_code != 0, "server %q: exited %d: %q", server, res.exit_code, res.output)
+			check(r, strings.contains(res.output, "over 1 MiB"), "server %q: the bound was not given: %q", server, res.output)
+		}
+	}
+	end_case(r)
+}
+
+// `--check` on a configuration whose `server:` section is `server`, with the
+// copies `mount` binds in place of the real files.
+@(private = "file")
+check_in_namespace :: proc(r: ^Runner, mount: string, tag: string, server: string) -> Run_Result {
+	cfg, written := write_work_file(r, fmt.tprintf("check-%s.yaml", tag), fmt.tprintf("upstream:\n  servers: [1.1.1.1]\nserver:\n  %s\n", server))
+	if !check(r, written, "cannot write the configuration") {
+		return {}
+	}
+	script := fmt.tprintf("%s && grep -q '^elodin-after:' /etc/group && exec %s --config %s --check", mount, r.binary, cfg)
+	return run_command([]string{"unshare", "-rm", "sh", "-c", script}, nil, filepath.join({r.work_dir, fmt.tprintf("cli-%s.txt", tag)}, context.temp_allocator) or_else "")
+}
+
+/*
+The shell commands that bind the copies over the real files, whether the copies
+were written, and whether a namespace was seen to take them: each copy has an
+entry `name` of about `size` bytes first, and a name of the case's own last,
+`elodin-after`, since the host's names differ.
+*/
+@(private = "file")
+outsized_mounts :: proc(r: ^Runner, name: string, id: int, size: int) -> (mount: string, copied: bool, bound: bool) {
+	members := make([dynamic]string, 0, size / 11 + 1, context.temp_allocator)
+	for i in 0 ..< size / 11 + 1 {
+		append(&members, fmt.tprintf("member%04d", i))
+	}
+	big_group := fmt.tprintf("%s:x:%d:%s\n", name, id, strings.join(members[:], ",", context.temp_allocator))
+	big_user := fmt.tprintf("%s:x:%d:%d:%s:/nonexistent:/usr/sbin/nologin\n", name, id, id, strings.repeat("g", size, context.temp_allocator))
+	passwd_path, passwd_ok := outsized_copy(r, "/etc/passwd", name, big_user, "elodin-after:x:60124:60124::/nonexistent:/usr/sbin/nologin\n")
+	group_path, group_ok := outsized_copy(r, "/etc/group", name, big_group, "elodin-after:x:60124:\n")
+	if !passwd_ok || !group_ok {
+		return "", false, false
+	}
+	mount = fmt.tprintf("mount --bind %s /etc/passwd && mount --bind %s /etc/group", passwd_path, group_path)
+	probe := run_command([]string{"unshare", "-rm", "sh", "-c", mount}, nil, filepath.join({r.work_dir, fmt.tprintf("cli-%s-probe.txt", name)}, context.temp_allocator) or_else "")
+	return mount, true, probe.ok && probe.exit_code == 0
+}
+
+// Set (to anything) where the namespace the outsized-entry cases bind their
+// copies in must be available, so that a refusal fails them instead of
+// skipping them.
+NEED_USERNS_ENV :: "ELODIN_ITEST_NEED_USERNS"
+
+// `real` with `first` before its lines and `last` after them, in the work
+// directory under a name that `tag` keeps apart.
+@(private = "file")
+outsized_copy :: proc(r: ^Runner, real: string, tag: string, first: string, last: string) -> (path: string, ok: bool) {
+	data, err := os.read_entire_file(real, context.temp_allocator)
+	if err != nil {
+		return "", false
+	}
+	body := string(data)
+	if !strings.has_suffix(body, "\n") {
+		body = strings.concatenate({body, "\n"}, context.temp_allocator)
+	}
+	return write_work_file(r, fmt.tprintf("%s-%s", tag, filepath.base(real)), strings.concatenate({first, body, last}, context.temp_allocator))
 }
