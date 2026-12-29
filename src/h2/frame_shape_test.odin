@@ -24,22 +24,22 @@ SHAPE_CASES := []Shape_Case {
 	{name = "DATA on stream 0", h = {length = 1, type = .Data}, goaway = .Protocol_Error},
 	{name = "HEADERS on stream 0", h = {type = .Headers, flags = FLAG_END_HEADERS}, goaway = .Protocol_Error},
 	{name = "PING of 7 bytes", h = {length = 7, type = .Ping}, goaway = .Frame_Size_Error},
-	{name = "PING on a stream", h = {length = 8, type = .Ping, stream_id = 1}, goaway = .Protocol_Error},
+	{name = "PING on a stream", h = {length = PING_SIZE, type = .Ping, stream_id = 1}, goaway = .Protocol_Error},
 	{name = "SETTINGS of 5 bytes", h = {length = 5, type = .Settings}, goaway = .Frame_Size_Error},
-	{name = "SETTINGS ACK with a payload", h = {length = 6, type = .Settings, flags = FLAG_ACK}, goaway = .Frame_Size_Error},
+	{name = "SETTINGS ACK with a payload", h = {length = SETTING_SIZE, type = .Settings, flags = FLAG_ACK}, goaway = .Frame_Size_Error},
 	{name = "SETTINGS ACK on a stream", h = {type = .Settings, flags = FLAG_ACK, stream_id = 1}, goaway = .Protocol_Error},
-	{name = "SETTINGS on a stream", h = {length = 6, type = .Settings, stream_id = 1}, goaway = .Protocol_Error},
+	{name = "SETTINGS on a stream", h = {length = SETTING_SIZE, type = .Settings, stream_id = 1}, goaway = .Protocol_Error},
 	{name = "PRIORITY on stream 0", h = {length = 5, type = .Priority}, goaway = .Protocol_Error},
 	// A stream error in 6.3, made a connection error as 5.4 allows.
 	{name = "PRIORITY of 4 bytes", h = {length = 4, type = .Priority, stream_id = 1}, goaway = .Frame_Size_Error},
-	{name = "RST_STREAM on stream 0", h = {length = 4, type = .Rst_Stream}, goaway = .Protocol_Error},
+	{name = "RST_STREAM on stream 0", h = {length = RST_STREAM_SIZE, type = .Rst_Stream}, goaway = .Protocol_Error},
 	{name = "RST_STREAM of 5 bytes", h = {length = 5, type = .Rst_Stream, stream_id = 1}, goaway = .Frame_Size_Error},
 	{name = "GOAWAY on a stream", h = {length = 8, type = .Goaway, stream_id = 1}, goaway = .Protocol_Error},
 	{name = "GOAWAY of 7 bytes", h = {length = 7, type = .Goaway}, goaway = .Frame_Size_Error},
 	// The shapes that are right, so the cases above fail for their shape.
 	{name = "PRIORITY of 5 bytes", h = {length = 5, type = .Priority, stream_id = 1}, carries = true},
 	{name = "SETTINGS ACK, empty", h = {type = .Settings, flags = FLAG_ACK}, carries = true},
-	{name = "PING of 8 bytes", h = {length = 8, type = .Ping}, carries = true},
+	{name = "PING of 8 bytes", h = {length = PING_SIZE, type = .Ping}, carries = true},
 }
 
 // A zeroed payload of the case's length, as `read_frame` would hand over.
@@ -115,7 +115,7 @@ test_the_server_holds_the_preface_to_a_settings_frame :: proc(t: ^testing.T) {
 		answered: bool,
 	}
 	cases := []Case {
-		{"PING first", {length = 8, type = .Ping}, false},
+		{"PING first", {length = PING_SIZE, type = .Ping}, false},
 		{"SETTINGS ACK first", {type = .Settings, flags = FLAG_ACK}, false},
 		{"SETTINGS first", {type = .Settings}, true},
 	}
@@ -124,9 +124,9 @@ test_the_server_holds_the_preface_to_a_settings_frame :: proc(t: ^testing.T) {
 		allocator := track_allocations(&track)
 		ping := [PING_SIZE]u8{1, 2, 3, 4, 5, 6, 7, 8}
 		input := serve_input(
-			frame_bytes(row.first.type, row.first.flags, row.first.stream_id, make([]u8, row.first.length, context.temp_allocator)),
+			build_frame(row.first.type, row.first.flags, row.first.stream_id, make([]u8, row.first.length, context.temp_allocator)),
 			// A PING after it, answered only once the preface is whole.
-			frame_bytes(.Ping, 0, 0, ping[:]),
+			build_frame(.Ping, 0, 0, ping[:]),
 		)
 		defer delete(input)
 		h := serve_harness(input)
@@ -154,7 +154,7 @@ test_the_client_holds_the_server_preface_to_a_settings_frame :: proc(t: ^testing
 		refuse: bool,
 	}
 	cases := []Case {
-		{"PING first", {length = 8, type = .Ping}, true},
+		{"PING first", {length = PING_SIZE, type = .Ping}, true},
 		{"SETTINGS ACK first", {type = .Settings, flags = FLAG_ACK}, true},
 		{"SETTINGS first", {type = .Settings}, false},
 	}
@@ -162,7 +162,7 @@ test_the_client_holds_the_server_preface_to_a_settings_frame :: proc(t: ^testing
 		track: mem.Tracking_Allocator
 		allocator := track_allocations(&track)
 		// Not the temp arena, which `client_serve` frees after every frame.
-		input := bytes.concatenate({frame_bytes(row.first.type, row.first.flags, row.first.stream_id, make([]u8, row.first.length, context.temp_allocator))})
+		input := bytes.concatenate({build_frame(row.first.type, row.first.flags, row.first.stream_id, make([]u8, row.first.length, context.temp_allocator))})
 		defer delete(input)
 		h := serve_harness(input)
 		defer serve_harness_destroy(&h)

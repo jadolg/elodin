@@ -222,12 +222,19 @@ io_write_held :: proc(c: ^$C, buf: []u8) -> bool {
 	if c.io.write(c.io.user, buf) {
 		return true
 	}
+	close_locked(c)
+	return false
+}
+
+// Marks `c` closed and wakes every wait on it, a client's for a stream slot too.
+// Caller holds `c.mu`.
+@(private)
+close_locked :: proc(c: ^$C) {
 	sync.atomic_store(&c.closed, true)
 	loop.cond_broadcast(&c.cond)
 	when C == Client {
 		loop.cond_broadcast(&c.slot_cond)
 	}
-	return false
 }
 
 /*

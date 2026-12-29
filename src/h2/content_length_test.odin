@@ -138,8 +138,6 @@ test_a_response_is_held_to_its_content_length :: proc(t: ^testing.T) {
 			testing.expectf(t, s.reset && !s.done, "%s: done %v, reset %v; want it failed", row.what, s.done, s.reset)
 			testing.expectf(t, saw_frame(&log, .Rst_Stream, 1) && log.rst_code == .Protocol_Error, "%s: no RST_STREAM(PROTOCOL_ERROR)", row.what)
 		}
-		delete_key(&c.streams, 1)
-		client_stream_destroy(c, s)
 		client_done(t, c, &track, row.what, &log)
 	}
 
@@ -176,8 +174,6 @@ test_a_response_is_held_to_its_content_length :: proc(t: ^testing.T) {
 		if !row.malformed {
 			testing.expectf(t, s.status == 503 && s.retry_after == 30, "%s: head %d, retry-after %d, want 503 and 30 kept", row.what, s.status, s.retry_after)
 		}
-		delete_key(&c.streams, 1)
-		client_stream_destroy(c, s)
 		client_done(t, c, &track, row.what, &log)
 	}
 }
@@ -216,8 +212,6 @@ test_data_past_the_content_length_is_refused_at_once :: proc(t: ^testing.T) {
 		testing.expect(t, ok, "client: the connection was dropped")
 		testing.expectf(t, s.reset && !s.done, "client: done %v, reset %v before the stream ended; want it failed", s.done, s.reset)
 		testing.expect(t, saw_frame(&log, .Rst_Stream, 1) && log.rst_code == .Protocol_Error, "client: no RST_STREAM(PROTOCOL_ERROR)")
-		delete_key(&c.streams, 1)
-		client_stream_destroy(c, s)
 		client_done(t, c, &track, "client", &log)
 	}
 }
