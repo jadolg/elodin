@@ -71,8 +71,8 @@ a `Retry-After` on anything else or on an interim response, parks nothing.
 @(test)
 test_a_throttled_doh_h1_reply_parks_for_its_retry_after :: proc(t: ^testing.T) {
 	Row :: struct {
-		what:   string,
-		reply:  string,
+		what:    string,
+		reply:   string,
 		err:     Error,
 		window:  time.Duration,
 		by_date: bool,

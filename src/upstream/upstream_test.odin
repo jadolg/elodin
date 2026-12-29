@@ -1245,7 +1245,11 @@ open_reader :: proc(t: ^testing.T, reply: string, capacity := 8192, loc := #call
 		stop_http_mock(run)
 		return nil, false
 	}
-	set_or_fail(t, socket, .Receive_Timeout, 2 * time.Second, loc)
+	if serr := net.set_option(socket, .Receive_Timeout, 2 * time.Second); !testing.expectf(t, serr == nil, "cannot bound the reads: %v", serr, loc = loc) {
+		net.close(socket)
+		stop_http_mock(run)
+		return nil, false
+	}
 	rr = new(Reader_Run)
 	rr.http = run
 	rr.stream = Stream {
@@ -1577,7 +1581,9 @@ overrun_tcp_once :: proc(m: ^Overrun_Mock) {
 	for i in len(query) ..< len(msg) {
 		msg[i] = 0xAA
 	}
-	msg[2] |= 0x80
+	flags, _ := dns.peek_flags(msg) // lint:allow msg holds the header checked above
+	flags.qr = true
+	dns.put_flags(msg, flags)
 	_ = write_all_tcp(client, frame_tcp(msg)) // lint:allow a reply lost here fails the exchange under test
 }
 

@@ -748,11 +748,12 @@ test_a_refresh_keeps_to_the_family_it_holds :: proc(t: ^testing.T) {
 	_, v6 := addr.(net.IP6_Address)
 	testing.expectf(t, first_err == .None && v6, "a first lookup did not go on to AAAA: %v (%v)", addr, first_err)
 
-	// An entry about to lapse is still held for the floor by whoever finds it.
+	// An entry with less than the floor left is still held for the floor by
+	// whoever finds it. Half the floor, so it is still live when looked up.
 	sync.mutex_lock(&bootstrap_cache.mu)
 	entry, found := &bootstrap_cache.entries["family.invalid."]
 	if found {
-		entry.expires = loop.moment_add(loop.moment_now(), time.Millisecond)
+		entry.expires = loop.moment_add(loop.moment_now(), BOOTSTRAP_MIN_TTL / 2)
 	}
 	sync.mutex_unlock(&bootstrap_cache.mu)
 	if !testing.expect(t, found, "the first lookup's answer was not cached") {
