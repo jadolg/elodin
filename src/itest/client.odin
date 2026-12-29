@@ -417,7 +417,8 @@ tcp_pipeline_flood :: proc(tcp_port: int, query: []u8, count: int, drain := 700 
 	copies := make([][]u8, count, context.temp_allocator)
 	for i in 0 ..< count {
 		// A transaction ID of its own per query, as a real client would.
-		copies[i] = clone_with_id(query, []u8{u8(i >> 8), u8(i)}, context.temp_allocator)
+		copies[i] = clone_with_id(query, nil, context.temp_allocator)
+		dns.set_id_in_place(copies[i], u16(i))
 	}
 	// What did not go out is read as what was not answered.
 	_, _ = net.send_tcp(socket, frame_all(copies)) // lint:allow a send that fails is read as the answers that never came

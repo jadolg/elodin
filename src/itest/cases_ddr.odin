@@ -107,11 +107,15 @@ run_ddr_cases :: proc(r: ^Runner) {
 @(private = "file")
 svc_wire :: proc(alpn: string, port: int, dohpath: string) -> string {
 	b := make([dynamic]u8, context.temp_allocator)
-	append(&b, 0, 1, u8(len(alpn) >> 8), u8(len(alpn)))
+	dns.append_u16(&b, 1)
+	dns.append_u16(&b, u16(len(alpn)))
 	append(&b, alpn)
-	append(&b, 0, 3, 0, 2, u8(port >> 8), u8(port))
+	dns.append_u16(&b, 3)
+	dns.append_u16(&b, 2)
+	dns.append_u16(&b, u16(port))
 	if dohpath != "" {
-		append(&b, 0, 7, u8(len(dohpath) >> 8), u8(len(dohpath)))
+		dns.append_u16(&b, 7)
+		dns.append_u16(&b, u16(len(dohpath)))
 		append(&b, dohpath)
 	}
 	return string(b[:])

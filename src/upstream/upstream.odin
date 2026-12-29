@@ -1146,7 +1146,11 @@ response_matches :: proc(query, response: []u8) -> bool {
 	}
 
 	// A query with no question (a bare NOTIFY, say) has nothing to compare.
-	if qd, _ := dns.peek_qdcount(query); qd == 0 {
+	qd, counted := dns.peek_qdcount(query)
+	if !counted {
+		return false
+	}
+	if qd == 0 {
 		return true
 	}
 	/*
