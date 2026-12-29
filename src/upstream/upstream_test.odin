@@ -268,7 +268,8 @@ Http_Mock :: struct {
 
 /*
 How long a holding `Http_Mock` keeps a connection the client leaves open, and
-the idle bound `exchange_against` reads under against one: well inside the hold,
+the idle bound `exchange_against` reads under against one (and each read of
+`drain_request` waits under): well inside the hold,
 so a read past the end of the reply ends in `.Timeout` rather than at the
 mock's close, and far past the moment any reply takes to cross loopback.
 */
@@ -284,7 +285,9 @@ http_mock_once :: proc(m: ^Http_Mock) {
 		return
 	}
 	defer net.close(client)
-	drain_request(client)
+	if _, whole := drain_request(client); !whole {
+		return
+	}
 	_, _ = net.send_tcp(client, transmute([]u8)m.reply) // lint:allow a reply lost here fails the exchange under test
 	if m.hold {
 		if !mock_bound(client, HTTP_MOCK_HOLD) {
@@ -362,31 +365,218 @@ stop_http_mock :: proc(run: ^Http_Run) {
 }
 
 /*
-Read whatever the client has sent, before answering or hanging up.
+Read the request the client sent, to its end, before answering or hanging up.
 
 `close` on a socket with unread data in its receive buffer sends an RST rather
 than a FIN, and the two are different errors here: an RST is `IO_Error` where a
 FIN is `Peer_Closed`, which is the distinction half these tests are about. One
-`recv` does not drain it - `http_exchange` writes the headers and the body as
-separate sends, so the request arrives as two segments and the second is still
-in flight when the first is read.
+`recv` does not drain it - `http_exchange` writes the head and the body as
+separate sends, so the request arrives as two segments and the second may still
+be in flight when the first is read.
 
-Bounded by a quiet period rather than by parsing the request, because some of
-the callers here dial the mock and send nothing at all: whatever shape the
-client is, a short silence means it has finished.
+So the drain ends where the request says it does: at the blank line after its
+head, then `Content-Length` bytes on. Not at a silence, which a client stalled
+between its two sends breaks just as well (#949). A client that sends nothing
+and closes ends it at the close; `HTTP_MOCK_IDLE` bounds each read, so one that
+stalls and stays, before its request or inside it, ends there - a limit no test
+here waits on. `whole` says the request's own end was what ended it, and a mock
+answers only a whole request: one that ended any other way is a client that
+did not send what the test meant it to, and answering anyway would let that
+test pass on a reply to half a request.
 */
 @(private)
-drain_request :: proc(client: net.TCP_Socket) {
-	if !mock_bound(client, 50 * time.Millisecond) {
+drain_request :: proc(client: net.TCP_Socket) -> (read: int, whole: bool) {
+	if !mock_bound(client, HTTP_MOCK_IDLE) {
 		// Unbounded, the drain could wait on the client for good.
 		return
 	}
-	buf: [4096]u8
-	for {
-		n, err := net.recv_tcp(client, buf[:])
+	head: [MOCK_REQUEST_HEAD_MAX]u8
+	end := -1
+	for end < 0 {
+		if read == len(head) {
+			return
+		}
+		n, err := net.recv_tcp(client, head[read:])
 		if err != nil || n <= 0 {
 			return
 		}
+		read += n
+		end = strings.index(string(head[:read]), "\r\n\r\n")
+	}
+	// What of the body is still to come.
+	length, framed := request_content_length(string(head[:end]))
+	if !framed {
+		return
+	}
+	left := length - (read - end - 4)
+	buf: [4096]u8
+	for left > 0 {
+		n, err := net.recv_tcp(client, buf[:min(left, len(buf))])
+		if err != nil || n <= 0 {
+			return
+		}
+		read += n
+		left -= n
+	}
+	return read, true
+}
+
+// The most of a request head `drain_request` reads before it stops looking for
+// the end of one.
+@(private)
+MOCK_REQUEST_HEAD_MAX :: 16 * 1024
+
+// The `Content-Length` of the request whose head, up to its blank line, is
+// `head`; 0 when it has none, as a request with no body does. Not `ok` for a
+// head whose body this cannot measure, which no drain can end at: a length that
+// is no length a DNS message has, a second length, a `Transfer-Encoding` (the
+// client never sends one), or a field name ending in white space (RFC 9112 5.1).
+@(private)
+request_content_length :: proc(head: string) -> (length: int, ok: bool) {
+	rest := head
+	found := false
+	for line in strings.split_lines_iterator(&rest) {
+		colon := strings.index_byte(line, ':')
+		if colon < 0 {
+			continue
+		}
+		name := line[:colon]
+		if strings.has_suffix(name, " ") || strings.has_suffix(name, "\t") || dns.name_equal_fold(name, "transfer-encoding") {
+			return 0, false
+		}
+		if !dns.name_equal_fold(name, "content-length") {
+			continue
+		}
+		if found {
+			return 0, false
+		}
+		n := netx.parse_decimal(strings.trim_space(line[colon + 1:]), dns.MAX_MESSAGE) or_return
+		length, found = int(n), true
+	}
+	return length, true
+}
+
+@(private = "file")
+Drain_Case :: struct {
+	name:  string,
+	sends: []string,
+	// Slept before each send after the first, past the 50 ms of quiet the drain
+	// once took for the end of a request (#949).
+	delay: time.Duration,
+	whole: bool,
+}
+
+@(private = "file")
+Drain_Job :: struct {
+	socket: net.TCP_Socket,
+	read:   int,
+	whole:  bool,
+}
+
+/*
+The drain reads to the end the request declares, however late its body comes,
+and stops there with the client still connected, rather than at the client's
+close or the bound. A client that sends nothing and closes ends it with nothing
+read.
+*/
+@(test)
+test_drain_request_reads_to_the_end_of_the_request :: proc(t: ^testing.T) {
+	POST_HEAD :: "POST /dns-query HTTP/1.1\r\nHost: m\r\ncontent-length:  5 \r\n\r\n"
+	GET_HEAD :: "GET / HTTP/1.1\r\nHost: m\r\n\r\n"
+	cases := []Drain_Case {
+		{"a body sent late", {POST_HEAD, "hello"}, 200 * time.Millisecond, true},
+		{"a head sent in pieces", {"POST /dns-query HTTP/1.1\r\n", "Content-Length: 5\r\n\r", "\nhello"}, 100 * time.Millisecond, true},
+		{"one send", {POST_HEAD + "hello"}, 0, true},
+		{"no body", {GET_HEAD}, 0, true},
+		{"nothing", {}, 0, false},
+		// No length a drain can end at: not whole, rather than read to the
+		// bound or a close passed off as the request's end.
+		{"a chunked body", {"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"}, 0, false},
+	}
+	for c in cases {
+		if !drain_case(t, c) {
+			return
+		}
+	}
+}
+
+// One `Drain_Case` against a live drain; false when the case could not be set
+// up, which ends the table.
+@(private = "file")
+drain_case :: proc(t: ^testing.T, c: Drain_Case) -> bool {
+	// All of what was sent, which is all of one request.
+	want := 0
+	for s in c.sends {
+		want += len(s)
+	}
+	listener, bound, listening := testkit.listen_loopback(t)
+	if !listening {
+		return false
+	}
+	set_or_fail(t, listener, .Receive_Timeout, 3 * time.Second)
+	client, derr := dial_tcp_timeout(bound, 2 * time.Second)
+	if !testing.expectf(t, derr == .None, "%s: cannot dial: %v", c.name, derr) {
+		net.close(listener)
+		return false
+	}
+	server, _, aerr := net.accept_tcp(listener)
+	net.close(listener)
+	if !testing.expectf(t, aerr == nil, "%s: cannot accept: %v", c.name, aerr) {
+		net.close(client)
+		return false
+	}
+	job := Drain_Job {
+		socket = server,
+	}
+	drainer := must_start(t, thread.create_and_start_with_poly_data(&job, proc(j: ^Drain_Job) {j.read, j.whole = drain_request(j.socket)}))
+	for s, i in c.sends {
+		if i > 0 {
+			time.sleep(c.delay) // lint:allow the stall is the stimulus: the drain waits out any pace up to its bound
+		}
+		n, serr := net.send_tcp(client, transmute([]u8)s)
+		testing.expectf(t, serr == nil && n == len(s), "%s: send %d: %d bytes, %v", c.name, i, n, serr)
+	}
+	if len(c.sends) == 0 {
+		net.close(client)
+	}
+	// Joined with the client still open when it sent anything: a drain that
+	// waited for the close would end only at its bound, and not whole.
+	thread.join(drainer)
+	thread.destroy(drainer)
+	if len(c.sends) > 0 {
+		net.close(client)
+	}
+	net.close(server)
+	testing.expectf(t, job.read == want && job.whole == c.whole, "%s: drained %d bytes, whole %v; want %d, %v", c.name, job.read, job.whole, want, c.whole)
+	return true
+}
+
+/*
+The heads whose body the drain cannot measure are not `ok`, so it ends them not
+whole without waiting on a body: a length past any message (the cap, which a
+drain would otherwise wait out to its bound), a second length, a chunked body,
+and a name ending in white space, which would hide the length it names.
+*/
+@(test)
+test_request_content_length_refuses_what_it_cannot_measure :: proc(t: ^testing.T) {
+	Length_Case :: struct {
+		head:   string,
+		length: int,
+		ok:     bool,
+	}
+	cases := []Length_Case {
+		{"GET / HTTP/1.1\r\nHost: m", 0, true},
+		{"POST / HTTP/1.1\r\ncontent-LENGTH:  5 ", 5, true},
+		{"POST / HTTP/1.1\r\nContent-Length: 70000", 0, false},
+		{"POST / HTTP/1.1\r\nContent-Length: 5x", 0, false},
+		{"POST / HTTP/1.1\r\nContent-Length: 0\r\nContent-Length: 5", 0, false},
+		{"POST / HTTP/1.1\r\nTransfer-Encoding: chunked", 0, false},
+		{"POST / HTTP/1.1\r\nContent-Length : 5", 0, false},
+		{"POST / HTTP/1.1\r\nContent-Length\t: 5", 0, false},
+	}
+	for c in cases {
+		length, ok := request_content_length(c.head)
+		testing.expectf(t, length == c.length && ok == c.ok, "%q: %d, %v; want %d, %v", c.head, length, ok, c.length, c.ok)
 	}
 }
 
@@ -1263,7 +1453,7 @@ open_reader :: proc(t: ^testing.T, reply: string, capacity := 8192, loc := #call
 		buf    = make([dynamic]u8, 0, capacity),
 	}
 	// The mock reads a request before it answers.
-	if werr := stream_write(&rr.stream, []u8{'\n'}); !testing.expectf(t, werr == .None, "cannot send the mock its request: %v", werr, loc = loc) {
+	if werr := stream_write(&rr.stream, transmute([]u8)string("GET / HTTP/1.1\r\n\r\n")); !testing.expectf(t, werr == .None, "cannot send the mock its request: %v", werr, loc = loc) {
 		close_reader(rr)
 		return nil, false
 	}
@@ -3402,7 +3592,9 @@ trickle_mock_once :: proc(m: ^Trickle_Mock) {
 		return
 	}
 	defer net.close(client)
-	drain_request(client)
+	if _, whole := drain_request(client); !whole {
+		return
+	}
 	if len(m.head) > 0 {
 		if n, serr := net.send_tcp(client, transmute([]u8)m.head); serr != nil || n <= 0 {
 			return
@@ -3827,6 +4019,11 @@ test_a_zero_socket_timeout_is_still_no_timeout :: proc(t: ^testing.T) {
 		return
 	}
 	defer net.close(socket)
+	// The mock answers once it has read a request.
+	request := "GET / HTTP/1.1\r\n\r\n"
+	if n, serr := net.send_tcp(socket, transmute([]u8)request); !testing.expectf(t, serr == nil && n == len(request), "cannot send the mock its request: %d, %v", n, serr) {
+		return
+	}
 	set_socket_timeouts(socket, 0)
 	buf: [16]u8
 	// Through the call every transport reads with: the socket is non-blocking,
