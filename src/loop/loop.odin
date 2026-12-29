@@ -38,10 +38,14 @@ Loop :: struct {
 	// The scheduler's stack pointer while a fiber runs.
 	sched_sp:            rawptr,
 	current:             ^Fiber,
-	ready:               [dynamic]^Fiber,
-	// What `ready` is swapped into while a round runs it, so a fiber woken during
-	// the round waits for the next one.
-	running:             [dynamic]^Fiber,
+	/*
+	The fibers to run next round, in order, linked through `Fiber.ready_next`. A
+	list through the fibers rather than an array, so making one ready never
+	allocates: a wake that could fail for want of memory would leave its fiber
+	parked for good.
+	*/
+	ready_head:          ^Fiber,
+	ready_tail:          ^Fiber,
 	timers:              [dynamic]^Fiber,
 	fds:                 map[linux.Fd]^Fd_Watch,
 	// Live fibers, for `cancel_all`.
@@ -59,6 +63,12 @@ Loop :: struct {
 	warm_low:            int,
 	posted:              [dynamic]Post,
 	draining:            [dynamic]Post,
+	/*
+	The posts `posted` had no room for, kept on the fibers they are for (see
+	`owe_locked`) and on the loop, for `drain_posts`. Under `mu`.
+	*/
+	owed:                ^Fiber,
+	owed_cancel_all:     bool,
 	// Whether the eventfd has been written since the scheduler last drained it.
 	signalled:           bool,
 	stopping:            bool,
@@ -133,6 +143,11 @@ make_loop :: proc(allocator := context.allocator) -> (l: ^Loop, ok: bool) {
 		return nil, false
 	}
 	l = new(Loop, allocator)
+	if l == nil {
+		linux.close(wakefd)
+		linux.close(epfd)
+		return nil, false
+	}
 	l.epfd = epfd
 	l.wakefd = wakefd
 	l.clock = tick_now
@@ -143,8 +158,6 @@ make_loop :: proc(allocator := context.allocator) -> (l: ^Loop, ok: bool) {
 	l.allocator = allocator
 	l.ctx.allocator = allocator
 	l.fds = make(map[linux.Fd]^Fd_Watch, allocator)
-	l.ready = make([dynamic]^Fiber, allocator)
-	l.running = make([dynamic]^Fiber, allocator)
 	l.timers = make([dynamic]^Fiber, allocator)
 	l.posted = make([dynamic]Post, allocator)
 	l.draining = make([dynamic]Post, allocator)
@@ -188,8 +201,6 @@ destroy :: proc(l: ^Loop) {
 		free(w)
 	}
 	delete(l.fds)
-	delete(l.ready)
-	delete(l.running)
 	delete(l.timers)
 	delete(l.posted)
 	delete(l.draining)
@@ -228,7 +239,7 @@ run :: proc(l: ^Loop) {
 		ever, as a UDP reader under a flood does, would otherwise keep every
 		descriptor and timer on this loop from being looked at.
 		*/
-		busy := len(l.ready) > 0
+		busy := l.ready_head != nil
 		if !busy && stop_reached(l) {
 			return
 		}
@@ -334,8 +345,8 @@ fibers_alive :: proc(l: ^Loop) -> int {
 /*
 Start `fn(data)` on a fiber of `l`. From any thread, including `l`'s own fibers.
 
-Fails only when the loop is stopping or a stack cannot be mapped; `data` is then
-still the caller's. On success it belongs to `fn`, which runs on `l` - at the
+Fails only when the loop is stopping, or a stack cannot be mapped or its fiber
+allocated; `data` is then still the caller's. On success it belongs to `fn`, which runs on `l` - at the
 loop's next round when called from one of its own fibers, as soon as the loop
 notices the post otherwise.
 */
@@ -358,6 +369,9 @@ spawn :: proc(l: ^Loop, fn: proc(data: rawptr), data: rawptr) -> (h: Handle, ok:
 			l.free_cold = f.next
 		case:
 			f = new(Fiber, l.allocator)
+			if f == nil {
+				return {}, false
+			}
 			f.loop = l
 			f.heap_index = -1
 		}
@@ -403,7 +417,7 @@ spawn :: proc(l: ^Loop, fn: proc(data: rawptr), data: rawptr) -> (h: Handle, ok:
 	if tl_loop == l {
 		live_insert(l, f)
 		f.cancelled = l.cancelled_all
-		append(&l.ready, f)
+		ready_push(l, f)
 	} else {
 		post(l, Post{kind = .Start, fiber = f})
 	}
@@ -505,9 +519,48 @@ interrupt_local :: proc(l: ^Loop, f: ^Fiber, incarnation: u64, fd: linux.Fd) {
 @(private)
 post :: proc(l: ^Loop, p: Post) {
 	sync.mutex_lock(&l.mu)
-	append(&l.posted, p)
+	if _, err := append(&l.posted, p); err != nil {
+		owe_locked(l, p)
+	}
 	signal_locked(l)
 	sync.mutex_unlock(&l.mu)
+}
+
+/*
+Keep a post `posted` had no room for on the fiber it is for, or on the loop for
+`.Cancel_All`, so no post is lost for want of memory: a lost start, wake or
+cancel would leave its fiber unstarted or parked for good. Under `l.mu`.
+
+One of each kind per fiber is enough. Its token and incarnation only move on, and
+`wake_local` and `cancel_local` act only on the current ones, so of two wakes or
+two cancels the later one is the one that can still act; the same holds for an
+interrupt, whose fiber keeps one kept interrupt in any case (`Fiber.interrupt_fd`).
+*/
+@(private)
+owe_locked :: proc(l: ^Loop, p: Post) {
+	if p.kind == .Cancel_All {
+		l.owed_cancel_all = true
+		return
+	}
+	f := p.fiber
+	if f.owed == {} {
+		f.owed_next = l.owed
+		l.owed = f
+	}
+	newer := p.kind not_in f.owed
+	switch p.kind {
+	case .Start, .Cancel_All:
+	case .Wake:
+		f.owed_wake = p.value if newer else max(f.owed_wake, p.value)
+	case .Cancel:
+		f.owed_cancel = p.value if newer else max(f.owed_cancel, p.value)
+	case .Interrupt:
+		if newer || p.value >= f.owed_interrupt {
+			f.owed_interrupt = p.value
+			f.owed_interrupt_fd = p.fd
+		}
+	}
+	f.owed += {p.kind}
 }
 
 // Under `l.mu`. One eventfd write per batch of posts, not per post.
@@ -532,39 +585,91 @@ drain_posts :: proc(l: ^Loop) {
 	}
 	sync.mutex_unlock(&l.mu)
 	for p in l.draining {
-		switch p.kind {
-		case .Start:
-			live_insert(l, p.fiber)
-			// Or'd rather than set: a `cancel` made on this loop reaches the fiber
-			// at once, which may be before its start is drained here.
-			p.fiber.cancelled = p.fiber.cancelled || l.cancelled_all
-			append(&l.ready, p.fiber)
-		case .Wake:
-			wake_local(p.fiber, p.value, .Ready)
-		case .Cancel:
-			cancel_local(l, p.fiber, p.value)
-		case .Interrupt:
-			interrupt_local(l, p.fiber, p.value, p.fd)
-		case .Cancel_All:
-			l.cancelled_all = true
-			for f := l.live; f != nil; f = f.next {
-				cancel_local(l, f, f.incarnation)
-			}
-		}
+		run_post(l, p)
 	}
 	clear(&l.draining)
+	// After the queued ones, which were posted first. Under the lock, which
+	// nothing `run_post` does takes.
+	sync.mutex_lock(&l.mu)
+	defer sync.mutex_unlock(&l.mu)
+	for f := l.owed; f != nil; {
+		next := f.owed_next
+		owed := f.owed
+		f.owed, f.owed_next = {}, nil
+		if .Start in owed {
+			run_post(l, Post{kind = .Start, fiber = f})
+		}
+		if .Wake in owed {
+			run_post(l, Post{kind = .Wake, fiber = f, value = f.owed_wake})
+		}
+		if .Cancel in owed {
+			run_post(l, Post{kind = .Cancel, fiber = f, value = f.owed_cancel})
+		}
+		if .Interrupt in owed {
+			run_post(l, Post{kind = .Interrupt, fiber = f, value = f.owed_interrupt, fd = f.owed_interrupt_fd})
+		}
+		f = next
+	}
+	l.owed = nil
+	if l.owed_cancel_all {
+		l.owed_cancel_all = false
+		run_post(l, Post{kind = .Cancel_All})
+	}
 }
 
 @(private)
+run_post :: proc(l: ^Loop, p: Post) {
+	switch p.kind {
+	case .Start:
+		live_insert(l, p.fiber)
+		// Or'd rather than set: a `cancel` made on this loop reaches the fiber
+		// at once, which may be before its start is drained here.
+		p.fiber.cancelled = p.fiber.cancelled || l.cancelled_all
+		ready_push(l, p.fiber)
+	case .Wake:
+		wake_local(p.fiber, p.value, .Ready)
+	case .Cancel:
+		cancel_local(l, p.fiber, p.value)
+	case .Interrupt:
+		interrupt_local(l, p.fiber, p.value, p.fd)
+	case .Cancel_All:
+		l.cancelled_all = true
+		for f := l.live; f != nil; f = f.next {
+			cancel_local(l, f, f.incarnation)
+		}
+	}
+}
+
+/*
+Run the fibers that were ready when the round began. One made ready during the
+round goes on a fresh list and waits for the next: nothing puts a fiber still on
+the round's list there again, since only a parked fiber is woken, and the next
+is read before each runs.
+*/
+@(private)
 run_ready :: proc(l: ^Loop) {
-	l.ready, l.running = l.running, l.ready
-	for f in l.running {
+	f := l.ready_head
+	l.ready_head, l.ready_tail = nil, nil
+	for f != nil {
+		next := f.ready_next
 		switch_to_fiber(l, f)
 		if f.state == .Done {
 			fiber_recycle(l, f)
 		}
+		f = next
 	}
-	clear(&l.running)
+}
+
+// Put `f` last on the ready list. Loop thread only.
+@(private)
+ready_push :: proc(l: ^Loop, f: ^Fiber) {
+	f.ready_next = nil
+	if l.ready_tail != nil {
+		l.ready_tail.ready_next = f
+	} else {
+		l.ready_head = f
+	}
+	l.ready_tail = f
 }
 
 @(private)
@@ -741,7 +846,8 @@ deadline is none.
 `cancellable` is whether `cancel` ends this park: true for every wait on the
 outside world, false for acquiring a `Mutex`, which is never abandoned halfway,
 and for a `Cond`, whose callers would only wait again.
-A fiber already cancelled does not park at all.
+A fiber already cancelled does not park at all, and one whose deadline cannot be
+put in the timer heap for want of memory yields and returns `.Timeout`.
 
 A wake is a hint and never a promise: every caller re-checks what it was waiting
 for and parks again if it is not so. That is what lets a stale wake - a timer
@@ -762,8 +868,16 @@ park :: proc(deadline: Tick, cancellable := true) -> Wake_Reason {
 	if f.idle {
 		f.trim_at = time.tick_add(l.clock(), IDLE_TRIM_AFTER)
 	}
-	if deadline != (Tick{}) || f.trim_at != (Tick{}) {
-		timer_push(l, f)
+	if (deadline != (Tick{}) || f.trim_at != (Tick{})) && !timer_push(l, f) {
+		// No timer for want of memory: an idle park keeps its stack, and one with
+		// a deadline ends now, since nothing would end it when the deadline
+		// passed. After a yield, so a caller that parks again, as `sleep` does,
+		// lets the loop's other fibers run meanwhile rather than spinning.
+		f.trim_at = {}
+		if deadline != (Tick{}) {
+			yield()
+			return .Timeout
+		}
 	}
 	f.state = .Parked
 	f.cancellable = cancellable
@@ -808,7 +922,7 @@ wake_local :: proc(f: ^Fiber, token: u64, reason: Wake_Reason) {
 	}
 	f.state = .Ready
 	f.wake_reason = reason
-	append(&f.loop.ready, f)
+	ready_push(f.loop, f)
 }
 
 /*
@@ -824,7 +938,7 @@ yield :: proc() {
 	// Not `.Parked`: nothing may wake a fiber that is already on the ready list,
 	// or it would be on it twice.
 	f.state = .Yielded
-	append(&l.ready, f)
+	ready_push(l, f)
 	switch_to_scheduler(f)
 	f.token += 1
 }
@@ -954,11 +1068,15 @@ timer_down :: proc(h: []^Fiber, i: int) {
 	}
 }
 
+// False when the heap has no room for `f` and cannot grow.
 @(private)
-timer_push :: proc(l: ^Loop, f: ^Fiber) {
-	append(&l.timers, f)
+timer_push :: proc(l: ^Loop, f: ^Fiber) -> bool {
+	if _, err := append(&l.timers, f); err != nil {
+		return false
+	}
 	f.heap_index = len(l.timers) - 1
 	timer_up(l.timers[:], f.heap_index)
+	return true
 }
 
 @(private)

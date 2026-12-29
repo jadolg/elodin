@@ -18,8 +18,8 @@ Wait_Result :: enum u8 {
 	Cancelled,
 	// `interrupt` ended a wait to read the descriptor.
 	Interrupted,
-	// The descriptor cannot be waited on at all - not open, or not a kind epoll
-	// takes.
+	// The descriptor cannot be waited on at all - not open, not a kind epoll
+	// takes, or there is no memory to keep its waiters.
 	Failed,
 }
 
@@ -73,14 +73,14 @@ wait_fd :: proc(fd: linux.Fd, events: Events, deadline: Tick, interruptible := t
 		return .Interrupted
 	}
 	// Kept in `fds` once made, waited on or not, so a wait that parks allocates
-	// nothing; `destroy` frees them.
-	w := l.fds[fd]
+	// nothing once its descriptor has been waited on; `destroy` frees them.
+	w := watch_of(l, fd)
 	if w == nil {
-		w = new(Fd_Watch, l.allocator)
-		w.waiters = make([dynamic]Fd_Waiter, 0, 2, l.allocator)
-		l.fds[fd] = w
+		return .Failed
 	}
-	append(&w.waiters, Fd_Waiter{f, f.token, events, interruptible})
+	if _, err := append(&w.waiters, Fd_Waiter{f, f.token, events, interruptible}); err != nil {
+		return .Failed
+	}
 	if !watch_update(l, fd, w) {
 		// Those already parked here are on a registration that may be gone with
 		// the descriptor; woken as `dispatch_event` wakes them for the same failure.
@@ -100,6 +100,28 @@ wait_fd :: proc(fd: linux.Fd, events: Events, deadline: Tick, interruptible := t
 	case .Timeout, .None:
 	}
 	return .Timeout
+}
+
+// `fd`'s watch, made if it has none; nil when there is no memory to make it.
+@(private)
+watch_of :: proc(l: ^Loop, fd: linux.Fd) -> ^Fd_Watch {
+	if w := l.fds[fd]; w != nil {
+		return w
+	}
+	w := new(Fd_Watch, l.allocator)
+	if w == nil {
+		return nil
+	}
+	waiters, err := make([dynamic]Fd_Waiter, 0, 2, l.allocator)
+	if err == nil {
+		w.waiters = waiters
+		if _, err = map_insert(&l.fds, fd, w); err == nil {
+			return w
+		}
+	}
+	delete(waiters)
+	free(w, l.allocator)
+	return nil
 }
 
 /*

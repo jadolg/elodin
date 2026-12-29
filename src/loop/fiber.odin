@@ -72,6 +72,18 @@ Fiber :: struct {
 	locals:       [LOCALS_MAX]u8,
 	// Live fibers of the loop, for `cancel_all`; the free list reuses `next`.
 	next, prev:   ^Fiber,
+	// The next on the loop's ready list; see `Loop.ready_head`. Loop only.
+	ready_next:   ^Fiber,
+	/*
+	The posts owed this fiber that its loop's queue had no room for, one of each
+	kind, and the next fiber owed some; see `owe_locked`. Under the loop's `mu`.
+	*/
+	owed:              bit_set[Post_Kind; u8],
+	owed_next:         ^Fiber,
+	owed_wake:         u64,
+	owed_cancel:       u64,
+	owed_interrupt:    u64,
+	owed_interrupt_fd: linux.Fd,
 	asan_fake:    rawptr,
 }
 

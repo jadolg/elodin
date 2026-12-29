@@ -164,20 +164,21 @@ test_an_idle_parks_timer_fires_at_its_trim_or_its_deadline :: proc(t: ^testing.T
 		deadline   = time.tick_add(base, 3 * IDLE_TRIM_AFTER),
 		trim_at    = time.tick_add(base, IDLE_TRIM_AFTER),
 	}
-	timer_push(l, &late)
-	timer_push(l, &early)
+	testing.expect(t, timer_push(l, &late) && timer_push(l, &early), "a timer was not pushed")
 
 	expire_timers(l, time.tick_add(base, 20 * time.Millisecond))
-	testing.expect(t, len(l.ready) == 1 && l.ready[0] == &early, "the deadline before the trim did not wake its fiber")
+	ready := ready_list(l)
+	testing.expect(t, len(ready) == 1 && ready[0] == &early, "the deadline before the trim did not wake its fiber")
 	testing.expect_value(t, early.wake_reason, Wake_Reason.Timeout)
 
 	expire_timers(l, time.tick_add(base, 2 * IDLE_TRIM_AFTER))
-	testing.expect_value(t, len(l.ready), 1)
+	testing.expect_value(t, len(ready_list(l)), 1)
 	testing.expect(t, late.state == .Parked && late.heap_index == 0, "the trim did not leave its fiber parked in the heap")
 	testing.expect(t, late.trim_at == (Tick{}) && timer_due(&late) == late.deadline, "the trimmed park is not due on its deadline")
 
 	expire_timers(l, time.tick_add(base, 3 * IDLE_TRIM_AFTER))
-	testing.expect(t, len(l.ready) == 2 && l.ready[1] == &late, "the trimmed park was not woken on its deadline")
+	ready = ready_list(l)
+	testing.expect(t, len(ready) == 2 && ready[1] == &late, "the trimmed park was not woken on its deadline")
 	testing.expect_value(t, len(l.timers), 0)
 }
 
