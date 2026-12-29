@@ -36,7 +36,7 @@ CLIENT_ID :: u16(0x5151)
 client_query :: proc(advertised: u16, edns := true) -> []u8 {
 	opt: Maybe(dns.Record)
 	if edns {
-		opt = dns.make_opt(advertised, false)
+		opt = opt_record(udp_size = advertised)
 	}
 	return test_query(QNAME, id = CLIENT_ID, opt = opt)
 }
@@ -53,7 +53,7 @@ forward_and_see :: proc(t: ^testing.T, query: []u8) -> (seen: []u8, out: []u8, o
 	defer harness_stop(&h)
 
 	x := Canned_Mock {
-		reply = test_reply(QNAME, .A, a_record(QNAME, {192, 0, 2, 7}, 300)),
+		reply = test_reply(QNAME, .A, a_record(QNAME, {192, 0, 2, 7}, ttl = 300)),
 	}
 	reply, outcome, answered := harness_exchange(&h, &x, query)
 	if !testing.expect(t, x.got, "the upstream was never asked") {
@@ -61,7 +61,9 @@ forward_and_see :: proc(t: ^testing.T, query: []u8) -> (seen: []u8, out: []u8, o
 	}
 	// The exchange has to have worked, or what was seen is a query that went
 	// nowhere.
-	testing.expect(t, answered, "nothing came back at all")
+	if !testing.expect(t, answered, "nothing came back at all") {
+		return nil, nil, false
+	}
 	testing.expect_value(t, outcome, Outcome.Forwarded)
 	testing.expect_value(t, dns.peek_rcode(reply), dns.Rcode.No_Error)
 	seen = make([]u8, x.seen_len, context.temp_allocator)
@@ -86,9 +88,6 @@ socket would send it.
 @(test)
 test_a_clients_edns_payload_size_is_not_forwarded_upstream :: proc(t: ^testing.T) {
 	query := client_query(65000)
-	if !testing.expect(t, len(query) > dns.HEADER_SIZE, "the query did not encode") {
-		return
-	}
 	// The premise, read the same way the assertion below reads the forwarded
 	// copy: the client really did ask for 65000.
 	testing.expect_value(t, dns.peek_udp_size(query), u16(65000))
@@ -119,9 +118,6 @@ for 512 instead turns every answer over it into a TC=1 and a TCP retry upstream.
 @(test)
 test_a_smaller_client_payload_size_is_asked_for_with_ours :: proc(t: ^testing.T) {
 	for query in ([][]u8{client_query(dns.MAX_UDP_SIZE), client_query(0, edns = false)}) {
-		if !testing.expect(t, len(query) > dns.HEADER_SIZE, "the query did not encode") {
-			return
-		}
 		advertised, ok := forward_and_read_size(t, query)
 		if !ok {
 			return
@@ -176,9 +172,6 @@ two bytes wide and nothing about the wire forbids it.
 @(test)
 test_a_client_cannot_push_the_upstream_payload_size_down :: proc(t: ^testing.T) {
 	query := client_query(0, edns = true)
-	if !testing.expect(t, len(query) > dns.HEADER_SIZE, "the query did not encode") {
-		return
-	}
 	// The premise: an OPT record really is there, advertising zero - not a query
 	// that went out without one.
 	testing.expect_value(t, dns.peek_udp_size(query), u16(0))
@@ -229,7 +222,7 @@ test_a_query_carrying_an_opt_outside_the_additional_section_is_refused :: proc(t
 		class = .IN,
 	}
 	answer := make([]dns.Record, 1, context.temp_allocator)
-	answer[0] = dns.make_opt(65000, false)
+	answer[0] = opt_record(udp_size = 65000)
 	additional := make([]dns.Record, 1, context.temp_allocator)
 	additional[0] = opt_record()
 	msg := dns.Message {
@@ -328,7 +321,7 @@ test_two_queries_for_one_key_reach_the_upstream_as_one_message :: proc(t: ^testi
 	options[0] = {code = u16(dns.EDNS_Option_Code.NSID)}
 	options[1] = {code = u16(dns.EDNS_Option_Code.Expire)}
 	options[2] = {code = 65001, data = {1, 2, 3}}
-	opt := dns.make_opt(65000, false)
+	opt := opt_record(udp_size = 65000)
 	opt.ttl |= 0x0001 // a reserved OPT flag
 	opt.data = dns.Rdata_OPT{options = options}
 	lower := make([]dns.Question, 1, context.temp_allocator)

@@ -11,6 +11,16 @@ PROD, TEST, HTTP = "src/dns/x.odin", "src/dns/x_test.odin", "src/h2/x.odin"
 
 # (rules, path, line, rule expected to fire or None)
 LINES = [
+    (lint.ADDED, TEST, 'reply := test_reply(n, .A, a_record(n, {192, 0, 2, 7}, 300))', "positional-ttl"),
+    (lint.ADDED, TEST, 'answer := cname_record(n, target, ttl)', "positional-ttl"),
+    (lint.ADDED, TEST, 'reply := test_reply(n, .A, a_record(n, {192, 0, 2, 7}, ttl = 300))', None),
+    (lint.ADDED, TEST, 'reply := test_reply(n, .A, a_record(n, addr))', None),
+    (lint.ADDED, TEST, 'r := cname_record(n, target)', None),
+    (lint.ADDED, TEST, 'x := a_record(fmt.tprintf("%s.example.", n), {192, 0, 2, 1}, 300)', "positional-ttl"),
+    (lint.ADDED, TEST, 'x := a_record(n, addr_of(i), 300)', "positional-ttl"),
+    (lint.ADDED, TEST, 'x := cname_record(name_at(i), target, 300)', "positional-ttl"),
+    (lint.ADDED, TEST, 'x := cname_record(name_at(i), target, ttl = 300)', None),
+    (lint.ADDED, TEST, 'x := a_record(fmt.tprintf("%s.example.", n), {192, 0, 2, 1})', None),
     (lint.TREE, PROD, 'if strings.equal_fold(a, "DS") {', "equal-fold"),
     (lint.ADDED, "src/server/x.odin", 'data := [2]u8{u8(value >> 8), u8(value)}', "be16-by-hand"),
     (lint.ADDED, "src/server/x.odin", 'framed[0] = u8(len(response) >> 8)', "be16-by-hand"),

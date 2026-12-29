@@ -325,7 +325,9 @@ test_an_error_response_advertises_the_ceiling :: proc(t: ^testing.T) {
 	// A zone transfer is refused outright, and the refusal carries the OPT back.
 	query := client_query(CLIENT_ADVERTISED, QNAME, .AXFR, .IN)
 	out, outcome, ok := handle_query(&s, query, .UDP, TEST_CLIENT, context.temp_allocator)
-	testing.expect(t, ok, "the transfer request went unanswered")
+	if !testing.expect(t, ok, "the transfer request went unanswered") {
+		return
+	}
 	testing.expect_value(t, outcome, Outcome.Refused)
 	testing.expect_value(t, int(dns.peek_udp_size(out)), config.DEFAULT_MAX_UDP_RESPONSE)
 

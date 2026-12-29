@@ -74,7 +74,7 @@ a client's own advertised buffer.
 @(private = "file")
 mock_reply :: proc(edns := false, fillers := 0) -> []u8 {
 	answer := make([]dns.Record, 1 + fillers, context.temp_allocator)
-	answer[0] = a_record(QNAME, ANSWER_ADDR, 300)
+	answer[0] = a_record(QNAME, ANSWER_ADDR, ttl = 300)
 	for i in 0 ..< fillers {
 		txt := make([]string, 1, context.temp_allocator)
 		txt[0] = "0123456789abcdefghijklmnopqrstuvwxyz"
