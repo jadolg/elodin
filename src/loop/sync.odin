@@ -238,11 +238,6 @@ cond_wait :: proc {
 	cond_wait_loop,
 }
 
-cond_wait_with_timeout :: proc {
-	cond_wait_with_timeout_sync,
-	cond_wait_with_timeout_loop,
-}
-
 cond_wait_until :: proc {
 	cond_wait_until_sync,
 	cond_wait_until_loop,
@@ -256,26 +251,10 @@ cond_wait_loop :: proc(c: ^Cond, m: ^Mutex) {
 	_ = cond_block(c, nil, m, {})
 }
 
-// False when `d` passed before a signal arrived.
-cond_wait_with_timeout_sync :: proc(c: ^Cond, m: ^sync.Mutex, d: time.Duration) -> bool {
-	if d <= 0 {
-		return false
-	}
-	return cond_block(c, m, nil, time.tick_add(tick_now(), d))
-}
-
-cond_wait_with_timeout_loop :: proc(c: ^Cond, m: ^Mutex, d: time.Duration) -> bool {
-	if d <= 0 {
-		return false
-	}
-	return cond_block(c, nil, m, time.tick_add(tick_now(), d))
-}
-
 /*
-`cond_wait_with_timeout` to a deadline rather than for a duration, so a caller
-holding one deadline over several waits hands each of them that deadline and not
-one minted again from what was left of it. False when `deadline` passed before a
-signal arrived; a zero `deadline` is none.
+Wait on `c` until a signal, or `deadline`: one deadline, which a caller holding
+it over several waits hands to each of them. False when `deadline` passed before
+a signal arrived; a zero `deadline` is none.
 */
 cond_wait_until_sync :: proc(c: ^Cond, m: ^sync.Mutex, deadline: Tick) -> bool {
 	return cond_block(c, m, nil, deadline)
