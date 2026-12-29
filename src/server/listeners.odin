@@ -589,7 +589,15 @@ start_udp :: proc(s: ^Server, l: ^Listeners) -> bool {
 		}
 	}
 
-	l.udp = make([]Udp_Reader, len(sockets))
+	udp, uerr := make([]Udp_Reader, len(sockets))
+	if uerr != nil {
+		for open in sockets {
+			net.close(open)
+		}
+		logx.errorf("listeners.udp: no memory for the readers")
+		return false
+	}
+	l.udp = udp
 	for socket, i in sockets {
 		l.udp[i].socket = socket
 		// The reader's own; see `Udp_Reader.holds`.

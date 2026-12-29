@@ -242,3 +242,52 @@ listeners_parked :: proc(l: ^Listeners) -> bool {
 	}
 	return true
 }
+
+/*
+Starting every listener - UDP, TCP, DoT, DoH and the metrics endpoint - with one
+allocation refused, at each in turn: a refusal fails the start, or is recovered
+from with every listener open, and leaves nothing that `stop_listeners` and
+`destroy_listeners` do not release.
+*/
+@(test)
+test_listeners_started_without_memory_are_refused :: proc(t: ^testing.T) {
+	SWEEP_LIMIT :: 1_000
+	cert, key, ok := ensure_profile_certs(t)
+	if !ok {
+		return
+	}
+	cfg := arming_config(2)
+	cfg.listeners.dot = {enabled = true, address = "127.0.0.1", port = 0, cert_file = cert, key_file = key}
+	cfg.listeners.doh = {enabled = true, address = "127.0.0.1", port = 0, cert_file = cert, key_file = key, path = "/dns-query"}
+	for at in 1 ..= SWEEP_LIMIT {
+		tl: Test_Loop
+		if !testing.expect(t, start_test_loop(&tl), "no loop") {
+			return
+		}
+		s := Server {
+			cfg   = &cfg,
+			loops = tl.loops[:],
+		}
+		l: Listeners
+		f := testkit.Fail_Nth{backing = context.allocator, fail_at = at, fail_for = 1}
+		started: bool
+		{
+			context.allocator = testkit.fail_nth(&f)
+			started = start_listeners(&s, &l)
+		}
+		// Read before the stop closes them.
+		all_open := len(l.udp) == 2 && l.tcp_open && l.dot_open && l.doh_open && l.metrics_open
+		stop_listeners(&l)
+		stop_metrics(&l)
+		stop_test_loop(&tl)
+		destroy_listeners(&l)
+		if f.seen < at {
+			testing.expectf(t, started && all_open, "nothing refused, and the listeners did not all start (%d allocations)", f.seen)
+			return
+		}
+		// A refusal the start recovers from, as the connection table's first
+		// append does for its reserve, must leave every listener open.
+		testing.expectf(t, !started || all_open, "allocation %d refused, and the listeners started without all of them", at)
+	}
+	testing.fail_now(t, "the listeners never started")
+}
