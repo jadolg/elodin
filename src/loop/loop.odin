@@ -346,9 +346,9 @@ fibers_alive :: proc(l: ^Loop) -> int {
 Start `fn(data)` on a fiber of `l`. From any thread, including `l`'s own fibers.
 
 Fails only when the loop is stopping, or a stack cannot be mapped or its fiber
-allocated; `data` is then still the caller's. On success it belongs to `fn`, which runs on `l` - at the
-loop's next round when called from one of its own fibers, as soon as the loop
-notices the post otherwise.
+allocated; `data` is then still the caller's. On success it belongs to `fn`,
+which runs on `l` - at the loop's next round when called from one of its own
+fibers, as soon as the loop notices the post otherwise.
 */
 spawn :: proc(l: ^Loop, fn: proc(data: rawptr), data: rawptr) -> (h: Handle, ok: bool) {
 	f: ^Fiber
@@ -531,10 +531,13 @@ Keep a post `posted` had no room for on the fiber it is for, or on the loop for
 `.Cancel_All`, so no post is lost for want of memory: a lost start, wake or
 cancel would leave its fiber unstarted or parked for good. Under `l.mu`.
 
-One of each kind per fiber is enough. Its token and incarnation only move on, and
+One of each kind per fiber. Its token and incarnation only move on, and
 `wake_local` and `cancel_local` act only on the current ones, so of two wakes or
-two cancels the later one is the one that can still act; the same holds for an
-interrupt, whose fiber keeps one kept interrupt in any case (`Fiber.interrupt_fd`).
+two cancels the later one is the one that can still act. Of two interrupts the
+later is kept: the same for one descriptor, which is how the server interrupts a
+connection's fiber (on its socket), while one for another descriptor would leave
+a read of the first waiting for its deadline, as a fiber keeps only one kept
+interrupt (`Fiber.interrupt_fd`) in any case.
 */
 @(private)
 owe_locked :: proc(l: ^Loop, p: Post) {
@@ -614,7 +617,8 @@ drain_posts :: proc(l: ^Loop) {
 			run_post(l, Post{kind = .Cancel, fiber = f, value = f.owed_cancel})
 		}
 		if .Interrupt in kinds {
-			run_post(l, Post{kind = .Interrupt, fiber = f, value = f.owed_interrupt, fd = f.owed_interrupt_fd})
+			interrupt := Post{kind = .Interrupt, fiber = f, value = f.owed_interrupt, fd = f.owed_interrupt_fd}
+			run_post(l, interrupt)
 		}
 		f = next
 	}
