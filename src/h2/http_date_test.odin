@@ -152,12 +152,13 @@ test_a_date_without_room_is_empty :: proc(t: ^testing.T) {
 		if f.seen < n {
 			testing.expectf(t, refused > 0, "no refusal reached the date")
 			testing.expect_value(t, text, "Mon, 16 Nov 2026 14:41:03 GMT")
-			break
+			free_all(context.temp_allocator)
+			return
 		}
 		testing.expectf(t, text == "", "allocation %d refused: the date came back as %q", n, text)
 		refused += 1
 	}
-	free_all(context.temp_allocator)
+	testing.expectf(t, false, "still refused with its first %d allocations granted", MOST_ALLOCATIONS)
 }
 
 /*

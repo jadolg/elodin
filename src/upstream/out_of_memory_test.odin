@@ -836,7 +836,8 @@ test_a_redirect_without_room_is_not_followed :: proc(t: ^testing.T) {
 		testing.expect_value(t, err, Error.None)
 		testing.expectf(t, refused > 0, "no refusal reached the resolution")
 		testing.expect_value(t, target, WANT)
-		break
+		free_all(context.temp_allocator)
+		return
 	}
-	free_all(context.temp_allocator)
+	testing.expectf(t, false, "still refused with its first %d allocations granted", MOST_ALLOCATIONS)
 }
