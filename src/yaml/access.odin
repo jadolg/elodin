@@ -117,8 +117,8 @@ core_int :: proc(s: string) -> (i64, bool) {
 	case strings.has_prefix(s, "+"):
 		s = s[1:]
 	}
-	// Bounded digit by digit rather than through strconv, which also reads `_`
-	// separators and a sign that YAML 1.2 makes strings.
+	// Bounded without strconv, which also takes `_` separators, and a second
+	// sign or a base prefix after the one read here: strings in YAML 1.2.
 	limit := u64(max(i64)) + (1 if neg else 0)
 	if base == 10 {
 		v, in_range := netx.parse_decimal(s, limit)

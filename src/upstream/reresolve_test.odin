@@ -48,9 +48,10 @@ Ttl_Mock :: struct {
 	cname_only: bool,
 }
 
-// How long a `Ttl_Mock` with `done` set waits for the exchanges before it answers.
+// How long a `Ttl_Mock` with `done` set waits for the exchanges before it
+// answers: as long as a bootstrap query may wait for it.
 @(private = "file")
-TTL_MOCK_HOLD :: 5 * time.Second
+TTL_MOCK_HOLD :: BOOTSTRAP_TIMEOUT
 
 @(private = "file")
 ttl_mock_loop :: proc(m: ^Ttl_Mock) {
@@ -325,13 +326,17 @@ Refresher :: struct {
 	wire: []u8,
 	// Exchanges returned. Atomic.
 	done: int,
+	// Posted once every worker is started, so they arrive together.
+	go:   sync.Sema,
 }
 
 @(private = "file")
 refresher_worker :: proc(r: ^Refresher) {
-	// Past the mock's hold: the refresher's lookup runs on this deadline, and
-	// is answered only once every other worker has returned.
-	_, _ = exchange(r.u, r.wire, 2 * TTL_MOCK_HOLD, context.temp_allocator) // lint:allow the member is a port nothing listens on; the lookups are counted
+	sync.sema_wait(&r.go)
+	// The refresh's share of this is the whole of a bootstrap query's time,
+	// which the mock's hold may take: it answers once every other worker has
+	// returned.
+	_, _ = exchange(r.u, r.wire, REFRESH_SHARE * BOOTSTRAP_TIMEOUT, context.temp_allocator) // lint:allow the member is a port nothing listens on; the lookups are counted
 	sync.atomic_add(&r.done, 1)
 	free_all(context.temp_allocator)
 }
@@ -340,8 +345,8 @@ refresher_worker :: proc(r: ^Refresher) {
 Exchanges that arrive together past the TTL send one lookup to the bootstrap
 servers, not one each: the rest dial the address held meanwhile. The lookup is
 answered only once every other exchange has returned, so they all ran while it
-was in flight; exchanges that each waited on a lookup of their own would never
-return, and the answer would never be held for them.
+was in flight; exchanges that each waited on a lookup of their own would hold
+it until their share of the time ran out, and be counted asking.
 */
 @(test)
 test_one_exchange_refreshes_an_expired_address :: proc(t: ^testing.T) {
@@ -396,6 +401,7 @@ test_one_exchange_refreshes_an_expired_address :: proc(t: ^testing.T) {
 		w = thread.create_and_start_with_poly_data(&r, refresher_worker)
 		started += 1 if w != nil else 0
 	}
+	sync.sema_post(&r.go, started)
 	for w in workers {
 		if w != nil {
 			thread.join(w)

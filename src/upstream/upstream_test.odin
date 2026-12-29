@@ -253,7 +253,9 @@ test_race_worker_releases_its_scratch :: proc(t: ^testing.T) {
 An HTTP responder that serves exactly one connection and then returns.
 
 One connection is all any test here needs, and it keeps the mock free of the
-accept timeouts and stop flags a long-running loop would want.
+stop flag a long-running loop would want. Its accept is bounded by
+`start_http_mock`, so a client that never dials fails the test rather than
+hanging the join.
 */
 @(private)
 Http_Mock :: struct {
@@ -1120,11 +1122,11 @@ test_bootstrap_refresh_does_not_orphan_its_key :: proc(t: ^testing.T) {
 /*
 A chunk size too large to be an int must be refused, not narrowed.
 
-A header of sixteen `F`s is a valid u64 to `strconv.parse_u64_of_base`, and it
-turns negative on the way into `int`. A negative count slips past the body-size
-guard, walks the reader's position backwards and asks for a slice whose end
-precedes its start.
-The release build's bounds checks would stop that by killing the process a peer
+Read with `strconv.parse_u64_of_base`, a header of sixteen `F`s is a valid u64
+that turns negative on the way into `int`. A negative count slips past the
+body-size guard, walks the reader's position backwards and asks for a slice
+whose end precedes its start. `h2.parse_chunk_line` reads any size past the
+limit as `limit + 1` instead. The release build's bounds checks would stop that by killing the process a peer
 can reach; refusing the size is how it stays an error instead.
 */
 @(test)
@@ -1132,8 +1134,7 @@ test_chunk_size_too_large_is_refused :: proc(t: ^testing.T) {
 	CASES :: []string {
 		"FFFFFFFFFFFFFFFF\r\nxxxx\r\n0\r\n\r\n",
 		"8000000000000000\r\nxxxx\r\n0\r\n\r\n",
-		// Longer than 16 digits: past 64 bits, refused whatever value comes back
-		// beside the parser's failure.
+		// Longer than 16 digits: past 64 bits, and still read as past the limit.
 		"10000000000000001\r\nxxxx\r\n0\r\n\r\n",
 	}
 	for body in CASES {
@@ -2106,8 +2107,10 @@ test_redirect_allowed_refuses_downgrade_and_retarget :: proc(t: ^testing.T) {
 @(test)
 test_redirect_within_the_configured_scheme_is_followed :: proc(t: ^testing.T) {
 	// Stopped by the deferred calls, after the last read of the replies they
-	// hold; a fetch that never dials one fails at the end of its accept.
-	dest, dest_started := start_http_mock(t, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nrules")
+	// hold; a fetch that never dials one fails at the end of its accept, which
+	// outlasts the fetch so that a slow one is still answered.
+	TOTAL :: 10 * time.Second
+	dest, dest_started := start_http_mock(t, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nrules", accept = 2 * TOTAL)
 	if !dest_started {
 		return
 	}
@@ -2115,6 +2118,7 @@ test_redirect_within_the_configured_scheme_is_followed :: proc(t: ^testing.T) {
 	origin, origin_started := start_http_mock(
 		t,
 		fmt.tprintf("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:%d/list.txt\r\nContent-Length: 0\r\n\r\n", dest.bound.port),
+		accept = 2 * TOTAL,
 	)
 	if !origin_started {
 		return
@@ -2122,7 +2126,7 @@ test_redirect_within_the_configured_scheme_is_followed :: proc(t: ^testing.T) {
 	defer stop_http_mock(origin)
 
 	url := fmt.tprintf("http://127.0.0.1:%d/list.txt", origin.bound.port)
-	body, ferr := fetch_url(url, nil, 5 * time.Second, 10 * time.Second, context.temp_allocator)
+	body, ferr := fetch_url(url, nil, 5 * time.Second, TOTAL, context.temp_allocator)
 	testing.expectf(t, ferr == .None, "an in-scheme redirect was refused: %v", ferr)
 	testing.expect_value(t, string(body), "rules")
 }
