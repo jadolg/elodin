@@ -996,3 +996,18 @@ test_confine_refuses_memory_written_then_run_unless_off :: proc(t: ^testing.T) {
 		expect_passed(t, out, child = fmt.tprint(mode))
 	}
 }
+
+// A grant whose path the temp allocator has no room to spell is reported as
+// unopened for want of memory, and given no rule.
+@(test)
+test_a_grant_with_no_room_to_spell_its_path_is_unopened :: proc(t: ^testing.T) {
+	refused := testkit.Fail_Nth{fail_at = 1, fail_for = max(int)}
+	unopened: bool
+	errno: linux.Errno
+	{
+		context.temp_allocator = testkit.fail_nth(&refused)
+		unopened, errno = add_rule(-1, Grant{"/", READ_ACCESS}, READ_ACCESS)
+	}
+	testing.expect(t, refused.seen >= 1, "the path was never spelt")
+	testing.expectf(t, unopened && errno == .ENOMEM, "a grant with no room: unopened %v, %v", unopened, errno)
+}

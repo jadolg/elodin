@@ -62,6 +62,8 @@ Error :: enum u8 {
 	Setuid_Failed,
 	// Every call reported success and the process is still not who it should be.
 	Still_Privileged,
+	// No room to spell a user or group name for the lookup.
+	Out_Of_Memory,
 }
 
 explain :: proc(err: Error) -> string {
@@ -84,6 +86,8 @@ explain :: proc(err: Error) -> string {
 		return "cannot change user"
 	case .Still_Privileged:
 		return "the identity did not change despite every call reporting success"
+	case .Out_Of_Memory:
+		return "there is no memory to look the user or group up"
 	}
 	return "unknown error"
 }
@@ -128,9 +132,9 @@ resolve :: proc(user: string, group: string) -> (id: Identity, err: Error) {
 			have_gid = true
 		}
 	} else {
-		uid, gid, found := account_of_name(user)
-		if !found {
-			return {}, .Unknown_User
+		uid, gid, lerr := account_of_name(user)
+		if lerr != .None {
+			return {}, lerr
 		}
 		id.uid = uid
 		id.gid = gid
@@ -145,9 +149,9 @@ resolve :: proc(user: string, group: string) -> (id: Identity, err: Error) {
 			}
 			id.gid = posix.gid_t(gid)
 		} else {
-			gid, found := gid_of_name(group)
-			if !found {
-				return {}, .Unknown_Group
+			gid, lerr := gid_of_name(group)
+			if lerr != .None {
+				return {}, lerr
 			}
 			id.gid = gid
 		}
@@ -207,28 +211,37 @@ group_of_uid :: proc(uid: posix.uid_t) -> (gid: posix.gid_t, found: bool) {
 	return pw.pw_gid, true
 }
 
+// `.Unknown_User`, or `.Out_Of_Memory` with no room to spell `name`: glibc's
+// getpwnam_r crashes on a nil name.
 @(private)
-account_of_name :: proc(name: string) -> (uid: posix.uid_t, gid: posix.gid_t, found: bool) {
+account_of_name :: proc(name: string) -> (uid: posix.uid_t, gid: posix.gid_t, err: Error) {
 	buf: [LOOKUP_BUF]byte
 	pw: posix.passwd
 	result: ^posix.passwd
-	cname := strings.clone_to_cstring(name, context.temp_allocator)
-	if posix.getpwnam_r(cname, &pw, raw_data(buf[:]), len(buf), &result) != .NONE || result == nil {
-		return 0, 0, false
+	cname, cerr := strings.clone_to_cstring(name, context.temp_allocator)
+	if cerr != nil {
+		return 0, 0, .Out_Of_Memory
 	}
-	return pw.pw_uid, pw.pw_gid, true
+	if posix.getpwnam_r(cname, &pw, raw_data(buf[:]), len(buf), &result) != .NONE || result == nil {
+		return 0, 0, .Unknown_User
+	}
+	return pw.pw_uid, pw.pw_gid, .None
 }
 
+// `.Unknown_Group`, or `.Out_Of_Memory` as `account_of_name` gives it.
 @(private)
-gid_of_name :: proc(name: string) -> (gid: posix.gid_t, found: bool) {
+gid_of_name :: proc(name: string) -> (gid: posix.gid_t, err: Error) {
 	buf: [LOOKUP_BUF]byte
 	gr: posix.group
 	result: ^posix.group
-	cname := strings.clone_to_cstring(name, context.temp_allocator)
-	if posix.getgrnam_r(cname, &gr, raw_data(buf[:]), len(buf), &result) != .NONE || result == nil {
-		return 0, false
+	cname, cerr := strings.clone_to_cstring(name, context.temp_allocator)
+	if cerr != nil {
+		return 0, .Out_Of_Memory
 	}
-	return gr.gr_gid, true
+	if posix.getgrnam_r(cname, &gr, raw_data(buf[:]), len(buf), &result) != .NONE || result == nil {
+		return 0, .Unknown_Group
+	}
+	return gr.gr_gid, .None
 }
 
 /*
@@ -360,9 +373,13 @@ can_reopen :: proc(path: string, write: bool) -> bool {
 	return reopen_error(path, write) == .NONE
 }
 
-// Why `can_reopen` would say no: the error the open failed with, or NONE.
+// Why `can_reopen` would say no: the error the open failed with, ENOMEM with no
+// room to spell `path`, or NONE.
 reopen_error :: proc(path: string, write: bool) -> posix.Errno {
-	cpath := strings.clone_to_cstring(path, context.temp_allocator)
+	cpath, cerr := strings.clone_to_cstring(path, context.temp_allocator)
+	if cerr != nil {
+		return .ENOMEM
+	}
 	// NOCTTY as `logx.open_log` sets it: a tty opened here by a session leader
 	// would become its controlling terminal, and closing it does not undo that.
 	flags: posix.O_Flags = {.NONBLOCK, .CLOEXEC, .NOCTTY}

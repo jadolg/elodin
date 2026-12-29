@@ -378,3 +378,34 @@ test_can_reopen :: proc(t: ^testing.T) {
 	testing.expect(t, !os.exists(missing), "checking a missing file created it")
 }
 
+
+// A name the temp allocator has no room to spell is refused for want of memory,
+// not looked up: getpwnam_r and getgrnam_r given no name crash glibc.
+@(test)
+test_a_name_with_no_room_to_spell_it_is_refused :: proc(t: ^testing.T) {
+	refused := testkit.Fail_Nth{fail_at = 1, fail_for = max(int)}
+	user_err, group_err: Error
+	{
+		context.temp_allocator = testkit.fail_nth(&refused)
+		_, user_err = resolve("root", "")
+		_, group_err = resolve("0", "root")
+	}
+	testing.expectf(t, refused.seen == 2, "%d scratch allocations, want one per name", refused.seen)
+	testing.expectf(t, user_err == .Out_Of_Memory, "a user name with no room: %v", user_err)
+	testing.expectf(t, group_err == .Out_Of_Memory, "a group name with no room: %v", group_err)
+	testing.expect(t, explain(.Out_Of_Memory) != explain(.Unknown_User), "the refusal reads as no such user")
+}
+
+// A path the temp allocator has no room to spell cannot be opened again for want
+// of memory, not for the bad address a nil path would be.
+@(test)
+test_a_reopen_with_no_room_to_spell_the_path_is_out_of_memory :: proc(t: ^testing.T) {
+	refused := testkit.Fail_Nth{fail_at = 1, fail_for = max(int)}
+	err: posix.Errno
+	{
+		context.temp_allocator = testkit.fail_nth(&refused)
+		err = reopen_error("/dev/null", false)
+	}
+	testing.expect(t, refused.seen >= 1, "the path was never spelt")
+	testing.expectf(t, err == .ENOMEM, "a path with no room: %v", err)
+}

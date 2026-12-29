@@ -5,9 +5,11 @@ import "core:os"
 import "core:path/filepath"
 import "core:slice"
 import "core:strings"
+import "core:sys/linux"
 import "core:sys/posix"
 import "core:testing"
 import "elodin:config"
+import "elodin:testkit"
 
 // A scratch tree under /tmp: `dir`, a file `dir/real/file` and a symlink
 // `dir/link` to it, so a test sees a name and its target in two directories.
@@ -89,6 +91,57 @@ test_the_plan_grants_a_symlinked_logs_target_directory_only :: proc(t: ^testing.
 
 	plan, pinned = sandbox_plan(&cfg, tree.real_file, "", context.temp_allocator)
 	testing.expectf(t, plan.log_dir == "" && len(pinned) == 0, "logging to stderr: grants %q, pinned %v", plan.log_dir, pinned)
+}
+
+/*
+A symlinked log whose target cannot be spelt for want of memory grants nothing:
+not the link's own directory, which only a log not made yet falls back to, and
+not the directory of an empty target.
+*/
+@(test)
+test_a_log_that_cannot_be_resolved_for_want_of_memory_grants_nothing :: proc(t: ^testing.T) {
+	tree, ok := make_tree(t)
+	defer remove_tree(t, tree)
+	if !ok {
+		return
+	}
+	// The premise: with memory, the target's directory and only that.
+	dir, found := log_dir_of(tree.link, context.temp_allocator)
+	testing.expectf(t, found && dir == tree.real_dir, "log_dir_of(%s) = %q, %v; want %q", tree.link, dir, found, tree.real_dir)
+
+	// The link's name refused, its directory's not.
+	{
+		name_refused := testkit.Fail_Nth{fail_at = 1, fail_for = 1}
+		context.temp_allocator = testkit.fail_nth(&name_refused)
+		dir, found = log_dir_of(tree.link, context.allocator)
+		testing.expectf(t, name_refused.seen >= 1, "the link was never spelt")
+	}
+	testing.expectf(t, !found, "with no room to spell the link, the log grants %q", dir)
+	if found {
+		delete(dir)
+	}
+
+	// The resolved target refused its copy.
+	target_refused := testkit.Fail_Nth{backing = context.temp_allocator, fail_at = 1, fail_for = 1}
+	dir, found = log_dir_of(tree.link, testkit.fail_nth(&target_refused))
+	testing.expectf(t, target_refused.seen >= 1, "the target was copied %d times", target_refused.seen)
+	testing.expectf(t, !found, "with no room to copy the target, the log grants %q", dir)
+
+	// A log not made yet, whose name has no room to be looked at without
+	// following it: whether there is nothing there cannot be told.
+	not_yet := strings.concatenate({tree.real_dir, "/new.log"}, context.temp_allocator)
+	dir, found = log_dir_of(not_yet, context.temp_allocator)
+	testing.expectf(t, found && dir == tree.real_dir, "log_dir_of(%s) = %q, %v; want %q", not_yet, dir, found, tree.real_dir)
+	{
+		lstat_refused := testkit.Fail_Nth{fail_at = 2, fail_for = 1}
+		context.temp_allocator = testkit.fail_nth(&lstat_refused)
+		dir, found = log_dir_of(not_yet, context.allocator)
+		testing.expectf(t, lstat_refused.seen >= 2, "the name was spelt %d times, want the second refused", lstat_refused.seen)
+	}
+	testing.expectf(t, !found, "with no room to look at a log not made yet, it grants %q", dir)
+	if found {
+		delete(dir)
+	}
 }
 
 /*
@@ -180,6 +233,52 @@ test_the_plan_grants_only_a_regular_or_new_log :: proc(t: ^testing.T) {
 	for path in ([]string{tree.real_file, not_yet}) {
 		plan, pinned := sandbox_plan(&cfg, "/etc/elodin/elodin.yaml", path, context.temp_allocator)
 		testing.expectf(t, plan.log_dir == tree.real_dir && len(pinned) == 0, "a log at %s grants %q, pins %v, want %q", path, plan.log_dir, pinned, tree.real_dir)
+	}
+}
+
+/*
+A log name that is there but leads to no path - a descriptor link to a deleted
+file or a memfd, as `/dev/stdout` can be, or a dangling symlink - grants
+nothing. The name's own directory would be the descriptor table here and all of
+`/dev` for `/dev/stdout`; only a name with nothing at it falls back to the
+directory it would be made in.
+*/
+@(test)
+test_a_log_name_that_leads_to_no_path_grants_nothing :: proc(t: ^testing.T) {
+	tree, ok := make_tree(t)
+	defer remove_tree(t, tree)
+	if !ok {
+		return
+	}
+	deleted := strings.concatenate({tree.dir, "/deleted"}, context.temp_allocator)
+	cdeleted := strings.clone_to_cstring(deleted, context.temp_allocator)
+	fd := posix.open(cdeleted, {.CREAT, .RDWR, .CLOEXEC}, {.IRUSR, .IWUSR})
+	if !testing.expectf(t, fd >= 0, "cannot make %s: %v", deleted, posix.errno()) {
+		return
+	}
+	defer posix.close(fd)
+	if !testing.expectf(t, posix.unlink(cdeleted) == .OK, "cannot unlink %s: %v", deleted, posix.errno()) {
+		return
+	}
+	memfd, merr := linux.memfd_create("elodin-log", {.CLOEXEC})
+	if !testing.expectf(t, merr == .NONE, "cannot make a memfd: %v", merr) {
+		return
+	}
+	defer linux.close(memfd)
+	dangling := strings.concatenate({tree.dir, "/dangling"}, context.temp_allocator)
+	gone := strings.concatenate({tree.real_dir, "/gone"}, context.temp_allocator)
+	if err := os.symlink(gone, dangling); !testing.expectf(t, err == nil, "cannot link %s: %v", dangling, err) {
+		return
+	}
+
+	cfg := config.default_config()
+	cfg.server.sandbox = .Basic
+	for path in ([]string{fmt.tprintf("/proc/self/fd/%d", fd), fmt.tprintf("/proc/self/fd/%d", memfd), dangling}) {
+		// The premise: a regular file or nothing to `stat`, and no path to `realpath`.
+		_, why := resolve_why(path, context.temp_allocator)
+		testing.expectf(t, regular_or_missing(path) && why == .ENOENT, "premise: %s: regular or missing %v, realpath %v", path, regular_or_missing(path), why)
+		plan, pinned := sandbox_plan(&cfg, "/etc/elodin/elodin.yaml", path, context.temp_allocator)
+		testing.expectf(t, plan.log_dir == "" && len(pinned) == 0, "a log at %s grants %q, pins %v", path, plan.log_dir, pinned)
 	}
 }
 

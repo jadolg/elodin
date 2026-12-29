@@ -237,11 +237,15 @@ Grant :: struct {
 }
 
 // Add a rule for `g`, cut to what the ruleset handles and, on a file, to what a
-// file rule may hold. `unopened` when the path cannot be opened, which is the
-// path's doing, with why in `errno`; any other failure is Landlock's.
+// file rule may hold. `unopened` when the path cannot be opened - the path's
+// doing, or no room to spell it (ENOMEM) - with why in `errno`; any other
+// failure is Landlock's.
 @(private)
 add_rule :: proc(ruleset: linux.Fd, g: Grant, handled: Access_Set) -> (unopened: bool, errno: linux.Errno) {
-	cpath := strings.clone_to_cstring(g.path, context.temp_allocator)
+	cpath, cerr := strings.clone_to_cstring(g.path, context.temp_allocator)
+	if cerr != nil {
+		return true, .ENOMEM
+	}
 	fd, err := linux.open(cpath, {.PATH, .CLOEXEC})
 	if err != .NONE {
 		return true, err

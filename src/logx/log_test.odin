@@ -527,3 +527,21 @@ test_a_gate_opens_once_a_window_and_counts_what_it_held :: proc(t: ^testing.T) {
 	testing.expect(t, loud, "looking at a gate spent its window")
 	testing.expect_value(t, held, 1)
 }
+
+// A log path the temp allocator has no room to spell is refused for want of
+// memory, not handed to the open as no path at all.
+@(test)
+test_a_log_path_with_no_room_to_spell_it_is_refused :: proc(t: ^testing.T) {
+	refused := testkit.Fail_Nth{fail_at = 1, fail_for = max(int)}
+	err: os.Error
+	f: ^os.File
+	{
+		context.temp_allocator = testkit.fail_nth(&refused)
+		f, _, err = open_log("/dev/null", false)
+	}
+	if f != nil {
+		os.close(f)
+	}
+	testing.expect(t, refused.seen >= 1, "the path was never spelt")
+	testing.expectf(t, err == runtime.Allocator_Error.Out_Of_Memory, "a log path with no room: %v", err)
+}
