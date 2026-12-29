@@ -98,6 +98,11 @@ be only one (RFC 2181 section 10.1). Put other records on the name it points at.
 - a CNAME beside another record;
 - a host name the wire cannot carry, in `domain` or an answer: a label over 63
   bytes or a name over 255.
+- a TXT record over 64999 bytes of RDATA, or a rule whose records cannot all go
+  in one 65535-byte message. Each record is charged a 255-byte owner name and
+  its 10-byte header against the 65264 bytes left once the message's header and
+  a question of the longest name are written, so a TXT record within its own
+  limit always fits on its own.
 
 ## Reverse lookups
 

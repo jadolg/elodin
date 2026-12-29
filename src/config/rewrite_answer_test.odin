@@ -1,5 +1,6 @@
 package config
 
+import "core:fmt"
 import "core:strings"
 import "core:testing"
 import "elodin:dns"
@@ -498,6 +499,74 @@ test_a_rule_may_not_hold_more_than_a_message :: proc(t: ^testing.T) {
 	// A handful of the same records is fine, the limit being about hundreds.
 	ok_rules := rules_from(t, `["TXT one", "TXT two", "TXT three"]`)
 	testing.expect(t, len(ok_rules) == 1, "three TXT records should load")
+
+	free_all(context.temp_allocator)
+}
+
+// A quoted TXT answer whose RDATA is exactly `rdata` bytes: 255-byte strings,
+// each 256 with its length octet, and one shorter string for what is left.
+@(private = "file")
+txt_of_rdata :: proc(rdata: int) -> string {
+	assert(rdata > 0)
+	b := strings.builder_make(context.temp_allocator)
+	strings.write_string(&b, "'TXT")
+	for left := rdata; left > 0; {
+		n := min(left, 1 + dns.MAX_CHARACTER_STRING) - 1
+		strings.write_string(&b, " \"")
+		strings.write_string(&b, strings.repeat("x", n, context.temp_allocator))
+		strings.write_string(&b, "\"")
+		left -= 1 + n
+	}
+	strings.write_string(&b, "'")
+	return strings.to_string(b)
+}
+
+/*
+A record at the per-record limit loads, and the answer limit charges each
+record's header once (#907).
+
+A record of `MAX_RECORD_RDATA` is one `parse_txt_strings` holds to what always
+fits, so the answer it makes up on its own must not be refused for the header
+it already left room for. Two records are refused one byte past the answer's
+budget, and load at it.
+*/
+@(test)
+test_the_answer_limit_charges_each_record_header_once :: proc(t: ^testing.T) {
+	// The premise: a record of `MAX_RECORD_RDATA` fits a message at the longest
+	// owner and question name there can be, uncompressed.
+	label := strings.repeat("a", dns.MAX_LABEL_LEN, context.temp_allocator)
+	tail := strings.repeat("b", dns.MAX_NAME_WIRE - 3 * (1 + dns.MAX_LABEL_LEN) - 2, context.temp_allocator)
+	owner := strings.concatenate({label, ".", label, ".", label, ".", tail, "."}, context.temp_allocator)
+	strs := make([dynamic]string, context.temp_allocator)
+	for left := MAX_RECORD_RDATA; left > 0; {
+		n := min(left, 1 + dns.MAX_CHARACTER_STRING) - 1
+		append(&strs, strings.repeat("x", n, context.temp_allocator))
+		left -= 1 + n
+	}
+	m := dns.Message {
+		question = {{name = owner, type = .TXT, class = .IN}},
+		answer   = {{name = owner, type = .TXT, class = .IN, ttl = 300, data = dns.Rdata_TXT{strings = strs[:]}}},
+	}
+	wire, truncated, err := dns.encode_message(m, context.temp_allocator, compress = false)
+	if !testing.expectf(t, err == nil && !truncated, "premise: the record fits a message: err %v, truncated %v", err, truncated) {
+		return
+	}
+	testing.expect_value(t, len(wire), dns.MAX_MESSAGE)
+
+	rules := rules_from(t, strings.concatenate({"[", txt_of_rdata(MAX_RECORD_RDATA), "]"}, context.temp_allocator))
+	testing.expect(t, len(rules) == 1, "one record at the per-record limit should load")
+
+	// Two records, each charged the longest owner and its header, at the answer's
+	// budget and one byte past it.
+	headers := 2 * (dns.MAX_NAME_WIRE + dns.RECORD_FIXED_WIRE)
+	first := MAX_RECORD_RDATA - 1000
+	pair :: proc(first, second: int) -> string {
+		return strings.concatenate({"[", txt_of_rdata(first), ", ", txt_of_rdata(second), "]"}, context.temp_allocator)
+	}
+	at := rules_from(t, pair(first, MAX_ANSWER_BYTES - headers - first))
+	testing.expect(t, len(at) == 1, "two records at the answer's budget should load")
+	want := fmt.tprintf("come to about %d bytes, and one answer may be at most %d", MAX_ANSWER_BYTES + 1, MAX_ANSWER_BYTES)
+	expect_refused(t, answers_doc(pair(first, MAX_ANSWER_BYTES - headers - first + 1)), "rewrites[0].answers", want)
 
 	free_all(context.temp_allocator)
 }
