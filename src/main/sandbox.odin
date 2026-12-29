@@ -254,8 +254,9 @@ sandbox_plan :: proc(
 The directory a log at `file` is made in: that of the file it resolves to, or,
 not made yet, of the directory it would be made in, resolved. Never the name's
 own directory, which for `/dev/stdout` led to a regular file is all of `/dev`:
-Landlock judges the file reached, not the name. False, granting nothing, for a
-log there that does not resolve, for want of memory among other reasons.
+Landlock judges the file reached, not the name. False, granting nothing, where
+resolving `file` fails for any reason but there being nothing there: no room to
+spell it, for one.
 */
 @(private)
 log_dir_of :: proc(file: string, allocator := context.allocator) -> (string, bool) {

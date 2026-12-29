@@ -373,7 +373,8 @@ can_reopen :: proc(path: string, write: bool) -> bool {
 	return reopen_error(path, write) == .NONE
 }
 
-// Why `can_reopen` would say no: the error the open failed with, or NONE.
+// Why `can_reopen` would say no: the error the open failed with, ENOMEM with no
+// room to spell `path`, or NONE.
 reopen_error :: proc(path: string, write: bool) -> posix.Errno {
 	cpath, cerr := strings.clone_to_cstring(path, context.temp_allocator)
 	if cerr != nil {
