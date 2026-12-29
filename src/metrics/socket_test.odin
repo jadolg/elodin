@@ -4,7 +4,9 @@ import "core:net"
 import "core:os"
 import "core:sys/posix"
 import "core:testing"
+import "core:time"
 import "elodin:netx"
+import "elodin:testkit"
 
 /*
 The counter is the kernel's count of what it would not queue, exactly.
@@ -55,25 +57,35 @@ test_socket_drops_counts_what_the_kernel_would_not_queue :: proc(t: ^testing.T) 
 		}
 	}
 
-	if !testing.expect(t, net.set_blocking(receiver, false) == nil, "cannot make the receiver non-blocking") {
+	/*
+	Read until every datagram sent is accounted for, read or dropped. Loopback
+	hands each one to a per-CPU backlog the kernel may work through after
+	`send_udp` returns, so the queue is not settled the moment sending ends: each
+	read waits for the next datagram, and the whole is bounded and asserted.
+	*/
+	if serr := net.set_option(receiver, .Receive_Timeout, 100 * time.Millisecond); !testing.expectf(t, serr == nil, "cannot bound the receiver's wait: %v", serr) {
 		return
 	}
 	read := 0
+	dropped: u64
 	buf: [PAYLOAD]u8
+	began := time.tick_now()
 	for {
-		_, _, err := net.recv_udp(receiver, buf[:])
-		if err != nil {
+		counted, counted_ok := socket_drops(int(receiver))
+		if !testing.expect(t, counted_ok, "the drop counter could not be read during the flood") {
+			return
+		}
+		dropped = counted
+		if u64(read) + dropped >= SENT || time.tick_since(began) > testkit.ASLEEP_WAIT {
 			break
 		}
-		read += 1
-	}
-	dropped, after_ok := socket_drops(int(receiver))
-	if !testing.expect(t, after_ok, "the drop counter could not be read after the flood") {
-		return
+		if _, _, err := net.recv_udp(receiver, buf[:]); err == nil {
+			read += 1
+		}
 	}
 	// The premise: the queue really overflowed, so the figure below is not 0 = 0.
 	testing.expectf(t, read < SENT, "all %d datagrams fit the queue, so nothing was dropped to count", SENT)
-	testing.expect_value(t, dropped, u64(SENT - read))
+	testing.expectf(t, u64(read) + dropped == SENT, "%d read and %d counted dropped, of %d sent", read, dropped, SENT)
 }
 
 // A descriptor that is not a socket has no counter to report, and neither has

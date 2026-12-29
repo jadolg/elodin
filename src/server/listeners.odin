@@ -380,8 +380,9 @@ Udp_Reader :: struct {
 	ctx:      ^Udp_Context,
 	/*
 	Who still uses `socket`: the reader itself, until `stop_listeners` lets go of
-	it, and one for each query it started, until that query has answered. The
-	one that takes it to zero closes the socket (`release_udp_reader`).
+	it, one for each query it started, until that query has answered, and a
+	scrape reading its drop counter (`udp_reader_drops`). The one that takes it
+	to zero closes the socket (`release_udp_reader`).
 
 	So the socket closes as soon as nothing will read or answer on it - at
 	shutdown, once the reader has stopped and its last query has answered,

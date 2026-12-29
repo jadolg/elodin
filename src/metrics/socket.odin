@@ -14,8 +14,8 @@ Read from the socket itself with `SO_MEMINFO` (Linux 4.12), not from
 `/proc/net/udp`, whose last column is the same counter. That table is a
 `seq_file` handed out a page per `read`, and a socket opened or closed anywhere
 on the host between two reads shifts where the next page starts, so a line can
-be skipped: under socket churn about one read in thirty missed a socket that
-was there (#942). The descriptor names its socket and no other, so
+be skipped: with 300 sockets reopened in a loop, one scrape in ten missed a
+socket that was there (#942). The descriptor names its socket and no other, so
 `SO_REUSEPORT` readers sharing an address and port are told apart without
 matching on anything.
 
