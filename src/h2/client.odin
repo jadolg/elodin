@@ -317,7 +317,6 @@ client_serve :: proc(c: ^Client) {
 	}
 }
 
-
 @(private)
 client_send_preface :: proc(c: ^Client) -> bool {
 	// ENABLE_PUSH=0: a DNS client has no use for server push, and disabling it
@@ -926,7 +925,6 @@ client_content_matches :: proc(s: ^Client_Stream) -> bool {
 client_content_defined :: proc(s: ^Client_Stream) -> bool {
 	return !s.head && s.status != 204 && s.status != 304
 }
-
 
 // Nothing is sent on a connection already closed. INTERNAL_ERROR is what this
 // end sends where it has no room to go on, and `dry` records it for the

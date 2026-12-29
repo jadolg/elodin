@@ -7,14 +7,14 @@ import "core:time"
 
 /*
 Whether every post made to `l` before this has been drained: a fiber spawned
-now runs behind them, and is waited for.
+now runs behind them, and is waited for. `marker` is the caller's, alive until
+its `finish` joins the loop: a marker that outlasts WAIT still posts into it.
 */
 @(private = "file")
-drain_posts :: proc(t: ^testing.T, l: ^Loop, loc := #caller_location) -> bool {
-	marker: Probe
+posts_drained :: proc(t: ^testing.T, l: ^Loop, marker: ^Probe, loc := #caller_location) -> bool {
 	_, marked := spawn(l, proc(data: rawptr) {
 		sync.sema_post(&(^Probe)(data).done)
-	}, &marker)
+	}, marker)
 	if !testing.expect(t, marked, "no marker fiber", loc = loc) {
 		return false
 	}
@@ -104,7 +104,8 @@ test_interrupt_lands_on_the_next_read_of_its_descriptor :: proc(t: ^testing.T) {
 	testing.expect(t, sema_wait_with_timeout(&s.parked, WAIT), "the reader never started")
 	interrupt(h, a)
 	// Drained after the interrupt, posts being drained in order.
-	if !drain_posts(t, r.l) {
+	marker: Probe
+	if !posts_drained(t, r.l, &marker) {
 		return
 	}
 	sema_post(&s.go_on)
@@ -139,7 +140,8 @@ test_interrupt_spares_a_read_of_another_descriptor :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, sema_wait_with_timeout(&s.parked, WAIT), "the reader never started")
 	interrupt(h, b)
-	if !drain_posts(t, r.l) {
+	marker: Probe
+	if !posts_drained(t, r.l, &marker) {
 		return
 	}
 	_, werr := linux.write(b, transmute([]u8)string("ping"))
@@ -175,7 +177,8 @@ test_interrupt_spares_a_wait_that_is_not_a_read :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, sema_wait_with_timeout(&s.parked, WAIT), "the waiter never started")
 	interrupt(h, a)
-	if !drain_posts(t, r.l) {
+	marker: Probe
+	if !posts_drained(t, r.l, &marker) {
 		return
 	}
 	_, werr := linux.write(b, transmute([]u8)string("ping"))
@@ -218,10 +221,11 @@ test_interrupts_off_ends_no_read :: proc(t: ^testing.T) {
 		return
 	}
 	testing.expect(t, sema_wait_with_timeout(&s.parked, WAIT), "the reader never started")
+	marker: Probe
 	for step in 0 ..< 2 {
 		interrupt(h, a)
 		// Drained after the interrupt, posts being drained in order.
-		if !drain_posts(t, r.l) {
+		if !posts_drained(t, r.l, &marker) {
 			return
 		}
 		if step == 0 {

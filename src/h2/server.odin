@@ -553,7 +553,6 @@ read_preface :: proc(c: ^Conn) -> bool {
 	return string(buf[:]) == PREFACE
 }
 
-
 @(private)
 send_initial_settings :: proc(c: ^Conn) -> bool {
 	// HEADER_TABLE_SIZE, ENABLE_PUSH=0, MAX_CONCURRENT_STREAMS,
@@ -1688,7 +1687,7 @@ all its streams at once.
 MAX_BODY alone bounds a stream, not a connection: connection credit goes back
 as DATA arrives, and receive windows are not enforced against a peer anyway, so
 MAX_CONCURRENT streams each parked at MAX_BODY would pin 8 MiB a connection
-(#303), and a long :path on each as much without any body. Charged as the
+(#303), and a long :path on each would do as much without any body. Charged as the
 fields are decoded and the body buffered, released only when the stream is
 destroyed, so a request handed to a handler still counts until it is answered.
 Two maximal requests at once, where real DoH queries are a few hundred bytes. A
@@ -1696,7 +1695,6 @@ stream that would take the connection past it is refused with REFUSED_STREAM,
 which a client may retry (RFC 9113 8.7).
 */
 MAX_CONN_REQUEST :: 2 * (MAX_BODY + MAX_HEADER_LIST)
-
 
 // Adds `n` to `owed` and, once CREDIT_BATCH has built up, is `due` with the
 // connection WINDOW_UPDATE that pays it all back. Server and client alike.
@@ -1720,7 +1718,6 @@ stream_error :: proc(c: ^Conn, stream_id: u32, code: Error_Code) -> bool {
 	}
 	return rst_stream(c, stream_id, code)
 }
-
 
 // Whether `stream_id` is in Conn.reset_ids, struck off as well with `forget`.
 // Caller holds `c.mu`.
