@@ -48,6 +48,10 @@ Ttl_Mock :: struct {
 	cname_only: bool,
 }
 
+// How long a `Ttl_Mock` with `done` set waits for the exchanges before it answers.
+@(private = "file")
+TTL_MOCK_HOLD :: 5 * time.Second
+
 @(private = "file")
 ttl_mock_loop :: proc(m: ^Ttl_Mock) {
 	buf: [dns.MAX_UDP_SIZE]u8
@@ -71,7 +75,7 @@ ttl_mock_loop :: proc(m: ^Ttl_Mock) {
 		}
 		if now.done != nil {
 			reached :: proc(s: ^Ttl_Mock) -> bool {return sync.atomic_load(s.done) >= s.want}
-			held := testkit.wait_until(&now, reached, 5 * time.Second)
+			held := testkit.wait_until(&now, reached, TTL_MOCK_HOLD)
 			sync.mutex_lock(&m.mu)
 			m.held = held
 			sync.mutex_unlock(&m.mu)
@@ -325,7 +329,9 @@ Refresher :: struct {
 
 @(private = "file")
 refresher_worker :: proc(r: ^Refresher) {
-	_, _ = exchange(r.u, r.wire, time.Second, context.temp_allocator) // lint:allow the member is a port nothing listens on; the lookups are counted
+	// Past the mock's hold: the refresher's lookup runs on this deadline, and
+	// is answered only once every other worker has returned.
+	_, _ = exchange(r.u, r.wire, 2 * TTL_MOCK_HOLD, context.temp_allocator) // lint:allow the member is a port nothing listens on; the lookups are counted
 	sync.atomic_add(&r.done, 1)
 	free_all(context.temp_allocator)
 }

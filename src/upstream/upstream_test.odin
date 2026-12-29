@@ -1121,8 +1121,9 @@ test_bootstrap_refresh_does_not_orphan_its_key :: proc(t: ^testing.T) {
 A chunk size too large to be an int must be refused, not narrowed.
 
 A header of sixteen `F`s is a valid u64 to `strconv.parse_u64_of_base`, and it
-turns negative on the way into `int`. A negative count slips past the body-size guard, walks the
-reader's position backwards and asks for a slice whose end precedes its start.
+turns negative on the way into `int`. A negative count slips past the body-size
+guard, walks the reader's position backwards and asks for a slice whose end
+precedes its start.
 The release build's bounds checks would stop that by killing the process a peer
 can reach; refusing the size is how it stays an error instead.
 */

@@ -77,6 +77,8 @@ test_a_throttled_doh_h1_reply_parks_for_its_retry_after :: proc(t: ^testing.T) {
 		window:  time.Duration,
 		by_date: bool,
 	}
+	// The dated row's window runs from here, where its date is read.
+	dated := loop.moment_now()
 	at, built := time.time_to_datetime(time.time_add(loop.now(), 4 * time.Minute))
 	if !testing.expect(t, built, "cannot read the clock as a date") {
 		return
@@ -181,8 +183,13 @@ test_a_throttled_doh_h1_reply_parks_for_its_retry_after :: proc(t: ^testing.T) {
 			continue
 		}
 		testing.expectf(t, err == row.err, "%s: %v, want %v", row.what, err, row.err)
-		// A date has whole seconds, read off the wall clock before `before`.
-		expect_until(t, set, row.window, row.what, early = 2 * time.Second if row.by_date else 0)
+		if row.by_date {
+			// A date has whole seconds: up to one is dropped.
+			set.before = dated
+			expect_until(t, set, row.window, row.what, early = time.Second)
+		} else {
+			expect_until(t, set, row.window, row.what)
+		}
 		// One failure parks nothing; only the wait does.
 		testing.expectf(t, up == (row.window == 0), "%s: asked first %v, where the window is %v", row.what, up, row.window)
 	}
