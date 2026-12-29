@@ -1782,7 +1782,7 @@ test_a_context_without_room_is_not_built :: proc(t: ^testing.T) {
 }
 
 // A session with no room for its wrapper is refused, at either end, rather than
-// written through nil, and its `SSL` is released.
+// written through nil.
 @(test)
 test_a_session_without_room_is_not_built :: proc(t: ^testing.T) {
 	cctx, cerr := client_context(false)
