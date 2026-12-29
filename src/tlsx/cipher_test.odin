@@ -15,7 +15,7 @@ their own (`NID_kx_any`). The server picks by its own order (RFC 9325 section
 */
 @(test)
 test_tls12_offers_only_ecdhe_with_aead :: proc(t: ^testing.T) {
-	cert, key, have := ensure_certs()
+	cert, key, have := ensure_certs(t)
 	if !testing.expect(t, have, "no test certificate") {
 		return
 	}

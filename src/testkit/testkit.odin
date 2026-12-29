@@ -339,6 +339,28 @@ scratch_dir :: proc(t: ^testing.T, name: string, loc := #caller_location) -> (di
 	return
 }
 
+/*
+A `scratch_dir` that goes with the test: removed, and freed, when `t` ends, so the
+caller has nothing to clean up and must not free it. "" and false, with the test
+failed, where none could be made.
+*/
+test_scratch_dir :: proc(t: ^testing.T, name: string, loc := #caller_location) -> (dir: string, ok: bool) {
+	if dir, ok = scratch_dir(t, name, loc); !ok {
+		return
+	}
+	// On the heap, as `dir` is: a test may reset its temp allocator before it ends.
+	testing.cleanup(t, remove_scratch_dir, new_clone(dir, runtime.heap_allocator()))
+	return
+}
+
+@(private = "file")
+remove_scratch_dir :: proc(held: rawptr) {
+	dir := (^string)(held)
+	os.remove_all(dir^)
+	delete(dir^, runtime.heap_allocator())
+	free(dir, runtime.heap_allocator())
+}
+
 // The prefixes `scratch_dir` has swept this run, on the heap, so that no
 // test's tracking allocator sees them.
 @(private = "file")

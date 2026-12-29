@@ -1,6 +1,5 @@
 package server
 
-import "base:runtime"
 import "core:bytes"
 import "core:fmt"
 import "core:os"
@@ -18,70 +17,6 @@ what the endpoint refuses to do: sign for a name the certificate does not cover,
 sign the same thing twice, sign at a rate an attacker chooses, or hand out
 anything at all once the certificate it would be signed with has expired.
 */
-
-// This run's own directory for the pairs below, by pid, so two runs at once do
-// not race `openssl` over one set of files. It and the paths
-// in it are on the heap, not a test's tracked allocator: they outlive the test
-// that happens to make them.
-@(private = "file")
-cert_dir: string
-
-@(private = "file")
-cert_once: sync.Once
-@(private = "file")
-cert_path: string
-@(private = "file")
-key_path: string
-@(private = "file")
-cert_ok: bool
-
-/*
-Two certificates for the same names, so a test can rotate from one to the other
-and tell which one signed.
-*/
-@(private = "file")
-second_cert_path: string
-@(private = "file")
-second_key_path: string
-/*
-A wildcard pair, for the cases about a client asking for many distinct
-authorities.
-
-With the port bounded to the ones this listener answers on, a certificate naming
-three hosts can only be asked about a handful of authorities - not enough to fill
-a cache, let alone flood one. A wildcard SAN is the shape that still can, and so
-the one the cache's eviction order and the signing budget have to be tested
-against.
-*/
-@(private = "file")
-wild_cert_path: string
-@(private = "file")
-wild_key_path: string
-
-@(private = "file")
-generate_certs :: proc() {
-	testkit.sweep_private_dirs(CERT_DIR_PREFIX)
-	made: bool
-	if cert_dir, made = testkit.private_dir(CERT_DIR_PREFIX); !made {
-		return
-	}
-	cert_path = fmt.aprintf("%s/cert.pem", cert_dir, allocator = runtime.heap_allocator())
-	key_path = fmt.aprintf("%s/key.pem", cert_dir, allocator = runtime.heap_allocator())
-	second_cert_path = fmt.aprintf("%s/cert2.pem", cert_dir, allocator = runtime.heap_allocator())
-	second_key_path = fmt.aprintf("%s/key2.pem", cert_dir, allocator = runtime.heap_allocator())
-	if !make_cert(cert_path, key_path) {
-		return
-	}
-	if !make_cert(second_cert_path, second_key_path) {
-		return
-	}
-	wild_cert_path = fmt.aprintf("%s/wild.pem", cert_dir, allocator = runtime.heap_allocator())
-	wild_key_path = fmt.aprintf("%s/wild-key.pem", cert_dir, allocator = runtime.heap_allocator())
-	if !make_cert(wild_cert_path, wild_key_path, "*.elodin.test") {
-		return
-	}
-	cert_ok = true
-}
 
 @(private = "file")
 make_cert :: proc(cert, key: string, name := "") -> bool {
@@ -132,19 +67,40 @@ make_cert :: proc(cert, key: string, name := "") -> bool {
 	return werr == nil && state.exit_code == 0
 }
 
-// The test certificate and its key, generated once per run: a second
-// generation would be a second `openssl` racing the first over its output
-// files. Fails `t` when openssl could not make it.
-ensure_profile_certs :: proc(t: ^testing.T, loc := #caller_location) -> (cert, key: string, ok: bool) {
-	sync.once_do(&cert_once, generate_certs)
-	testing.expect(t, cert_ok, "no certificate available and openssl could not make one", loc = loc)
-	return cert_path, key_path, cert_ok
+/*
+A certificate and its key, made by `openssl` in a `testkit.test_scratch_dir` of
+the test's own: no test reads a pair another is writing, and the pair goes when
+the test ends. `name`, when given, is the one name the certificate covers.
+Fails `t` when openssl could not make it.
+*/
+ensure_profile_certs :: proc(t: ^testing.T, name := "", loc := #caller_location) -> (cert, key: string, ok: bool) {
+	dir: string
+	if dir, ok = testkit.test_scratch_dir(t, CERT_DIR_NAME, loc); !ok {
+		return
+	}
+	cert = fmt.tprintf("%s/cert.pem", dir)
+	key = fmt.tprintf("%s/key.pem", dir)
+	ok = make_cert(cert, key, name)
+	testing.expect(t, ok, "openssl could not make a certificate", loc = loc)
+	return
 }
 
-// Where each run's certificate directory goes: its pid and a random suffix
-// appended.
+/*
+The name a wildcard pair covers, for the cases about a client asking for many
+distinct authorities.
+
+With the port bounded to the ones this listener answers on, a certificate naming
+three hosts can only be asked about a handful of authorities - not enough to fill
+a cache, let alone flood one. A wildcard SAN is the shape that still can, and so
+the one the cache's eviction order and the signing budget have to be tested
+against.
+*/
 @(private = "file")
-CERT_DIR_PREFIX :: "/tmp/elodin-server-profile-test-"
+WILDCARD_NAME :: "*.elodin.test"
+
+// The name of each pair's `testkit.test_scratch_dir`.
+@(private = "file")
+CERT_DIR_NAME :: "elodin-server-profile-test"
 
 // How many profiles `p`'s cache holds.
 @(private = "file")
@@ -166,12 +122,9 @@ number of hosts signable - which is what the cache and the budget have to hold
 up under.
 */
 make_test_signer :: proc(t: ^testing.T, wildcard := false) -> (p: ^Profile_Signer, ctx: ^tlsx.Context, ok: bool) {
-	cert, key, cok := ensure_profile_certs(t)
+	cert, key, cok := ensure_profile_certs(t, WILDCARD_NAME if wildcard else "")
 	if !cok {
 		return nil, nil, false
-	}
-	if wildcard {
-		cert, key = wild_cert_path, wild_key_path
 	}
 	tctx, err := tlsx.server_context(cert, key)
 	if err != .None {
@@ -388,7 +341,12 @@ test_profile_cache_is_dropped_when_the_certificate_rotates :: proc(t: ^testing.T
 	}
 	testing.expect_value(t, sync.atomic_load(&p.signed_total), u64(1))
 
-	fresh, ferr := tlsx.server_context(second_cert_path, second_key_path)
+	// A second pair for the same names, so the signature tells which one signed.
+	second_cert, second_key, sok := ensure_profile_certs(t)
+	if !sok {
+		return
+	}
+	fresh, ferr := tlsx.server_context(second_cert, second_key)
 	if ferr != .None {
 		testing.expectf(t, false, "no replacement context: %v", ferr)
 		return

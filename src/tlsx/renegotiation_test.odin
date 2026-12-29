@@ -16,7 +16,7 @@ total_renegotiations :: proc(ssl: ^SSL) -> int {
 
 @(test)
 test_every_context_refuses_renegotiation :: proc(t: ^testing.T) {
-	cert, key, have := ensure_certs()
+	cert, key, have := ensure_certs(t)
 	if !testing.expect(t, have, "no certificate available and openssl could not make one") {
 		return
 	}
@@ -78,7 +78,7 @@ server that insists on it then ends the session, which is the server's choice.
 */
 @(test)
 test_the_client_does_not_renegotiate_at_the_servers_request :: proc(t: ^testing.T) {
-	cert, key, have := ensure_certs()
+	cert, key, have := ensure_certs(t)
 	if !testing.expect(t, have, "no certificate available and openssl could not make one") {
 		return
 	}
