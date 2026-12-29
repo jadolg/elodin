@@ -150,6 +150,44 @@ test_a_validator_started_without_memory_is_refused :: proc(t: ^testing.T) {
 	testing.fail_now(t, "the validator never started")
 }
 
+/*
+An anchor refused memory while it is parsed is told apart from one that cannot
+be read, at every allocation the parse makes on either allocator: the first is
+logged as no memory, and only the second sends the operator to the file.
+*/
+@(test)
+test_an_anchor_parsed_without_memory_is_not_called_unreadable :: proc(t: ^testing.T) {
+	LINE :: "corp.example. 3600 IN DS 12345 8 2 E06D44B80B8F1D39A95C0B0D7C65D08458E880409BBC683457104237C7F8EC8D"
+	_, bad_ok, bad_dry := parse_anchor_watched("corp.example. IN DS 12345 8 2 nothex")
+	testing.expect(t, !bad_ok && !bad_dry, "a malformed anchor was not called unreadable")
+	for scratch in ([]bool{false, true}) {
+		for at in 1 ..= SWEEP_LIMIT {
+			f := testkit.Fail_Nth {
+				backing  = context.temp_allocator if scratch else context.allocator,
+				fail_at  = at,
+				fail_for = 1,
+			}
+			anchor: dnssec.Trust_Anchor
+			ok, dry: bool
+			{
+				// Set here rather than in an `if`, whose block would take the
+				// change back with it.
+				context.temp_allocator = testkit.fail_nth(&f) if scratch else context.temp_allocator
+				context.allocator = context.allocator if scratch else testkit.fail_nth(&f)
+				anchor, ok, dry = parse_anchor_watched(LINE)
+			}
+			if ok {
+				dnssec.destroy_trust_anchor(anchor)
+			}
+			if f.seen < at {
+				testing.expectf(t, ok && !dry && at > 1, "nothing refused (scratch %v), and the anchor did not parse cleanly", scratch)
+				break
+			}
+			testing.expectf(t, ok || dry, "allocation %d refused (scratch %v), and the anchor was called unreadable", at, scratch)
+		}
+	}
+}
+
 @(test)
 test_a_cache_without_memory_fails_the_build :: proc(t: ^testing.T) {
 	cfg, ok := load(t, BUILT_CHANGED)

@@ -412,8 +412,9 @@ h2_shed :: proc(
 	hc: ^h2.Conn,
 	req: ^h2.Request,
 	max_pending: int,
-	// Whether the bound was not what refused it: a stack that could not be
-	// mapped, which raising `max_pending` would only make more of.
+	// Whether the bound was not what refused it: a stack, or the memory to
+	// track the request, that the OS would not give, which raising
+	// `max_pending` would only make more of.
 	spawn_failed := false,
 ) {
 	// Counted as a query the server dropped only when it was going to be one. A
@@ -426,7 +427,7 @@ h2_shed :: proc(
 	/*
 	Logged whatever the path, which the counter above is not: dropped= is a
 	figure about queries, and this is the line that says a 503 came from the
-	in-flight bound, or from a stack the OS would not map, rather than from a
+	in-flight bound, or from memory the OS would not give, rather than from a
 	broken endpoint - and which, since the two want opposite remedies. Without it
 	a shed off the DoH path leaves no trace anywhere at all.
 
@@ -435,7 +436,7 @@ h2_shed :: proc(
 	*/
 	if spawn_failed {
 		logx.debugf(
-			"doh/h2: shedding a request from %s, the OS would not map a stack for it; check the memory limits and vm.max_map_count",
+			"doh/h2: shedding a request from %s, the OS would not give it a stack or the memory to track it; check the memory limits and vm.max_map_count",
 			ctx.client,
 		)
 	} else {

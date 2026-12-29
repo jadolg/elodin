@@ -74,8 +74,8 @@ server:
   # process, in two limits rather than one. Charged at 384 KB a connection,
   # this table is more than a quarter of a box under 3 GiB, which elodin says
   # at startup (docs/sizing.md, "Transports"). A connection refused because the OS
-  # would not map a stack for it is counted apart, as conn_failed=, and raising
-  # this figure makes that worse rather than better.
+  # would not give it a stack or the memory to track it is counted apart, as
+  # conn_failed=, and raising this figure makes that worse rather than better.
   #
   # The descriptor limit is the one that bites first at this figure, and it is
   # not in this file: systemd leaves the soft RLIMIT_NOFILE at 1024 unless the

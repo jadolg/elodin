@@ -50,9 +50,13 @@ start_validator :: proc(s: ^Server, l: ^Live) -> bool {
 			return false
 		}
 		for line in l.cfg.dnssec.trust_anchors {
-			anchor, ok := dnssec.parse_trust_anchor(line)
+			anchor, ok, dry := parse_anchor_watched(line)
 			if !ok {
-				logx.errorf("dnssec: cannot read trust anchor %q", quote.Quoted(line))
+				if dry {
+					logx.errorf("dnssec: no memory for the trust anchors")
+				} else {
+					logx.errorf("dnssec: cannot read trust anchor %q", quote.Quoted(line))
+				}
 				// The ones before it parsed, and this is where they stop being
 				// anybody's: the server is refusing to start, so `stop_validator`
 				// never runs to release them.
@@ -1104,4 +1108,19 @@ attach_extended_error :: proc(resp: ^dns.Message, code: u16, text: string, alloc
 		rec.data = dns.Rdata_OPT{options = options}
 		return
 	}
+}
+
+/*
+`dnssec.parse_trust_anchor` of `line`, and `dry` when an allocation it asked for
+was refused: an anchor that failed for want of memory is not reported as a line
+that cannot be read, which an operator would go and edit.
+*/
+@(private)
+parse_anchor_watched :: proc(line: string) -> (anchor: dnssec.Trust_Anchor, ok: bool, dry: bool) {
+	heap := dns.Dry_Watch{context.allocator, &dry}
+	scratch := dns.Dry_Watch{context.temp_allocator, &dry}
+	context.allocator = dns.dry_watch_allocator(&heap)
+	context.temp_allocator = dns.dry_watch_allocator(&scratch)
+	anchor, ok = dnssec.parse_trust_anchor(line)
+	return
 }

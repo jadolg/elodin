@@ -1,5 +1,6 @@
 package server
 
+import "core:mem"
 import "core:net"
 import "core:sync"
 import "core:sys/linux"
@@ -7,6 +8,7 @@ import "core:testing"
 import "core:time"
 import "elodin:config"
 import "elodin:dns"
+import "elodin:netx"
 import "elodin:testkit"
 
 /*
@@ -171,17 +173,18 @@ test_listeners_armed_without_memory_are_refused :: proc(t: ^testing.T) {
 /*
 A connection accepted with no memory for its job is closed and counted failed,
 as one whose fiber cannot be started is, and the accept loop goes on. The loop
-runs on the allocator it was started under, which refuses everything from the
-moment the listeners are armed, so the job is the first thing it is refused.
+runs on an allocator that refuses only what `accept_loop` itself asks for, once
+the listeners are armed: the loop's own wakeups and teardown allocate too, and
+refusing those would lose the wake this test waits on.
 */
 @(test)
 test_a_connection_accepted_without_memory_for_its_job_is_closed :: proc(t: ^testing.T) {
 	cfg := arming_config(1)
-	f := testkit.Fail_Nth{backing = context.allocator, fail_at = max(int)}
+	f := Refuse_In{backing = context.allocator, procedure = "accept_loop"}
 	tl: Test_Loop
 	started_loop: bool
 	{
-		context.allocator = testkit.fail_nth(&f)
+		context.allocator = mem.Allocator{refuse_in_proc, &f}
 		started_loop = start_test_loop(&tl)
 	}
 	if !testing.expect(t, started_loop, "no loop") {
@@ -210,7 +213,7 @@ test_a_connection_accepted_without_memory_for_its_job_is_closed :: proc(t: ^test
 	if !testing.expect(t, testkit.wait_until(&l, listeners_parked, 5 * time.Second), "the listeners' fibers did not park") {
 		return
 	}
-	f.fail_at, f.fail_for = f.seen + 1, max(int)
+	sync.atomic_store(&f.armed, true)
 	stream, dialled := dial_listener(t, &l)
 	if !dialled {
 		return
@@ -223,7 +226,42 @@ test_a_connection_accepted_without_memory_for_its_job_is_closed :: proc(t: ^test
 	n, rerr := net.recv_tcp(stream, buf[:])
 	testing.expectf(t, n == 0 && rerr == nil, "the connection was not closed: read %d bytes, %v", n, rerr)
 	testing.expect_value(t, sync.atomic_load(&s.stats.conn_failed), u64(1))
-	testing.expect(t, f.seen >= f.fail_at, "premise: the loop was refused an allocation")
+	testing.expect(t, sync.atomic_load(&f.refused) >= 1, "premise: the accept loop was refused an allocation")
+}
+
+/*
+An allocator over `backing` that refuses every allocation made from inside the
+procedure named `procedure`, once `armed`, and serves the rest.
+*/
+@(private = "file")
+Refuse_In :: struct {
+	backing:   mem.Allocator,
+	procedure: string,
+	armed:     bool,
+	refused:   int,
+}
+
+@(private = "file")
+refuse_in_proc :: proc(
+	data: rawptr,
+	mode: mem.Allocator_Mode,
+	size, alignment: int,
+	old_memory: rawptr,
+	old_size: int,
+	loc := #caller_location,
+) -> (
+	[]byte,
+	mem.Allocator_Error,
+) {
+	f := cast(^Refuse_In)data
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		if sync.atomic_load(&f.armed) && loc.procedure == f.procedure {
+			sync.atomic_add(&f.refused, 1)
+			return nil, .Out_Of_Memory
+		}
+	}
+	return f.backing.procedure(f.backing.data, mode, size, alignment, old_memory, old_size, loc)
 }
 
 // Whether every loop `l` started is parked, waiting on its socket.
@@ -280,7 +318,9 @@ test_listeners_started_without_memory_are_refused :: proc(t: ^testing.T) {
 		stop_listeners(&l)
 		stop_metrics(&l)
 		stop_test_loop(&tl)
+		bound := l.udp_bound
 		destroy_listeners(&l)
+		expect_udp_port_released(t, bound, at)
 		if f.seen < at {
 			testing.expectf(t, started && all_open, "nothing refused, and the listeners did not all start (%d allocations)", f.seen)
 			return
@@ -290,4 +330,55 @@ test_listeners_started_without_memory_are_refused :: proc(t: ^testing.T) {
 		testing.expectf(t, !started || all_open, "allocation %d refused, and the listeners started without all of them", at)
 	}
 	testing.fail_now(t, "the listeners never started")
+}
+
+/*
+The readers' sockets are listed in the scratch before they are published. With
+no scratch memory for that list, the start fails with every socket it bound
+closed, rather than starting with fewer readers than the file asked for.
+Refused only inside `start_udp`, so nothing else the start writes in the
+scratch can fail it first and hide a list that stayed short.
+*/
+@(test)
+test_udp_readers_listed_without_scratch_memory_are_refused :: proc(t: ^testing.T) {
+	cfg := arming_config(2)
+	tl: Test_Loop
+	if !testing.expect(t, start_test_loop(&tl), "no loop") {
+		return
+	}
+	s := Server {
+		cfg   = &cfg,
+		loops = tl.loops[:],
+	}
+	l: Listeners
+	f := Refuse_In{backing = context.temp_allocator, procedure = "start_udp", armed = true}
+	started: bool
+	{
+		context.temp_allocator = mem.Allocator{refuse_in_proc, &f}
+		started = start_listeners(&s, &l)
+	}
+	readers := len(l.udp)
+	stop_listeners(&l)
+	stop_metrics(&l)
+	stop_test_loop(&tl)
+	destroy_listeners(&l)
+	testing.expect(t, f.refused >= 1, "premise: start_udp asked the scratch for nothing")
+	testing.expectf(t, !started, "the listeners started with %d of 2 UDP readers", readers)
+}
+
+/*
+After the listeners are torn down, the UDP port their readers bound can be bound
+again: a reader socket a failed start forgot to close would still hold it. The
+probe binds without `SO_REUSEPORT`, so any socket left on the port refuses it.
+*/
+@(private = "file")
+expect_udp_port_released :: proc(t: ^testing.T, bound: net.Endpoint, at: int, loc := #caller_location) {
+	if bound.port == 0 {
+		return
+	}
+	probe, err := netx.bound_udp_socket(bound.address, bound.port)
+	if !testing.expectf(t, err == nil, "allocation %d refused, and a UDP reader was left holding port %d (%v)", at, bound.port, err, loc = loc) {
+		return
+	}
+	net.close(probe)
 }
