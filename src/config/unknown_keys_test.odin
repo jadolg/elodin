@@ -1,6 +1,7 @@
 package config
 
 import "core:fmt"
+import "core:slice"
 import "core:path/filepath"
 import "core:strings"
 import "core:testing"
@@ -76,8 +77,8 @@ test_a_key_its_kind_ignores_is_refused :: proc(t: ^testing.T) {
 		{"{type: tcp, address: 1.1.1.1, hostname: one.one.one.one}", "upstream.servers[0].hostname: " + NAME_NEEDS_TLS},
 		{"{address: 1.1.1.1, verify: false}", "upstream.servers[0].verify: " + VERIFY_NEEDS_TLS},
 		{"{type: tcp, address: 1.1.1.1, verify: true}", "upstream.servers[0].verify: " + VERIFY_NEEDS_TLS},
-		{`"udp://1.1.1.1#one.one.one.one"`, "upstream.servers[0]: " + NAME_NEEDS_TLS},
-		{`"tcp://1.1.1.1#one.one.one.one"`, "upstream.servers[0]: " + NAME_NEEDS_TLS},
+		{`"udp://1.1.1.1#one.one.one.one"`, `upstream.servers[0]: "udp://1.1.1.1#one.one.one.one": ` + SHORTHAND_NAME_NEEDS_TLS},
+		{`"tcp://1.1.1.1#one.one.one.one"`, `upstream.servers[0]: "tcp://1.1.1.1#one.one.one.one": ` + SHORTHAND_NAME_NEEDS_TLS},
 		{"{address: 1.1.1.1, bootstrap: [9.9.9.9]}", "upstream.servers[0].bootstrap: " + BOOTSTRAP_NEEDS_A_NAME},
 		{"{type: tls, address: 1.1.1.1, hostname: one.one.one.one, bootstrap: [9.9.9.9]}", "upstream.servers[0].bootstrap: " + BOOTSTRAP_NEEDS_A_NAME},
 		{`{url: "https://dns.google/dns-query", address: 8.8.8.8, bootstrap: [9.9.9.9]}`, "upstream.servers[0].bootstrap: " + BOOTSTRAP_NEEDS_A_NAME},
@@ -92,6 +93,21 @@ test_a_key_its_kind_ignores_is_refused :: proc(t: ^testing.T) {
 		"upstream.zones[0].servers[0].verify: " + VERIFY_NEEDS_TLS,
 		exact = true,
 	)
+	// A route's own bootstrap that none of its servers asks: each an IP, or
+	// each with a bootstrap of its own.
+	ROUTE :: "upstream:\n  servers: [1.1.1.1]\n  zones:\n    - domains: [corp.example]\n      bootstrap: [9.9.9.9]\n      servers: [%s]\n"
+	for servers in ([]string{"10.0.0.1, tls://10.0.0.2#dc.corp.example", "{address: dc.corp.example, bootstrap: [10.0.0.53]}"}) {
+		expect_refused(t, fmt.tprintf(ROUTE, servers), "upstream.zones[0].bootstrap: " + ROUTE_BOOTSTRAP_UNASKED, exact = true)
+	}
+	// And asked, by one server with a name and no bootstrap of its own.
+	expect_loads(t, fmt.tprintf(ROUTE, "10.0.0.1, dc.corp.example"))
+	// Every stray key of one server is reported in the one run.
+	stray := fmt.tprintf(SERVER, `{type: udp, address: 1.1.1.1, verify: true, hostname: x.example, url: "https://a.example/q"}`)
+	if messages, ok := expect_refused(t, stray, "upstream.servers[0].url: " + URL_NEEDS_HTTPS, exact = true, count = 3); ok {
+		for want in ([]string{"upstream.servers[0].hostname: " + NAME_NEEDS_TLS, "upstream.servers[0].verify: " + VERIFY_NEEDS_TLS}) {
+			testing.expectf(t, slice.contains(messages, want), "no refusal is %q: %v", want, messages)
+		}
+	}
 	// A key of the wrong shape on a kind that ignores it is one refusal, for
 	// its shape.
 	for c in ([][2]string {

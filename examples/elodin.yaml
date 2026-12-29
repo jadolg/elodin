@@ -330,7 +330,7 @@ upstream:
 
     # A key a server's type does not read is refused at load: `url` on all but
     # https, `hostname`, `verify` and a `#name` on udp and tcp, and `bootstrap`
-    # on a server whose address is an IP.
+    # on a server whose address (for https, the url's host) is an IP.
 
     # Shorthand forms are accepted too:
     #   - 192.168.1.1

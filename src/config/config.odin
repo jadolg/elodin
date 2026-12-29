@@ -117,7 +117,7 @@ Upstream_Spec :: struct {
 	// HTTPS only.
 	url:       string,
 	path:      string,
-	// Addresses used to resolve `hostname` when it is not an IP literal.
+	// Addresses used to resolve `address` when it is not an IP literal.
 	bootstrap: []string,
 	verify:    bool,
 	// The file gave `name:`; otherwise it is what `describe_upstream` built.

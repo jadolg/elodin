@@ -45,6 +45,8 @@ carry an address (RFC 6066 section 3).
 for them, since on a machine where elodin *is* the system resolver that would
 loop back to a server that has not started yet. Each entry is an IP address with
 an optional port (`9.9.9.9`, `[2620:fe::fe]:53`); a name there is a config error.
+A server can carry a `bootstrap` of its own, which it asks in place of the
+section's.
 
 An upstream's hostname is resolved at startup, after the
 [privilege drop](install.md#privileges) and before the first query is read, to
@@ -65,7 +67,9 @@ seconds later; the first failure in a run is logged at `warn`, the rest at
 A key a server's `type` does not read is refused at load rather than ignored:
 `url` on anything but `https`; `hostname`, `verify` and a shorthand `#name` on
 `udp` and `tcp`, which have no certificate; and a server's own `bootstrap` when
-its address is an IP, which is dialled as written.
+the address it dials (`address`, or for `https` the url's host) is an IP, which
+is dialled as written. A route's own `bootstrap` is refused the same way when no
+server of the route asks it: each is an IP, or has a `bootstrap` of its own.
 
 An `https` upstream is sent its url from the path on, query included
 (`https://dns.example/dns-query?profile=ab12`), as the target of each POST. A
