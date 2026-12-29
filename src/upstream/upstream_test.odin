@@ -268,8 +268,8 @@ Http_Mock :: struct {
 
 /*
 How long a holding `Http_Mock` keeps a connection the client leaves open, and
-the idle bound `exchange_against` reads under against one (and `drain_request`
-waits on a client that sends nothing): well inside the hold,
+the idle bound `exchange_against` reads under against one (and each read of
+`drain_request` waits under): well inside the hold,
 so a read past the end of the reply ends in `.Timeout` rather than at the
 mock's close, and far past the moment any reply takes to cross loopback.
 */
@@ -285,7 +285,9 @@ http_mock_once :: proc(m: ^Http_Mock) {
 		return
 	}
 	defer net.close(client)
-	drain_request(client)
+	if _, whole := drain_request(client); !whole {
+		return
+	}
 	_, _ = net.send_tcp(client, transmute([]u8)m.reply) // lint:allow a reply lost here fails the exchange under test
 	if m.hold {
 		if !mock_bound(client, HTTP_MOCK_HOLD) {
@@ -375,9 +377,12 @@ be in flight when the first is read.
 So the drain ends where the request says it does: at the blank line after its
 head, then `Content-Length` bytes on. Not at a silence, which a client stalled
 between its two sends breaks just as well (#949). A client that sends nothing
-and closes ends it at the close; `HTTP_MOCK_IDLE` bounds one that sends nothing
-and stays, a limit no test here waits on. `whole` says the request's own end
-was what ended it.
+and closes ends it at the close; `HTTP_MOCK_IDLE` bounds each read, so one that
+stalls and stays, before its request or inside it, ends there - a limit no test
+here waits on. `whole` says the request's own end was what ended it, and a mock
+answers only a whole request: one that ended any other way is a client that
+did not send what the test meant it to, and answering anyway would let that
+test pass on a reply to half a request.
 */
 @(private)
 drain_request :: proc(client: net.TCP_Socket) -> (read: int, whole: bool) {
@@ -422,20 +427,33 @@ drain_request :: proc(client: net.TCP_Socket) -> (read: int, whole: bool) {
 MOCK_REQUEST_HEAD_MAX :: 16 * 1024
 
 // The `Content-Length` of the request whose head, up to its blank line, is
-// `head`; 0 when it has none, as a request with no body does. Not `ok` for one
-// that is no length a DNS message has, which no drain can end at.
+// `head`; 0 when it has none, as a request with no body does. Not `ok` for a
+// head whose body this cannot measure, which no drain can end at: a length that
+// is no length a DNS message has, a second length, a `Transfer-Encoding` (the
+// client never sends one), or a field name ending in white space (RFC 9112 5.1).
 @(private)
 request_content_length :: proc(head: string) -> (length: int, ok: bool) {
 	rest := head
+	found := false
 	for line in strings.split_lines_iterator(&rest) {
 		colon := strings.index_byte(line, ':')
-		if colon < 0 || !dns.name_equal_fold(line[:colon], "content-length") {
+		if colon < 0 {
 			continue
 		}
+		name := line[:colon]
+		if strings.has_suffix(name, " ") || strings.has_suffix(name, "\t") || dns.name_equal_fold(name, "transfer-encoding") {
+			return 0, false
+		}
+		if !dns.name_equal_fold(name, "content-length") {
+			continue
+		}
+		if found {
+			return 0, false
+		}
 		n := netx.parse_decimal(strings.trim_space(line[colon + 1:]), dns.MAX_MESSAGE) or_return
-		return int(n), true
+		length, found = int(n), true
 	}
-	return 0, true
+	return length, true
 }
 
 @(private = "file")
@@ -471,55 +489,94 @@ test_drain_request_reads_to_the_end_of_the_request :: proc(t: ^testing.T) {
 		{"one send", {POST_HEAD + "hello"}, 0, true},
 		{"no body", {GET_HEAD}, 0, true},
 		{"nothing", {}, 0, false},
-		// No length a drain can end at: not whole, so a close there is not
-		// passed off as one after the whole request.
-		{"a length past any message", {"POST / HTTP/1.1\r\nContent-Length: 70000\r\n\r\n"}, 0, false},
+		// No length a drain can end at: not whole, rather than read to the
+		// bound or a close passed off as the request's end.
+		{"a chunked body", {"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"}, 0, false},
 	}
 	for c in cases {
-		// All of what was sent, which is all of one request.
-		want := 0
-		for s in c.sends {
-			want += len(s)
-		}
-		listener, bound, listening := testkit.listen_loopback(t)
-		if !listening {
+		if !drain_case(t, c) {
 			return
 		}
-		set_or_fail(t, listener, .Receive_Timeout, 3 * time.Second)
-		client, derr := dial_tcp_timeout(bound, 2 * time.Second)
-		if !testing.expectf(t, derr == .None, "%s: cannot dial: %v", c.name, derr) {
-			net.close(listener)
-			return
-		}
-		server, _, aerr := net.accept_tcp(listener)
+	}
+}
+
+// One `Drain_Case` against a live drain; false when the case could not be set
+// up, which ends the table.
+@(private = "file")
+drain_case :: proc(t: ^testing.T, c: Drain_Case) -> bool {
+	// All of what was sent, which is all of one request.
+	want := 0
+	for s in c.sends {
+		want += len(s)
+	}
+	listener, bound, listening := testkit.listen_loopback(t)
+	if !listening {
+		return false
+	}
+	set_or_fail(t, listener, .Receive_Timeout, 3 * time.Second)
+	client, derr := dial_tcp_timeout(bound, 2 * time.Second)
+	if !testing.expectf(t, derr == .None, "%s: cannot dial: %v", c.name, derr) {
 		net.close(listener)
-		if !testing.expectf(t, aerr == nil, "%s: cannot accept: %v", c.name, aerr) {
-			net.close(client)
-			return
+		return false
+	}
+	server, _, aerr := net.accept_tcp(listener)
+	net.close(listener)
+	if !testing.expectf(t, aerr == nil, "%s: cannot accept: %v", c.name, aerr) {
+		net.close(client)
+		return false
+	}
+	job := Drain_Job {
+		socket = server,
+	}
+	drainer := must_start(t, thread.create_and_start_with_poly_data(&job, proc(j: ^Drain_Job) {j.read, j.whole = drain_request(j.socket)}))
+	for s, i in c.sends {
+		if i > 0 {
+			time.sleep(c.delay) // lint:allow the stall is the stimulus: the drain waits out any pace up to its bound
 		}
-		job := Drain_Job {
-			socket = server,
-		}
-		drainer := must_start(t, thread.create_and_start_with_poly_data(&job, proc(j: ^Drain_Job) {j.read, j.whole = drain_request(j.socket)}))
-		for s, i in c.sends {
-			if i > 0 {
-				time.sleep(c.delay) // lint:allow the stall is the stimulus: the drain waits out any pace up to its bound
-			}
-			n, serr := net.send_tcp(client, transmute([]u8)s)
-			testing.expectf(t, serr == nil && n == len(s), "%s: send %d: %d bytes, %v", c.name, i, n, serr)
-		}
-		if len(c.sends) == 0 {
-			net.close(client)
-		}
-		// Joined with the client still open when it sent anything: a drain that
-		// waited for the close would end only at its bound, and not whole.
-		thread.join(drainer)
-		thread.destroy(drainer)
-		if len(c.sends) > 0 {
-			net.close(client)
-		}
-		net.close(server)
-		testing.expectf(t, job.read == want && job.whole == c.whole, "%s: drained %d bytes, whole %v; want %d, %v", c.name, job.read, job.whole, want, c.whole)
+		n, serr := net.send_tcp(client, transmute([]u8)s)
+		testing.expectf(t, serr == nil && n == len(s), "%s: send %d: %d bytes, %v", c.name, i, n, serr)
+	}
+	if len(c.sends) == 0 {
+		net.close(client)
+	}
+	// Joined with the client still open when it sent anything: a drain that
+	// waited for the close would end only at its bound, and not whole.
+	thread.join(drainer)
+	thread.destroy(drainer)
+	if len(c.sends) > 0 {
+		net.close(client)
+	}
+	net.close(server)
+	testing.expectf(t, job.read == want && job.whole == c.whole, "%s: drained %d bytes, whole %v; want %d, %v", c.name, job.read, job.whole, want, c.whole)
+	return true
+}
+
+/*
+The heads whose body the drain cannot measure are not `ok`, so it ends them not
+whole without waiting on a body: a length past any message (the cap, which a
+drain would otherwise wait out to its bound), a second length, a chunked body,
+and a name ending in white space, which would hide the length it names.
+*/
+@(test)
+test_request_content_length_refuses_what_it_cannot_measure :: proc(t: ^testing.T) {
+	Length_Case :: struct {
+		head:   string,
+		length: int,
+		ok:     bool,
+	}
+	cases := []Length_Case {
+		{"GET / HTTP/1.1\r\nHost: m", 0, true},
+		{"POST / HTTP/1.1\r\ncontent-LENGTH:  5 ", 5, true},
+		{"POST / HTTP/1.1\r\nContent-Length: 70000", 0, false},
+		{"POST / HTTP/1.1\r\nContent-Length: 5x", 0, false},
+		{"POST / HTTP/1.1\r\nContent-Length: 0\r\nContent-Length: 5", 0, false},
+		{"POST / HTTP/1.1\r\nTransfer-Encoding: chunked", 0, false},
+		{"POST / HTTP/1.1\r\nContent-Length : 5", 0, false},
+		{"POST / HTTP/1.1\r\nContent-Length\t: 5", 0, false},
+	}
+	for c in cases {
+		length, ok := request_content_length(c.head)
+		testing.expectf(t, length == c.length && ok == c.ok, "%q: %d, %v; want %d, %v", c.head, length, ok, c.length, c.ok)
 	}
 }
 
@@ -3535,7 +3592,9 @@ trickle_mock_once :: proc(m: ^Trickle_Mock) {
 		return
 	}
 	defer net.close(client)
-	drain_request(client)
+	if _, whole := drain_request(client); !whole {
+		return
+	}
 	if len(m.head) > 0 {
 		if n, serr := net.send_tcp(client, transmute([]u8)m.head); serr != nil || n <= 0 {
 			return
