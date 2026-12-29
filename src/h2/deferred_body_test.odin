@@ -472,7 +472,11 @@ test_a_drain_refuses_and_reads_on_with_no_memory :: proc(t: ^testing.T) {
 
 /*
 A drain takes every stream it may have to refuse into its list: MAX_CONCURRENT
-parked, and one more refused at `open_request_stream` with its header block still open.
+parked, and one more refused at `open_request_stream` with its header block still
+open. Each is reset REFUSED_STREAM under the one GOAWAY(NO_ERROR) and retired
+(RFC 9113 6.8, 8.7): the resets are this end's, not frames the peer drew, so a
+client within the concurrency it was told is not run past
+MAX_CONTROL_FRAMES_PER_SECOND by them.
 */
 @(test)
 test_a_drain_holds_every_stream_it_refuses :: proc(t: ^testing.T) {
@@ -495,17 +499,67 @@ test_a_drain_holds_every_stream_it_refuses :: proc(t: ^testing.T) {
 	// its block's, none of them given to a handler.
 	s, held := c.streams[last]
 	if !testing.expect_value(t, len(c.streams), MAX_CONCURRENT + 1) ||
-	   !testing.expect(t, held && s.refused && c.block_stream == s, "the last stream is not refused with its block open") {
+	   !testing.expect(t, held && s.refused && c.block_stream == s, "the last stream is not refused with its block open") ||
+	   !testing.expect_value(t, count_frames(&log, .Rst_Stream), 0) {
+		return
+	}
+	#assert(MAX_CONCURRENT + 1 > MAX_CONTROL_FRAMES_PER_SECOND, "the case needs more refusals than the control budget")
+
+	drain(c)
+
+	refused := count_frames(&log, .Rst_Stream)
+	testing.expectf(t, refused == MAX_CONCURRENT + 1, "%d of %d streams refused", refused, MAX_CONCURRENT + 1)
+	testing.expect_value(t, log.rst_code, Error_Code.Refused_Stream)
+	testing.expect_value(t, count_frames(&log, .Goaway), 1)
+	testing.expect_value(t, log.goaway_code, Error_Code.No_Error)
+	testing.expect_value(t, len(c.streams), 0)
+	testing.expect(t, c.block_stream == nil, "the open block still names a stream the drain refused")
+	delete(c.header_block)
+	c.header_block = nil
+}
+
+/*
+A write refused partway through a drain's resets ends the connection, but every
+stream it refuses is still retired: one parked below the GOAWAY's last id and
+left in the table would be given a handler by the DATA that completes it, after
+the drain's last wait for handlers.
+*/
+@(test)
+test_a_drain_retires_every_stream_past_a_refused_write :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	allocator := track_allocations(&track)
+	// The GOAWAY and one reset go out; the next write is refused.
+	w := Refusing_Writer {
+		allowed = 2,
+	}
+	requests: Request_Log
+	c := make_conn(IO{user = &w, read = no_read, write = refusing_write}, counting_handler, &requests, allocator)
+	defer conn_done(t, c, &track, "drain past a refused write")
+	// Streams 1, 3 and 5 parked for their bodies, below stream 7, which was given
+	// a handler and so is the last id the GOAWAY names. With one reset written
+	// and the next refused, a third is the one a drain that stopped at the
+	// refused write would leave.
+	if !open_request(t, c, 1) || !open_request(t, c, 3) || !open_request(t, c, 5) ||
+	   !open_request(t, c, 7, flags = FLAG_END_HEADERS | FLAG_END_STREAM) ||
+	   !testing.expect_value(t, requests.dispatched, 1) {
 		return
 	}
 
 	drain(c)
 
-	// A second GOAWAY, and resets cut at the control budget, are #906's.
-	testing.expect(t, count_frames(&log, .Goaway) >= 1, "no GOAWAY")
-	testing.expect(t, c.block_stream == nil, "the open block still names a stream the drain refused")
-	delete(c.header_block)
-	c.header_block = nil
+	testing.expect_value(t, w.refused, 1)
+	testing.expect(t, sync.atomic_load(&c.closed), "the refused write did not close the connection")
+	for id in ([]u32{1, 3, 5}) {
+		_, held := c.streams[id]
+		testing.expectf(t, !held, "stream %d, which the drain refused, is still held", id)
+	}
+	// The DATA a drain reads on for, ending each stream a reset may not have.
+	// Each is probed: on the closed connection a frame's answer is refused, and
+	// what counts is that no stream is given a handler.
+	for id in ([]u32{1, 3, 5}) {
+		_ = handle_frame(c, Frame_Header{type = .Data, flags = FLAG_END_STREAM, stream_id = id}, nil) // lint:allow its answer is refused on the closed connection
+	}
+	testing.expect_value(t, requests.dispatched, 1)
 }
 
 /*

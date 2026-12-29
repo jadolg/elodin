@@ -103,7 +103,8 @@ handler is still running: the peer is right to count it closed and open
 another (RFC 9113 5.1.2), while the slot here is only freed once the handler
 lets go. So a stream is admitted while the peer has fewer than MAX_CONCURRENT
 open by its own count (Conn.closed_held marks the difference), and never past
-this many held. Every refusal is charged to MAX_CONTROL_FRAMES_PER_SECOND:
+this many held. Every refusal at admission is charged to
+MAX_CONTROL_FRAMES_PER_SECOND (a drain's are not; see `drain`):
 - A client within the limit it was told is never refused on the first count,
   so a well-behaved one replacing cancelled queries costs nothing and is not
   dropped.
@@ -473,7 +474,10 @@ GOAWAY(NO_ERROR) naming the last stream a handler was given, then every
 handler answers before `serve` closes, as `conn_wait_idle` waits for them
 after it anyway. A stream read but never given to a handler - its body or
 header block still to come - is reset as REFUSED_STREAM (section 8.7), so the
-peer may send it again elsewhere.
+peer may send it again elsewhere. Those resets are this end's, at most
+MAX_HELD_STREAMS + 1, so they are not charged to the peer's
+MAX_CONTROL_FRAMES_PER_SECOND; and every such stream is retired, even past a
+write the transport refused, so none is left for a later frame to dispatch.
 
 The streams the GOAWAY names may still complete (section 6.8), so while a body
 is left on a stream for the peer's window, frames are read for its credit and
@@ -516,9 +520,10 @@ drain :: proc(c: ^Conn, framed := true) {
 		goaway_write(c, frame[:])
 	}
 	for s in refused[:n] {
-		if !refuse_stream(c, s) {
-			break
-		}
+		// Past a refused write the RST cannot go out, but the stream is still
+		// retired, so no frame read on can give it a handler.
+		_ = rst_stream(c, s.id, .Refused_Stream) // lint:allow a refused write closes the connection, and every stream is retired regardless
+		close_stream(c, s.id, peer_sending = !s.end_stream)
 	}
 	conn_wait_idle(c)
 	if !framed || !has_deferred(c) {
