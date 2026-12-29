@@ -27,7 +27,7 @@ Error :: enum u8 {
 	// The host's OpenSSL policy leaves no version and suite this server will
 	// use; see `hold_to_floor`.
 	No_Suite,
-	// The allocator had no room for the context.
+	// An allocator had no room for the context, the session or their scratch.
 	Out_Of_Memory,
 }
 
@@ -310,13 +310,17 @@ alpn_wire_size :: proc(protocols: []string) -> int {
 // The same encoding into a fresh buffer, for the client side, where OpenSSL
 // copies the list for itself and no terminator is wanted. Same precondition:
 // the caller has already put the names past `alpn_encodable`.
+// Nil when `allocator` has no room.
 @(private)
 encode_alpn :: proc(protocols: []string, allocator := context.allocator) -> []u8 {
 	total := alpn_wire_size(protocols)
 	if total == 0 {
 		return nil
 	}
-	out := make([]u8, total, allocator)
+	out, err := make([]u8, total, allocator)
+	if err != nil {
+		return nil
+	}
 	encode_alpn_into(out, protocols)
 	return out
 }
@@ -413,7 +417,8 @@ Create a client context.
 `verify` turns on full chain and hostname verification against the system trust
 store (or `ca_file` when given). Turning it off is only sensible when pinning to
 an upstream by IP with a self-signed certificate. `Context_Failed` when OpenSSL
-refuses a setting, `Out_Of_Memory` when `allocator` has no room for the context.
+refuses a setting, `Out_Of_Memory` when `allocator` has no room for the context or
+the temp allocator none for `ca_file` or the ALPN list.
 */
 client_context :: proc(
 	verify: bool,
@@ -436,7 +441,10 @@ client_context :: proc(
 	if verify {
 		loaded: c.int
 		if ca_file != "" {
-			cpath := strings.clone_to_cstring(ca_file, context.temp_allocator)
+			cpath, cerr := strings.clone_to_cstring(ca_file, context.temp_allocator)
+			if cerr != nil {
+				return nil, .Out_Of_Memory
+			}
 			loaded = SSL_CTX_load_verify_locations(ptr, cpath, nil)
 		} else {
 			loaded = SSL_CTX_set_default_verify_paths(ptr)
@@ -449,8 +457,10 @@ client_context :: proc(
 		SSL_CTX_set_verify(ptr, SSL_VERIFY_NONE, nil)
 	}
 
-	if len(alpn) > 0 && !offer_alpn(ptr, alpn) {
-		return nil, .Alpn_Failed
+	if len(alpn) > 0 {
+		if aerr := offer_alpn(ptr, alpn); aerr != .None {
+			return nil, aerr
+		}
 	}
 
 	ctx = new(Context, allocator)
@@ -464,15 +474,22 @@ client_context :: proc(
 	return ctx, .None
 }
 
-// Offer `alpn` from a client context; false where the list cannot be encoded or
-// OpenSSL refuses it.
+// Offer `alpn` from a client context: `Alpn_Failed` where the list cannot be
+// encoded or OpenSSL refuses it, `Out_Of_Memory` where the temp allocator has no
+// room to encode it.
 @(private)
-offer_alpn :: proc(ptr: ^SSL_CTX, alpn: []string) -> bool {
+offer_alpn :: proc(ptr: ^SSL_CTX, alpn: []string) -> Error {
 	if !alpn_encodable(alpn) {
-		return false
+		return .Alpn_Failed
 	}
 	wire := encode_alpn(alpn, context.temp_allocator)
-	return SSL_CTX_set_alpn_protos(ptr, raw_data(wire), c.uint(len(wire))) == 0
+	if wire == nil {
+		return .Out_Of_Memory
+	}
+	if SSL_CTX_set_alpn_protos(ptr, raw_data(wire), c.uint(len(wire))) != 0 {
+		return .Alpn_Failed
+	}
+	return .None
 }
 
 /*
@@ -794,7 +811,8 @@ Create a server context from a PEM certificate chain and private key.
 
 `alpn_protocols` lists what the server will speak, most preferred first. A
 client offering none of them gets a fatal alert rather than a mismatched
-connection. `Out_Of_Memory` when `allocator` has no room for the context.
+connection. `Out_Of_Memory` when `allocator` has no room for the context or
+the temp allocator none for the file names.
 */
 server_context :: proc(
 	cert_file, key_file: string,
@@ -833,8 +851,11 @@ server_context :: proc(
 		return nil, .Context_Failed
 	}
 
-	ccert := strings.clone_to_cstring(cert_file, context.temp_allocator)
-	ckey := strings.clone_to_cstring(key_file, context.temp_allocator)
+	ccert, cert_err := strings.clone_to_cstring(cert_file, context.temp_allocator)
+	ckey, key_err := strings.clone_to_cstring(key_file, context.temp_allocator)
+	if cert_err != nil || key_err != nil {
+		return nil, .Out_Of_Memory
+	}
 	if SSL_CTX_use_certificate_chain_file(ptr, ccert) != 1 {
 		return nil, .Certificate_Failed
 	}
@@ -899,7 +920,8 @@ Wrap a connected socket in a TLS client session.
 
 `hostname` is used both for SNI and, when the context verifies, for certificate
 name checking; an IP address is checked against the certificate and sent no
-SNI. Pass "" only for an unverified context.
+SNI. Pass "" only for an unverified context. `Out_Of_Memory` when `allocator`
+has no room for the connection or the temp allocator none for `hostname`.
 */
 client_connect :: proc(ctx: ^Context, socket: net.TCP_Socket, hostname: string, allocator := context.allocator) -> (conn: ^Conn, err: Error) {
 	/*
@@ -938,7 +960,12 @@ client_connect :: proc(ctx: ^Context, socket: net.TCP_Socket, hostname: string, 
 			SSL_free(ssl)
 			return nil, .Verify_Failed
 		}
-		chost := strings.clone_to_cstring(hostname, context.temp_allocator)
+		// Checked: `SSL_set1_host` given nil checks no name at all.
+		chost, cerr := strings.clone_to_cstring(hostname, context.temp_allocator)
+		if cerr != nil {
+			SSL_free(ssl)
+			return nil, .Out_Of_Memory
+		}
 
 		// No SNI for an address: "Literal IPv4 and IPv6 addresses are not
 		// permitted in "HostName"" (RFC 6066 section 3). `SSL_set1_host` below
@@ -971,6 +998,10 @@ client_connect :: proc(ctx: ^Context, socket: net.TCP_Socket, hostname: string, 
 	}
 
 	conn = new(Conn, allocator)
+	if conn == nil {
+		SSL_free(ssl)
+		return nil, .Out_Of_Memory
+	}
 	conn.ssl = ssl
 	conn.socket = socket
 	conn.allocator = allocator
@@ -1033,11 +1064,16 @@ server_session :: proc(ctx: ^Context, socket: net.TCP_Socket) -> (session: Serve
 /*
 Shake hands on a session `server_session` prepared, and wrap the result.
 
-The session is consumed either way: a handshake that fails releases the `SSL`
-before returning, so a caller has nothing left to clean up after an error.
+The session is consumed either way: a handshake that fails, or finds no room in
+`allocator` for the connection (`Out_Of_Memory`), releases the `SSL` before
+returning, so a caller has nothing left to clean up after an error.
 */
 server_handshake :: proc(session: Server_Session, allocator := context.allocator) -> (conn: ^Conn, err: Error) {
 	conn = new(Conn, allocator)
+	if conn == nil {
+		SSL_free(session.ssl)
+		return nil, .Out_Of_Memory
+	}
 	conn.ssl = session.ssl
 	conn.socket = session.socket
 	conn.allocator = allocator
