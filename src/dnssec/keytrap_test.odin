@@ -43,10 +43,8 @@ went on doing anyway.
 
 Sharing one budget across the chain walk is deliberate, and the cost is real: a
 padded DS set early in the walk can exhaust what a later step needs, turning a
-resolvable name Indeterminate (SERVFAIL). That is the trade `MAX_VERIFICATIONS_PER_QUERY` already
-documents for the two paths it was introduced on - an attacker who can pad a
-response can already deny the answer by corrupting it - and it buys the thing
-that has no alternative, which is that the work stays bounded.
+resolvable name Indeterminate (SERVFAIL). That is the trade
+`MAX_VERIFICATIONS_PER_QUERY`'s doc describes.
 */
 
 /*

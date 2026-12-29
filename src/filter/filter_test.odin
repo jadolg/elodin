@@ -154,7 +154,7 @@ in flight is `brlock`'s test; a freed set reads back unchanged here, so it
 cannot be told.
 */
 @(test)
-test_swap_waits_for_matches_on_other_threads :: proc(t: ^testing.T) {
+test_matches_on_other_threads_answer_from_a_whole_set_across_swaps :: proc(t: ^testing.T) {
 	Shared :: struct {
 		e:       ^Engine,
 		stop:    bool,

@@ -495,7 +495,7 @@ LP_FIXTURES := []Fixture{
 
 @(private = "file")
 lp_validate :: proc(key, qname: string, now := i64(FIXTURE_TIME)) -> Result {
-	return lp_validate_with(key, qname, "", "", now)
+	return lp_validate_with(key, qname, "", "", now = now)
 }
 
 // `lp_validate` with `old` replaced by `new` in the fixture's hex, which is how

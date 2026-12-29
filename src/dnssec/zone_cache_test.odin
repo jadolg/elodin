@@ -504,7 +504,7 @@ test_a_walk_reads_the_zone_cache_at_its_own_instant :: proc(t: ^testing.T) {
 	// Began ten seconds ago and stored keys good for five: past on the clock,
 	// live to the walk that stored them.
 	budget.began = loop.moment_add(budget.began, -10 * time.Second)
-	cache_put(v, nil, "example.com.", .Secure, []Dnskey{sized_key(4 + 256)}, MAX_ZONE_TTL, budget.began, 5)
+	cache_put(v, nil, "example.com.", .Secure, []Dnskey{sized_key(4 + 256)}, MAX_ZONE_TTL, budget.began, lapses = 5)
 
 	status, keys := zone_keys(v, &budget, "example.com.", fixture_now(), context.temp_allocator)
 	end_walk(v, &budget)

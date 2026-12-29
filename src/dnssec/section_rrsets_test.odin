@@ -5,6 +5,18 @@ import "core:mem"
 import "core:testing"
 import "elodin:dns"
 
+// A response header announcing `answers` answer records, and the question
+// `www.example. ANY`, in the temp arena.
+@(private = "file")
+any_question :: proc(answers: int) -> [dynamic]u8 {
+	w := make([dynamic]u8, context.temp_allocator)
+	append(&w, 0x12, 0x34, 0x85, 0x80, 0, 1)
+	dns.append_u16(&w, u16(answers))
+	append(&w, 0, 0, 0, 0)
+	append(&w, 3, 'w', 'w', 'w', 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 0, 0, u8(dns.Type.ANY), 0, 1)
+	return w
+}
+
 /*
 An answer to `www.example. ANY` holding `rrsets` one-record RRsets of distinct
 types and `sigs` RRSIGs at the same owner, every one covering the first type:
@@ -13,10 +25,7 @@ signatures by scanning the section `rrsets` times `sigs` RRSIG parses.
 */
 @(private = "file")
 many_rrsets_wire :: proc(rrsets, sigs: int) -> []u8 {
-	count := rrsets + sigs
-	w := make([dynamic]u8, context.temp_allocator)
-	append(&w, 0x12, 0x34, 0x85, 0x80, 0, 1, u8(count >> 8), u8(count), 0, 0, 0, 0)
-	append(&w, 3, 'w', 'w', 'w', 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 0, 0, u8(dns.Type.ANY), 0, 1)
+	w := any_question(rrsets + sigs)
 	for i in 0 ..< rrsets {
 		type := FIRST_TYPE + i
 		append(&w, 0xc0, 0x0c, u8(type >> 8), u8(type), 0, 1, 0, 0, 1, 0x2c, 0, 0)
@@ -104,11 +113,8 @@ CNAME sends the validator to the DNAME and its signatures.
 */
 @(private = "file")
 many_cnames_wire :: proc(cnames, sigs: int) -> []u8 {
-	count := 1 + sigs + cnames
-	w := make([dynamic]u8, context.temp_allocator)
-	append(&w, 0x12, 0x34, 0x85, 0x80, 0, 1, u8(count >> 8), u8(count), 0, 0, 0, 0)
+	w := any_question(1 + sigs + cnames)
 	// `example.` sits at 0x10, inside the question's `www.example.`.
-	append(&w, 3, 'w', 'w', 'w', 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 0, 0, u8(dns.Type.ANY), 0, 1)
 	append(&w, 0xc0, 0x10, 0, u8(dns.Type.DNAME), 0, 1, 0, 0, 1, 0x2c, 0, 8)
 	target := len(w)
 	append(&w, 6, 't', 'a', 'r', 'g', 'e', 't', 0)

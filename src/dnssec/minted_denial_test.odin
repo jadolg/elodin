@@ -827,7 +827,7 @@ test_a_zone_entry_does_not_outlive_its_signature_ceiling :: proc(t: ^testing.T) 
 	// One reading of the clock for every step; see
 	// `test_the_memo_is_believed_for_less_time_than_a_zone`.
 	base := loop.moment_now()
-	cache_put(v, nil, "unsigned.drtest.", .Insecure, nil, MAX_ZONE_TTL, base, 10)
+	cache_put(v, nil, "unsigned.drtest.", .Insecure, nil, MAX_ZONE_TTL, base, lapses = 10)
 	_, found, _ := cache_get(v, "unsigned.drtest.", loop.moment_add(base, 9 * time.Second), context.temp_allocator)
 	testing.expect(t, found, "the entry went before its ceiling")
 	_, found, _ = cache_get(v, "unsigned.drtest.", loop.moment_add(base, 11 * time.Second), context.temp_allocator)
@@ -835,7 +835,7 @@ test_a_zone_entry_does_not_outlive_its_signature_ceiling :: proc(t: ^testing.T) 
 
 	// A zone whose owner signed its records with an Original TTL of zero, an
 	// hour before they lapse: held for the floor, or every question walks it.
-	cache_put(v, nil, "zero.drtest.", .Insecure, nil, 0, base, 3600)
+	cache_put(v, nil, "zero.drtest.", .Insecure, nil, 0, base, lapses = 3600)
 	_, found, _ = cache_get(v, "zero.drtest.", loop.moment_add(base, (MIN_ZONE_TTL - 1) * time.Second), context.temp_allocator)
 	testing.expect(t, found, "an Original TTL of zero beat the floor")
 	free_all(context.temp_allocator)

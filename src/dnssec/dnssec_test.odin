@@ -825,22 +825,8 @@ test_tampered_answer_is_bogus :: proc(t: ^testing.T) {
 
 @(test)
 test_stripped_signature_is_bogus :: proc(t: ^testing.T) {
-	wire := scenario_fixture(FIXTURES, "example_a")
-	msg, derr := dns.decode_message(wire, context.temp_allocator)
-	if !testing.expect_value(t, derr, dns.Decode_Error.None) {
-		return
-	}
-
-	kept := make([dynamic]dns.Record, 0, len(msg.answer), context.temp_allocator)
-	for rec in msg.answer {
-		if rec.type != .RRSIG {
-			append(&kept, rec)
-		}
-	}
-	msg.answer = kept[:]
-
-	stripped, _, enc := dns.encode_message(msg, context.temp_allocator)
-	if !testing.expect_value(t, enc, dns.Encode_Error.None) {
+	stripped, ok := without_rrsigs(t, scenario_fixture(FIXTURES, "example_a"))
+	if !ok {
 		return
 	}
 	result := scenario_validate(&FIXTURES, "www.example.com.", .A, stripped)

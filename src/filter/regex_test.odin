@@ -732,7 +732,9 @@ test_program_bound_covers_the_compiler :: proc(t: ^testing.T) {
 			continue
 		}
 		re, compiled := regex_compile(tree, context.temp_allocator)
-		testing.expectf(t, compiled, "%q did not compile", shape)
+		if !testing.expectf(t, compiled, "%q did not compile", shape) {
+			continue
+		}
 		// Past the limit the bound saturates, which refuses the pattern.
 		bound := program_bound(tree)
 		testing.expectf(
