@@ -578,6 +578,7 @@ signal_locked :: proc(l: ^Loop) {
 drain_posts :: proc(l: ^Loop) {
 	sync.mutex_lock(&l.mu)
 	l.posted, l.draining = l.draining, l.posted
+	owed := l.owed != nil || l.owed_cancel_all
 	if l.signalled {
 		l.signalled = false
 		v: u64
@@ -588,24 +589,31 @@ drain_posts :: proc(l: ^Loop) {
 		run_post(l, p)
 	}
 	clear(&l.draining)
-	// After the queued ones, which were posted first. Under the lock, which
-	// nothing `run_post` does takes.
+	/*
+	After the queued ones, which were posted first. Under the lock, which nothing
+	`run_post` does takes, and only when there were some, so a round costs one
+	lock as it did; one owed after the look is drained next round, which its
+	post's signal brings.
+	*/
+	if !owed {
+		return
+	}
 	sync.mutex_lock(&l.mu)
 	defer sync.mutex_unlock(&l.mu)
 	for f := l.owed; f != nil; {
 		next := f.owed_next
-		owed := f.owed
+		kinds := f.owed
 		f.owed, f.owed_next = {}, nil
-		if .Start in owed {
+		if .Start in kinds {
 			run_post(l, Post{kind = .Start, fiber = f})
 		}
-		if .Wake in owed {
+		if .Wake in kinds {
 			run_post(l, Post{kind = .Wake, fiber = f, value = f.owed_wake})
 		}
-		if .Cancel in owed {
+		if .Cancel in kinds {
 			run_post(l, Post{kind = .Cancel, fiber = f, value = f.owed_cancel})
 		}
-		if .Interrupt in owed {
+		if .Interrupt in kinds {
 			run_post(l, Post{kind = .Interrupt, fiber = f, value = f.owed_interrupt, fd = f.owed_interrupt_fd})
 		}
 		f = next
