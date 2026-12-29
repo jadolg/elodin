@@ -325,8 +325,8 @@ run_cli_cases :: proc(r: ^Runner) {
 	end_case(r)
 
 	/*
-	`workers`, `upstream_workers` and `running_workers` are unknown keys:
-	`--check` refuses a file that names one, and says which.
+	`server.workers`, `server.upstream_workers` and `server.running_workers`
+	are unknown keys: `--check` refuses a file that names one, and says which.
 	`dnssec.max_connection_walks` is a setting.
 	*/
 	start_case(r, "cli: --check refuses the removed worker keys and names each")
