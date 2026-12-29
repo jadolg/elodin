@@ -311,12 +311,15 @@ hit_after_the_idle_wait :: proc(r: ^Runner, c: ^Test_Conn) {
 	}
 }
 
+// The upstream timeout is far past the time a loaded box takes to send the query
+// that ends a case's hold, so a held miss is answered rather than timed out while
+// the case is still sending it.
 @(private = "file")
 pipeline_config :: proc(r: ^Runner, udp_port, tcp_port, dot_port, upstream_port: int, extra := "") -> string {
 	return base_config(
 		udp_port,
 		upstream_at(upstream_port),
-		timeout = "5s",
+		timeout = "60s",
 		upstream_extra = "  attempts: 1",
 		tcp = tcp_at(tcp_port),
 		cache = "{ enabled: true }",
