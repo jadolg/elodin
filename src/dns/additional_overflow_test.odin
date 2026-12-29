@@ -297,11 +297,6 @@ Odd_Opt :: struct {
 odd_opts :: proc(ext_rcode: u8 = 0) -> [3]Odd_Opt {
 	option := make([]EDNS_Option, 1, context.temp_allocator)
 	option[0] = {code = 65001, data = make([]u8, 8, context.temp_allocator)}
-	// An option header claiming more than the RDATA holds.
-	raw := make([]u8, 12, context.temp_allocator)
-	for &b in raw {
-		b = 0xff
-	}
 	base := make_opt(EDNS_UDP_SIZE, false, ext_rcode)
 	root, named, held := base, base, base
 	root.data = Rdata_OPT{options = option}
@@ -310,7 +305,7 @@ odd_opts :: proc(ext_rcode: u8 = 0) -> [3]Odd_Opt {
 	option_short[0] = {code = 65001, data = make([]u8, 6, context.temp_allocator)}
 	named.name = "x."
 	named.data = Rdata_OPT{options = option_short}
-	held.data = Rdata_Raw{data = raw}
+	held.data = Rdata_Raw{data = overclaiming_options(12)}
 	return {{"a root owner and an option list", root}, {"an owner other than the root", named}, {"RDATA held raw", held}}
 }
 
@@ -354,9 +349,7 @@ test_an_extended_rcode_survives_an_opt_record_of_any_shape :: proc(t: ^testing.T
 	defer free_all(context.temp_allocator)
 	for c in odd_opts(ext_rcode = 1) {
 		additional := make([dynamic]Record, 0, 61, context.temp_allocator)
-		for i in 0 ..< 60 {
-			append(&additional, Record{name = fmt.tprintf("h%d.example.com.", i), type = .A, class = .IN, ttl = 300, data = Rdata_A{addr = {10, 0, 0, u8(i)}}})
-		}
+		append(&additional, ..a_apiece(60))
 		append(&additional, c.opt)
 		m := response_to(QNAME, nil, nil, additional[:])
 		got, truncated, ok := encode_within(t, m, MAX_UDP_SIZE)

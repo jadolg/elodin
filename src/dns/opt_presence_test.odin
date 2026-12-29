@@ -80,7 +80,7 @@ test_remove_opt_cuts_a_trailing_record :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(m.additional), 0)
 	// And the count in the header came down with it, or the message would not
 	// have decoded at all.
-	testing.expect_value(t, int(u16(out[10]) << 8 | u16(out[11])), 0)
+	testing.expect_value(t, be16(out, 10), 0)
 	expect_the_answer_survived(t, m)
 
 	// The bytes handed in are untouched: they may be a cache entry other
@@ -297,8 +297,8 @@ test_peek_opt_unreadable_names_each_shape :: proc(t: ^testing.T) {
 	The owner is judged as the name it decodes to, not by its first byte: a
 	pointer to the question name's terminating zero is the root (RFC 1035 section
 	4.1.4), and a pointer to the question name is not, nor one to itself, which
-	`name_is_root` would follow forever. The bare OPT is the last eleven bytes,
-	and the question's root is at 12 + 16.
+	`name_is_root` would follow forever. The bare OPT is the last `EMPTY_OPT_SIZE`
+	bytes, and the question's root is at 12 + 16.
 	*/
 	m := Message {
 		id         = 0x3530,
@@ -308,11 +308,11 @@ test_peek_opt_unreadable_names_each_shape :: proc(t: ^testing.T) {
 	m.flags.qr = true
 	wire, _, err := encode_message(m, context.temp_allocator)
 	if testing.expectf(t, err == .None, "encode: %v", err) {
-		for target, i in ([3]int{28, 12, len(wire) - 11}) {
+		for target, i in ([3]int{28, 12, len(wire) - EMPTY_OPT_SIZE}) {
 			ptr := make([dynamic]u8, 0, len(wire) + 1, context.temp_allocator)
-			append(&ptr, ..wire[:len(wire) - 11])
+			append(&ptr, ..wire[:len(wire) - EMPTY_OPT_SIZE])
 			append(&ptr, 0xc0, u8(target))
-			append(&ptr, ..wire[len(wire) - 10:])
+			append(&ptr, ..wire[len(wire) - (EMPTY_OPT_SIZE - 1):])
 			testing.expectf(t, peek_opt_unreadable(ptr[:]) == (i != 0), "owner pointer to offset %d", target)
 		}
 	}
@@ -332,8 +332,9 @@ test_peek_opt_unreadable_caps_the_owner_s_pointer_chain :: proc(t: ^testing.T) {
 		// the zero.
 		rdlen := 1 + 2 * (jumps - 1)
 		msg := make([dynamic]u8, context.temp_allocator)
-		append(&msg, 0, 1, 0x81, 0x80, 0, 0, 0, 1, 0, 0, 0, 1)
-		append(&msg, 0, 0xff, 0, 0, 1, 0, 0, 0, 0, u8(rdlen >> 8), u8(rdlen))
+		put_header(&msg, 1, arcount = 1, qdcount = 0)
+		append(&msg, 0, 0xff, 0, 0, 1, 0, 0, 0, 0)
+		append_u16(&msg, u16(rdlen))
 		zero := len(msg)
 		append(&msg, 0)
 		prev := zero
@@ -343,7 +344,7 @@ test_peek_opt_unreadable_caps_the_owner_s_pointer_chain :: proc(t: ^testing.T) {
 			prev = here
 		}
 		// The OPT record, owned by a pointer to the last link: `jumps` in all.
-		append(&msg, 0xc0 | u8(prev >> 8), u8(prev), 0, 41, 0x10, 0, 0, 0, 0, 0, 0, 0)
+		put_opt(&msg, size = MAX_EDNS_UDP_SIZE, owner = prev)
 
 		_, derr := decode_message(msg[:], context.temp_allocator)
 		decodes := derr == .None

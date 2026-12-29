@@ -66,22 +66,10 @@ test_txt_of_empty_character_strings_stays_within_the_decode_ceiling :: proc(t: ^
 // each, and the most `EDNS_Option`s a message can ask for.
 @(private = "file")
 opt_of_empty_options :: proc() -> []u8 {
-	msg := make([dynamic]u8, 0, MAX_MESSAGE)
-	put_header(&msg, 0, arcount = 1)
-	append(&msg, 1, 'x', 0)
-	append_u16(&msg, u16(Type.A))
-	append_u16(&msg, u16(Class.IN))
-	append(&msg, 0) // OPT's owner is the root
-	append_u16(&msg, u16(Type.OPT))
-	append_u16(&msg, MAX_EDNS_UDP_SIZE) // class: the requestor's payload size
-	append(&msg, 0, 0, 0, 0)
-	options := (MAX_MESSAGE - (len(msg) + 2)) / 4
-	append_u16(&msg, u16(options * 4))
-	for _ in 0 ..< options {
-		append_u16(&msg, 0) // an unassigned option code
-		append_u16(&msg, 0) // of zero length
-	}
-	return msg[:]
+	// The header, the question `x. A`, and the OPT record's fixed fields.
+	AHEAD :: HEADER_SIZE + 7 + 11
+	// Zero bytes: option code 0, unassigned, of zero length, over and over.
+	return one_opt_message(make([]u8, (MAX_MESSAGE - AHEAD) / 4 * 4, context.temp_allocator))
 }
 
 @(test)
@@ -121,7 +109,7 @@ test_a_counted_list_decodes_every_element :: proc(t: ^testing.T) {
 
 	// A TXT of three strings, one empty and one 255 bytes long: the count has to
 	// survive both ends of the length byte's range.
-	rdata := make([dynamic]u8, 0, 512)
+	rdata := make([dynamic]u8)
 	defer delete(rdata)
 	append(&rdata, 2, 'h', 'i')
 	append(&rdata, 0)
@@ -210,16 +198,11 @@ test_a_counted_list_decodes_every_element :: proc(t: ^testing.T) {
 // size its class field carries.
 @(private = "file")
 one_opt_message :: proc(rdata: []u8) -> []u8 {
-	msg := make([dynamic]u8, 0, 512)
+	msg := make([dynamic]u8)
 	put_header(&msg, 0, arcount = 1)
 	append(&msg, 1, 'x', 0)
 	append_u16(&msg, u16(Type.A))
 	append_u16(&msg, u16(Class.IN))
-	append(&msg, 0)
-	append_u16(&msg, u16(Type.OPT))
-	append_u16(&msg, MAX_EDNS_UDP_SIZE)
-	append(&msg, 0, 0, 0, 0)
-	append_u16(&msg, u16(len(rdata)))
-	append(&msg, ..rdata)
+	put_opt(&msg, rdata, size = MAX_EDNS_UDP_SIZE)
 	return msg[:]
 }

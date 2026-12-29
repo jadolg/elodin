@@ -113,7 +113,7 @@ two-byte pointers to it: 16 bytes of wire each, 250 bytes each once decoded.
 @(private = "file")
 expanding_answer :: proc(records: int) -> []u8 {
 	b := make([dynamic]u8, context.temp_allocator)
-	append(&b, 0, 1, 0x81, 0x80, 0, 1, u8(records >> 8), u8(records), 0, 0, 0, 0)
+	put_header(&b, u16(records))
 	for _ in 0 ..< 4 {
 		append(&b, 60)
 		for _ in 0 ..< 60 {
@@ -122,7 +122,9 @@ expanding_answer :: proc(records: int) -> []u8 {
 	}
 	append(&b, 0, 0, 1, 0, 1)
 	for i in 0 ..< records {
-		append(&b, 0xc0, 12, 0, 1, 0, 1, 0, 0, 1, 0x2c, 0, 4, 10, 77, u8(i >> 8), u8(i))
+		addr := [4]u8{10, 77, 0, 0}
+		put_be16(addr[:], 2, u16(i))
+		put_pointer_record(&b, .A, addr[:], ttl = 300)
 	}
 	return b[:]
 }

@@ -10,30 +10,34 @@ name then reads only bytes before the end of its own pointer, and a prefix of
 the message reads every name in it as the whole message does (issue #886).
 */
 
+// `pointer_owned_run`'s A records' length, and where its question `a.` ends.
+@(private = "file")
+RUN_RECORD :: 16
+@(private = "file")
+RUN_QUESTION_END :: HEADER_SIZE + 3 + 4
+
 /*
 The nightly dns fuzz target's shape: 50 A answers owned by a pointer to the
 question name, and the owner of the last record a cut at `MAX_UDP_SIZE` keeps
 (`fit_records`) aimed at `target` instead. One byte back, at the last octet of
 the address before it, which reads as a label of 20 octets, it is a name that
 runs on over its own pointer and the record holding it into the next one, the
-fifth byte of which (the high byte of its class) ends it. The cut leaves that
-record out, so the whole message decoded and its cut did not.
+fifth byte of which (the high byte of its class) ends it. Neither the whole
+message nor its cut decodes then.
 */
 @(private = "file")
 pointer_owned_run :: proc(target: int) -> (msg: []u8) {
 	N :: 50
-	RECORD :: 16
-	QUESTION_END :: HEADER_SIZE + 3 + 4
-	msg = make([]u8, QUESTION_END + N * RECORD, context.temp_allocator)
+	msg = make([]u8, RUN_QUESTION_END + N * RUN_RECORD, context.temp_allocator)
 	put_be16(msg, 0, 7)
 	put_be16(msg, 2, 0x8180)
 	put_be16(msg, 4, 1)
 	put_be16(msg, 6, N)
 	copy(msg[HEADER_SIZE:], []u8{1, 'a', 0, 0, 1, 0, 1})
 	for i in 0 ..< N {
-		copy(msg[QUESTION_END + i * RECORD:], []u8{0xc0, HEADER_SIZE, 0, 1, 0, 1, 0, 0, 1, 44, 0, 4, 10, 0, 0, u8(i)})
+		copy(msg[RUN_QUESTION_END + i * RUN_RECORD:], []u8{0xc0, HEADER_SIZE, 0, 1, 0, 1, 0, 0, 1, 44, 0, 4, 10, 0, 0, u8(i)})
 	}
-	at := QUESTION_END + (fit_records(MAX_UDP_SIZE) - 1) * RECORD
+	at := RUN_QUESTION_END + (fit_records(MAX_UDP_SIZE) - 1) * RUN_RECORD
 	msg[at - 1] = 20
 	put_be16(msg, at, u16(0xc000 | target))
 	return
@@ -44,9 +48,13 @@ pointer_owned_run :: proc(target: int) -> (msg: []u8) {
 // neither.
 @(test)
 test_a_cut_of_a_message_that_decodes_decodes :: proc(t: ^testing.T) {
-	at := HEADER_SIZE + 7 + (fit_records(MAX_UDP_SIZE) - 1) * 16
-	_, over := decode_message(pointer_owned_run(at - 1), context.temp_allocator)
+	at := RUN_QUESTION_END + (fit_records(MAX_UDP_SIZE) - 1) * RUN_RECORD
+	overrun := pointer_owned_run(at - 1)
+	_, over := decode_message(overrun, context.temp_allocator)
 	testing.expect_value(t, over, Decode_Error.Bad_Pointer)
+	overrun_cut, overrun_kept := cut_to_fit(overrun, MAX_UDP_SIZE, context.temp_allocator)
+	_, cut_over := decode_message(overrun_cut, context.temp_allocator)
+	testing.expectf(t, overrun_kept < len(overrun) && cut_over != .None, "the cut of the message that runs over its pointer kept %d of %d bytes and reads as %v", overrun_kept, len(overrun), cut_over)
 	free_all(context.temp_allocator)
 	decoded := 0
 	for target in HEADER_SIZE ..< at {
@@ -126,7 +134,7 @@ test_the_name_walkers_follow_the_decoder_s_pointer_rule :: proc(t: ^testing.T) {
 	// No question; one answer of a private-use type whose RDATA holds the chain,
 	// then an OPT record owned by its first pointer.
 	msg := make([dynamic]u8, context.temp_allocator)
-	append(&msg, 0, 1, 0x81, 0x80, 0, 0, 0, 1, 0, 0, 0, 1)
+	put_header(&msg, 1, arcount = 1, qdcount = 0)
 	append(&msg, 0, 0xff, 0, 0, 1, 0, 0, 0, 0, 0, 0)
 	rdata := len(msg)
 	for len(msg) < 192 {
@@ -135,7 +143,7 @@ test_the_name_walkers_follow_the_decoder_s_pointer_rule :: proc(t: ^testing.T) {
 	append(&msg, 0, 0xc0)
 	put_be16(msg[:], rdata - 2, u16(len(msg) - rdata))
 	first := len(msg)
-	append(&msg, 0xc0, 193, 0, 41, 0x10, 0, 0, 0, 0, 0, 0, 0)
+	put_opt(&msg, size = MAX_EDNS_UDP_SIZE, owner = 193)
 
 	_, _, err := decode_name(msg[:], first, context.temp_allocator)
 	testing.expect_value(t, err, Decode_Error.Bad_Pointer)

@@ -28,18 +28,14 @@ growing_answer :: proc(with_opt: bool, option := false, srvs := GROWING_SRVS) ->
 	put_header(&buf, ancount = u16(srvs), arcount = 2 if with_opt else 1)
 	append(&buf, 1, 'a', 7, 'e', 'x', 'a', 'm', 'p', 'l', 'e', 0, 0, 33, 0, 1)
 	for _ in 0 ..< srvs {
-		// owner, SRV IN, TTL 300, RDLENGTH 8, priority 1 weight 1 port 53, target
-		append(&buf, 0xc0, 0x0c, 0, 33, 0, 1, 0, 0, 1, 0x2c, 0, 8, 0, 1, 0, 1, 0, 53, 0xc0, 0x0c)
+		// Priority 1, weight 1, port 53, and the question's name as the target.
+		put_pointer_record(&buf, .SRV, {0, 1, 0, 1, 0, 53, 0xc0, 0x0c}, ttl = 300)
 	}
 	if with_opt {
-		if option {
-			// NSID "x"
-			append(&buf, 0, 0, 41, 0x04, 0xd0, 0, 0, 0, 0, 0, 5, 0, 3, 0, 1, 'x')
-		} else {
-			append(&buf, 0, 0, 41, 0x04, 0xd0, 0, 0, 0, 0, 0, 0)
-		}
+		// NSID "x" where asked for.
+		put_opt(&buf, []u8{0, 3, 0, 1, 'x'} if option else nil)
 	}
-	append(&buf, 0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 1, 0x2c, 0, 4, 192, 0, 2, 1)
+	put_pointer_record(&buf, .A, {192, 0, 2, 1}, ttl = 300)
 	return buf[:]
 }
 

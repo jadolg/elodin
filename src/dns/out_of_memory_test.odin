@@ -375,7 +375,7 @@ test_error_responses_at_every_budget :: proc(t: ^testing.T) {
 		// the query's ID and a SERVFAIL, with nothing claimed behind them.
 		if built && len(out) == HEADER_SIZE {
 			id, id_ok := peek_id(out)
-			whole := id_ok && peek_rcode(out) == .Serv_Fail && id == 0x1234 && out[2] & 0x80 != 0
+			whole := id_ok && peek_rcode(out) == .Serv_Fail && id == 0x1234 && wire_flags(out).qr
 			for b in out[4:] {
 				whole &&= b == 0
 			}
@@ -445,7 +445,7 @@ test_an_extended_rcode_is_not_answered_with_the_header_alone :: proc(t: ^testing
 		testing.expect(t, id_ok, "peek_id failed")
 		testing.expect_value(t, id, 0x4321)
 		testing.expect_value(t, peek_rcode(bare), Rcode.Serv_Fail)
-		testing.expect(t, bare[2] & 0x80 != 0, "the header built for it is not a response")
+		testing.expect(t, wire_flags(bare).qr, "the header built for it is not a response")
 	}
 }
 

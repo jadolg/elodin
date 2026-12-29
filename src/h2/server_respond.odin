@@ -214,8 +214,7 @@ take_body_credit :: proc(c: ^Conn, stream_id: u32, rest: []u8, owned: []u8, dead
 		the wait would keep the query and its fiber for as long as the peer
 		felt like holding it.
 		*/
-		left := time.tick_diff(loop.tick_now(), deadline)
-		if left <= 0 {
+		if time.tick_diff(loop.tick_now(), deadline) <= 0 {
 			// Marked here, under the same lock, for the same reason
 			// handle_data's already_ended path marks it before sending its
 			// own RST_STREAM: a DATA frame landing in the gap between this
@@ -228,7 +227,7 @@ take_body_credit :: proc(c: ^Conn, stream_id: u32, rest: []u8, owned: []u8, dead
 			rst_stream(c, stream_id, .Cancel)
 			return 0, .Failed
 		}
-		loop.cond_wait_with_timeout(&c.cond, &c.mu, left)
+		loop.cond_wait_until(&c.cond, &c.mu, deadline)
 	}
 	loop.unlock(&c.mu)
 	return chunk, .Written
