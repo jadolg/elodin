@@ -468,8 +468,9 @@ fetch_url :: proc(
 			return nil, .Timeout
 		}
 		next: string
-		body, next, err = fetch_hop(current, bootstrap, &origin, timeout, deadline, allocator)
-		if err != .None || next == "" {
+		follow: bool
+		body, next, follow, err = fetch_hop(current, bootstrap, &origin, timeout, deadline, allocator)
+		if err != .None || !follow {
 			return
 		}
 		current = next
@@ -529,8 +530,8 @@ Fetch_Origin :: struct {
 
 /*
 One hop of `fetch_url`: `current` asked once. A 200 gives its `body`; a redirect
-gives the target to ask next as `next`, resolved against `current`; anything
-else is an error.
+is `follow`, with the target to ask next as `next`, resolved against `current`
+and checked by the next hop as any url is; anything else is an error.
 */
 @(private)
 fetch_hop :: proc(
@@ -543,6 +544,7 @@ fetch_hop :: proc(
 ) -> (
 	body: []u8,
 	next: string,
+	follow: bool,
 	err: Error,
 ) {
 	scheme, host, path, host_only, endpoint := fetch_endpoint(current, bootstrap, origin) or_return
@@ -557,7 +559,7 @@ fetch_hop :: proc(
 
 	dial_by, live := fetch_dial_by(timeout, deadline)
 	if !live {
-		return nil, "", .Timeout
+		return nil, "", false, .Timeout
 	}
 	stream := open_stream(endpoint, tls_ctx, host_only, dial_by) or_return
 	defer stream_close(&stream)
@@ -569,26 +571,44 @@ fetch_hop :: proc(
 		deadline = deadline,
 		idle = timeout,
 	) or_return
+	return fetch_outcome(current, resp, allocator)
+}
 
+/*
+What a hop's response `resp` to `current` gives `fetch_url`: a 200's body, or a
+redirect to follow, or `HTTP_Error`. The body of any other status came from
+`allocator`, which for a list refresh is the heap, and is freed.
+*/
+@(private)
+fetch_outcome :: proc(
+	current: string,
+	resp: Http_Response,
+	allocator: mem.Allocator,
+) -> (
+	body: []u8,
+	next: string,
+	follow: bool,
+	err: Error,
+) {
 	if resp.status == 200 {
-		return resp.body, "", .None
+		return resp.body, "", false, .None
 	}
-	// Every other status is turned away or followed, and its body came from
-	// the caller's allocator, which for a list refresh is the heap.
 	if len(resp.body) > 0 {
 		delete(resp.body, allocator)
 	}
 	switch resp.status {
 	case 301, 302, 303, 307, 308:
 		if resp.location == "" {
-			return nil, "", .HTTP_Error
+			return nil, "", false, .HTTP_Error
 		}
 		// RFC 9110 10.2.2: a URI-reference, resolved against the target it
-		// answered (RFC 3986 5.2), then checked as any url at the top.
+		// answered (RFC 3986 5.2), then checked by the next hop's
+		// `fetch_endpoint` as any url is. A target that could not be resolved
+		// whole is `resolve_redirect`'s `.Out_Of_Memory`, never followed.
 		target := resolve_redirect(current, resp.location) or_return
-		return nil, target, .None
+		return nil, target, true, .None
 	}
-	return nil, "", .HTTP_Error
+	return nil, "", false, .HTTP_Error
 }
 
 /*
