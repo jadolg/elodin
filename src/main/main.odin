@@ -246,8 +246,8 @@ the ordinary allowance at once (`dns.REQUEST_ORDINARY_DECODE`), which is not a
 key and is said here so it can be read.
 */
 @(private)
-sizing_line :: proc(s: config.Server_Config, loops: int, chain_walks := 0, connection_walks := 0) -> string {
-	return fmt.tprintf("%s (%s)", sizing_figures(s, loops, chain_walks, connection_walks), sizing_origin(s))
+sizing_line :: proc(s: config.Server_Config, loops: int, chain_walks, connection_walks: int) -> string {
+	return fmt.tprintf("%s (%s)", sizing_figures(s, loops, chain_walks = chain_walks, connection_walks = connection_walks), sizing_origin(s))
 }
 
 // The figures both the `sizing` event and `sizing_line` print, the walks only

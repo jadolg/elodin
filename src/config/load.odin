@@ -150,7 +150,7 @@ load_watched :: proc(src: string, allocator: mem.Allocator, tls_files: bool) -> 
 	return cfg, nil
 }
 
-// Every top-level section, read into `cfg` in the order `load_string` lists them.
+// Every top-level section, read into `cfg` in the order `load_watched` lists them.
 @(private)
 load_sections :: proc(l: ^Loader, cfg: ^Config) {
 	load_log(l, cfg)
@@ -436,7 +436,7 @@ load_log :: proc(l: ^Loader, cfg: ^Config) {
 	}
 	check_keys(l, n, "log", "level", "queries", "file")
 	if s: string; opt_string(l, n, "level", &s, "log") {
-		switch dns.name_fold(s, l.allocator) {
+		switch dns.name_fold(s, context.temp_allocator) {
 		case "debug":
 			cfg.log.level = .Debug
 		case "info":

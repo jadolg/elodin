@@ -40,7 +40,7 @@ load_strategy :: proc(l: ^Loader, n: ^yaml.Node, dst: ^Strategy, path: string) {
 	if !opt_string(l, n, "strategy", &s, path) {
 		return
 	}
-	switch dns.name_fold(s, l.allocator) {
+	switch dns.name_fold(s, context.temp_allocator) {
 	case "failover", "first":
 		dst^ = .Failover
 	case "round_robin", "round-robin", "rr":
@@ -343,17 +343,13 @@ load_route_domains :: proc(
 	claimed: ^map[string]int,
 ) -> []string {
 	d := yaml.get(entry, "domains")
-	if yaml.is_null(d) {
+	list, ok := yaml.as_string_list(d, l.allocator)
+	if yaml.is_null(d) || (ok && len(list) == 0) {
 		errorf(l, "%s.domains: a route has to say which names it takes, such as [corp.example]", path)
 		return nil
 	}
-	list, ok := yaml.as_string_list(d, l.allocator)
 	if !ok {
 		errorf(l, "%s.domains: expected a list of domains, such as [corp.example]", path)
-		return nil
-	}
-	if len(list) == 0 {
-		errorf(l, "%s.domains: a route has to say which names it takes, such as [corp.example]", path)
 		return nil
 	}
 
@@ -633,7 +629,7 @@ check_spec_hostname :: proc(l: ^Loader, spec: Upstream_Spec, path: string) -> bo
 load_upstream_kind :: proc(l: ^Loader, n: ^yaml.Node, path: string, spec: ^Upstream_Spec) -> bool {
 	kind_str: string
 	if opt_string(l, n, "type", &kind_str, path) {
-		switch dns.name_fold(kind_str, l.allocator) {
+		switch dns.name_fold(kind_str, context.temp_allocator) {
 		case "udp", "plain", "dns":
 			spec.kind = .UDP
 		case "tcp":

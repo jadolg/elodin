@@ -1435,7 +1435,9 @@ test_an_address_or_port_out_of_shape_is_a_config_error :: proc(t: ^testing.T) {
 		{MINIMAL + "metrics:\n  enabled: true\n  address: \"]:\"\n", "metrics.address: \"]:\" is not an IP address"},
 		{MINIMAL + "listeners:\n  udp: { port: -1 }\n", "listeners.udp.port: must be between 1 and 65535"},
 		// A port in an address field: read through `core:net`, it is dropped
-		// for the default one with nothing said.
+		// for the default one with nothing said, and without its own check the
+		// address is taken for a hostname and the error is about a certificate
+		// or a bootstrap resolver instead.
 		{"upstream:\n  servers:\n    - { address: \"1.1.1.1:5353\" }\n", "upstream.servers[0].address: \"1.1.1.1:5353\" is not an address or a name alone; a port goes in port:"},
 		{"upstream:\n  servers:\n    - { address: \"dns.example:853\", type: tls }\n", "upstream.servers[0].address: \"dns.example:853\" is not an address or a name alone; a port goes in port:"},
 		{"upstream:\n  servers:\n    - { url: \"https://dns.google/dns-query\", address: \"8.8.8.8:5353\" }\n  bootstrap: [9.9.9.9]\n", "upstream.servers[0].address: \"8.8.8.8:5353\" is not an address or a name alone; a port goes in port:"},
@@ -1491,17 +1493,6 @@ test_an_address_or_port_out_of_shape_is_a_config_error :: proc(t: ^testing.T) {
 	_, network := parse_prefix("]:53")
 	testing.expect(t, !network, "nor is it a network")
 
-	// And says so: without its own check, the address is taken for a hostname
-	// and the error is about a certificate or a bootstrap resolver instead.
-	for src in ([]string {
-			"upstream:\n  servers:\n    - { address: \"1.1.1.1:5353\" }\n",
-			"upstream:\n  servers:\n    - { address: \"dns.example:853\", type: tls }\n",
-			"upstream:\n  servers:\n    - { url: \"https://dns.google/dns-query\", address: \"8.8.8.8:5353\" }\n  bootstrap: [9.9.9.9]\n",
-			MINIMAL + "listeners:\n  udp: { enabled: true, address: \"127.0.0.1:5353\" }\n",
-			MINIMAL + "metrics:\n  enabled: true\n  address: \"127.0.0.1:9100\"\n",
-		}) {
-		expect_refused(t, src, "a port goes in port:", count = 1)
-	}
 	// On https the authority's port is the url's, so that is where a hostname's goes.
 	expect_refused(
 		t,
@@ -1520,15 +1511,8 @@ test_an_address_or_port_out_of_shape_is_a_config_error :: proc(t: ^testing.T) {
 		expect_refused(t, src, "without brackets", count = 1)
 	}
 
-	// And only when there is one: a bracketed literal has no port to move, and
-	// is told about its brackets alone.
-	for src in ([]string {
-			"upstream:\n  servers:\n    - { address: \"[2606:4700::1111]\" }\n",
-			MINIMAL + "listeners:\n  udp: { enabled: true, address: \"[::]\" }\n",
-			MINIMAL + "rewrites:\n  - domain: example.com\n    answers: \"[::1]\"\n",
-		}) {
-		expect_refused(t, src, "brackets", count = 1)
-	}
+	// So is one in an answer.
+	expect_refused(t, MINIMAL + "rewrites:\n  - domain: example.com\n    answers: \"[::1]\"\n", "brackets", count = 1)
 
 	// A listener that does not bind is not held to an address it never uses.
 	expect_loads(t, MINIMAL + "listeners:\n  dot: { enabled: false, address: localhost }\n")
