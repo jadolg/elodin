@@ -62,6 +62,11 @@ one finishes those already on it), and the DNS cookies for it are dropped. A loo
 seconds later; the first failure in a run is logged at `warn`, the rest at
 `debug`.
 
+A key a server's `type` does not read is refused at load rather than ignored:
+`url` on anything but `https`; `hostname`, `verify` and a shorthand `#name` on
+`udp` and `tcp`, which have no certificate; and a server's own `bootstrap` when
+its address is an IP, which is dialled as written.
+
 An `https` upstream is sent its url from the path on, query included
 (`https://dns.example/dns-query?profile=ab12`), as the target of each POST. A
 url with no path is sent to `/`.

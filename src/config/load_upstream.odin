@@ -560,7 +560,7 @@ load_upstream_spec :: proc(
 		return {}, false
 	}
 
-	if !load_upstream_fields(l, n, path, &spec) || !load_upstream_kind(l, n, path, &spec) {
+	if !load_upstream_fields(l, n, path, &spec) || !load_upstream_kind(l, n, path, &spec) || !check_kind_keys(l, n, path, spec.kind) {
 		return {}, false
 	}
 
@@ -582,13 +582,55 @@ load_upstream_spec :: proc(
 	if !check_spec_hostname(l, spec, path) || !check_verify_has_a_name(l, spec, path) {
 		return {}, false
 	}
+	// An IP address is dialled as written, so nothing asks the bootstrap servers.
+	if !yaml.is_null(yaml.get(n, "bootstrap")) && netx.parse_address(spec.address) != nil {
+		errorf(l, "%s.bootstrap: %s", path, BOOTSTRAP_NEEDS_A_NAME)
+		return {}, false
+	}
 	if spec.name == "" {
 		spec.name = describe_upstream(spec, l.allocator)
 	}
 	return spec, true
 }
 
-// The keys of a server in the map form; false where `port` is out of range.
+/*
+Refuse a key the server's kind never reads, which `check_keys` cannot: the list
+it holds a server to is every kind's. A `url` on anything but https, and a
+certificate name or `verify` where there is no certificate, would otherwise load
+and be ignored (#908).
+*/
+@(private)
+check_kind_keys :: proc(l: ^Loader, n: ^yaml.Node, path: string, kind: Upstream_Kind) -> bool {
+	Only :: struct {
+		key:    string,
+		kinds:  bit_set[Upstream_Kind],
+		reason: string,
+	}
+	for only in ([]Only {
+			{"url", {.HTTPS}, URL_NEEDS_HTTPS},
+			{"hostname", {.TLS, .HTTPS}, NAME_NEEDS_TLS},
+			{"verify", {.TLS, .HTTPS}, VERIFY_NEEDS_TLS},
+		}) {
+		if kind not_in only.kinds && !yaml.is_null(yaml.get(n, only.key)) {
+			errorf(l, "%s.%s: %s", path, only.key, only.reason)
+			return false
+		}
+	}
+	return true
+}
+
+// The reasons a server's key is refused on a kind that does not read it.
+@(private)
+URL_NEEDS_HTTPS :: "only an https upstream has a url; set 'type: https', or remove it"
+@(private)
+NAME_NEEDS_TLS :: "only a tls or https upstream has a certificate name to check"
+@(private)
+VERIFY_NEEDS_TLS :: "only a tls or https upstream has a certificate to verify"
+@(private)
+BOOTSTRAP_NEEDS_A_NAME :: "the address is an IP, so there is no name for bootstrap to look up"
+
+// The keys of a server in the map form; false where `port` is out of range or
+// `bootstrap` is refused.
 @(private)
 load_upstream_fields :: proc(l: ^Loader, n: ^yaml.Node, path: string, spec: ^Upstream_Spec) -> bool {
 	opt_string(l, n, "name", &spec.name, path)
@@ -604,7 +646,12 @@ load_upstream_fields :: proc(l: ^Loader, n: ^yaml.Node, path: string, spec: ^Ups
 	}
 	opt_bool(l, n, "verify", &spec.verify, path)
 	if b := yaml.get(n, "bootstrap"); !yaml.is_null(b) {
+		reported := len(l.errors)
 		spec.bootstrap = load_bootstrap(l, b, fmt.tprintf("%s.bootstrap", path))
+		// One refusal per server: the address is not also held to a list refused.
+		if len(l.errors) > reported {
+			return false
+		}
 	}
 	return true
 }
@@ -790,6 +837,10 @@ parse_plain_shorthand :: proc(l: ^Loader, raw, s: string, path: string, spec: ^U
 
 	// A trailing #hostname pins the certificate name for DoT.
 	if idx := strings.index_byte(s, '#'); idx >= 0 {
+		if spec.kind != .TLS {
+			errorf(l, "%s: %s", path, NAME_NEEDS_TLS)
+			return false
+		}
 		spec.hostname = s[idx + 1:]
 		s = s[:idx]
 	}
