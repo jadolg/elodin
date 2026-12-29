@@ -319,7 +319,7 @@ await_hits :: proc(m: ^Echo_Mock, n: int, within := 5 * time.Second) -> bool {
 @(private)
 frame_tcp :: proc(msg: []u8, allocator := context.temp_allocator) -> []u8 {
 	framed := make([]u8, 2 + len(msg), allocator)
-	framed[0], framed[1] = u8(len(msg) >> 8), u8(len(msg))
+	dns.put_be16(framed, 0, u16(len(msg)))
 	copy(framed[2:], msg)
 	return framed
 }

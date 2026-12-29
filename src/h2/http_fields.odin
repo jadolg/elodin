@@ -96,9 +96,9 @@ the bug.
 
 `strconv.parse_int` with its default base reads a good deal more: the base comes
 from a prefix, so `0x10` is 16 and `0b1010` is 10; `_` between digits is
-skipped; a leading sign is allowed; and the accumulator wraps in silence, so
-`18446744073709551620` comes back as 4 and a range check downstream sees nothing
-wrong. On the server that is CL.CL request smuggling behind a front end that
+skipped; and a leading sign is allowed. Past 64 bits it fails, but hands back a
+value beside the failure, which a caller that drops the flag takes for one that
+was sent. On the server that is CL.CL request smuggling behind a front end that
 reads the field as the RFC writes it; on the client it leaves a kept-alive
 connection reading from the middle of a body.
 

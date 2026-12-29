@@ -42,7 +42,7 @@ expect_stream_waits :: proc(t: ^testing.T, at_least: int, by := time.Tick{}, idl
 @(private)
 expect_waits_by :: proc(t: ^testing.T, w: ^Stream_Waits, at_least: int, by: time.Tick, idle: time.Duration, loc: runtime.Source_Code_Location) {
 	n := w.count
-	if !testing.expectf(t, at_least <= n && n <= len(w.kept), "%d stream waits, where %d to %d were expected", n, at_least, len(w.kept), loc = loc) {
+	if !expect_wait_count(t, n, len(w.kept), at_least, "stream", loc) {
 		return
 	}
 	for v, i in w.kept[:n] {
@@ -84,18 +84,11 @@ expect_waits_framed :: proc(
 	loc := #caller_location,
 ) -> (committed: bool) {
 	n := w.count
-	if !testing.expectf(t, at_least <= n && n <= len(w.kept), "%d stream waits, where %d to %d were expected", n, at_least, len(w.kept), loc = loc) {
+	if !expect_wait_count(t, n, len(w.kept), at_least, "stream", loc) {
 		return
 	}
+	expect_first_deadline(t, w.kept[0], started, timeout, loc)
 	mine := w.kept[0].deadline
-	testing.expectf(
-		t,
-		time.tick_diff(time.tick_add(started, timeout), mine) >= 0 && time.tick_diff(mine, time.tick_add(w.kept[0].at, timeout)) >= 0,
-		"the first wait ran to %v after the exchange began, where its deadline is %v after it",
-		time.tick_diff(started, mine),
-		timeout,
-		loc = loc,
-	)
 	framing: time.Tick
 	for v, i in w.kept[:n] {
 		if v.deadline == mine || time.tick_diff(v.at, v.deadline) == MIN_SOCKET_WAIT {

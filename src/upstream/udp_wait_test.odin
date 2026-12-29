@@ -39,7 +39,7 @@ expect_waits_share :: proc(
 	floor: time.Duration,
 	loc: runtime.Source_Code_Location,
 ) {
-	if !testing.expectf(t, at_least <= n && n <= len(kept), "%d %s waits, where %d to %d were expected", n, kind, at_least, len(kept), loc = loc) {
+	if !expect_wait_count(t, n, len(kept), at_least, kind, loc) {
 		return
 	}
 	head := -1
@@ -53,17 +53,28 @@ expect_waits_share :: proc(
 		}
 		testing.expectf(t, w.deadline == kept[head].deadline, "wait %d of %d ran %v past the first's deadline", i + 1, n, time.tick_diff(kept[head].deadline, w.deadline), loc = loc)
 	}
-	if head < 0 {
-		return
+	if head >= 0 {
+		expect_first_deadline(t, kept[head], started, timeout, loc)
 	}
-	first := kept[head].deadline
-	earliest := time.tick_add(started, timeout)
-	latest := time.tick_add(kept[head].at, timeout)
+}
+
+// Whether `n` waits is at least `at_least` and no more than the `kept` the table
+// holds; the test is failed where it is not.
+@(private)
+expect_wait_count :: proc(t: ^testing.T, n, kept, at_least: int, kind: string, loc: runtime.Source_Code_Location) -> bool {
+	return testing.expectf(t, at_least <= n && n <= kept, "%d %s waits, where %d to %d were expected", n, kind, at_least, kept, loc = loc)
+}
+
+// That `w`, the first wait of an exchange begun at `started` with `timeout`, ran
+// to a deadline that exchange can have set: no earlier than `timeout` past its
+// start, and no later than `timeout` past the wait's own.
+@(private)
+expect_first_deadline :: proc(t: ^testing.T, w: Noted_Wait, started: time.Tick, timeout: time.Duration, loc: runtime.Source_Code_Location) {
 	testing.expectf(
 		t,
-		time.tick_diff(earliest, first) >= 0 && time.tick_diff(first, latest) >= 0,
-		"the waits ran to %v after the exchange began, where its deadline is %v after it",
-		time.tick_diff(started, first),
+		time.tick_diff(time.tick_add(started, timeout), w.deadline) >= 0 && time.tick_diff(w.deadline, time.tick_add(w.at, timeout)) >= 0,
+		"the first wait ran to %v after the exchange began, where its deadline is %v after it",
+		time.tick_diff(started, w.deadline),
 		timeout,
 		loc = loc,
 	)

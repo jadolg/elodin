@@ -66,10 +66,11 @@ hex_digit :: proc(c: u8) -> (v: u8, ok: bool) {
 /*
 A decimal number no greater than `max`: one or more digits and nothing else.
 
-`strconv`'s integer parsers also read a sign and `_` separators, and wrap past
-2^64 without saying so, so 2^64 + 8 reads as 8 and passes any bound the caller
-checks afterwards. A configured number goes through this instead, so a value
-mistyped past its bound is refused rather than read as a small one (#639, #640).
+`strconv`'s integer parsers also read a sign and `_` separators, and past 2^64
+they hand back a value beside their failure that a caller reading the value
+alone would take. A configured number goes through this instead, so a value
+mistyped past its bound is refused rather than read as some other one (#639,
+#640).
 */
 parse_decimal :: proc(s: string, max: u64) -> (n: u64, ok: bool) {
 	if s == "" {

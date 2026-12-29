@@ -30,7 +30,7 @@ Opt_Mock :: struct {
 // where `stray` is set, and with one owned by `owner` where that is set.
 @(private = "file")
 opt_loop :: proc(m: ^Opt_Mock) {
-	buf: [512]u8
+	buf: [dns.MAX_UDP_SIZE]u8
 	for !sync.atomic_load(&m.stop) {
 		n, client, err := net.recv_udp(m.socket, buf[:])
 		if err != nil || n < dns.HEADER_SIZE {
@@ -44,12 +44,12 @@ opt_loop :: proc(m: ^Opt_Mock) {
 		answer := make([dynamic]dns.Record, context.temp_allocator)
 		append(&answer, dns.Record{name = q.question[0].name, type = .A, class = .IN, ttl = 300, data = dns.Rdata_A{addr = {192, 0, 2, 1}}})
 		if m.stray {
-			append(&answer, dns.make_opt(4096, false))
+			append(&answer, dns.make_opt(dns.MAX_EDNS_UDP_SIZE, false))
 		}
 		additional: []dns.Record
 		if m.owner != "" {
 			additional = make([]dns.Record, 1, context.temp_allocator)
-			additional[0] = dns.make_opt(4096, false)
+			additional[0] = dns.make_opt(dns.MAX_EDNS_UDP_SIZE, false)
 			additional[0].name = m.owner
 		}
 		reply := dns.Message {
@@ -64,8 +64,10 @@ opt_loop :: proc(m: ^Opt_Mock) {
 		if m.doubled {
 			reply.additional = doubled_cookie_opts(buf[:n])
 		}
-		wire, _, _ := dns.encode_with_every_opt(reply, context.temp_allocator)
-		_, _ = net.send_udp(m.socket, wire, client)
+		// A reply that does not encode goes unsent, which fails the test that asked.
+		if wire, _, enc := dns.encode_with_every_opt(reply, context.temp_allocator); enc == .None {
+			_, _ = net.send_udp(m.socket, wire, client) // lint:allow a reply lost here fails the exchange under test
+		}
 		free_all(context.temp_allocator)
 	}
 }
@@ -75,17 +77,17 @@ opt_loop :: proc(m: ^Opt_Mock) {
 @(private = "file")
 doubled_cookie_opts :: proc(query: []u8) -> []dns.Record {
 	client, asked := dns.peek_edns_option(query, .Cookie)
-	cookie := make([]u8, dns.COOKIE_CLIENT_LEN + 8, context.temp_allocator)
+	cookie := make([]u8, dns.COOKIE_CLIENT_LEN + dns.COOKIE_SERVER_MIN, context.temp_allocator)
 	if asked && len(client) >= dns.COOKIE_CLIENT_LEN {
 		copy(cookie, client[:dns.COOKIE_CLIENT_LEN])
 	}
 	options := make([]dns.EDNS_Option, 1, context.temp_allocator)
 	options[0] = dns.EDNS_Option{code = u16(dns.EDNS_Option_Code.Cookie), data = cookie}
-	first := dns.make_opt(4096, false)
+	first := dns.make_opt(dns.MAX_EDNS_UDP_SIZE, false)
 	first.data = dns.Rdata_OPT{options = options}
 	opts := make([]dns.Record, 2, context.temp_allocator)
 	opts[0] = first
-	opts[1] = dns.make_opt(4096, false)
+	opts[1] = dns.make_opt(dns.MAX_EDNS_UDP_SIZE, false)
 	return opts
 }
 
@@ -140,13 +142,8 @@ expect_swept_past :: proc(t: ^testing.T, stray: ^Opt_Mock, cookies := false) {
 
 	servers := []^Upstream{bad, good}
 	g := failover_group(servers)
-	query := dns.Message{id = 0x3530, question = []dns.Question{{name = "www.example.com.", type = .A, class = .IN}}}
-	query.flags.rd = true
 	// An OPT record for the cookie to be attached to, where one is.
-	if cookies {
-		query.additional = {dns.make_opt(1232, false)}
-	}
-	wire, _, _ := dns.encode_message(query, context.temp_allocator)
+	wire := example_query(0x3530, name = "www.example.com.", edns = cookies)
 
 	// A client's own question.
 	resp, winner, err := resolve_readable(&g, wire, context.allocator)
