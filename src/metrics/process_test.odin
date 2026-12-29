@@ -75,3 +75,22 @@ test_read_small_file_refuses_a_truncated_read :: proc(t: ^testing.T) {
 	_, ok = read_small_file("/proc/elodin-does-not-exist", roomy[:])
 	testing.expect(t, !ok, "a missing file is not a limit")
 }
+
+/*
+A name the stack copy cannot spell is refused rather than opened as some other
+file: one with a NUL in it would open the part before the NUL, and one past
+`posix.PATH_MAX` would have no room for its terminator.
+*/
+@(test)
+test_read_small_file_refuses_a_name_it_cannot_spell :: proc(t: ^testing.T) {
+	roomy: [4096]u8
+	_, ok := read_small_file("/proc/self/cmdline\x00/elodin", roomy[:])
+	testing.expect(t, !ok, "a name with a NUL in it opened the name before the NUL")
+
+	long: [posix.PATH_MAX]u8
+	for &b in long {
+		b = '/'
+	}
+	_, ok = read_small_file(string(long[:]), roomy[:])
+	testing.expect(t, !ok, "a name with no room for its terminator was read")
+}

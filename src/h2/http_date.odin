@@ -101,6 +101,9 @@ delay_seconds :: proc(value: string) -> (seconds: u32, ok: bool) {
 	return u32(min(n, int(max(u32)))), true
 }
 
+// How long an IMF-fixdate is (RFC 9110 5.6.7): every one is, for a four-digit year.
+IMF_FIXDATE_LEN :: len("Sun, 06 Nov 1994 08:49:37 GMT")
+
 /*
 RFC 9110 5.6.7: an `HTTP-date`, in any of the three forms a recipient MUST
 accept - IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`), the obsolete RFC 850 form
@@ -118,7 +121,7 @@ parse_http_date :: proc(value: string, now: dt.DateTime) -> (moment: dt.DateTime
 	year, month, day: i64
 	clock: string
 	switch {
-	case len(value) == len("Sun, 06 Nov 1994 08:49:37 GMT") && value[3] == ',':
+	case len(value) == IMF_FIXDATE_LEN && value[3] == ',':
 		// IMF-fixdate: day-name "," SP 2DIGIT SP month SP 4DIGIT SP time SP "GMT"
 		if !day_name_is(value[:3], false) || !spaced(value, 4, 7, 11, 16, 25) || value[26:] != "GMT" {
 			return
@@ -210,7 +213,7 @@ format_http_date :: proc(at: dt.DateTime, allocator := context.allocator) -> str
 	ordinal, err := dt.date_to_ordinal(at.date)
 	assert(err == nil, "format_http_date was given a date that is not one")
 	day_names, month_names := DAY_NAMES, MONTH_NAMES
-	buf, berr := make([]u8, len("Sun, 06 Nov 1994 08:49:37 GMT"), allocator)
+	buf, berr := make([]u8, IMF_FIXDATE_LEN, allocator)
 	if berr != nil {
 		return ""
 	}

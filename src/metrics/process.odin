@@ -1,7 +1,5 @@
 package metrics
 
-import "core:io"
-import "core:os"
 import "core:strconv"
 import "core:strings"
 import "core:sys/posix"
@@ -260,29 +258,33 @@ buffer is sized past its file, so a truncation means something is not the file
 this expected, and no figure is a better answer than a wrong one.
 */
 read_small_file :: proc(path: string, buf: []u8) -> (text: string, ok: bool) {
-	f, err := os.open(path)
-	if err != nil {
+	// Spelled on the stack and opened with `posix.open`: `os.open` copies the name
+	// into an arena of its own and takes its `File` from the heap, so an allocator
+	// neither caller can see would decide whether a figure appears.
+	cpath: [posix.PATH_MAX]u8
+	if len(path) >= len(cpath) || strings.index_byte(path, 0) >= 0 {
 		return "", false
 	}
-	defer os.close(f)
+	copy(cpath[:], path)
+	fd := posix.open(cstring(raw_data(cpath[:])), {.CLOEXEC})
+	if fd < 0 {
+		return "", false
+	}
+	defer posix.close(fd)
 
 	n := 0
 	for n < len(buf) {
-		got, read_err := os.read(f, buf[n:])
-		n += got
-		// The end of the file arrives as `io.EOF` rather than a zero-length
-		// read, so it has to be named: treating every error as a failure would
-		// throw away the bytes that were read, and treating every error as the
-		// end would accept a file that stopped halfway through a number.
-		if read_err == io.Error.EOF {
-			break
-		}
-		if read_err != nil {
+		got := posix.read(fd, raw_data(buf[n:]), uint(len(buf[n:])))
+		if got < 0 {
+			if posix.errno() == .EINTR {
+				continue
+			}
 			return "", false
 		}
 		if got == 0 {
 			break
 		}
+		n += int(got)
 	}
 	if n <= 0 || n == len(buf) {
 		return "", false

@@ -9,6 +9,7 @@ import "core:thread"
 import "core:time"
 import "elodin:config"
 import "elodin:dns"
+import "elodin:h2"
 import "elodin:testkit"
 
 /*
@@ -1201,7 +1202,7 @@ test_a_reply_head_without_room_is_not_written :: proc(t: ^testing.T) {
 			want := "\r\nConnection: keep-alive\r\n\r\nabc" if which == .Ok else "\r\nConnection: keep-alive\r\n\r\nnot found\n"
 			testing.expectf(
 				t,
-				strings.has_prefix(whole, "HTTP/1.1 ") && strings.has_suffix(whole, want) && len(date_value(whole)) == len(IMF_FIXDATE),
+				strings.has_prefix(whole, "HTTP/1.1 ") && strings.has_suffix(whole, want) && len(date_value(whole)) == h2.IMF_FIXDATE_LEN,
 				"%v, %v: with room, the reply went out as %q",
 				which,
 				refusing,
@@ -1246,10 +1247,6 @@ reply_written_refusing :: proc(t: ^testing.T, s: ^Server, which: Http_Reply, ref
 	}
 	return got, sent, true
 }
-
-// RFC 9110 5.6.7's form of a Date, which a value cut short is not as long as.
-@(private = "file")
-IMF_FIXDATE :: "Sun, 06 Nov 1994 08:49:37 GMT"
 
 // The value of `reply`'s Date field, or "" where it has none.
 @(private = "file")

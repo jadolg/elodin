@@ -536,7 +536,10 @@ write_http_request :: proc(stream: ^Stream, req: Http_Request, deadline: time.Ti
 	values are held to the same rule, so that a caller passing one through cannot
 	open the same hole.
 	*/
+	// An empty target is none at all (RFC 9112 3.2), and `target_is_valid` lets
+	// "" through.
 	if !h2.is_token(req.method) ||
+	   req.path == "" ||
 	   !h2.target_is_valid(req.path) ||
 	   !h2.authority_is_valid(req.host) ||
 	   !request_field_value_is_valid(req.accept) ||

@@ -17,7 +17,9 @@ scrape_configs:
 
 - Off by default; nothing is bound until it is enabled.
 - Plain HTTP, Prometheus text exposition format, one request per connection.
-  A scrape the server has no memory to render whole is answered **503**.
+  A scrape the server has no memory to render whole is answered **503**. The
+  one exception is `process_open_fds`, counted through libc's `opendir`: when
+  that call has no memory, the series is left out of the scrape.
 - Binds loopback by default, since there is no authentication in front of it. A
   wider bind is logged as a warning at startup.
 - **Not on the query path.** Every figure is a counter elodin already keeps for

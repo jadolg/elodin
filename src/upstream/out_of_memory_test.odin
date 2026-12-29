@@ -809,6 +809,54 @@ request_written_refusing :: proc(t: ^testing.T, req: Http_Request, n, fail_for: 
 }
 
 /*
+Nor is a url with no path fetched when its target cannot be built: `origin_form`
+writes `/` for it, and a refusal there left a target of "" that went out as
+`GET  HTTP/1.1`. Each allocation the split makes is refused in turn, alone, and
+each time it says so or the target comes back whole.
+*/
+@(test)
+test_a_url_whose_target_cannot_be_built_is_not_fetched :: proc(t: ^testing.T) {
+	// Far past what one split asks for.
+	MOST_ALLOCATIONS :: 8
+	refused := 0
+	for n in 1 ..= MOST_ALLOCATIONS {
+		f := testkit.Fail_Nth{backing = context.temp_allocator, fail_at = n, fail_for = 1}
+		path: string
+		err: Error
+		{
+			context.temp_allocator = testkit.fail_nth(&f)
+			_, _, path, _, _, err = split_fetch_url("https://lists.example")
+		}
+		if err == .Out_Of_Memory {
+			refused += 1
+			continue
+		}
+		testing.expect_value(t, err, Error.None)
+		testing.expectf(t, refused > 0, "no refusal reached the split")
+		testing.expect_value(t, path, "/")
+		free_all(context.temp_allocator)
+		return
+	}
+	testing.expectf(t, false, "still refused with its first %d allocations granted", MOST_ALLOCATIONS)
+}
+
+// And whatever road a request comes by, an empty target is not written.
+@(test)
+test_a_request_with_no_target_is_not_sent :: proc(t: ^testing.T) {
+	req := Http_Request {
+		method = "GET",
+		host   = "lists.example",
+	}
+	sent, err, ok := request_written_refusing(t, req, max(int), 1)
+	if !ok {
+		return
+	}
+	testing.expect_value(t, err, Error.HTTP_Error)
+	testing.expectf(t, sent == "", "%q went out", sent)
+	free_all(context.temp_allocator)
+}
+
+/*
 Nor is a redirect's target resolved short, which `fetch_url` would fetch as some
 other path. Each allocation the resolution makes is refused in turn, alone, and
 each time it says so or the target comes back whole.
