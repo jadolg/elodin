@@ -177,6 +177,15 @@ mise run itest              # summary
 ./bin/itest --binary <path> # test a specific build
 ```
 
+The cases that bind outsized copies of `/etc/passwd` and `/etc/group` need a
+private user and mount namespace (`unshare -rm`). They skip where one can't be
+made: in a container under Docker's default seccomp profile, or as an
+unprivileged user where AppArmor restricts unprivileged user namespaces. With
+`ELODIN_ITEST_NEED_USERNS` set to anything, they fail there instead. CI sets it
+in the `test`, `itest-release` and `leakcheck` jobs, which lift that
+restriction first. The Docker jobs (`itest-static`, `image`) leave it unset and
+skip them.
+
 It covers:
 
 - the command line and `--check`, orderly shutdown, and that every log line of a

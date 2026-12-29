@@ -510,3 +510,51 @@ test_a_reopen_with_no_room_to_spell_the_path_is_out_of_memory :: proc(t: ^testin
 	testing.expect(t, refused.seen >= 1, "the path was never spelt")
 	testing.expectf(t, err == .ENOMEM, "a path with no room: %v", err)
 }
+
+// The fields of the first line of the database file `path` whose field `key`
+// is `want`, or nil.
+@(private = "file")
+file_entry :: proc(path: string, key: int, want: string) -> []string {
+	data, err := os.read_entire_file(path, context.temp_allocator)
+	if err != nil {
+		return nil
+	}
+	text := string(data)
+	for line in strings.split_lines_iterator(&text) {
+		fields := strings.split(line, ":", context.temp_allocator)
+		if len(fields) > key && fields[key] == want {
+			return fields
+		}
+	}
+	return nil
+}
+
+/*
+An account outside root's group, resolved each way: by name, by bare uid, and
+its group by name. Every other test here resolves root, whose gid is the 0 a
+dropped gid copy would give. The files themselves are what the answer is checked
+against, so a lookup that loses the gid fails rather than skips.
+*/
+@(test)
+test_resolve_keeps_a_gid_other_than_roots :: proc(t: ^testing.T) {
+	account := file_entry("/etc/passwd", 0, "nobody")
+	if len(account) < 4 || account[3] == "0" {
+		log.info("no nobody outside gid 0 in /etc/passwd; skipping")
+		return
+	}
+	uid, gid := account[2], account[3]
+	group := file_entry("/etc/group", 2, gid)
+	if !testing.expectf(t, len(group) > 0, "no /etc/group line has nobody's gid %s", gid) {
+		return
+	}
+	cases := [?]struct {
+		user, group: string,
+		want_uid:    string,
+	}{{"nobody", "", uid}, {uid, "", uid}, {"0", group[0], "0"}}
+	for c in cases {
+		id, err := resolve(c.user, c.group)
+		testing.expectf(t, err == .None, "resolve(%q, %q): %v", c.user, c.group, err)
+		testing.expectf(t, fmt.tprintf("%d", id.uid) == c.want_uid, "resolve(%q, %q) gave uid %d, want %s", c.user, c.group, id.uid, c.want_uid)
+		testing.expectf(t, fmt.tprintf("%d", id.gid) == gid, "resolve(%q, %q) gave gid %d, want %s", c.user, c.group, id.gid, gid)
+	}
+}
