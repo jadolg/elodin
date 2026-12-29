@@ -117,7 +117,7 @@ doh2_mock_stop :: proc(m: ^Doh2_Mock) {
 		net.close(m.listener)
 	}
 	delete(m.threads)
-	delete(m.replies.last)
+	reply_log_destroy(&m.replies)
 	tlsx.context_destroy(m.tls_ctx)
 	free(m)
 }
@@ -133,6 +133,13 @@ doh2_mock_reset_replies :: proc(m: ^Doh2_Mock) {
 	sync.mutex_lock(&m.mu)
 	defer sync.mutex_unlock(&m.mu)
 	reply_log_reset(&m.replies)
+}
+
+// The last replies the mock sent since the reset; see `Reply_Log.kept`.
+doh2_mock_kept_replies :: proc(m: ^Doh2_Mock, allocator := context.temp_allocator) -> [][]u8 {
+	sync.mutex_lock(&m.mu)
+	defer sync.mutex_unlock(&m.mu)
+	return reply_log_kept(&m.replies, allocator)
 }
 
 // Requests answered over h2 and over HTTP/1.1, so a test can tell which

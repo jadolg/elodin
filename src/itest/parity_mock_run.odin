@@ -197,13 +197,16 @@ parity_settle :: proc(run: ^Parity_Mock_Run, q: Parity_Query, index: int) {
 		sb := strings.builder_make(context.temp_allocator)
 		for _, i in run.ups.mocks {
 			reply, count := parity_upstream_last_reply(run.ups, i)
+			latest, kept := parity_upstream_latest(run.ups, i, q)
 			fmt.sbprintf(
 				&sb,
-				"\n    upstream %d: %d replies since the reset, last whole %v, answers this question %v",
+				"\n    upstream %d: %d replies since the reset, last whole %v, last answers this question %v, latest answer kept %v and whole %v",
 				i,
 				count,
 				parity_whole(reply),
 				parity_answers_question(reply, q),
+				kept,
+				kept && parity_whole(latest),
 			)
 		}
 		fail(

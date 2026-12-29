@@ -84,9 +84,10 @@ The reply this query was answered from, and which upstream sent it.
 `asked` is false when no upstream answered this question since the last reset,
 which is the server having answered from its own mouth.
 
-A reply is only taken for this query if it answers this query's question: a
-reply to an earlier query that lands after the reset would otherwise be the
-reference for a question it never answered. Under the race strategy
+Each member's latest reply to this query's question since the reset is the one
+read (`parity_upstream_latest`): a reply to an earlier query that lands after
+the reset would otherwise be the reference for a question it never answered, and
+a lookup the server makes on its own can reach a member after its answer did. Under the race strategy
 `parity_upstreams_drain` keeps a loser from landing after the reset at all; the
 check is for the asks nothing drains. Where several upstreams answered - the
 race again - any whole reply will do, because the zone is the same zone; one cut
@@ -103,10 +104,7 @@ parity_upstreams_reference :: proc(
 ) {
 	from = -1
 	for _, i in ups.mocks {
-		reply, count := parity_upstream_last_reply(ups, i)
-		if count == 0 || reply == nil || !parity_answers_question(reply, q) {
-			continue
-		}
+		reply := parity_upstream_latest(ups, i, q) or_continue
 		whole := parity_whole(reply)
 		if reference == nil || whole {
 			reference, from = reply, i
@@ -130,8 +128,11 @@ the next ask is usually the same question served from the cache, and nothing
 in a reply tells the two asks apart: the server sends the question folded to
 lower case under a fresh ID (`upstream_query` in src/server/resolver.odin). So
 the ask is not over until the race is: every member asked, and every member's
-last reply a whole answer to `q`, a stub's retry over TCP included (issue
-#573). A mock records a reply before it sends it, so that is the event.
+replies since the reset holding a whole answer to `q`, a stub's retry over TCP
+included (issue #573). A mock records a reply before it sends it, so that is
+the event. The latest reply to `q`, not the last reply: a lookup the server
+makes on its own - a refresh running on past the client it answered - can reach
+the member after the race's leg did, with another question.
 
 The mocks answer every query, so this ends on the event. `deadline` is a guard
 against a hang: a leg lives at most the upstream timeout, so once that has
@@ -143,10 +144,7 @@ parity_upstreams_drain :: proc(ups: ^Parity_Upstreams, q: Parity_Query, deadline
 			// Each poll copies and parses a reply; handed back every time
 			// rather than piling up to the deadline's worth.
 			runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
-			reply, count := parity_upstream_last_reply(ups, i)
-			// The count, because a reset clears it and not the reply: a whole
-			// answer to an earlier ask of `q` is still there to be read.
-			if count > 0 && parity_whole(reply) && parity_answers_question(reply, q) {
+			if parity_upstream_answered(ups, i, q) {
 				break
 			}
 			if time.tick_diff(time.tick_now(), deadline) <= 0 {
@@ -156,6 +154,25 @@ parity_upstreams_drain :: proc(ups: ^Parity_Upstreams, q: Parity_Query, deadline
 		}
 	}
 	return true
+}
+
+// Upstream `i`'s latest reply to `q` since the reset, among the replies it
+// kept: false where none of them answers `q`.
+parity_upstream_latest :: proc(ups: ^Parity_Upstreams, i: int, q: Parity_Query) -> (reply: []u8, found: bool) {
+	kept := mock_kept_replies(ups.mocks[i]) if ups.mocks[i] != nil else doh2_mock_kept_replies(ups.doh[i])
+	#reverse for r in kept {
+		if parity_answers_question(r, q) {
+			return r, true
+		}
+	}
+	return nil, false
+}
+
+// Whether upstream `i`'s latest reply to `q` since the reset is a whole one: a
+// stub behind a whole answer still has its retry over TCP to come.
+parity_upstream_answered :: proc(ups: ^Parity_Upstreams, i: int, q: Parity_Query) -> bool {
+	reply, found := parity_upstream_latest(ups, i, q)
+	return found && parity_whole(reply)
 }
 
 // Upstream `i`'s last reply and its count since the reset, mock or DoH alike.
