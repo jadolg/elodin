@@ -1,6 +1,7 @@
 package server
 
 import "core:testing"
+import "elodin:config"
 import "elodin:dns"
 
 /*
@@ -27,8 +28,24 @@ loose_answer :: proc() -> []u8 {
 	question[0] = dns.Question{name = QNAME, type = .A, class = .IN}
 	m := dns.Message{id = 7, question = question, answer = answer}
 	m.flags.qr = true
-	wire, _, _ := dns.encode_message(m, context.temp_allocator, compress = false)
+	wire, _, err := dns.encode_message(m, context.temp_allocator, compress = false)
+	if err != .None {
+		panic("the loose answer does not encode")
+	}
 	return wire
+}
+
+// `wire` decoded and encoded again, with its names compressed; false, with the
+// test failed, where either step fails.
+@(private = "file")
+compressed :: proc(t: ^testing.T, wire: []u8) -> (out: []u8, ok: bool) {
+	m, derr := dns.decode_message(wire, context.temp_allocator)
+	if !testing.expect_value(t, derr, dns.Decode_Error.None) {
+		return nil, false
+	}
+	enc: dns.Encode_Error
+	out, _, enc = dns.encode_message(m, context.temp_allocator)
+	return out, testing.expect_value(t, enc, dns.Encode_Error.None)
 }
 
 @(private = "file")
@@ -46,7 +63,7 @@ test_a_mint_that_only_fits_compressed_is_rebuilt :: proc(t: ^testing.T) {
 	// The answer fits; the answer plus an appended record does not.
 	limit := len(wire) + 5
 	spent := 0
-	out := match_client_opt(wire, edns_query(), 1232, limit, .Cached, &spent, context.temp_allocator)
+	out := match_client_opt(wire, edns_query(), config.DEFAULT_MAX_UDP_RESPONSE, limit, .Cached, &spent, context.temp_allocator)
 
 	testing.expect(t, len(out) <= limit, "the answer went out over the limit")
 	m, err := dns.decode_message(out, context.temp_allocator)
@@ -62,11 +79,14 @@ test_a_mint_that_only_fits_compressed_is_rebuilt :: proc(t: ^testing.T) {
 @(test)
 test_a_mint_that_fits_no_way_is_abandoned :: proc(t: ^testing.T) {
 	wire := loose_answer()
-	compact, _, _ := dns.encode_message(dns.decode_message(wire, context.temp_allocator) or_else {}, context.temp_allocator)
+	compact, compacted := compressed(t, wire)
+	if !compacted {
+		return
+	}
 	// The answer fits; even compressed, the answer plus a record does not.
 	limit := len(compact) + 5
 	spent := 0
-	out := match_client_opt(compact, edns_query(), 1232, limit, .Cached, &spent, context.temp_allocator)
+	out := match_client_opt(compact, edns_query(), config.DEFAULT_MAX_UDP_RESPONSE, limit, .Cached, &spent, context.temp_allocator)
 
 	m, err := dns.decode_message(out, context.temp_allocator)
 	testing.expect_value(t, err, dns.Decode_Error.None)
@@ -81,11 +101,14 @@ test_a_mint_that_fits_no_way_is_abandoned :: proc(t: ^testing.T) {
 @(test)
 test_an_answer_over_the_limit_that_fits_compressed_keeps_its_record :: proc(t: ^testing.T) {
 	wire := loose_answer()
-	compact, _, _ := dns.encode_message(dns.decode_message(wire, context.temp_allocator) or_else {}, context.temp_allocator)
+	compact, compacted := compressed(t, wire)
+	if !compacted {
+		return
+	}
 	limit := len(compact) + 20
 	testing.expect(t, len(wire) > limit, "the fixture does not start over the limit")
 	spent := 0
-	out := match_client_opt(wire, edns_query(), 1232, limit, .Cached, &spent, context.temp_allocator)
+	out := match_client_opt(wire, edns_query(), config.DEFAULT_MAX_UDP_RESPONSE, limit, .Cached, &spent, context.temp_allocator)
 
 	testing.expect(t, len(out) <= limit, "the answer went out over the limit")
 	m, err := dns.decode_message(out, context.temp_allocator)
@@ -102,19 +125,28 @@ test_an_answer_over_the_limit_that_fits_compressed_keeps_its_record :: proc(t: ^
 @(test)
 test_an_answer_with_its_own_record_is_not_rebuilt_for_a_mint :: proc(t: ^testing.T) {
 	wire := loose_answer()
-	m, _ := dns.decode_message(wire, context.temp_allocator)
+	m, derr := dns.decode_message(wire, context.temp_allocator)
+	if !testing.expect_value(t, derr, dns.Decode_Error.None) {
+		return
+	}
 	additional := make([]dns.Record, 1, context.temp_allocator)
 	additional[0] = opt_record()
 	m.additional = additional
-	with_opt, _, _ := dns.encode_message(m, context.temp_allocator)
+	with_opt, _, enc := dns.encode_message(m, context.temp_allocator)
+	if !testing.expect_value(t, enc, dns.Encode_Error.None) {
+		return
+	}
 	limit := len(with_opt) - 20
 
 	once := 0
-	_, _ = dns.decode_message(with_opt, context.temp_allocator, &once)
+	_, read_err := dns.decode_message(with_opt, context.temp_allocator, &once)
 	dns.request_release(&once)
+	if !testing.expect_value(t, read_err, dns.Decode_Error.None) {
+		return
+	}
 
 	spent := 0
-	out := match_client_opt(with_opt, edns_query(), 1232, limit, .Cached, &spent, context.temp_allocator)
+	out := match_client_opt(with_opt, edns_query(), config.DEFAULT_MAX_UDP_RESPONSE, limit, .Cached, &spent, context.temp_allocator)
 	testing.expect_value(t, spent, once)
 	dns.request_release(&spent)
 	testing.expect(t, len(out) <= limit, "the answer went out over the limit")

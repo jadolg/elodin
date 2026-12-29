@@ -16,6 +16,7 @@ import "core:net"
 import "core:os"
 import "core:path/filepath"
 import "core:strings"
+import "core:sync"
 import "core:sys/linux"
 import "core:sys/posix"
 import "core:testing"
@@ -91,6 +92,17 @@ unacked_bytes :: proc(fd: linux.Fd) -> int {
 	SIOCOUTQ :: 0x5411
 	n: i32
 	if i32(linux.ioctl(fd, SIOCOUTQ, uintptr(&n))) < 0 {
+		return -1
+	}
+	return int(n)
+}
+
+// Bytes `fd` holds that its reader has not taken: `FIONREAD`, which on a UDP
+// socket is the next datagram's. -1 when the kernel will not say.
+unread_bytes :: proc(fd: linux.Fd) -> int {
+	FIONREAD :: 0x541B
+	n: i32
+	if i32(linux.ioctl(fd, FIONREAD, uintptr(&n))) < 0 {
 		return -1
 	}
 	return int(n)
@@ -241,16 +253,25 @@ unhex :: proc(text: string, allocator := context.temp_allocator) -> []u8 {
 	return out
 }
 
+// The names `private_dir` tries before it gives up.
+PRIVATE_DIR_TRIES :: 8
+
+// The count in each `private_dir`'s name. The test runner seeds every test's
+// generator alike, so the random suffix alone repeats across tests at once.
+@(private = "file")
+private_dirs_made: int
+
 /*
 A directory of this run's own: `prefix` (an absolute path's leading part) with
-the pid and a random suffix appended, made by this call at mode 0700, so nothing
-can already be there and nobody else can plant anything in it, and the keys a
-test writes into it are this user's to read. Held for the run, on the heap; ""
-and false when none could be made.
+the pid, this run's count of them and a random suffix appended, made by this
+call at mode 0700, so nothing can already be there and nobody else can plant
+anything in it, and the keys a test writes into it are this user's to read.
+Held for the run, on the heap; "" and false when none could be made.
 */
 private_dir :: proc(prefix: string) -> (dir: string, ok: bool) {
-	for _ in 0 ..< 8 {
-		dir = fmt.aprintf("%s%d-%x", prefix, os.get_pid(), rand.uint64(), allocator = runtime.heap_allocator())
+	for _ in 0 ..< PRIVATE_DIR_TRIES {
+		made := sync.atomic_add(&private_dirs_made, 1)
+		dir = fmt.aprintf("%s%d-%d-%x", prefix, os.get_pid(), made, rand.uint64(), allocator = runtime.heap_allocator())
 		#partial switch linux.mkdir(strings.clone_to_cstring(dir, context.temp_allocator), {.IRUSR, .IWUSR, .IXUSR}) {
 		case .NONE:
 			return dir, true

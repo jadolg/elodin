@@ -38,10 +38,6 @@ cert_ok: bool
 /*
 Two certificates for the same names, so a test can rotate from one to the other
 and tell which one signed.
-
-Regenerated on every run: these assert on the validity window and on the exact
-names carried, so a pair cached by an older revision of this file would be wrong
-rather than merely slow.
 */
 @(private = "file")
 second_cert_path: string

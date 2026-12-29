@@ -185,8 +185,8 @@ test_an_answer_within_the_name_budget_is_stored :: proc(t: ^testing.T) {
 
 	// The question's copy of the bomb's name, then two a record, so one record
 	// past `within` is past the budget.
-	name := name_budget_bomb_name()
-	within := (dns.NAME_BUDGET - name) / (2 * name)
+	cost := name_budget_bomb_cost()
+	within := (dns.NAME_BUDGET - cost) / (2 * cost)
 	bomb := road_bomb(road, records = within)
 	defer delete(bomb)
 	over := road_bomb(road, records = within + 1)
@@ -336,7 +336,7 @@ test_with_the_cache_off_a_cheap_answer_over_the_budget_is_served :: proc(t: ^tes
 		}
 		testing.expectf(t, st.ok && st.outcome == .Forwarded, "%s: ok=%v outcome=%v", road.name, st.ok, st.outcome)
 		testing.expectf(t, dns.peek_rcode(st.response) == .No_Error, "%s: answered %v", road.name, dns.peek_rcode(st.response))
-		testing.expectf(t, int(st.response[6]) << 8 | int(st.response[7]) >= 1, "%s: the answer section was not served", road.name)
+		testing.expectf(t, dns.be16(st.response, 6) >= 1, "%s: the answer section was not served", road.name)
 	}
 }
 

@@ -5,7 +5,6 @@ import "core:mem"
 import "core:net"
 import "core:strings"
 import "core:sync"
-import "core:sys/linux"
 import "core:testing"
 import "core:thread"
 import "core:time"
@@ -656,11 +655,11 @@ mock_heard :: proc(socket: net.UDP_Socket, name := "", query: []u8 = nil, first:
 		if netx.timed_out(err) {
 			return
 		}
-		// A datagram past the buffer is read as far as it goes: its question
-		// is at the front, which is all a matcher reads.
 		if err == .Interrupted {
 			continue
 		}
+		// A datagram past the buffer is read as far as it goes: its question
+		// is at the front, which is all a matcher reads.
 		if err != nil && err != .Excess_Truncated {
 			return -1
 		}
@@ -807,8 +806,7 @@ rrsig_over :: proc(
 		panic("cannot encode the test signer")
 	}
 	rdata := make([]u8, 18 + n + 8, context.temp_allocator)
-	rdata[0] = u8(u16(covered) >> 8)
-	rdata[1] = u8(u16(covered))
+	dns.put_be16(rdata, 0, u16(covered))
 	rdata[2] = 13 // ECDSA P-256, so the algorithm at least names something real
 	rdata[3] = labels
 	// A window around now, so a cache that will not keep an answer past its
@@ -895,7 +893,7 @@ extended_error :: proc(wire: []u8) -> (code: int, text: string) {
 	if !found || len(data) < 2 {
 		return -1, ""
 	}
-	return int(data[0]) << 8 | int(data[1]), string(data[2:])
+	return int(dns.be16(data, 0)), string(data[2:])
 }
 
 // Store `wire` in `answers` as the answer to `name`'s `type`, stamped `checked`.
@@ -1138,21 +1136,7 @@ run_serve_doh :: proc(d: ^Doh_Session) {
 	// The FIN the listener's close sends once `serve_doh` returns, so a client
 	// reading until close stops here rather than at its timeout. The caller
 	// still owns the descriptor.
-	net.shutdown(d.conn.socket, .Send)
-}
-
-/*
-Bytes `fd` holds that its reader has not taken: `FIONREAD`, which on a UDP
-socket is the next datagram's. -1 when the kernel will not say.
-*/
-@(private)
-unread_bytes :: proc(fd: linux.Fd) -> int {
-	FIONREAD :: 0x541B
-	n: i32
-	if i32(linux.ioctl(fd, FIONREAD, uintptr(&n))) < 0 {
-		return -1
-	}
-	return int(n)
+	_ = net.shutdown(d.conn.socket, .Send) // lint:allow a client that misses the FIN reads to its own timeout and fails there
 }
 
 /*
@@ -1543,9 +1527,26 @@ expire_entry :: proc(answers: ^cache.Cache, key: string) -> bool {
 	if e == nil {
 		return false
 	}
-	e.expires = loop.moment_add(loop.moment_now(), -1 * time.Second)
+	expire(e)
 	e.inserted = loop.moment_add(loop.moment_now(), -3600 * time.Second)
 	return true
+}
+
+// Every entry in `answers` past its TTL, in every shard, since which one an
+// entry lands in is the cache's own hash.
+@(private)
+expire_all :: proc(answers: ^cache.Cache) {
+	for &shard in answers.shards {
+		for _, e in shard.entries {
+			expire(e)
+		}
+	}
+}
+
+// `e` past its TTL, as of a second ago.
+@(private = "file")
+expire :: proc(e: ^cache.Entry) {
+	e.expires = loop.moment_add(loop.moment_now(), -1 * time.Second)
 }
 
 // A rate limiter's clock `ms` milliseconds in. Not from zero: a bucket's
@@ -1605,8 +1606,8 @@ name_budget_bomb :: proc(records := 0, trailing_authority := false, type := dns.
 	}
 	assert(answer_records == 0 || !trailing_authority, "an authority record after the additional section")
 	answers := min(answer_records, count) if answer_records > 0 else count
-	msg[6], msg[7] = u8(answers >> 8), u8(answers)
-	msg[10], msg[11] = u8((count - answers) >> 8), u8(count - answers)
+	dns.put_be16(msg[:], 6, u16(answers))
+	dns.put_be16(msg[:], 10, u16(count - answers))
 
 	if trailing_authority {
 		// One authority record whose RDLENGTH runs off the end, which is the
@@ -1624,7 +1625,7 @@ name_budget_bomb :: proc(records := 0, trailing_authority := false, type := dns.
 // costs against `dns.NAME_BUDGET`: read rather than written down, so a fixture
 // sized from it follows the escaping wherever it goes.
 @(private)
-name_budget_bomb_name :: proc() -> int {
+name_budget_bomb_cost :: proc() -> int {
 	one := name_budget_bomb(records = 1)
 	defer delete(one)
 	name, _, err := dns.decode_name(one, dns.HEADER_SIZE, context.temp_allocator)
