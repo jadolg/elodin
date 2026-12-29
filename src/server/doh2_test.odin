@@ -512,6 +512,49 @@ test_doh2_an_answer_is_written_with_no_scratch :: proc(t: ^testing.T) {
 }
 
 /*
+A request whose job cannot be allocated is shed as one whose fiber cannot be
+started: a 503 with no body, counted dropped, and nothing left counted pending
+or holding the connection.
+*/
+@(test)
+test_doh2_sheds_a_request_with_no_memory_for_its_job :: proc(t: ^testing.T) {
+	cfg := doh2_config(8)
+	s := Server {
+		cfg = &cfg,
+	}
+	script := Script {
+		output = make([dynamic]u8, 0, 256, context.allocator),
+	}
+	defer delete(script.output)
+	ctx := H2_Context {
+		server = &s,
+		client = "127.0.0.1",
+		path   = cfg.listeners.doh.path,
+	}
+	hc := h2_make_conn(h2.IO{user = &script, read = script_read, write = script_write}, &ctx)
+	if !testing.expect(t, hc != nil, "cannot make the connection") {
+		return
+	}
+	defer h2.conn_unref(hc)
+	req := h2.Request {
+		stream_id = 1,
+		method    = "GET",
+		path      = cfg.listeners.doh.path,
+	}
+	f := testkit.Fail_Nth{backing = context.allocator, fail_at = 1, fail_for = 1}
+	{
+		context.allocator = testkit.fail_nth(&f)
+		h2_start(&ctx, hc, &req, asked = true, max_pending = cfg.server.max_pending)
+	}
+	testing.expect(t, f.seen >= 1, "premise: the job's allocation was refused")
+	testing.expect_value(t, first_status(script.output[:]), "503")
+	testing.expect(t, !wrote_a_body(script.output[:]), "the shed answer carried a body")
+	testing.expect_value(t, s.stats.dropped, u64(1))
+	testing.expect_value(t, sync.atomic_load(&ctx.pending), 0)
+	free_all(context.temp_allocator)
+}
+
+/*
 A reload can take a held connection's network out of `server.allow_from`, and its
 next request is refused 403 and the connection closed, as over HTTP/1.1 (#642).
 The `:status` is decoded from the HEADERS frame on the wire, which is where a 403

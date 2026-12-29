@@ -82,7 +82,8 @@ Stats :: struct {
 	*/
 	conn_refused: u64,
 	/*
-	Connections turned away because the OS would not map a fiber stack for one.
+	Connections turned away because the OS would not map a fiber stack for one,
+	or give the memory to track it.
 
 	Counted apart from `conn_refused` because it happens *below* every limit
 	here - `RLIMIT_AS`, a cgroup `memory.max`, or `vm.max_map_count` - and the

@@ -339,7 +339,7 @@ it. A DNSSEC validation refused memory anywhere is reported undecided
 |---|---|---|
 | `conn_refused=` | past `max_connections` or the client's share; the `warn` line says which | DoT/DoH: refused during the handshake. TCP: the kernel already completed it, so a reset on first use |
 | `conn_rate_limited=` | the prefix opened connections faster than `rate_limit.responses_per_second` allows | closed on accept, before TLS |
-| `conn_failed=` | the OS would not map a stack for the connection (`RLIMIT_AS`, cgroup `memory.max`); raising `max_connections` makes it worse | the same as `conn_refused=` |
+| `conn_failed=` | the OS would not map a stack for the connection, or give the memory to track it (`RLIMIT_AS`, cgroup `memory.max`); raising `max_connections` makes it worse | the same as `conn_refused=` |
 | `accept_backoff=` | no file descriptor for the accept (`RLIMIT_NOFILE`) | nothing yet: the peer stays queued |
 
 `conn_refused=` is kept apart from `refused=`: this is a client elodin would serve

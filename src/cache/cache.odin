@@ -407,8 +407,12 @@ shard_count :: proc(max_entries, max_bytes: int) -> int {
 	return n
 }
 
+// A cache with `opts`, on `allocator`; nil when it does not fit.
 make_cache :: proc(opts: Options, allocator := context.allocator) -> ^Cache {
-	c := new(Cache, allocator)
+	c, err := new(Cache, allocator)
+	if err != nil {
+		return nil
+	}
 	c.allocator = allocator
 	c.id = sync.atomic_add(&caches_made, 1) + 1
 	crypto.rand_bytes(c.seed[:])

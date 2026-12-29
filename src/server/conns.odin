@@ -102,10 +102,10 @@ operator. `Limit_Reached` is `server.max_connections` doing its job, and raising
 it is the fix. `Prefix_Limit_Reached` is one client's share of that table being
 full while the table itself is not, so raising `max_connections` would only hand
 the same client more; `server.max_connections_per_prefix` is the figure that
-decides it. `Spawn_Failed` is the OS refusing the memory for a fiber's stack -
-an address-space or cgroup memory limit - and it can happen far below either
-limit, where raising anything cannot help and the number in the log would send
-somebody the wrong way.
+decides it. `Spawn_Failed` is the OS refusing the memory for a fiber's stack, or
+for the entry that lists it - an address-space or cgroup memory limit - and it
+can happen far below either limit, where raising anything cannot help and the
+number in the log would send somebody the wrong way.
 */
 Spawn_Result :: enum u8 {
 	Started,
@@ -161,6 +161,9 @@ conn_spawn :: proc(
 		}
 	}
 	e := new(Conn_Entry)
+	if e == nil {
+		return .Spawn_Failed
+	}
 	e^ = Conn_Entry {
 		cm        = cm,
 		fn        = fn,
@@ -174,7 +177,10 @@ conn_spawn :: proc(
 	finishes at once still finds itself here to remove.
 	*/
 	e.index = len(cm.entries)
-	append(&cm.entries, e)
+	if _, err := append(&cm.entries, e); err != nil {
+		free(e)
+		return .Spawn_Failed
+	}
 	if !counted {
 		cm.permanent += 1
 	}

@@ -167,6 +167,10 @@ start_cookies :: proc(
 		return true
 	}
 	k := new(Cookie_Keeper)
+	if k == nil {
+		logx.errorf("cookies: no memory for the cookie keeper")
+		return false
+	}
 	k.require = l.cfg.cookies.require
 	if l.cfg.cookies.previous_secret != "" {
 		if !config.parse_cookie_secret(l.cfg.cookies.previous_secret, &k.accepted) {
@@ -182,6 +186,12 @@ start_cookies :: proc(
 		k.secrets = prev.secrets
 	} else {
 		sec := new(Cookie_Secrets)
+		if sec == nil {
+			logx.errorf("cookies: no memory for the cookie secrets")
+			mem.zero_explicit(k, size_of(Cookie_Keeper))
+			free(k)
+			return false
+		}
 		if prev != nil {
 			sec.epoch = 1
 		}

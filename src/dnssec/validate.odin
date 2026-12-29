@@ -1159,6 +1159,7 @@ DEFAULT_MAX_CHAIN_WALKS :: 8
 MIN_ZONE_TTL :: 60
 MAX_ZONE_TTL :: 3600
 
+// A validator on `opts`, on `allocator`; nil, with nothing held, when it does not fit.
 make_validator :: proc(
 	query: Query_Proc,
 	query_ctx: rawptr,
@@ -1169,7 +1170,10 @@ make_validator :: proc(
 	// library; a build that never called this on its own gets it here.
 	probe_algorithms()
 
-	v := new(Validator, allocator)
+	v, err := new(Validator, allocator)
+	if err != nil {
+		return nil
+	}
 	v.allocator = allocator
 	v.query = query
 	v.query_ctx = query_ctx
@@ -1196,8 +1200,13 @@ make_validator :: proc(
 	v.max_walks[.Shared] = opts.max_chain_walks if opts.max_chain_walks > 0 else DEFAULT_MAX_CHAIN_WALKS
 	v.max_walks[.Connection] =
 		opts.max_connection_walks if opts.max_connection_walks > 0 else DEFAULT_MAX_CHAIN_WALKS
-	v.zones = make(map[string]^Zone_Entry, 64, allocator)
-	v.non_cuts = make([]Non_Cut, MAX_CACHED_NON_CUTS, allocator)
+	zones_err, non_cuts_err: mem.Allocator_Error
+	v.zones, zones_err = make(map[string]^Zone_Entry, 64, allocator)
+	v.non_cuts, non_cuts_err = make([]Non_Cut, MAX_CACHED_NON_CUTS, allocator)
+	if zones_err != nil || non_cuts_err != nil {
+		destroy_validator(v)
+		return nil
+	}
 	seed: [4]u8
 	crypto.rand_bytes(seed[:])
 	v.non_cut_seed = transmute(u32)seed

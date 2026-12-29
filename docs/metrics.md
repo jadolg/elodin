@@ -43,7 +43,7 @@ scrape_configs:
 | `elodin_queries_refused_total` | counter | turned away by `server.allow_from` |
 | `elodin_connections_refused_total` | counter | refused for want of a slot: `server.max_connections` full, or the client's prefix already holding its share |
 | `elodin_connections_rate_limited_total` | counter | refused because the prefix was opening connections faster than `rate_limit.responses_per_second` allows |
-| `elodin_connections_failed_total` | counter | refused because the OS would not map a stack for the connection |
+| `elodin_connections_failed_total` | counter | refused because the OS would not map a stack for the connection, or give the memory to track it |
 | `elodin_accept_backoffs_total` | counter | times a listener waited before retrying a failed accept. A few while a burst clears; a steady climb is about one a second per listener out of descriptors, about twenty under a stream of per-connection errors. Out of descriptors, read `accept_backoff=` in `msg=stats`: this endpoint cannot accept either |
 | `elodin_connections_active` / `_max` | gauge | connections being served, and what the limit allows |
 | `elodin_connections_max_per_prefix` | gauge | how many of those one client prefix may hold; equal to `_max` when there is no share |

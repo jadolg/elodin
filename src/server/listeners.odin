@@ -531,7 +531,12 @@ start_udp :: proc(s: ^Server, l: ^Listeners) -> bool {
 	that was never bound holds a zero, which is descriptor 0 and somebody else's.
 	Nothing is published to the listener until every socket is open.
 	*/
-	sockets := make([dynamic]net.UDP_Socket, 0, readers, context.temp_allocator)
+	sockets, serr := make([]net.UDP_Socket, readers, context.temp_allocator)
+	if serr != nil {
+		logx.errorf("listeners.udp: no memory for the readers")
+		return false
+	}
+	bound := 0
 	granted := 0
 	bound_port := endpoint.port
 	for i in 0 ..< readers {
@@ -552,13 +557,14 @@ start_udp :: proc(s: ^Server, l: ^Listeners) -> bool {
 			// out; a line written while descriptors are still only in there
 			// would be one release of `logx` away from closing whatever the
 			// arena handed out next.
-			for open in sockets {
+			for open in sockets[:bound] {
 				net.close(open)
 			}
 			report_bind_failure("listeners.udp", cfg.address, bound_port, err)
 			return false
 		}
-		append(&sockets, socket)
+		sockets[bound] = socket
+		bound += 1
 		if i == 0 {
 			granted = got
 			/*
@@ -578,7 +584,7 @@ start_udp :: proc(s: ^Server, l: ^Listeners) -> bool {
 			if berr != nil {
 				// Closed before the line, for the reason the bind failure
 				// above gives.
-				for open in sockets {
+				for open in sockets[:bound] {
 					net.close(open)
 				}
 				logx.errorf("listeners.udp: cannot read the port the first reader bound (%v)", berr)
@@ -589,8 +595,16 @@ start_udp :: proc(s: ^Server, l: ^Listeners) -> bool {
 		}
 	}
 
-	l.udp = make([]Udp_Reader, len(sockets))
-	for socket, i in sockets {
+	udp, uerr := make([]Udp_Reader, bound)
+	if uerr != nil {
+		for open in sockets[:bound] {
+			net.close(open)
+		}
+		logx.errorf("listeners.udp: no memory for the readers")
+		return false
+	}
+	l.udp = udp
+	for socket, i in sockets[:bound] {
 		l.udp[i].socket = socket
 		// The reader's own; see `Udp_Reader.holds`.
 		l.udp[i].holds = 1
@@ -606,6 +620,10 @@ start_udp :: proc(s: ^Server, l: ^Listeners) -> bool {
 arm_udp :: proc(s: ^Server, l: ^Listeners) -> bool {
 	for i in 0 ..< len(l.udp) {
 		ctx := new(Udp_Context)
+		if ctx == nil {
+			logx.errorf("listeners.udp: no memory for read loop %d of %d", i + 1, len(l.udp))
+			return false
+		}
 		ctx.server = s
 		ctx.listeners = l
 		ctx.reader = &l.udp[i]
@@ -1255,7 +1273,7 @@ Everything that differs between the three causes, chosen in one place.
 Split out of the reporter because the choosing is the part that can be wrong and
 the printing is not: a branch inverted here says "raising max_connections will
 not help" to the operator whose only problem is `max_connections`, and tells the
-host that could not map a stack to raise it. Every line still appears in the
+host that could not map a stack, or give the memory to track one, to raise it. Every line still appears in the
 log, and every one still counts something, so nothing downstream of the
 mistake looks wrong. Returned as data so a test can hold them side by side - the
 same reason `refused_unit` is its own procedure.
@@ -1285,8 +1303,8 @@ spawn_failure_words :: proc(why: Spawn_Result) -> Failure_Words {
 	}
 	return Failure_Words {
 		reported = &conn_failed_reported,
-		brief = "%s: refusing a connection, the OS would not map a stack for it, below the limit of %d",
-		line = "%s: refusing a connection, the OS would not map a stack for it - this is below server.max_connections (%d), so raising that will not help",
+		brief = "%s: refusing a connection, the OS would not give it a stack or the memory to track it, below the limit of %d",
+		line = "%s: refusing a connection, the OS would not give it a stack or the memory to track it - this is below server.max_connections (%d), so raising that will not help",
 		hint = "check the process memory limits (RLIMIT_AS, cgroup memory.max, MemoryMax=) and the mapping count (vm.max_map_count, two mappings per fiber stack); these are counted as conn_failed= in the stats line, and further ones are logged at debug level",
 	}
 }
@@ -1315,8 +1333,8 @@ query_spawn_reported: [Protocol]bool
 Say, once, that a query could not be given a fiber of its own.
 
 The query-side twin of `report_spawn_failure`'s third cause: a UDP datagram or an
-HTTP/2 request that `submit_query` could not start because the OS would not map
-a stack. Counted as dropped=, which is also what `max_pending` shedding counts,
+HTTP/2 request that could not be started because the OS would not give it a
+stack or the memory to track it. Counted as dropped=, which is also what `max_pending` shedding counts,
 and the two want opposite remedies - so the first one is said at `warn`, naming
 what to check. Once per transport for the life of the process: the per-client
 detail is the debug lines' job.
@@ -1331,7 +1349,7 @@ report_query_spawn_failure :: proc(proto: Protocol) {
 		return
 	}
 	logx.warnf(
-		"%s: dropping a query, the OS would not map a stack for it - this is below server.max_pending, so raising that will not help",
+		"%s: dropping a query, the OS would not give it a stack or the memory to track it - this is below server.max_pending, so raising that will not help",
 		proto_name(proto),
 	)
 	logx.warnf(
@@ -1625,9 +1643,20 @@ start_stream_listener :: proc(
 arm_stream_listener :: proc(s: ^Server, l: ^Listeners, proto: Protocol) -> bool {
 	name := proto_name(proto)
 	ctx := new(Stream_Context)
+	if ctx == nil {
+		logx.errorf("listeners.%s: no memory for the accept loop", name)
+		return false
+	}
 	ctx.server = s
 	ctx.listeners = l
 	ctx.proto = proto
+	// Listed before it starts, so a list that cannot grow leaves nothing running
+	// that `destroy_listeners` would not release.
+	if _, err := append(&l.stream_loop_ctx, ctx); err != nil {
+		logx.errorf("listeners.%s: no memory for the accept loop", name)
+		free(ctx)
+		return false
+	}
 	/*
 	One accept loop per listener, each listener on a loop of its own in turn, so
 	that a UDP flood landing on one loop's reader holds up the accepts of at most
@@ -1635,14 +1664,14 @@ arm_stream_listener :: proc(s: ^Server, l: ^Listeners, proto: Protocol) -> bool 
 	and the connections it accepts are spread over every loop from there - see
 	`next_loop` - which is where their TLS handshakes and their queries run.
 	*/
-	at := server_loop(s, len(l.stream_loop_ctx))
+	at := server_loop(s, len(l.stream_loop_ctx) - 1)
 	if conn_spawn(&l.conns, ctx, accept_loop, counted = false, on = at) != .Started {
 		logx.errorf("listeners.%s: cannot start the accept loop", name)
 		// Nothing was ever handed it, so it is ours to release.
+		pop(&l.stream_loop_ctx)
 		free(ctx)
 		return false
 	}
-	append(&l.stream_loop_ctx, ctx)
 	return true
 }
 
@@ -1962,6 +1991,12 @@ accept_loop :: proc(data: rawptr) {
 		}
 
 		job := new(Stream_Job)
+		if job == nil {
+			sync.atomic_add(&ctx.server.stats.conn_failed, 1)
+			report_spawn_failure(ctx.proto, .Spawn_Failed, &l.conns)
+			net.close(client_socket)
+			continue
+		}
 		job.ctx = ctx
 		job.socket = client_socket
 		job.client = client

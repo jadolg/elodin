@@ -541,6 +541,8 @@ overrides holds every prefix to that pair.
 whatever its size - see `Rate_Limiter.estimate`. The server passes the configured
 figure, which the loader resolves to `server.max_udp_response` when the file does
 not name one, and that amounts to the same thing: no datagram exceeds it.
+
+Nil, with nothing held, when it does not fit.
 */
 make_rate_limiter :: proc(
 	responses_per_second: int,
@@ -549,10 +551,14 @@ make_rate_limiter :: proc(
 	response_size_estimate: int = 0,
 	allocator := context.allocator,
 ) -> ^Rate_Limiter {
-	r := new(Rate_Limiter, allocator)
+	r, err := new(Rate_Limiter, allocator)
+	if err != nil {
+		return nil
+	}
 	r.allocator = allocator
 	r.estimate = response_size_estimate
-	r.buckets = make([]Rate_Bucket, RRL_BUCKETS, allocator)
+	buckets_err, tiers_err, prefixes_err: mem.Allocator_Error
+	r.buckets, buckets_err = make([]Rate_Bucket, RRL_BUCKETS, allocator)
 
 	/*
 	One tier for the defaults and one per override, in the order they were
@@ -564,8 +570,12 @@ make_rate_limiter :: proc(
 	can index.
 	*/
 	kept := min(len(overrides), RRL_MAX_OVERRIDES)
-	r.tiers = make([]Rate_Tier, kept + 1, allocator)
-	r.prefixes = make([]config.Prefix, kept, allocator)
+	r.tiers, tiers_err = make([]Rate_Tier, kept + 1, allocator)
+	r.prefixes, prefixes_err = make([]config.Prefix, kept, allocator)
+	if buckets_err != nil || tiers_err != nil || prefixes_err != nil {
+		destroy_rate_limiter(r)
+		return nil
+	}
 	r.tiers[0] = make_rate_tier(responses_per_second, slip)
 	for o, i in overrides[:kept] {
 		r.prefixes[i] = o.prefix
@@ -1155,6 +1165,10 @@ start_rate_limiter :: proc(l: ^Live) -> bool {
 		cfg.overrides,
 		cfg.response_size_estimate,
 	)
+	if l.limiter == nil {
+		logx.errorf("server.rate_limit: no memory for the rate limiter")
+		return false
+	}
 	report_rate_limiter(l)
 	return true
 }
