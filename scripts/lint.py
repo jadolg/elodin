@@ -68,11 +68,14 @@ TREE = [
      "a Fail_Nth allocator built by hand has no backing; call testkit.fail_nth(&f)"),
 ]
 
+# One argument of a fixture call, with one level of nested call or braces.
+FIXTURE_ARG = r"(?:[^,(){}]|\([^()]*\)|\{[^{}]*\})+"
+
 ADDED = [
-    # A record fixture's TTL is a defaulted int, so it is passed by name.
+    # A record fixture's TTL is a defaulted int, so it is passed by name. An
+    # argument may hold one level of call or braces: `name_at(i)`, `{192, 0, 2, 1}`.
     ("positional-ttl",
-     r"\ba_record\([^,()]+,\s*(\{[^}]*\}|[^,(){}]+)\s*,\s*(?!ttl\s*=)[^\s)]"
-     r"|\bcname_record\([^,()]+,\s*[^,()]+,\s*(?!ttl\s*=)[^\s)]",
+     r"\b(?:a_record|cname_record)\(\s*" + FIXTURE_ARG + r",\s*" + FIXTURE_ARG + r",\s*(?!ttl\s*=)[^\s)]",
      is_test,
      "a defaulted int is passed by name: ttl = N"),
     # Tests only: a fixture that cannot be built must fail the test there. In
