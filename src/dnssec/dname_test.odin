@@ -319,6 +319,9 @@ test_a_second_cname_beside_a_dname_synthesis_is_not_authenticated :: proc(t: ^te
 		result.status,
 		result.reason,
 	)
+	// The step that broke is the redirected DS reply, read and found to hold no
+	// DS; a fixture that no longer decodes breaks the chain too, with another detail.
+	testing.expect_value(t, result.detail, "a.dnametest: the reply to the DS question held neither a DS nor a denial signed by the parent")
 	free_all(context.temp_allocator)
 }
 

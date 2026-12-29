@@ -21,8 +21,9 @@ it, which a forwarded answer goes through just the same: a Labels field may not
 name an encloser above the signer (`check_signature`), and the key has to be
 the signer's. That a signer has to hold the owner (`signer_holds`) is pinned in
 check_signature_test, by
-`test_check_signature_refuses_a_signer_outside_the_owners_zone`; the forgery
-here trips the Labels rule first.
+`test_check_signature_refuses_a_signer_outside_the_owners_zone`: the forgery
+here breaks the Labels rule as well, so without `signer_holds` it is still
+refused.
 
 `cw_honest_wildcard` is the control: the parent's wildcard answering for the
 same name with the same proof. If it stops validating, the refusals below pass

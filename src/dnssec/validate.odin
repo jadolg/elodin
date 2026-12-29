@@ -644,9 +644,12 @@ rest are the verdicts a proof reaches: an unsigned zone and an opt-out span
 (RFC 5155 section 6) are `Insecure`, a wildcard expansion or denial left
 unproven (RFC 4035 section 5.4) is `Bogus`, as is a negative answer that carries
 no denial at all, and a response with nothing in it to check is `Insecure`.
-An RRset of a secure zone with no RRSIG, or with none that verifies, or with
-only RRSIGs this build cannot check while another algorithm was required, is
-`Bogus`, and so is a Labels field that no expansion could have produced.
+In a signed zone an RRset that nothing verified is `Bogus`: with
+`NO_VERIFIABLE_SIGNATURE` when one of the RRSIGs tried is of an algorithm this
+build cannot check, otherwise `NO_VALID_SIGNATURE`, or `SIGNATURE_MISSING` when
+it carried none. `WILDCARD_IMPOSSIBLE` is an NSEC, NSEC3, DS or SOA answer
+whose signature expanded a wildcard, which RFC 4592 section 4 says none of
+them comes from.
 */
 CHAIN_UNAVAILABLE :: "chain of trust unavailable"
 LOOKUPS_SPENT :: "lookup budget spent"
