@@ -42,7 +42,13 @@ start_validator :: proc(s: ^Server, l: ^Live) -> bool {
 
 	anchors: []dnssec.Trust_Anchor
 	if len(l.cfg.dnssec.trust_anchors) > 0 {
-		parsed := make([dynamic]dnssec.Trust_Anchor, 0, len(l.cfg.dnssec.trust_anchors))
+		// Reserved whole, so no append below can be refused and leave an anchor's
+		// zone unvalidated.
+		parsed, parsed_err := make([dynamic]dnssec.Trust_Anchor, 0, len(l.cfg.dnssec.trust_anchors))
+		if parsed_err != nil {
+			logx.errorf("dnssec: no memory for the trust anchors")
+			return false
+		}
 		for line in l.cfg.dnssec.trust_anchors {
 			anchor, ok := dnssec.parse_trust_anchor(line)
 			if !ok {
@@ -66,7 +72,12 @@ start_validator :: proc(s: ^Server, l: ^Live) -> bool {
 		// name it covers. The root anchor is not one of these: it covers every
 		// name yet cannot validate the AS112 zones the bypass exists for, which
 		// is the whole reason the bypass is there.
-		zones := make([dynamic]string, 0, len(parsed))
+		zones, zones_err := make([dynamic]string, 0, len(parsed))
+		if zones_err != nil {
+			logx.errorf("dnssec: no memory for the trust anchors")
+			stop_validator(l)
+			return false
+		}
 		for anchor in parsed {
 			if anchor.zone != "." {
 				append(&zones, anchor.zone)
@@ -187,6 +198,11 @@ start_validator :: proc(s: ^Server, l: ^Live) -> bool {
 			anchor_keys_cached   = key_tag_signal,
 		},
 	)
+	if l.validator == nil {
+		logx.errorf("dnssec: no memory for the validator")
+		stop_validator(l)
+		return false
+	}
 	// The bound is named here because it is the number an operator watching
 	// `elodin_dnssec_queries_shed_total` rise is being told to raise, and
 	// `config.derive_chain_walks` usually picked it rather than the file. Read

@@ -2,22 +2,34 @@ package server
 
 import "core:os"
 import "core:testing"
+import "elodin:config"
+import "elodin:dnssec"
 import "elodin:testkit"
 
 /*
 The parts a configuration is built from, built with one allocation refused, at
 each allocation in turn until one is reached that the build does not make. A
-refusal fails the build, with nothing held and nothing installed; the run where
-nothing is refused builds the part, which is the sweep's proof it reached every
-allocation.
+refusal fails a part, with nothing held and nothing installed. A whole boot or
+reload may instead recover from one - a list made without room is grown by its
+first append - and is then held to having built every part in full. The run
+where nothing is refused builds everything, which is the sweep's proof it
+reached every allocation.
 */
 
-// What every part is rebuilt from on a reload of `BUILT_BASE`: new upstreams, a
-// new cookie secret, new rate-limit figures with an override, and a cache.
+// What every part is rebuilt from on a reload of `BUILT_BASE`: new upstreams with
+// a DoH member and a route, a validator with anchors of its own, a new cookie
+// secret, new rate-limit figures with an override, and a cache.
 @(private = "file")
 BUILT_CHANGED :: `log: { level: info }
-upstream: { servers: ["127.0.0.1:2"], timeout: 1s }
-dnssec: { enabled: false }
+upstream:
+  servers: ["127.0.0.1:2", "https://127.0.0.1:4/q"]
+  timeout: 1s
+  zones: [{ domains: [corp.example], servers: ["127.0.0.1:3"] }]
+dnssec:
+  enabled: true
+  trust_anchors:
+    - ". 172800 IN DS 20326 8 2 E06D44B80B8F1D39A95C0B0D7C65D08458E880409BBC683457104237C7F8EC8D"
+    - "corp.example. 3600 IN DS 12345 8 2 E06D44B80B8F1D39A95C0B0D7C65D08458E880409BBC683457104237C7F8EC8D"
 blocking: { enabled: false }
 cache: { enabled: true }
 cookies: { enabled: true, secret: "000102030405060708090a0b0c0d0e0f" }
@@ -102,6 +114,42 @@ test_a_rate_limiter_without_memory_is_not_started :: proc(t: ^testing.T) {
 	testing.fail_now(t, "the limiter never started")
 }
 
+/*
+Every refusal fails the start, a list's room included: a list with no room
+reserved would be grown by an append whose refusal leaves a configured anchor's
+zone unvalidated.
+*/
+@(test)
+test_a_validator_started_without_memory_is_refused :: proc(t: ^testing.T) {
+	cfg, ok := load(t, BUILT_CHANGED)
+	if !ok {
+		return
+	}
+	s: Server
+	for at in 1 ..= SWEEP_LIMIT {
+		l := Live{cfg = &cfg}
+		f := testkit.Fail_Nth{backing = context.allocator, fail_at = at, fail_for = 1}
+		started: bool
+		{
+			context.allocator = testkit.fail_nth(&f)
+			started = start_validator(&s, &l)
+		}
+		if f.seen < at {
+			if testing.expectf(t, started, "nothing refused, and the validator did not start (%d allocations)", f.seen) {
+				testing.expect(t, len(l.anchors) == 2 && len(l.anchor_zones) == 1, "the validator did not hold both anchors")
+				stop_validator(&l)
+			}
+			return
+		}
+		testing.expectf(t, !started, "allocation %d refused, and the validator started", at)
+		testing.expectf(t, l.validator == nil && l.anchors == nil, "allocation %d refused, and a validator or its anchors were left", at)
+		if started {
+			stop_validator(&l)
+		}
+	}
+	testing.fail_now(t, "the validator never started")
+}
+
 @(test)
 test_a_cache_without_memory_fails_the_build :: proc(t: ^testing.T) {
 	cfg, ok := load(t, BUILT_CHANGED)
@@ -129,33 +177,52 @@ test_a_cache_without_memory_fails_the_build :: proc(t: ^testing.T) {
 	testing.fail_now(t, "the cache was never made")
 }
 
+/*
+Booted with runs of one and of two refusals: a list made without room is grown
+by its first append, so only a second refusal reaches that append.
+*/
 @(test)
 test_a_boot_without_memory_is_refused :: proc(t: ^testing.T) {
 	cfg, ok := load(t, BUILT_CHANGED)
 	if !ok {
 		return
 	}
+	for run in 1 ..= 2 {
+		if !boot_sweep(t, &cfg, run) {
+			return
+		}
+	}
+}
+
+// One boot sweep with runs of `run` refusals; false, and said, when it never booted.
+@(private = "file")
+boot_sweep :: proc(t: ^testing.T, cfg: ^config.Config, run: int) -> bool {
 	for at in 1 ..= SWEEP_LIMIT {
 		s: Server
-		f := testkit.Fail_Nth{backing = context.allocator, fail_at = at, fail_for = 1}
+		f := testkit.Fail_Nth{backing = context.allocator, fail_at = at, fail_for = run}
 		booted: bool
 		{
 			context.allocator = testkit.fail_nth(&f)
-			booted = boot_generation(&s, &cfg)
+			booted = boot_generation(&s, cfg)
 		}
 		if f.seen < at {
 			if testing.expectf(t, booted, "nothing refused, and the generation did not boot (%d allocations)", f.seen) {
+				testing.expect(t, whole(&s.gens.current.live), "nothing refused, and the generation is missing a part")
 				destroy_generations(&s)
 			}
-			return
+			return true
 		}
-		testing.expectf(t, !booted, "allocation %d refused, and the generation booted", at)
-		testing.expectf(t, s.gens.current == nil, "allocation %d refused, and a generation was installed", at)
+		// A refusal the build recovers from, as a list grown by its first append
+		// is, must leave it whole.
 		if booted {
+			testing.expectf(t, whole(&s.gens.current.live), "allocations %d to %d refused, and a generation missing a part was installed", at, at + run - 1)
 			destroy_generations(&s)
+		} else {
+			testing.expectf(t, s.gens.current == nil, "allocations %d to %d refused, and a generation was installed", at, at + run - 1)
 		}
 	}
-	testing.fail_now(t, "the generation never booted")
+	testing.expectf(t, false, "the generation never booted with runs of %d refusals", run)
+	return false
 }
 
 @(test)
@@ -178,12 +245,33 @@ test_a_reload_without_memory_keeps_the_configuration :: proc(t: ^testing.T) {
 		}
 		if fail.seen < at {
 			testing.expectf(t, out.applied, "nothing refused, and the reload was not applied (%d allocations)", fail.seen)
-			l := &f.s.gens.current.live
-			testing.expect(t, l.answers != nil && l.limiter != nil && l.cookies != nil, "the reload did not build every part")
+			testing.expect(t, whole(&f.s.gens.current.live), "the reload did not build every part")
 			return
 		}
-		testing.expectf(t, !out.applied, "allocation %d refused, and the reload was applied", at)
-		testing.expectf(t, f.s.gens.current == before, "allocation %d refused, and the running generation was replaced", at)
+		if out.applied {
+			testing.expectf(t, whole(&f.s.gens.current.live), "allocation %d refused, and a generation missing a part was applied", at)
+		} else {
+			testing.expectf(t, f.s.gens.current == before, "allocation %d refused, and the running generation was replaced", at)
+		}
 	}
 	testing.fail_now(t, "the reload was never applied")
+}
+
+// Whether `l` holds every part `BUILT_CHANGED` asks for, each in full.
+@(private = "file")
+whole :: proc(l: ^Live) -> bool {
+	return (
+		l.group != nil &&
+		len(l.routes) == 1 &&
+		l.validator != nil &&
+		len(l.validator.non_cuts) == dnssec.MAX_CACHED_NON_CUTS &&
+		len(l.anchors) == 2 &&
+		len(l.anchor_zones) == 1 &&
+		l.cookies != nil &&
+		l.cookies.secrets != nil &&
+		l.limiter != nil &&
+		len(l.limiter.buckets) == RRL_BUCKETS &&
+		len(l.limiter.prefixes) == 1 &&
+		l.answers != nil \
+	)
 }
