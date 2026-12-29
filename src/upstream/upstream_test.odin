@@ -7,7 +7,6 @@ import "core:net"
 import "core:os"
 import "core:strings"
 import "core:sync"
-import "core:sys/posix"
 import "core:testing"
 import "core:thread"
 import "core:time"
@@ -382,15 +381,8 @@ exchange_against :: proc(
 	err: Error,
 	ok: bool,
 ) {
-	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
-	if lerr != nil {
-		testing.expectf(t, false, "cannot listen on loopback: %v", lerr)
-		return {}, .None, false
-	}
-	bound, berr := net.bound_endpoint(listener)
-	if berr != nil {
-		net.close(listener)
-		testing.expectf(t, false, "cannot read the mock's port: %v", berr)
+	listener, bound, listening := testkit.listen_loopback(t)
+	if !listening {
 		return {}, .None, false
 	}
 
@@ -1196,11 +1188,10 @@ test_reader_exact_refuses_a_negative_count :: proc(t: ^testing.T) {
 
 @(private = "file")
 with_reader :: proc(t: ^testing.T, reply: string, check: proc(t: ^testing.T, r: ^Buf_Reader)) {
-	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
-	if !testing.expectf(t, lerr == nil, "cannot listen on loopback: %v", lerr) {
+	listener, bound, listening := testkit.listen_loopback(t)
+	if !listening {
 		return
 	}
-	bound := endpoint_or_fail(t, listener)
 	// So a return before the dial ends the mock's accept rather than hanging.
 	set_or_fail(t, listener, .Receive_Timeout, 3 * time.Second)
 	m := Http_Mock {
@@ -1276,15 +1267,8 @@ whole buffer would never let happen.
 */
 @(test)
 test_reader_line_guard_measures_the_remainder :: proc(t: ^testing.T) {
-	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
-	if lerr != nil {
-		testing.expectf(t, false, "cannot listen on loopback: %v", lerr)
-		return
-	}
-	bound, berr := net.bound_endpoint(listener)
-	if berr != nil {
-		net.close(listener)
-		testing.expectf(t, false, "cannot read the mock's port: %v", berr)
+	listener, bound, listening := testkit.listen_loopback(t)
+	if !listening {
 		return
 	}
 
@@ -1350,15 +1334,8 @@ test_unframed_body_stops_at_the_limit :: proc(t: ^testing.T) {
 	CASES := []Case{{LIMIT / 2, false, "under the limit"}, {LIMIT * 8, true, "over the limit"}}
 
 	for c in CASES {
-		listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
-		if lerr != nil {
-			testing.expectf(t, false, "cannot listen on loopback: %v", lerr)
-			return
-		}
-		bound, berr := net.bound_endpoint(listener)
-		if berr != nil {
-			net.close(listener)
-			testing.expectf(t, false, "cannot read the mock's port: %v", berr)
+		listener, bound, listening := testkit.listen_loopback(t)
+		if !listening {
 			return
 		}
 
@@ -1799,18 +1776,12 @@ dot_fixture :: proc(
 	f: Dot_Fixture,
 	ok: bool,
 ) {
-	posix.sigignore(.SIGPIPE)
 	sync.once_do(&dot_cert_once, generate_dot_certs)
 	if !testing.expect(t, dot_cert_ok, "no certificate available and openssl could not make one") {
 		return
 	}
-	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
-	if !testing.expectf(t, lerr == nil, "cannot listen on loopback: %v", lerr) {
-		return
-	}
-	bound, berr := net.bound_endpoint(listener)
-	if !testing.expectf(t, berr == nil, "cannot read the listener's port: %v", berr) {
-		net.close(listener)
+	listener, bound, listening := testkit.listen_loopback(t)
+	if !listening {
 		return
 	}
 	sctx, serr := tlsx.server_context(dot_cert_path, dot_key_path, server_alpn)
@@ -1920,7 +1891,7 @@ dot_reset_once :: proc(m: ^Dot_Reset_Mock) {
 	if ferr != nil {
 		return
 	}
-	if !reset_close(first) {
+	if !testkit.reset_close(first) {
 		return
 	}
 	sync.atomic_add(&m.resets, 1)
@@ -2049,7 +2020,7 @@ tls_reset_once :: proc(m: ^Tls_Reset_Mock) {
 	if ferr != nil {
 		return
 	}
-	if !reset_close(first) {
+	if !testkit.reset_close(first) {
 		return
 	}
 	sync.atomic_add(&m.resets, 1)
@@ -2159,28 +2130,13 @@ test_redirect_allowed_refuses_downgrade_and_retarget :: proc(t: ^testing.T) {
 // scheme and stays where it was pointed is followed to the end.
 @(test)
 test_redirect_within_the_configured_scheme_is_followed :: proc(t: ^testing.T) {
-	dest, derr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
-	if derr != nil {
-		testing.expectf(t, false, "cannot listen on loopback: %v", derr)
+	dest, dest_bound, listening := testkit.listen_loopback(t)
+	if !listening {
 		return
 	}
-	dest_bound, dberr := net.bound_endpoint(dest)
-	if dberr != nil {
+	origin, origin_bound, origin_listening := testkit.listen_loopback(t)
+	if !origin_listening {
 		net.close(dest)
-		testing.expectf(t, false, "cannot read the destination's port: %v", dberr)
-		return
-	}
-	origin, oerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
-	if oerr != nil {
-		net.close(dest)
-		testing.expectf(t, false, "cannot listen on loopback: %v", oerr)
-		return
-	}
-	origin_bound, oberr := net.bound_endpoint(origin)
-	if oberr != nil {
-		net.close(dest)
-		net.close(origin)
-		testing.expectf(t, false, "cannot read the origin's port: %v", oberr)
 		return
 	}
 
@@ -2481,13 +2437,8 @@ a TLS handshake in front of them proves neither.
 */
 @(test)
 test_the_doh_query_that_dialled_is_retried :: proc(t: ^testing.T) {
-	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
-	if !testing.expectf(t, lerr == nil, "cannot listen: %v", lerr) {
-		return
-	}
-	bound, berr := net.bound_endpoint(listener)
-	if !testing.expectf(t, berr == nil, "cannot read the port: %v", berr) {
-		net.close(listener)
+	listener, bound, listening := testkit.listen_loopback(t)
+	if !listening {
 		return
 	}
 	set_or_fail(t, listener, .Receive_Timeout, 200 * time.Millisecond)
@@ -2555,11 +2506,10 @@ test_a_refused_doh_h1_reply_releases_its_body :: proc(t: ^testing.T) {
 	for refusal in refusals {
 		reply := refusal.reply
 		for pooled in ([]bool{false, true}) {
-			listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
-			if !testing.expectf(t, lerr == nil, "cannot listen: %v", lerr) {
+			listener, bound, listening := testkit.listen_loopback(t)
+			if !listening {
 				return
 			}
-			bound := endpoint_or_fail(t, listener)
 			// A run that never dials still ends: the mock gives up on `accept`.
 			set_or_fail(t, listener, .Receive_Timeout, 3 * time.Second)
 			m := Http_Mock {
@@ -2643,11 +2593,10 @@ test_doh_h1_reply_is_bounded_by_a_dns_message :: proc(t: ^testing.T) {
 					strings.write_bytes(&b, message)
 				}
 
-				listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
-				if !testing.expectf(t, lerr == nil, "cannot listen: %v", lerr) {
+				listener, bound, listening := testkit.listen_loopback(t)
+				if !listening {
 					return
 				}
-				bound := endpoint_or_fail(t, listener)
 				set_or_fail(t, listener, .Receive_Timeout, 3 * time.Second)
 				// Held open until the client is done, so a refusal is the client's and
 				// not a reset from a mock that closed with the reply still in flight.
@@ -2737,11 +2686,10 @@ test_a_doh_h1_408_on_a_pooled_connection_is_retried :: proc(t: ^testing.T) {
 
 	for timeout_page, page in timeout_pages {
 		for pooled in ([]bool{true, false}) {
-			listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
-			if !testing.expectf(t, lerr == nil, "cannot listen: %v", lerr) {
+			listener, bound, listening := testkit.listen_loopback(t)
+			if !listening {
 				return
 			}
-			bound := endpoint_or_fail(t, listener)
 			// The fresh-dial run takes one connection; the mock gives up on the other.
 			set_or_fail(t, listener, .Receive_Timeout, time.Second)
 			ms := [2]Http_Mock{{listener = listener, reply = timeout_page}, {listener = listener, reply = ok_reply}}
@@ -2786,12 +2734,11 @@ a list refresh is the heap (#524).
 */
 @(test)
 test_a_redirect_without_a_location_releases_its_body :: proc(t: ^testing.T) {
-	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
-	if !testing.expectf(t, lerr == nil, "cannot listen: %v", lerr) {
+	listener, bound, listening := testkit.listen_loopback(t)
+	if !listening {
 		return
 	}
 	defer net.close(listener)
-	bound := endpoint_or_fail(t, listener)
 	set_or_fail(t, listener, .Receive_Timeout, 3 * time.Second)
 	m := Http_Mock {
 		listener = listener,
@@ -2859,13 +2806,8 @@ the cheap end, where a query arriving with nothing left must not dial at all.
 */
 @(test)
 test_a_doh_query_with_no_budget_left_does_not_dial :: proc(t: ^testing.T) {
-	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
-	if !testing.expectf(t, lerr == nil, "cannot listen: %v", lerr) {
-		return
-	}
-	bound, berr := net.bound_endpoint(listener)
-	if !testing.expectf(t, berr == nil, "cannot read the port: %v", berr) {
-		net.close(listener)
+	listener, bound, listening := testkit.listen_loopback(t)
+	if !listening {
 		return
 	}
 	set_or_fail(t, listener, .Receive_Timeout, 200 * time.Millisecond)
@@ -2959,13 +2901,8 @@ slower way to put one there.
 */
 @(test)
 test_a_pooled_doh_connection_takes_this_querys_deadline :: proc(t: ^testing.T) {
-	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
-	if !testing.expectf(t, lerr == nil, "cannot listen: %v", lerr) {
-		return
-	}
-	bound, berr := net.bound_endpoint(listener)
-	if !testing.expectf(t, berr == nil, "cannot read the port: %v", berr) {
-		net.close(listener)
+	listener, bound, listening := testkit.listen_loopback(t)
+	if !listening {
 		return
 	}
 	set_or_fail(t, listener, .Receive_Timeout, 200 * time.Millisecond)
@@ -3052,13 +2989,8 @@ that dial is a caller queued behind somebody else's handshake, which is
 */
 @(test)
 test_the_doh_h2_fallback_keeps_the_querys_deadline :: proc(t: ^testing.T) {
-	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
-	if !testing.expectf(t, lerr == nil, "cannot listen: %v", lerr) {
-		return
-	}
-	bound, berr := net.bound_endpoint(listener)
-	if !testing.expectf(t, berr == nil, "cannot read the port: %v", berr) {
-		net.close(listener)
+	listener, bound, listening := testkit.listen_loopback(t)
+	if !listening {
 		return
 	}
 	set_or_fail(t, listener, .Receive_Timeout, 200 * time.Millisecond)
@@ -3570,15 +3502,8 @@ start_trickle :: proc(
 	port: int,
 	ok: bool,
 ) {
-	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
-	if lerr != nil {
-		testing.expectf(t, false, "cannot listen on loopback: %v", lerr)
-		return
-	}
-	bound, berr := net.bound_endpoint(listener)
-	if berr != nil {
-		net.close(listener)
-		testing.expectf(t, false, "cannot read the mock's port: %v", berr)
+	listener, bound, listening := testkit.listen_loopback(t)
+	if !listening {
 		return
 	}
 	// So a test that returns before dialling ends the accept, not the suite.

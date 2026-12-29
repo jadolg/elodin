@@ -6,6 +6,7 @@ import "core:sys/posix"
 import "core:testing"
 import "core:thread"
 import "core:time"
+import "elodin:testkit"
 import "elodin:tlsx"
 
 @(private = "file")
@@ -27,13 +28,10 @@ reset_then_stall :: proc(m: ^Stall_Mock) {
 	time.sleep(m.reset_at)
 	// SO_LINGER at zero makes close() a RST, which is the reset `open_stream`
 	// retries; a FIN is a protocol error of OpenSSL's own and is not retried.
-	lg := posix.linger {
-		l_onoff  = 1,
-		l_linger = 0,
+	// Counted only once SO_LINGER took: a FIN instead would be no reset.
+	if testkit.reset_close(first) {
+		sync.atomic_add(&m.resets, 1)
 	}
-	posix.setsockopt(posix.FD(first), posix.SOL_SOCKET, .LINGER, &lg, posix.socklen_t(size_of(lg)))
-	net.close(first)
-	sync.atomic_add(&m.resets, 1)
 
 	second, _, serr := net.accept_tcp(m.listener)
 	if serr != nil {
@@ -64,17 +62,11 @@ twice its budget - four times, with a dial slow to connect in front of each.
 */
 @(test)
 test_open_stream_spends_one_deadline_across_the_retry :: proc(t: ^testing.T) {
-	posix.sigignore(.SIGPIPE)
-
-	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
-	if !testing.expectf(t, lerr == nil, "cannot listen on loopback: %v", lerr) {
+	listener, bound, listening := testkit.listen_loopback(t)
+	if !listening {
 		return
 	}
 	defer net.close(listener)
-	bound, berr := net.bound_endpoint(listener)
-	if !testing.expectf(t, berr == nil, "cannot read the listener's port: %v", berr) {
-		return
-	}
 	set_or_fail(t, listener, .Receive_Timeout, 3 * time.Second)
 
 	cctx, cerr := tlsx.client_context(false)

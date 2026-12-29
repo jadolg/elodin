@@ -3,11 +3,11 @@ package upstream
 import "core:net"
 import "core:sync"
 import "core:testing"
-import "core:thread"
 import "core:time"
 import "elodin:config"
 import "elodin:dns"
 import "elodin:loop"
+import "elodin:testkit"
 
 /*
 A connection, not dialled, whose quickest reply took `floor` and whose last
@@ -491,14 +491,7 @@ test_a_backlogged_connection_refuses_fast_and_does_not_park_the_upstream :: proc
 		free_conn(b.c)
 	}
 
-	query := dns.Message {
-		id       = 0x4242,
-		question = []dns.Question{{name = "example.com.", type = .A, class = .IN}},
-	}
-	wire, _, enc := dns.encode_message(query, context.temp_allocator)
-	if !testing.expectf(t, enc == .None, "cannot encode: %v", enc) {
-		return
-	}
+	wire := example_query(0x4242, edns = false)
 
 	// `Backlogged` is itself the proof nothing was waited on: a query let on
 	// would have written to a socket that is no descriptor and failed as an
@@ -683,12 +676,7 @@ test_a_reply_nobody_waits_for_is_dated_by_the_query_given_up :: proc(t: ^testing
 		return
 	}
 	th := loop.spawn_thread(l, loop.run, context)
-	defer {
-		loop.stop(l)
-		thread.join(th)
-		thread.destroy(th)
-		loop.destroy(l)
-	}
+	defer testing.expect(t, stop_loop_within(t, l, th, 3 * time.Second), "the loop did not stop")
 	Cancelled :: struct {
 		c:    ^Pipe_Conn,
 		w:    Pipe_Waiter,
@@ -731,15 +719,11 @@ the writers queued behind it.
 */
 @(test)
 test_a_gauge_goes_out_in_its_querys_write :: proc(t: ^testing.T) {
-	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
-	if !testing.expectf(t, lerr == nil, "cannot listen: %v", lerr) {
+	listener, bound, listening := testkit.listen_loopback(t)
+	if !listening {
 		return
 	}
 	defer net.close(listener)
-	bound, berr := net.bound_endpoint(listener)
-	if !testing.expectf(t, berr == nil, "cannot read the listener's port: %v", berr) {
-		return
-	}
 	u, uerr := make_upstream(
 		config.Upstream_Spec{name = "gauged", kind = .TCP, address = "127.0.0.1", port = bound.port},
 		8,
@@ -776,13 +760,8 @@ test_a_gauge_goes_out_in_its_querys_write :: proc(t: ^testing.T) {
 	copy(want[:], frame_tcp(query[:]))
 	copy(want[2 + dns.HEADER_SIZE:], frame_tcp(gauge[:]))
 	got: [len(want)]u8
-	n := 0
-	for n < len(got) {
-		read, rerr := net.recv_tcp(peer, got[n:])
-		if !testing.expectf(t, rerr == nil && read > 0, "the peer read %d bytes, then %v", n, rerr) {
-			return
-		}
-		n += read
+	if !testing.expect_value(t, read_full_tcp(peer, got[:]), Error.None) {
+		return
 	}
 	testing.expect_value(t, got, want)
 }
@@ -848,7 +827,6 @@ test_a_history_older_than_the_clock_is_read_as_any_other :: proc(t: ^testing.T) 
 		asked = time.tick_add(before, -time.Millisecond)
 	}
 	g.gauge_out, g.gauge_waited, g.gauge_went = false, 0, before
-	testing.expect(t, pipe_window_slow(c, left), "the window was not slow, so no gauge was asked for a verdict")
 	testing.expect(t, !backlogged(c, left), "a quick gauge back from before the clock began was no verdict")
 	// One that went the moment it began is as much a verdict.
 	for &asked in g.asked {

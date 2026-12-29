@@ -7,6 +7,7 @@ import "core:thread"
 import "core:time"
 import "elodin:config"
 import "elodin:dns"
+import "elodin:testkit"
 
 /*
 A reply the client's own question cannot use is not the group's last word.
@@ -101,7 +102,7 @@ canned_reply :: proc(ext: u8, rcode := dns.Rcode.No_Error) -> []u8 {
 		class = .IN,
 	}
 	additional := make([]dns.Record, 1, context.temp_allocator)
-	additional[0] = dns.make_opt(1232, false, ext)
+	additional[0] = dns.make_opt(dns.EDNS_UDP_SIZE, false, ext)
 	msg := dns.Message {
 		question   = question,
 		additional = additional,
@@ -112,7 +113,7 @@ canned_reply :: proc(ext: u8, rcode := dns.Rcode.No_Error) -> []u8 {
 	msg.flags.rcode = u8(rcode)
 	wire, _, err := dns.encode_message(msg, context.temp_allocator)
 	if err != .None {
-		return nil
+		panic("cannot encode a canned fixture")
 	}
 	return wire
 }
@@ -132,7 +133,7 @@ canned_query :: proc() -> []u8 {
 	msg.flags.rd = true
 	wire, _, err := dns.encode_message(msg, context.temp_allocator)
 	if err != .None {
-		return nil
+		panic("cannot encode a canned fixture")
 	}
 	return wire
 }
@@ -150,15 +151,15 @@ start_canned_mock :: proc(
 	responder: ^thread.Thread,
 	ok: bool,
 ) {
-	if !testing.expect(t, len(reply) > dns.HEADER_SIZE, "the fixture did not encode") {
-		return nil, nil, false
-	}
 	m.reply = reply
 	return start_udp_mock(t, m, canned_mock_loop, name)
 }
 
 @(test)
 test_a_reply_the_client_cannot_read_is_asked_elsewhere :: proc(t: ^testing.T) {
+	// Registered first, so it runs after the mocks below are stopped: their
+	// replies point into it.
+	defer free_all(context.temp_allocator)
 	broken := Canned_Mock{}
 	answerer := Canned_Mock{}
 
@@ -187,7 +188,6 @@ test_a_reply_the_client_cannot_read_is_asked_elsewhere :: proc(t: ^testing.T) {
 	g := failover_group(servers)
 
 	wire := canned_query()
-	testing.expect(t, len(wire) > dns.HEADER_SIZE, "the query did not encode")
 
 	// What `resolve` alone does, and what the guard in `resolve_query` would
 	// otherwise be handed: the first reply, extended rcode and all.
@@ -197,24 +197,13 @@ test_a_reply_the_client_cannot_read_is_asked_elsewhere :: proc(t: ^testing.T) {
 	testing.expect_value(t, plain_winner, bad)
 	delete(plain, context.allocator)
 
-	// And what a client's question gets now: the server that could answer it.
+	// And what a client's question gets: the server that could answer it.
 	resp, winner, err := resolve_readable(&g, wire, context.allocator)
 	testing.expect_value(t, err, Error.None)
 	testing.expect_value(t, dns.peek_rcode(resp), dns.Rcode.No_Error)
 	testing.expect_value(t, winner, good)
 	testing.expect(t, sync.atomic_load(&answerer.hits) > 0, "the second upstream was never asked")
 	delete(resp, context.allocator)
-
-	/*
-	The scratch arena is left for the runner to reset rather than reset here.
-
-	`m.reply` points into it, and the responder threads are stopped and joined
-	by the deferred blocks above - which run *after* the last statement of this
-	procedure. Resetting the arena here would hand a live thread a slice into
-	memory this frame had given back, and it is a read nothing would report:
-	`ODIN_TEST_FAIL_ON_BAD_MEMORY` tracks `context.allocator`, and the temporary
-	arena keeps its blocks mapped, so ASan sees nothing either.
-	*/
 }
 
 /*
@@ -230,6 +219,9 @@ well.
 */
 @(test)
 test_an_unreadable_reply_still_comes_back_when_nobody_else_can_answer :: proc(t: ^testing.T) {
+	// Registered first, so it runs after the mocks below are stopped: their
+	// replies point into it.
+	defer free_all(context.temp_allocator)
 	broken := Canned_Mock{}
 	bad, bad_thread, bad_ok := start_canned_mock(t, &broken, "badvers", canned_reply(1))
 	if !bad_ok {
@@ -242,14 +234,13 @@ test_an_unreadable_reply_still_comes_back_when_nobody_else_can_answer :: proc(t:
 	g := failover_group(servers)
 
 	wire := canned_query()
-	testing.expect(t, len(wire) > dns.HEADER_SIZE, "the query did not encode")
 
 	resp, winner, err := resolve_readable(&g, wire, context.allocator)
 	testing.expect_value(t, err, Error.None)
 	testing.expect_value(t, winner, bad)
 	testing.expect_value(t, dns.peek_rcode(resp), dns.Rcode.Bad_Vers)
 	// One query: the sweep skips the server that already spoke, and there is
-	// nobody else, so a group of one costs exactly what it did before.
+	// nobody else, so a group of one costs one query.
 	testing.expect_value(t, sync.atomic_load(&broken.hits), 1)
 	delete(resp, context.allocator)
 
@@ -258,17 +249,6 @@ test_an_unreadable_reply_still_comes_back_when_nobody_else_can_answer :: proc(t:
 	// can reach, and counting them as a failure would let one park a healthy
 	// server from a forged packet per query.
 	testing.expect(t, healthy(bad), "an upstream was parked over an rcode it answered with")
-
-	/*
-	The scratch arena is left for the runner to reset rather than reset here.
-
-	`m.reply` points into it, and the responder threads are stopped and joined
-	by the deferred blocks above - which run *after* the last statement of this
-	procedure. Resetting the arena here would hand a live thread a slice into
-	memory this frame had given back, and it is a read nothing would report:
-	`ODIN_TEST_FAIL_ON_BAD_MEMORY` tracks `context.allocator`, and the temporary
-	arena keeps its blocks mapped, so ASan sees nothing either.
-	*/
 }
 
 /*
@@ -290,6 +270,9 @@ query's own in at least one of them; reuse fails all eight.
 */
 @(test)
 test_the_swept_query_carries_a_transaction_id_of_its_own :: proc(t: ^testing.T) {
+	// Registered first, so it runs after the mocks below are stopped: their
+	// replies point into it.
+	defer free_all(context.temp_allocator)
 	broken := Canned_Mock{}
 	answerer := Canned_Mock{}
 
@@ -310,7 +293,6 @@ test_the_swept_query_carries_a_transaction_id_of_its_own :: proc(t: ^testing.T) 
 	g := failover_group(servers)
 
 	wire := canned_query()
-	testing.expect(t, len(wire) > dns.HEADER_SIZE, "the query did not encode")
 
 	ROUNDS :: 8
 	own := 0
@@ -334,17 +316,6 @@ test_the_swept_query_carries_a_transaction_id_of_its_own :: proc(t: ^testing.T) 
 		"every one of %d swept queries went out under the client-facing query's own ID",
 		ROUNDS,
 	)
-
-	/*
-	The scratch arena is left for the runner to reset rather than reset here.
-
-	`m.reply` points into it, and the responder threads are stopped and joined
-	by the deferred blocks above - which run *after* the last statement of this
-	procedure. Resetting the arena here would hand a live thread a slice into
-	memory this frame had given back, and it is a read nothing would report:
-	`ODIN_TEST_FAIL_ON_BAD_MEMORY` tracks `context.allocator`, and the temporary
-	arena keeps its blocks mapped, so ASan sees nothing either.
-	*/
 }
 
 /*
@@ -358,12 +329,12 @@ treats them that way: dnsmasq retries and marks the sender, Unbound counts a
 SERVFAIL from a forward address as a failure and takes the next one, BIND moves
 to the next forwarder.
 
-What made this issue #309 rather than a preference is where it lands. A group of
-two exists so that one of them can be down; an upstream whose ACL changed, or
-whose own recursion is down, answers REFUSED or SERVFAIL promptly and forever,
-which never trips the health cooldown - that counts transport failures - and
-before this every client query stopped at it while the member beside it held the
-answer.
+Where it lands is what makes it more than a preference (#309). A group of two
+exists so that one of them can be down; an upstream whose ACL changed, or whose
+own recursion is down, answers REFUSED or SERVFAIL promptly and forever, which
+never trips the health cooldown - that counts transport failures - so without
+the sweep every client query would stop at it while the member beside it held
+the answer.
 
 Health is still left alone, on purpose, and the assertion below says so: an
 upstream that answers is not an upstream that has failed in the sense
@@ -393,10 +364,8 @@ test_a_reply_the_clients_question_cannot_use_is_asked_elsewhere :: proc(t: ^test
 		g := failover_group(servers)
 
 		wire := canned_query()
-		testing.expect(t, len(wire) > dns.HEADER_SIZE, "the query did not encode")
 
-		// The premise: `resolve` alone still takes the first member at its
-		// word, which is what the client was handed before this.
+		// The premise: `resolve` alone takes the first member at its word.
 		plain, plain_winner, plain_err := resolve(&g, wire, context.allocator)
 		testing.expect_value(t, plain_err, Error.None)
 		testing.expect_value(t, dns.peek_rcode(plain), rcode)
@@ -497,7 +466,6 @@ test_an_extended_error_that_names_the_reason_is_the_answer :: proc(t: ^testing.T
 		g := failover_group(servers)
 
 		wire := canned_query()
-		testing.expect(t, len(wire) > dns.HEADER_SIZE, "the query did not encode")
 
 		resp, winner, err := resolve_readable(&g, wire, context.allocator)
 		testing.expect_value(t, err, Error.None)
@@ -530,7 +498,7 @@ the wire: `set_edns_option` needs the OPT record `canned_reply` already writes.
 @(private = "file")
 ede_reply :: proc(rcode: dns.Rcode, info: int) -> []u8 {
 	wire := canned_reply(0, rcode)
-	if info < 0 || len(wire) == 0 {
+	if info < 0 {
 		return wire
 	}
 	// Info-code, and no text behind it: RFC 8914 section 2 makes the text
@@ -551,7 +519,7 @@ And a group of one hands its SERVFAIL back untouched, at the cost of one query.
 Which is the ordinary deployment, and the arrangement the parity suite runs: one
 upstream, and every rcode it states is the client's answer. The sweep skips the
 member that already spoke, so where there is nobody else it does nothing at all -
-no second query, no invented error, the same bytes as before.
+no second query, no invented error, the member's own bytes.
 */
 @(test)
 test_a_lone_upstreams_servfail_is_still_the_clients_answer :: proc(t: ^testing.T) {
@@ -567,7 +535,6 @@ test_a_lone_upstreams_servfail_is_still_the_clients_answer :: proc(t: ^testing.T
 	g := failover_group(servers)
 
 	wire := canned_query()
-	testing.expect(t, len(wire) > dns.HEADER_SIZE, "the query did not encode")
 
 	resp, winner, err := resolve_readable(&g, wire, context.allocator)
 	testing.expect_value(t, err, Error.None)
@@ -586,17 +553,16 @@ test_a_lone_upstreams_servfail_is_still_the_clients_answer :: proc(t: ^testing.T
 And the sweep does not spend a second timeout on a member this query already
 failed to reach.
 
-The cooldown does not cover it: `FAILURE_THRESHOLD` is three, so the first two
-timeouts cost `g.timeout` each and leave the server `healthy`. A group of one
-member that is not there and one that answers REFUSED is the shape - the first
-is asked by `resolve` and times out, the second answers, and the reply is one the
-sweep will not take. Before this the sweep asked the dead member again, and a
-question that cost one timeout cost two.
+The cooldown does not cover it: until `FAILURE_THRESHOLD` timeouts, each costs
+`g.timeout` and leaves the server `healthy`. A group of one member that is not
+there and one that answers REFUSED is the shape - the first is asked by
+`resolve` and times out, the second answers, and the reply is one the sweep will
+not take. Asking the dead member again would make a question that cost one
+timeout cost two.
 
 A socket bound and never read is a member that does not answer, which is a
-timeout. The timeout is 200ms and the assertion is
-that the whole call comes in under three of them: the fixture cannot see a
-skipped exchange, only the wait it would have cost.
+timeout. What it was sent stays queued on it, so the assertion is a count of
+those datagrams: one, from `resolve`, and none from the sweep.
 */
 @(test)
 test_the_sweep_does_not_wait_again_on_a_member_that_timed_out :: proc(t: ^testing.T) {
@@ -621,25 +587,16 @@ test_the_sweep_does_not_wait_again_on_a_member_that_timed_out :: proc(t: ^testin
 	g := failover_group(servers, TIMEOUT)
 
 	wire := canned_query()
-	testing.expect(t, len(wire) > dns.HEADER_SIZE, "the query did not encode")
 
-	started := time.tick_now()
 	resp, winner, err := resolve_readable(&g, wire, context.allocator)
-	spent := time.tick_since(started)
 
 	testing.expect_value(t, err, Error.None)
 	testing.expect_value(t, winner, ref)
 	testing.expect_value(t, dns.peek_rcode(resp), dns.Rcode.Refused)
 	delete(resp, context.allocator)
 
-	// One timeout and a datagram, against a threshold of two: the exact signal
-	// is the counter below, and this is the elapsed time saying what it buys.
-	testing.expectf(
-		t,
-		spent < 2 * TIMEOUT,
-		"the query took %v, which is the dead member's timeout paid twice",
-		spent,
-	)
+	// Asked once by `resolve`, and not again by the sweep.
+	testing.expect_value(t, queued_datagrams(t, dead_socket), 1)
 
 	// The REFUSED is counted against the member that sent it, as every reply
 	// the group cannot use is, whether or not the sweep found anywhere to go.
@@ -689,7 +646,6 @@ test_a_live_spare_behind_a_dead_one_is_reached_once_the_dead_one_parks :: proc(t
 	g := failover_group(servers, 400 * time.Millisecond)
 
 	wire := canned_query()
-	testing.expect(t, len(wire) > dns.HEADER_SIZE, "the query did not encode")
 
 	/*
 	One more query than the threshold: the first `FAILURE_THRESHOLD` of them
@@ -730,10 +686,10 @@ shipped five seconds, ten of them for a reply the group had in its first
 millisecond, with a query worker held for the whole of it. Bounded, the first
 spare is asked and the second is not, because by then the budget is gone.
 
-The assertion is the elapsed time, against a threshold between one timeout and
-two: a fixture cannot see an exchange that was never made, only the wait it
-would have cost. The dead ports are bound and never read, which is a timeout;
-closed, they would refuse at once (issue #622) and prove nothing.
+The dead ports are bound and never read, which is a timeout; closed, they would
+refuse at once (issue #622) and prove nothing. What each was sent stays queued
+on it, so the assertion is a count: one query for the first spare, none for the
+second.
 */
 @(test)
 test_the_sweep_spends_one_timeout_on_the_members_it_has_left :: proc(t: ^testing.T) {
@@ -764,23 +720,16 @@ test_the_sweep_spends_one_timeout_on_the_members_it_has_left :: proc(t: ^testing
 	g := failover_group(servers, TIMEOUT)
 
 	wire := canned_query()
-	testing.expect(t, len(wire) > dns.HEADER_SIZE, "the query did not encode")
 
-	started := time.tick_now()
 	resp, winner, err := resolve_readable(&g, wire, context.allocator)
-	spent := time.tick_since(started)
 
 	testing.expect_value(t, err, Error.None)
 	testing.expect_value(t, winner, ref)
 	testing.expect_value(t, dns.peek_rcode(resp), dns.Rcode.Refused)
 	delete(resp, context.allocator)
 
-	testing.expectf(
-		t,
-		spent < 2 * TIMEOUT,
-		"the sweep took %v, which is a timeout for every spare rather than one for the sweep",
-		spent,
-	)
+	testing.expect_value(t, queued_datagrams(t, first_socket), 1)
+	testing.expect_value(t, queued_datagrams(t, second_socket), 0)
 }
 
 /*
@@ -788,12 +737,11 @@ And a member the sweep asks is judged on the group's timeout, not on a smaller
 one.
 
 The rule that keeps this honest: `exchange` counts a timeout as a failure, and
-three failures park a server for `COOLDOWN`. So a sweep that asked with anything
-less than `g.timeout` would mark down a member for being asked impatiently -
-answering well inside what its group allows - and three queries later the spare
-this whole change exists to keep would be out of the group. Which is how the
-first version of the bound was wrong: it divided the timeout between the members
-it had left.
+`FAILURE_THRESHOLD` failures park a server for `COOLDOWN`. So a sweep that asked
+with anything less than `g.timeout` would mark down a member for being asked
+impatiently - answering well inside what its group allows - and a few queries
+later the spare the sweep exists to keep would be out of the group, as it would
+be under a bound that divided the timeout between the members left.
 
 What is asserted is the deadline each sweep exchange waits on, read off the
 pipelined connection's waiter by the member itself before it answers - not how
@@ -828,15 +776,15 @@ deadline_mock_serve :: proc(m: ^Deadline_Mock) {
 		return
 	}
 	for i in 0 ..< SWEEP_ASKS {
-		frame: [2 + 1024]u8
-		if read_full_tcp(client, frame[:2]) != .None {
+		buf: [1024]u8
+		query, rerr := read_framed_tcp(client, buf[:])
+		if rerr != .None {
 			return
 		}
-		n := tcp_length(frame[:2])
-		if n < dns.HEADER_SIZE || n > len(frame) - 2 || read_full_tcp(client, frame[2:][:n]) != .None {
+		id, has_id := dns.peek_id(query)
+		if !has_id {
 			return
 		}
-		id, _ := dns.peek_id(frame[2:][:n]) // lint:allow n is at least a header
 		// The waiter is registered before its query is written and leaves only
 		// once answered or at its deadline: read before the answer, it is there.
 		sync.mutex_lock(&m.u.mu)
@@ -849,11 +797,9 @@ deadline_mock_serve :: proc(m: ^Deadline_Mock) {
 			}
 			sync.mutex_unlock(&c.mu)
 		}
-		out := frame[:2 + len(m.reply)]
-		out[0], out[1] = u8(len(m.reply) >> 8), u8(len(m.reply))
-		copy(out[2:], m.reply)
+		out := frame_tcp(m.reply)
 		// Echo the ID it was asked under, which the connection gave it.
-		out[2], out[3] = u8(id >> 8), u8(id)
+		dns.set_id_in_place(out[2:], id)
 		if _, serr := net.send_tcp(client, out); serr != nil {
 			return
 		}
@@ -871,12 +817,11 @@ test_a_member_the_sweep_reaches_is_judged_on_the_groups_timeout :: proc(t: ^test
 
 	// Only ever a deadline: the member answers at once, so nothing waits on it.
 	TIMEOUT :: 2 * time.Second
-	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
-	if !testing.expectf(t, lerr == nil, "cannot listen on loopback: %v", lerr) {
+	listener, bound, listening := testkit.listen_loopback(t)
+	if !listening {
 		return
 	}
 	set_or_fail(t, listener, .Receive_Timeout, TIMEOUT)
-	bound := endpoint_or_fail(t, listener)
 	good, gerr := make_upstream(
 		config.Upstream_Spec{name = "judged", kind = .TCP, address = "127.0.0.1", port = bound.port},
 		0,
@@ -906,7 +851,6 @@ test_a_member_the_sweep_reaches_is_judged_on_the_groups_timeout :: proc(t: ^test
 	g := failover_group(servers, TIMEOUT)
 
 	wire := canned_query()
-	testing.expect(t, len(wire) > dns.HEADER_SIZE, "the query did not encode")
 
 	before: [SWEEP_ASKS]time.Tick
 	for i in 0 ..< SWEEP_ASKS {
@@ -997,7 +941,6 @@ test_a_member_that_fails_for_free_does_not_end_the_sweep :: proc(t: ^testing.T) 
 	g := failover_group(servers, 400 * time.Millisecond)
 
 	wire := canned_query()
-	testing.expect(t, len(wire) > dns.HEADER_SIZE, "the query did not encode")
 
 	resp, winner, err := resolve_readable(&g, wire, context.allocator)
 	testing.expect_value(t, err, Error.None)
@@ -1027,10 +970,12 @@ loaded recursor answering SERVFAIL slowly is a great deal more usual than four
 dead spares.
 
 Four members that each sit on the query for most of the timeout and then refuse
-it, behind one that refuses at once. Unbounded that is four of those waits; the
-assertion is that the sweep stops after two - one to reach the budget's line and
-one that crosses it, which is the overshoot the bound allows and the reason it
-is stated as two timeouts rather than one.
+it, behind one that refuses at once. Unbounded that is a wait for each; bounded,
+the sweep stops after two at most - one to reach the budget's line and one that
+crosses it, which is the overshoot the bound allows and the reason it is stated
+as two timeouts rather than one. Each member counts a query as it arrives, so
+the assertion is how many were asked: a slow first exchange that alone crosses
+the line leaves one, and no schedule makes three.
 */
 @(test)
 test_the_budget_counts_a_slow_refusal_as_time_spent :: proc(t: ^testing.T) {
@@ -1045,14 +990,10 @@ test_the_budget_counts_a_slow_refusal_as_time_spent :: proc(t: ^testing.T) {
 	}
 	defer stop_udp_mock(&refusing, ref_thread, ref)
 
-	// Heap rather than the stack: the responder threads read their mocks until
-	// they are stopped below, and a slice keeps each one's address stable.
-	mocks := make([]Canned_Mock, SLOW_MEMBERS, context.allocator)
-	defer delete(mocks, context.allocator)
-	threads := make([]^thread.Thread, SLOW_MEMBERS, context.allocator)
-	defer delete(threads, context.allocator)
-	slow := make([]^Upstream, SLOW_MEMBERS, context.allocator)
-	defer delete(slow, context.allocator)
+	// On this frame, which outlives the deferred stops and joins below.
+	mocks: [SLOW_MEMBERS]Canned_Mock
+	threads: [SLOW_MEMBERS]^thread.Thread
+	slow: [SLOW_MEMBERS]^Upstream
 
 	started := 0
 	defer for i in 0 ..< started {
@@ -1076,34 +1017,26 @@ test_the_budget_counts_a_slow_refusal_as_time_spent :: proc(t: ^testing.T) {
 		started += 1
 	}
 
-	servers := make([]^Upstream, SLOW_MEMBERS + 1, context.allocator)
-	defer delete(servers, context.allocator)
+	servers: [SLOW_MEMBERS + 1]^Upstream
 	servers[0] = ref
 	for i in 0 ..< SLOW_MEMBERS {
 		servers[i + 1] = slow[i]
 	}
 
-	g := failover_group(servers, TIMEOUT)
+	g := failover_group(servers[:], TIMEOUT)
 
 	wire := canned_query()
-	testing.expect(t, len(wire) > dns.HEADER_SIZE, "the query did not encode")
 
-	begin := time.tick_now()
 	resp, winner, err := resolve_readable(&g, wire, context.allocator)
-	spent := time.tick_since(begin)
 
 	testing.expect_value(t, err, Error.None)
 	testing.expect_value(t, winner, ref)
 	testing.expect_value(t, dns.peek_rcode(resp), dns.Rcode.Refused)
 	delete(resp, context.allocator)
 
-	// Two slow members is 600ms: the first leaves the budget short of its line
-	// and the second crosses it, which is the overshoot the bound allows. Four
-	// would be 1.2s.
-	testing.expectf(
-		t,
-		spent < 3 * SLOW,
-		"the sweep took %v, so a slow refusal was not charged to its budget",
-		spent,
-	)
+	asked := 0
+	for &m in mocks {
+		asked += sync.atomic_load(&m.hits)
+	}
+	testing.expectf(t, asked >= 1 && asked <= 2, "%d slow members were asked, so a slow refusal was not charged to its budget", asked)
 }

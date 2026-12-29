@@ -568,15 +568,11 @@ through nil.
 */
 @(test)
 test_a_pipe_dial_without_room_is_closed :: proc(t: ^testing.T) {
-	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
-	if !testing.expectf(t, lerr == nil, "cannot listen: %v", lerr) {
+	listener, bound, listening := testkit.listen_loopback(t)
+	if !listening {
 		return
 	}
 	defer net.close(listener)
-	bound, berr := net.bound_endpoint(listener)
-	if !testing.expectf(t, berr == nil, "no bound port: %v", berr) {
-		return
-	}
 	track: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&track, context.allocator)
 	defer mem.tracking_allocator_destroy(&track)

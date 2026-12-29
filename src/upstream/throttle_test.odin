@@ -10,6 +10,7 @@ import "elodin:dns"
 import "elodin:h2"
 import "elodin:logx"
 import "elodin:loop"
+import "elodin:testkit"
 
 /*
 Run one DoH exchange over HTTP/1.1 against `reply`, and charge the upstream
@@ -19,15 +20,11 @@ the upstream left alone for, and whether it is still asked first.
 @(private = "file")
 throttle_on_h1_reply :: proc(t: ^testing.T, reply: string) -> (err: Error, window: time.Duration, up: bool, ok: bool) {
 	query := EXAMPLE_QUERY
-	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
-	if !testing.expectf(t, lerr == nil, "cannot listen: %v", lerr) {
+	listener, bound, listening := testkit.listen_loopback(t)
+	if !listening {
 		return
 	}
 	defer net.close(listener)
-	bound, berr := net.bound_endpoint(listener)
-	if !testing.expectf(t, berr == nil, "cannot read the port: %v", berr) {
-		return
-	}
 	// A run that never dials still ends: the mock gives up on `accept`.
 	if serr := net.set_option(listener, .Receive_Timeout, 3 * time.Second); !testing.expectf(t, serr == nil, "cannot bound the accept: %v", serr) {
 		return

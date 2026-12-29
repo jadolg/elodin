@@ -6,6 +6,7 @@ import "core:sys/linux"
 import "core:testing"
 import "core:time"
 import "elodin:loop"
+import "elodin:testkit"
 
 // One thread's stream waits, copied off it for a test that reads them on another.
 @(private)
@@ -151,12 +152,11 @@ sitting in the socket buffer is the peer having kept to it. The read is handed
 */
 @(test)
 test_an_idle_bound_spent_before_the_read_still_reads :: proc(t: ^testing.T) {
-	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
-	if !testing.expectf(t, lerr == nil, "cannot listen: %v", lerr) {
+	listener, bound, listening := testkit.listen_loopback(t)
+	if !listening {
 		return
 	}
 	defer net.close(listener)
-	bound := endpoint_or_fail(t, listener)
 	socket, derr := dial_tcp_timeout(bound, time.Second)
 	if !testing.expectf(t, derr == .None, "cannot dial: %v", derr) {
 		return

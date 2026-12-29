@@ -591,13 +591,8 @@ tcp_answerer_serve :: proc(m: ^Tcp_Answerer) {
 // answerer serving it; `bound` is the port it holds.
 @(private = "file")
 start_tcp_answerer :: proc(t: ^testing.T, m: ^Tcp_Answerer) -> (server: ^thread.Thread, bound: int, ok: bool) {
-	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
-	if !testing.expectf(t, lerr == nil, "cannot listen on TCP: %v", lerr) {
-		return nil, 0, false
-	}
-	endpoint, berr := net.bound_endpoint(listener)
-	if !testing.expectf(t, berr == nil, "cannot read the port bound: %v", berr) {
-		net.close(listener)
+	listener, endpoint, listening := testkit.listen_loopback(t)
+	if !listening {
 		return nil, 0, false
 	}
 	server = serve_tcp_answerer(t, m, listener) or_return

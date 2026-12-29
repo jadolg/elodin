@@ -8,6 +8,7 @@ import "core:time"
 import "elodin:config"
 import "elodin:h2"
 import "elodin:loop"
+import "elodin:testkit"
 
 /*
 The dial queues in `get_h2_conn` and `get_pipe` are bounded by each caller's
@@ -28,16 +29,8 @@ QUEUED_KINDS :: [?]config.Upstream_Kind{.HTTPS, .TLS}
 
 @(private = "file")
 mute_listener :: proc(t: ^testing.T, kind: config.Upstream_Kind) -> (listener: net.TCP_Socket, u: ^Upstream, ok: bool) {
-	lerr: net.Network_Error
-	listener, lerr = net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
-	if !testing.expectf(t, lerr == nil, "cannot listen: %v", lerr) {
-		return
-	}
-	bound, berr := net.bound_endpoint(listener)
-	if !testing.expectf(t, berr == nil, "cannot read the port: %v", berr) {
-		net.close(listener)
-		return
-	}
+	bound: net.Endpoint
+	listener, bound = testkit.listen_loopback(t) or_return
 	serr := net.set_option(listener, .Receive_Timeout, 50 * time.Millisecond)
 	if !testing.expectf(t, serr == nil, "cannot bound the accept: %v", serr) {
 		net.close(listener)
@@ -185,12 +178,11 @@ callers_queued_behind_a_dial_keep_their_own_budget :: proc(t: ^testing.T, kind: 
 		}
 		threads[i] = must_start(t, thread.create_and_start_with_poly_data(&waiters[i], dial_caller))
 	}
-	for &w in waiters {
-		for !sync.atomic_load(&w.started) {
-			time.sleep(time.Millisecond)
-		}
+	started :: proc(w: ^Dial_Caller) -> bool {return sync.atomic_load(&w.started)}
+	for &w, i in waiters {
+		testing.expectf(t, testkit.wait_until(&w, started, DIAL), "%v: waiter %d never started", kind, i)
 	}
-	_ = sync.wait_group_wait_with_timeout(&done, DIAL)
+	_ = sync.wait_group_wait_with_timeout(&done, DIAL) // lint:allow discard: whether the cap ran out, each waiter's own result below says
 	sync.atomic_store(&released, true)
 	sync.mutex_lock(&u.mu)
 	u.connecting = false

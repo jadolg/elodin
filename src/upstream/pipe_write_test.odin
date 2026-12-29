@@ -67,7 +67,11 @@ stall_peer_loop :: proc(p: ^Stall_Peer) {
 		return
 	}
 	defer net.close(client)
-	_ = net.set_blocking(client, false)
+	// Refused, the peer hangs up rather than block in a read, and the write
+	// under test fails on the reset instead of stalling.
+	if net.set_blocking(client, false) != nil {
+		return
+	}
 	start := time.tick_now()
 	buf: [65536]u8
 	first := true
@@ -494,15 +498,11 @@ connection it finds dead.
 */
 @(test)
 test_a_write_to_a_reset_connection_takes_it_down :: proc(t: ^testing.T) {
-	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
-	if !testing.expectf(t, lerr == nil, "cannot listen: %v", lerr) {
+	listener, bound, listening := testkit.listen_loopback(t)
+	if !listening {
 		return
 	}
 	defer net.close(listener)
-	bound, berr := net.bound_endpoint(listener)
-	if !testing.expectf(t, berr == nil, "cannot read the listener's port: %v", berr) {
-		return
-	}
 	u, uerr := make_upstream(
 		config.Upstream_Spec{name = "reset", kind = .TCP, address = "127.0.0.1", port = bound.port},
 		8,
@@ -523,7 +523,7 @@ test_a_write_to_a_reset_connection_takes_it_down :: proc(t: ^testing.T) {
 	if !testing.expectf(t, aerr == nil, "cannot accept: %v", aerr) {
 		return
 	}
-	if !testing.expect(t, reset_close(peer), "cannot set SO_LINGER, so the close would not be a reset") {
+	if !testing.expect(t, testkit.reset_close(peer), "cannot set SO_LINGER, so the close would not be a reset") {
 		return
 	}
 	// The premise: the reset has landed, which a read of the pipe's socket reports.

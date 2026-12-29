@@ -1035,31 +1035,6 @@ metrics_fixture :: proc(cfg: ^config.Config, stats: Stats) -> Server {
 }
 
 /*
-A loopback TCP listener on an ephemeral port, for a case whose client dials from
-a thread of its own. Closed again on failure.
-*/
-@(private)
-loopback_listener :: proc(
-	t: ^testing.T,
-	loc := #caller_location,
-) -> (
-	listener: net.TCP_Socket,
-	bound: net.Endpoint,
-	ok: bool,
-) {
-	sock, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
-	if !testing.expectf(t, lerr == nil, "cannot listen on loopback: %v", lerr, loc = loc) {
-		return {}, {}, false
-	}
-	at, berr := net.bound_endpoint(sock)
-	if !testing.expectf(t, berr == nil, "cannot read the bound port: %v", berr, loc = loc) {
-		net.close(sock)
-		return {}, {}, false
-	}
-	return sock, at, true
-}
-
-/*
 Both ends of one loopback TCP connection: `client` dialled it and `accepted` is
 the server's end. The listener is closed once it has handed `accepted` over, and
 everything opened is closed again on failure, so a caller that gets `ok` false
@@ -1074,7 +1049,7 @@ loopback_tcp_pair :: proc(
 	accepted: net.TCP_Socket,
 	ok: bool,
 ) {
-	listener, bound, lok := loopback_listener(t, loc)
+	listener, bound, lok := testkit.listen_loopback(t, loc)
 	if !lok {
 		return {}, {}, false
 	}

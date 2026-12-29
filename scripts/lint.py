@@ -82,6 +82,9 @@ ADDED = [
     # production a best-effort write or close is a deliberate discard.
     ("discard", r"(,\s*_\s*:?=\s)|^\s*_\s*=\s", is_test,
      "a test never discards an error or ok; check it, or say why with lint:allow"),
+    ("loopback-listener", r"\bnet\.listen_tcp\(net\.Endpoint\{address = net\.IP4_Loopback, port = 0\}\)",
+     lambda p: p.endswith("_test.odin") and not p.startswith("src/testkit/"),
+     "a loopback listener in a test is testkit.listen_loopback, which closes it again on failure"),
     ("sleep", r"\btime\.sleep\(", is_test,
      "wait on an event (sema, cond, wait_for_log), not a duration"),
     ("wall-clock", r"\btime\.now\(", is_test,

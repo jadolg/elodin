@@ -7,6 +7,7 @@ import "core:sync"
 import "core:testing"
 import "core:thread"
 import "core:time"
+import "elodin:testkit"
 
 /*
 A list host that answers one connection per reply, in order, and keeps each
@@ -62,15 +63,11 @@ hop_mock_run :: proc(m: ^Hop_Mock) {
 // Fetch `path` from a mock that sends `replies` in turn, and the requests it saw.
 @(private = "file")
 fetch_through :: proc(t: ^testing.T, path: string, replies: []string) -> (body: string, err: Error, lines: []string, ok: bool) {
-	listener, lerr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
-	if !testing.expectf(t, lerr == nil, "cannot listen on loopback: %v", lerr) {
+	listener, bound, listening := testkit.listen_loopback(t)
+	if !listening {
 		return
 	}
 	defer net.close(listener)
-	bound, berr := net.bound_endpoint(listener)
-	if !testing.expectf(t, berr == nil, "cannot read the mock's port: %v", berr) {
-		return
-	}
 	m := new(Hop_Mock, context.temp_allocator)
 	m.listener = listener
 	m.replies = replies
@@ -131,12 +128,11 @@ test_fetch_url_follows_a_relative_location :: proc(t: ^testing.T) {
 // A network-path reference keeps the scheme and names its own host and port.
 @(test)
 test_fetch_url_follows_a_network_path_location :: proc(t: ^testing.T) {
-	dest, derr := net.listen_tcp(net.Endpoint{address = net.IP4_Loopback, port = 0})
-	if !testing.expectf(t, derr == nil, "cannot listen on loopback: %v", derr) {
+	dest, dest_bound, listening := testkit.listen_loopback(t)
+	if !listening {
 		return
 	}
 	defer net.close(dest)
-	dest_bound := endpoint_or_fail(t, dest)
 	m := new(Hop_Mock, context.temp_allocator)
 	m.listener = dest
 	m.replies = {OK_REPLY}

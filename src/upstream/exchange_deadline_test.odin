@@ -13,9 +13,10 @@ One `exchange` spends one timeout, whatever it has to do inside (issue #449).
 
 The question's deadline, the group's budget and a follower's patience all allow
 for one exchange crossing their line, and each is only as good as that exchange
-being bounded. Three stages inside it started a timeout of their own: resolving
-a hostname through the bootstrap servers, a truncated UDP reply's retry over
-TCP, and a cookie retry after BADCOOKIE (in cookie_test.odin).
+being bounded. The stages inside it that wait share the exchange's deadline
+rather than starting a timeout of their own: resolving a hostname through the
+bootstrap servers, a truncated UDP reply's retry over TCP, and a cookie retry
+after BADCOOKIE (in cookie_test.odin).
 */
 
 @(private = "file")
@@ -109,7 +110,11 @@ test_a_truncated_replys_tcp_retry_shares_the_exchange_timeout :: proc(t: ^testin
 		net.close(udp)
 		return
 	}
-	set_socket_timeouts(udp, 50 * time.Millisecond)
+	if uerr := net.set_option(udp, .Receive_Timeout, 50 * time.Millisecond); !testing.expectf(t, uerr == nil, "cannot bound the mock's reads: %v", uerr) {
+		net.close(listener)
+		net.close(udp)
+		return
+	}
 	m := Truncating_Mock {
 		udp      = udp,
 		listener = listener,
@@ -268,7 +273,9 @@ test_a_dead_bootstrap_server_leaves_time_for_the_next :: proc(t: ^testing.T) {
 	_, _, err := bootstrap_resolve(servers, "failover.example.test", time.tick_add(time.tick_now(), X_TIMEOUT))
 	testing.expect_value(t, err, Error.Not_Resolved)
 
-	set_socket_timeouts(second, 10 * time.Millisecond)
+	if serr := net.set_option(second, .Receive_Timeout, 10 * time.Millisecond); !testing.expectf(t, serr == nil, "cannot bound the read of the second server: %v", serr) {
+		return
+	}
 	buf: [dns.MAX_UDP_SIZE]u8
 	n, _, rerr := net.recv_udp(second, buf[:])
 	testing.expectf(t, rerr == nil && n > 0, "the second bootstrap server was never asked (%v)", rerr)
@@ -294,7 +301,9 @@ test_a_bootstrap_servers_a_query_has_its_whole_share :: proc(t: ^testing.T) {
 	_, _, err := bootstrap_resolve(servers, "share.example.test", time.tick_add(time.tick_now(), X_TIMEOUT))
 	testing.expect_value(t, err, Error.Not_Resolved)
 
-	set_socket_timeouts(socket, 10 * time.Millisecond)
+	if serr := net.set_option(socket, .Receive_Timeout, 10 * time.Millisecond); !testing.expectf(t, serr == nil, "cannot bound the server's read: %v", serr) {
+		return
+	}
 	buf: [dns.MAX_UDP_SIZE]u8
 	asked := 0
 	for {
