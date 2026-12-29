@@ -476,8 +476,7 @@ Records that each fit and together do not.
 A rule answers with all of its records of the queried type at once, and the
 encoder's response to a message it cannot fill is to truncate rather than to
 complain - at the same 65535 over TCP as over UDP, so the client has nowhere
-larger to retry. It takes hundreds of records at one name to reach, which is not
-an answer anybody can use anyway.
+larger to retry. Here it is hundreds of records at one name.
 */
 @(test)
 test_a_rule_may_not_hold_more_than_a_message :: proc(t: ^testing.T) {
@@ -503,19 +502,29 @@ test_a_rule_may_not_hold_more_than_a_message :: proc(t: ^testing.T) {
 	free_all(context.temp_allocator)
 }
 
-// A quoted TXT answer whose RDATA is exactly `rdata` bytes: 255-byte strings,
-// each 256 with its length octet, and one shorter string for what is left.
+// The strings of a TXT record whose RDATA is exactly `rdata` bytes: 255-byte
+// strings, each 256 with its length octet, and one shorter for what is left.
 @(private = "file")
-txt_of_rdata :: proc(rdata: int) -> string {
+txt_strings :: proc(rdata: int) -> []string {
 	assert(rdata > 0)
-	b := strings.builder_make(context.temp_allocator)
-	strings.write_string(&b, "'TXT")
+	strs := make([dynamic]string, context.temp_allocator)
 	for left := rdata; left > 0; {
 		n := min(left, 1 + dns.MAX_CHARACTER_STRING) - 1
-		strings.write_string(&b, " \"")
-		strings.write_string(&b, strings.repeat("x", n, context.temp_allocator))
-		strings.write_string(&b, "\"")
+		append(&strs, strings.repeat("x", n, context.temp_allocator))
 		left -= 1 + n
+	}
+	return strs[:]
+}
+
+// `txt_strings(rdata)` as a quoted TXT answer.
+@(private = "file")
+txt_of_rdata :: proc(rdata: int) -> string {
+	b := strings.builder_make(context.temp_allocator)
+	strings.write_string(&b, "'TXT")
+	for s in txt_strings(rdata) {
+		strings.write_string(&b, " \"")
+		strings.write_string(&b, s)
+		strings.write_string(&b, "\"")
 	}
 	strings.write_string(&b, "'")
 	return strings.to_string(b)
@@ -537,15 +546,9 @@ test_the_answer_limit_charges_each_record_header_once :: proc(t: ^testing.T) {
 	label := strings.repeat("a", dns.MAX_LABEL_LEN, context.temp_allocator)
 	tail := strings.repeat("b", dns.MAX_NAME_WIRE - 3 * (1 + dns.MAX_LABEL_LEN) - 2, context.temp_allocator)
 	owner := strings.concatenate({label, ".", label, ".", label, ".", tail, "."}, context.temp_allocator)
-	strs := make([dynamic]string, context.temp_allocator)
-	for left := MAX_RECORD_RDATA; left > 0; {
-		n := min(left, 1 + dns.MAX_CHARACTER_STRING) - 1
-		append(&strs, strings.repeat("x", n, context.temp_allocator))
-		left -= 1 + n
-	}
 	m := dns.Message {
 		question = {{name = owner, type = .TXT, class = .IN}},
-		answer   = {{name = owner, type = .TXT, class = .IN, ttl = 300, data = dns.Rdata_TXT{strings = strs[:]}}},
+		answer   = {{name = owner, type = .TXT, class = .IN, ttl = 300, data = dns.Rdata_TXT{strings = txt_strings(MAX_RECORD_RDATA)}}},
 	}
 	wire, truncated, err := dns.encode_message(m, context.temp_allocator, compress = false)
 	if !testing.expectf(t, err == nil && !truncated, "premise: the record fits a message: err %v, truncated %v", err, truncated) {

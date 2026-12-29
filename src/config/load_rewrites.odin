@@ -217,8 +217,9 @@ asked for, which is not known here, so every record is charged the longest one
 there can be (255 bytes) plus its ten-byte header, and the sum is held to
 `MAX_ANSWER_BYTES`, what the message has once its header and question are
 written; in a real message that name is written once and pointed at thereafter.
-A record within `MAX_RECORD_RDATA` fits on its own. A rule that this refuses is a rule
-with hundreds of records at one name, which is not an answer any client can use.
+A record within `MAX_RECORD_RDATA` fits on its own, so what this refuses takes
+hundreds of small records at one name, or a few TXT records tens of kilobytes
+long.
 */
 @(private)
 answers_fit_a_message :: proc(l: ^Loader, answers: []Rewrite_Answer, path: string) -> bool {
