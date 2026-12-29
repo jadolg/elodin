@@ -224,6 +224,7 @@ long.
 @(private)
 answers_fit_a_message :: proc(l: ^Loader, answers: []Rewrite_Answer, path: string) -> bool {
 	total := 0
+	records := 0
 	for a in answers {
 		rdata := 0
 		switch a.kind {
@@ -240,7 +241,11 @@ answers_fit_a_message :: proc(l: ^Loader, answers: []Rewrite_Answer, path: strin
 				rdata += 1 + len(s)
 			}
 		case .Block:
+			// Not a record: `apply_rewrite` answers a `block` rule as listed and
+			// sends none of its records, as `answers_agree` says.
+			continue
 		}
+		records += 1
 		total += dns.MAX_NAME_WIRE + dns.RECORD_FIXED_WIRE + rdata
 	}
 	if total > MAX_ANSWER_BYTES {
@@ -248,7 +253,7 @@ answers_fit_a_message :: proc(l: ^Loader, answers: []Rewrite_Answer, path: strin
 			l,
 			"%s: these %d records come to about %d bytes, and one answer may be at most %d",
 			path,
-			len(answers),
+			records,
 			total,
 			MAX_ANSWER_BYTES,
 		)

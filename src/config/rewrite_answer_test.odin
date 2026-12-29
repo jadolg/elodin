@@ -571,6 +571,11 @@ test_the_answer_limit_charges_each_record_header_once :: proc(t: ^testing.T) {
 	want := fmt.tprintf("come to about %d bytes, and one answer may be at most %d", MAX_ANSWER_BYTES + 1, MAX_ANSWER_BYTES)
 	expect_refused(t, answers_doc(pair(first, MAX_ANSWER_BYTES - headers - first + 1)), "rewrites[0].answers", want)
 
+	// `block` sends no record, so it is not charged: beside a record at the
+	// per-record limit, the rule still loads.
+	blocked := rules_from(t, strings.concatenate({"[", txt_of_rdata(MAX_RECORD_RDATA), ", block]"}, context.temp_allocator))
+	testing.expect(t, len(blocked) == 1, "a record at the per-record limit beside block should load")
+
 	free_all(context.temp_allocator)
 }
 

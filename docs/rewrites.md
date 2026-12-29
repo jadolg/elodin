@@ -97,12 +97,15 @@ be only one (RFC 2181 section 10.1). Put other records on the name it points at.
 - any other answer with a space in it that does not start with a type;
 - a CNAME beside another record;
 - a host name the wire cannot carry, in `domain` or an answer: a label over 63
-  bytes or a name over 255.
+  bytes or a name over 255;
 - a TXT record over 64999 bytes of RDATA, or a rule whose records cannot all go
-  in one 65535-byte message. Each record is charged a 255-byte owner name and
-  its 10-byte header against the 65264 bytes left once the message's header and
-  a question of the longest name are written, so a TXT record within its own
-  limit always fits on its own.
+  in one 65535-byte message. Each record is charged its RDATA, a 255-byte owner
+  name and its 10-byte header against the 65264 bytes left once the message's
+  header and a question of the longest name are written, so a TXT record within
+  its own limit always fits on its own. `block` is not a record and is not
+  charged. A record that fits on its own may still leave no room for the CNAME
+  in front of it when another rule's CNAME is chased to it; that answer is sent
+  truncated.
 
 ## Reverse lookups
 
