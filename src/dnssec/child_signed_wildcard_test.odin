@@ -17,9 +17,13 @@ harmless query, so this is the whole of what the attacker needs.
 
 elodin does not synthesise answers from cached NSEC (RFC 8198), so it never
 had the cached form of this. What these tests pin is the validation underneath
-it, which a forwarded answer goes through just the same: a signer has to hold
-the owner (`signer_holds`), a Labels field may not name an encloser above the
-signer (`check_signature`), and the key has to be the signer's.
+it, which a forwarded answer goes through just the same: a Labels field may not
+name an encloser above the signer (`check_signature`), and the key has to be
+the signer's. That a signer has to hold the owner (`signer_holds`) is pinned in
+check_signature_test, by
+`test_check_signature_refuses_a_signer_outside_the_owners_zone`: the forgery
+here breaks the Labels rule as well, so without `signer_holds` it is still
+refused.
 
 `cw_honest_wildcard` is the control: the parent's wildcard answering for the
 same name with the same proof. If it stops validating, the refusals below pass
@@ -202,10 +206,10 @@ test_the_child_zone_validates_on_its_own :: proc(t: ^testing.T) {
 @(test)
 test_a_child_signature_is_no_parent_wildcard :: proc(t: ^testing.T) {
 	/*
-	Signer `evil.cwtest.`, owner `victim.cwtest.`: the owner is not in the
-	signer's zone, so the signature is refused before the parent's proof is
-	ever looked at, and the proof - genuine, and covering the right name - does
-	not rescue it.
+	Signer `evil.cwtest.`, owner `victim.cwtest.`, Labels 1: the owner is not
+	in the signer's zone and the Labels field names an encloser above it, so the
+	signature is refused before the parent's proof is ever looked at, and the
+	proof - genuine, and covering the right name - does not rescue it.
 	*/
 	result := scenario_validate(&CW_FIXTURES, "victim.cwtest.", .A, scenario_fixture(CW_FIXTURES, "cw_child_signed_wildcard"), CW_ANCHOR)
 	testing.expectf(t, result.status == .Bogus, "a child-signed wildcard for a parent name should be bogus, got %v (%q)", result.status, result.reason)
@@ -234,6 +238,6 @@ test_a_child_signature_cannot_claim_a_parent_encloser :: proc(t: ^testing.T) {
 	and the answer is still bogus, but as an unproven wildcard expansion.
 	*/
 	result := scenario_validate(&CW_FIXTURES, "www.evil.cwtest.", .A, scenario_fixture(CW_FIXTURES, "cw_child_claims_parent_encloser"), CW_ANCHOR)
-	testing.expectf(t, result.status == .Bogus && result.reason == "no valid signature", "a child signature claiming the parent's wildcard should be bogus, got %v (%q)", result.status, result.reason)
+	testing.expectf(t, result.status == .Bogus && result.reason == NO_VALID_SIGNATURE, "a child signature claiming the parent's wildcard should be bogus, got %v (%q)", result.status, result.reason)
 	free_all(context.temp_allocator)
 }

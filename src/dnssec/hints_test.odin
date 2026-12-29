@@ -740,7 +740,9 @@ test_a_denial_keeps_no_hints :: proc(t: ^testing.T) {
 	msg.additional = additional[:]
 
 	tampered, _, enc := dns.encode_message(msg, context.temp_allocator)
-	testing.expect_value(t, enc, dns.Encode_Error.None)
+	if !testing.expect_value(t, enc, dns.Encode_Error.None) {
+		return
+	}
 
 	result, pruned, ok := sh_prune(t, v, tampered, "nosuchname-xq7.cloudflare.com.", .A)
 	if !ok {

@@ -227,6 +227,7 @@ test_an_unsupported_algorithm_is_not_reported_as_a_forgery :: proc(t: ^testing.T
 	for algorithm in ([]u8{0, 1, 2, 3, 4, 6, 9, 11, 12, 17, 99, 253, 254, 255}) {
 		result := verify_signature(algorithm, testkit.unhex(P256_HIGH_BIT_KEY), testkit.unhex(P256_HIGH_BIT_SIG), data, context.temp_allocator)
 		testing.expectf(t, result == .Unsupported, "algorithm %d should be unsupported, got %v", algorithm, result)
+		testing.expectf(t, algorithm_bit(algorithm) == 0, "algorithm %d is not implemented", algorithm)
 		testing.expectf(t, !algorithm_supported(algorithm), "and the table should agree about %d", algorithm)
 	}
 	/*

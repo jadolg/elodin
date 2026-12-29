@@ -634,7 +634,7 @@ judge_rrset :: proc(
 	   encloser != "" &&
 	   (rec.type == .NSEC || rec.type == .NSEC3 || rec.type == .DS || rec.type == .SOA) {
 		status = .Bogus
-		why = "wildcard expansion not possible"
+		why = WILDCARD_IMPOSSIBLE
 	}
 	return
 }
@@ -1227,7 +1227,7 @@ unverified_verdict :: proc(
 	reason: string,
 	lapsed: Lapsed,
 ) {
-	missing := "signature missing" if len(sigs) == 0 else "no valid signature"
+	missing := SIGNATURE_MISSING if len(sigs) == 0 else NO_VALID_SIGNATURE
 	// The zone holding the set, which for a DS is the parent: walking to the
 	// owner would stop at the parent's proof that an unsigned delegation has no
 	// DS, and serve a forged DS set there as merely insecure.
@@ -1339,7 +1339,7 @@ signed_zone_verdict :: proc(
 	// `unsupported` is set only on a signature that was tried, so the set is
 	// `refuted`, as on every other return that tried one.
 	if trial.unsupported {
-		return .Bogus, "no signature this build can verify", {refuted = true}
+		return .Bogus, NO_VERIFIABLE_SIGNATURE, {refuted = true}
 	}
 	/*
 	Whether that was the window. A lapsed signature never reaches the loop - it

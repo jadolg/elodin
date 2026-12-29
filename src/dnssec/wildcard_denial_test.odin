@@ -453,11 +453,9 @@ apart - a signature whose window `FIXTURE_TIME` drifted out of, a lookup that
 matched the wrong record - and a test reading only the verdict would stay green
 while exercising nothing. `NO_DENIAL` is what a denial with no record left
 standing settles as, which is what dropping the relocated NSEC leaves behind;
-`WC_IMPOSSIBLE` is what `validate_answer` settles at for a type RFC 4592
+`WILDCARD_IMPOSSIBLE` is what `validate_answer` settles at for a type RFC 4592
 section 4 says a wildcard never produces.
 */
-@(private = "file")
-WC_IMPOSSIBLE :: "wildcard expansion not possible"
 
 @(private = "file")
 wc_reply :: proc(key: string) -> []u8 {
@@ -661,7 +659,7 @@ test_a_relocated_wildcard_nsec_in_the_answer_is_not_secure :: proc(t: ^testing.T
 	result := wc_validate("wc_relocated_answer_nsec", "nx.wctest.", .NSEC)
 	testing.expectf(
 		t,
-		result.status == .Bogus && result.reason == WC_IMPOSSIBLE,
+		result.status == .Bogus && result.reason == WILDCARD_IMPOSSIBLE,
 		"a wildcard's NSEC re-owned into the answer section is not authenticated, got %v (%q)",
 		result.status,
 		result.reason,
@@ -702,7 +700,7 @@ test_an_expanded_ds_or_soa_answer_is_not_secure_either :: proc(t: ^testing.T) {
 	ds := wc_validate("wc_expanded_ds_answer", "nx.wctest.", .DS)
 	testing.expectf(
 		t,
-		ds.status == .Bogus && ds.reason == WC_IMPOSSIBLE,
+		ds.status == .Bogus && ds.reason == WILDCARD_IMPOSSIBLE,
 		"a DS answer whose signature expanded a wildcard is not authenticated, got %v (%q)",
 		ds.status,
 		ds.reason,
@@ -710,7 +708,7 @@ test_an_expanded_ds_or_soa_answer_is_not_secure_either :: proc(t: ^testing.T) {
 	soa := wc_validate("wc_expanded_soa_answer", "nx.wctest.", .SOA)
 	testing.expectf(
 		t,
-		soa.status == .Bogus && soa.reason == WC_IMPOSSIBLE,
+		soa.status == .Bogus && soa.reason == WILDCARD_IMPOSSIBLE,
 		"an SOA answer whose signature expanded a wildcard is not authenticated, got %v (%q)",
 		soa.status,
 		soa.reason,

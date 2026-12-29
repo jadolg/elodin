@@ -644,6 +644,12 @@ rest are the verdicts a proof reaches: an unsigned zone and an opt-out span
 (RFC 5155 section 6) are `Insecure`, a wildcard expansion or denial left
 unproven (RFC 4035 section 5.4) is `Bogus`, as is a negative answer that carries
 no denial at all, and a response with nothing in it to check is `Insecure`.
+In a signed zone an RRset that nothing verified is `Bogus`: with
+`NO_VERIFIABLE_SIGNATURE` when one of the RRSIGs tried is of an algorithm this
+build cannot check, otherwise `NO_VALID_SIGNATURE`, or `SIGNATURE_MISSING` when
+it carried none. `WILDCARD_IMPOSSIBLE` is an NSEC, NSEC3, DS or SOA answer
+whose signature expanded a wildcard, which RFC 4592 section 4 says none of
+them comes from.
 */
 CHAIN_UNAVAILABLE :: "chain of trust unavailable"
 LOOKUPS_SPENT :: "lookup budget spent"
@@ -653,6 +659,10 @@ WILDCARD_NOT_PROVEN :: "wildcard expansion not proven"
 DENIAL_NOT_PROVEN :: "denial of existence not proven"
 NOTHING_TO_AUTHENTICATE :: "nothing to authenticate"
 NO_DENIAL :: "no denial of existence"
+SIGNATURE_MISSING :: "signature missing"
+NO_VALID_SIGNATURE :: "no valid signature"
+NO_VERIFIABLE_SIGNATURE :: "no signature this build can verify"
+WILDCARD_IMPOSSIBLE :: "wildcard expansion not possible"
 
 // Say which step of the walk broke, for the log only: the first call in a walk
 // wins, since what is tried after the step that broke is a consequence of it.
@@ -920,7 +930,7 @@ It is also a bound on work and not a guarantee that the genuine signature is
 reached, and the difference is worth being plain about. A forgery that copies the real
 signature's key tag, algorithm and validity window - all of them public - buys a
 verification apiece, and enough of them in front of the real one will exhaust
-this and turn the answer Bogus. No number fixes that: the count and the order
+this and leave the answer Indeterminate. No number fixes that: the count and the order
 are the sender's, so any budget spent in section order can be spent before the
 record that matters. What stops it being worth doing is that whoever can rewrite
 a response that far can deny the answer by corrupting it instead, which DNSSEC

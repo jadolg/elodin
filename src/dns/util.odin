@@ -750,6 +750,11 @@ append_u16 :: proc(out: ^[dynamic]u8, v: u16) {
 	append(out, u8(v >> 8), u8(v))
 }
 
+// `v` appended to `out` in network byte order.
+append_u32 :: proc(out: ^[dynamic]u8, v: u32) {
+	append(out, u8(v >> 24), u8(v >> 16), u8(v >> 8), u8(v))
+}
+
 put_be16 :: #force_inline proc "contextless" (b: []u8, at: int, v: u16) {
 	b[at] = u8(v >> 8)
 	b[at + 1] = u8(v)

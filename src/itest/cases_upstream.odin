@@ -36,7 +36,7 @@ make_a_response :: proc(name: string, addr: [4]u8, ttl: u32, allocator := contex
 		append(&buf, buf[name_start + i])
 	}
 	append(&buf, 0, 1, 0, 1)
-	append(&buf, u8(ttl >> 24), u8(ttl >> 16), u8(ttl >> 8), u8(ttl))
+	dns.append_u32(&buf, ttl)
 	append(&buf, 0, 4)
 	append(&buf, addr[0], addr[1], addr[2], addr[3])
 	return buf[:]

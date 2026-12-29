@@ -233,11 +233,11 @@ write_canonical_rdata :: proc(out: ^[dynamic]u8, rec: dns.Record) -> bool {
 		if !write_name(out, buf[:], d.ns, down) || !write_name(out, buf[:], d.mbox, down) {
 			return false
 		}
-		append_u32(out, d.serial)
-		append_u32(out, d.refresh)
-		append_u32(out, d.retry)
-		append_u32(out, d.expire)
-		append_u32(out, d.minimum)
+		dns.append_u32(out, d.serial)
+		dns.append_u32(out, d.refresh)
+		dns.append_u32(out, d.retry)
+		dns.append_u32(out, d.expire)
+		dns.append_u32(out, d.minimum)
 	case dns.Rdata_MX:
 		dns.append_u16(out, d.preference)
 		return write_name(out, buf[:], d.exchange, down)
@@ -484,9 +484,9 @@ signing_input :: proc(
 	clear(out)
 	dns.append_u16(out, u16(sig.type_covered))
 	append(out, sig.algorithm, sig.labels)
-	append_u32(out, sig.original_ttl)
-	append_u32(out, sig.expiration)
-	append_u32(out, sig.inception)
+	dns.append_u32(out, sig.original_ttl)
+	dns.append_u32(out, sig.expiration)
+	dns.append_u32(out, sig.inception)
 	dns.append_u16(out, sig.key_tag)
 	append(out, ..signer_buf[:signer_len])
 
@@ -494,17 +494,11 @@ signing_input :: proc(
 		append(out, ..owner_wire)
 		dns.append_u16(out, u16(sig.type_covered))
 		dns.append_u16(out, u16(class))
-		append_u32(out, sig.original_ttl)
+		dns.append_u32(out, sig.original_ttl)
 		dns.append_u16(out, u16(len(rdata)))
 		append(out, ..rdata)
 	}
 	return out[:], true
-}
-
-// A field in network byte order, as RFC 4034 lays out every integer it signs.
-@(private)
-append_u32 :: proc(out: ^[dynamic]u8, v: u32) {
-	append(out, u8(v >> 24), u8(v >> 16), u8(v >> 8), u8(v))
 }
 
 // Type Covered, Algorithm, Labels, Original TTL, Expiration, Inception and Key

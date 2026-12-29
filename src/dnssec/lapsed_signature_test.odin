@@ -571,7 +571,7 @@ test_a_lapsed_check_off_the_chain_is_named_in_the_detail :: proc(t: ^testing.T) 
 	cases := []struct {
 		key, qname, detail: string,
 	} {
-		{"lp_late_a", "late.lt.", "no valid signature"},
+		{"lp_late_a", "late.lt.", NO_VALID_SIGNATURE},
 		{"lp_nope_nxdomain", "nope.lt.", DENIAL_NOT_PROVEN},
 		{"lp_x_a", "x.wl.", WILDCARD_NOT_PROVEN},
 	}
@@ -599,7 +599,7 @@ test_a_lapsed_signature_beside_a_current_one_is_not_the_verdict :: proc(t: ^test
 	mixed := lp_validate("lp_mixed_a", "mixed.lt.")
 	testing.expectf(
 		t,
-		mixed.status == .Bogus && mixed.lapsed.window == .Current && mixed.reason == "no valid signature",
+		mixed.status == .Bogus && mixed.lapsed.window == .Current && mixed.reason == NO_VALID_SIGNATURE,
 		"a current signature that fails is a forgery, not a lapse, got %v %v %q",
 		mixed.status,
 		mixed.lapsed.window,
@@ -739,8 +739,8 @@ test_a_forgery_beside_a_lapse_is_a_forgery_end_to_end :: proc(t: ^testing.T) {
 	cases := []struct {
 		key, qname, reason, shape: string,
 	} {
-		{"lp_pair_lapse_first", "late.lt.", "no valid signature", "a lapsed CNAME before a forged A"},
-		{"lp_pair_forgery_first", "late.lt.", "no valid signature", "a forged A before a lapsed CNAME"},
+		{"lp_pair_lapse_first", "late.lt.", NO_VALID_SIGNATURE, "a lapsed CNAME before a forged A"},
+		{"lp_pair_forgery_first", "late.lt.", NO_VALID_SIGNATURE, "a forged A before a lapsed CNAME"},
 		{"lp_two_wildcards", "x.wl.", WILDCARD_NOT_PROVEN, "a lapsed wildcard proof before a refuted one"},
 		{"lp_cn_www", "www.cn.lt.", BROKEN_CHAIN, "a lapsed CNAME at a DS question beside a refuted denial"},
 		{"lp_cn2_www", "www.cn2.lt.", BROKEN_CHAIN, "a refuted CNAME at a DS question beside a lapsed denial that proves nothing"},

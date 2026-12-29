@@ -468,19 +468,6 @@ test_the_digest_probe_expects_the_published_numbers :: proc(t: ^testing.T) {
 	}
 }
 
-// An algorithm nobody implements is not an algorithm anybody refused, and the
-// difference decides whether a zone is unresolvable or merely unvalidated.
-@(test)
-test_an_unimplemented_algorithm_is_not_a_refused_one :: proc(t: ^testing.T) {
-	probe_algorithms()
-	for algorithm in ([]u8{0, 1, 2, 3, 4, 6, 9, 11, 12, 17, 99, 253, 254, 255}) {
-		testing.expectf(t, algorithm_bit(algorithm) == 0, "algorithm %d is not implemented", algorithm)
-		testing.expectf(t, !algorithm_supported(algorithm), "and the table should agree about %d", algorithm)
-	}
-	testing.expect(t, !digest_supported(3), "GOST is not a digest this build computes")
-	testing.expect(t, !digest_supported(0), "nor is the reserved zero")
-}
-
 // ---------------------------------------------------------------------------
 // The downgrade
 // ---------------------------------------------------------------------------
@@ -491,14 +478,15 @@ A signature the library refuses cannot make the RRset it covers unsigned data.
 The forgery here is the cheapest one there is. The attacker alters the address,
 drops the ECDSA signature - the one this build can check - and leaves the
 zone's own RSA/SHA-1 signature exactly as it was published: key tag, algorithm
-and validity window all genuine, so `signature_worth_trying` spends a
-verification on it, and the signature bytes it no longer matches are never
-looked at, because the refusal is decided before them.
+and validity window all genuine, so it passes `signature_worth_trying`'s free
+checks and is then refused for its algorithm, also for free, before any
+verification is spent; the signature bytes it no longer matches are never
+looked at.
 
-Before the probe existed this came back `Insecure`, which is an answer the
-resolver forwards to the client with nothing but the AD bit cleared. The zone
-had said, by publishing two algorithms, that it wanted the surviving one
-believed; treating what is left as unsigned believes the attacker instead.
+`Insecure` would be the wrong answer: the resolver forwards it to the client
+with nothing but the AD bit cleared. The zone had said, by publishing two
+algorithms, that it wanted the surviving one believed; treating what is left as
+unsigned believes the attacker instead.
 */
 @(test)
 test_a_refused_signature_does_not_downgrade_an_altered_rrset :: proc(t: ^testing.T) {
@@ -555,7 +543,7 @@ test_a_refused_signature_does_not_downgrade_an_altered_rrset :: proc(t: ^testing
 		stripped.status,
 		stripped.reason,
 	)
-	testing.expect_value(t, stripped.reason, "no signature this build can verify")
+	testing.expect_value(t, stripped.reason, NO_VERIFIABLE_SIGNATURE)
 	free_all(context.temp_allocator)
 }
 

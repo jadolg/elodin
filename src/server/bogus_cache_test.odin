@@ -469,8 +469,8 @@ whose slots differ, which is what the case is about rather than the hash.
 */
 @(test)
 test_a_bogus_zone_has_a_gate_of_its_own :: proc(t: ^testing.T) {
-	broken := dnssec.Result{status = .Bogus, reason = "broken chain of trust", detail = "busy.example: the DNSKEY reply held no keys"}
-	forged := dnssec.Result{status = .Bogus, reason = "no valid signature"}
+	broken := dnssec.Result{status = .Bogus, reason = dnssec.BROKEN_CHAIN, detail = "busy.example: the DNSKEY reply held no keys"}
+	forged := dnssec.Result{status = .Bogus, reason = dnssec.NO_VALID_SIGNATURE}
 
 	// A table of the test's own, so nothing here touches the server's.
 	gates: [ZONE_GATES]logx.Gate

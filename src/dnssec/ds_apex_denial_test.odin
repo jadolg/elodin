@@ -323,7 +323,9 @@ is the one this NODATA needs. `nsec3_name_error_test` is the name error case.
 test_a_denial_whose_hashing_ran_out_is_indeterminate_not_bogus :: proc(t: ^testing.T) {
 	qname :: "www.dstest3."
 	msg, err := dns.decode_message(scenario_fixture(DA_FIXTURES, "da3_www_nodata"), context.temp_allocator)
-	testing.expect(t, err == .None, "the fixture should decode")
+	if !testing.expect(t, err == .None, "the fixture should decode") {
+		return
+	}
 
 	v := scenario_validator(&DA_FIXTURES, DA_ANCHOR)
 	defer destroy_validator(v)
@@ -383,7 +385,7 @@ test_a_ds_set_signed_by_the_child_itself_is_bogus :: proc(t: ^testing.T) {
 	result := da_validate("da_self_ds", "dstest.")
 	testing.expectf(
 		t,
-		result.status == .Bogus && result.reason == "no valid signature",
+		result.status == .Bogus && result.reason == NO_VALID_SIGNATURE,
 		"got %v (%q)",
 		result.status,
 		result.reason,
@@ -410,7 +412,7 @@ test_an_unsigned_ds_set_under_a_signed_parent_is_bogus :: proc(t: ^testing.T) {
 	result := da_validate("da_unsigned_forged_ds", "unsigned.")
 	testing.expectf(
 		t,
-		result.status == .Bogus && result.reason == "signature missing",
+		result.status == .Bogus && result.reason == SIGNATURE_MISSING,
 		"got %v (%q)",
 		result.status,
 		result.reason,
