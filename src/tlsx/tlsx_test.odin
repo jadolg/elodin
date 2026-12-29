@@ -179,9 +179,11 @@ Handshake a client from `cctx`, naming `hostname`, with a server from `sctx`
 over loopback. Both ends' connections when it completes, the caller's to
 `close`; nil for both and the client's error when it fails. `ran` is false when
 the fixture itself could not be set up, which has already failed the test.
+`refuse_client_scratch` gives `client_connect` a temp allocator that refuses
+every request.
 */
 @(private)
-handshake_with :: proc(t: ^testing.T, sctx, cctx: ^Context, hostname: string) -> (client, server: ^Conn, err: Error, ran: bool) {
+handshake_with :: proc(t: ^testing.T, sctx, cctx: ^Context, hostname: string, refuse_client_scratch := false) -> (client, server: ^Conn, err: Error, ran: bool) {
 	listener, bound, listening := testkit.listen_loopback(t)
 	if !listening {
 		return nil, nil, .None, false
@@ -216,6 +218,8 @@ handshake_with :: proc(t: ^testing.T, sctx, cctx: ^Context, hostname: string) ->
 		net.close(sock)
 		return nil, nil, .None, false
 	}
+	refusing := testkit.Fail_Nth{fail_at = 1, fail_for = max(int)}
+	context.temp_allocator = testkit.fail_nth(&refusing) if refuse_client_scratch else context.temp_allocator
 	client, err = client_connect(cctx, sock, hostname)
 	if err != .None {
 		net.close(sock)
@@ -485,7 +489,7 @@ always checks out and the only thing left to decide the outcome is whether the
 name was checked.
 */
 @(private = "file")
-verified_handshake :: proc(t: ^testing.T, hostname: string) -> (err: Error, ran: bool) {
+verified_handshake :: proc(t: ^testing.T, hostname: string, refuse_client_scratch := false) -> (err: Error, ran: bool) {
 	cert, key, have := ensure_certs()
 	if !testing.expect(t, have, "no certificate available and openssl could not make one") {
 		return .None, false
@@ -504,7 +508,7 @@ verified_handshake :: proc(t: ^testing.T, hostname: string) -> (err: Error, ran:
 	defer context_destroy(cctx)
 
 	client, server: ^Conn
-	client, server, err, ran = handshake_with(t, sctx, cctx, hostname)
+	client, server, err, ran = handshake_with(t, sctx, cctx, hostname, refuse_client_scratch = refuse_client_scratch)
 	if ran && err == .None {
 		close(client)
 		close(server)
@@ -1775,4 +1779,87 @@ test_a_context_without_room_is_not_built :: proc(t: ^testing.T) {
 	}
 	server, serr := server_context(cert, key, allocator = mem.nil_allocator())
 	testing.expectf(t, server == nil && serr == .Out_Of_Memory, "server_context with no room: %v, %v", server, serr)
+}
+
+// A session with no room for its wrapper is refused, at either end, rather than
+// written through nil.
+@(test)
+test_a_session_without_room_is_not_built :: proc(t: ^testing.T) {
+	cctx, cerr := client_context(false)
+	if !testing.expectf(t, cerr == .None, "client_context: %v", cerr) {
+		return
+	}
+	defer context_destroy(cctx)
+	cert, key, have := ensure_certs()
+	if !testing.expect(t, have, "no certificate available and openssl could not make one") {
+		return
+	}
+	sctx, serr := server_context(cert, key)
+	if !testing.expectf(t, serr == .None, "server_context: %v", serr) {
+		return
+	}
+	defer context_destroy(sctx)
+	fd, sockerr := linux.socket(.INET, .STREAM, {.CLOEXEC}, .TCP)
+	if !testing.expectf(t, sockerr == .NONE, "socket: %v", sockerr) {
+		return
+	}
+	socket := net.TCP_Socket(fd)
+	defer net.close(socket)
+
+	client, err := client_connect(cctx, socket, "", mem.nil_allocator())
+	testing.expectf(t, client == nil && err == .Out_Of_Memory, "client_connect with no room: %v, %v", client, err)
+
+	session, perr := server_session(sctx, socket)
+	if !testing.expectf(t, perr == .None, "server_session: %v", perr) {
+		return
+	}
+	server, herr := server_handshake(session, mem.nil_allocator())
+	testing.expectf(t, server == nil && herr == .Out_Of_Memory, "server_handshake with no room: %v, %v", server, herr)
+}
+
+// A context with no scratch room for its ALPN list or file names is refused, at
+// either end, rather than encoded into nil or loaded from no file.
+@(test)
+test_a_context_without_scratch_room_is_not_built :: proc(t: ^testing.T) {
+	cert, key, have := ensure_certs()
+	if !testing.expect(t, have, "no certificate available and openssl could not make one") {
+		return
+	}
+	alpn, ca, server: ^Context
+	aerr, cerr, serr: Error
+	{
+		// Only around the calls: the assertions below format their messages in
+		// the temp allocator.
+		f := testkit.Fail_Nth{fail_at = 1, fail_for = max(int)}
+		context.temp_allocator = testkit.fail_nth(&f)
+		alpn, aerr = client_context(false, alpn = []string{"h2", "http/1.1"})
+		ca, cerr = client_context(true, ca_file = cert)
+		server, serr = server_context(cert, key)
+	}
+	defer context_destroy(alpn)
+	defer context_destroy(ca)
+	defer context_destroy(server)
+	testing.expectf(t, alpn == nil && aerr == .Out_Of_Memory, "client_context with no scratch for its ALPN list: %v, %v", alpn, aerr)
+	testing.expectf(t, ca == nil && cerr == .Out_Of_Memory, "client_context with no scratch for ca_file: %v, %v", ca, cerr)
+	testing.expectf(t, server == nil && serr == .Out_Of_Memory, "server_context with no scratch for its file names: %v, %v", server, serr)
+}
+
+@(private = "file")
+NOT_ON_THE_CERTIFICATE :: "not-on-the-certificate.example"
+
+// A verified client with no scratch room for the name it checks refuses the
+// session. `SSL_set1_host` given nil checks no name at all, so a session that
+// went ahead would accept a certificate for any name its CA vouches for.
+@(test)
+test_a_name_without_scratch_room_is_not_left_unchecked :: proc(t: ^testing.T) {
+	checked, ran := verified_handshake(t, NOT_ON_THE_CERTIFICATE)
+	if !ran {
+		return
+	}
+	testing.expectf(t, checked != .None, "a certificate without %s was accepted for it", NOT_ON_THE_CERTIFICATE)
+	unchecked, ran2 := verified_handshake(t, NOT_ON_THE_CERTIFICATE, refuse_client_scratch = true)
+	if !ran2 {
+		return
+	}
+	testing.expect_value(t, unchecked, Error.Out_Of_Memory)
 }

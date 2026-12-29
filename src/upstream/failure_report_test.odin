@@ -76,15 +76,15 @@ test_a_handshake_failure_is_said_once_with_its_reason :: proc(t: ^testing.T) {
 /*
 Each kind a handshake can fail as waits only for its own handshake line.
 
-`handshake_failure` maps a handshake to `TLS_Failed`, `Verify_Failed` or
-`Timeout`. With one gate for all three, a handshake that timed out would silence
+`handshake_failure` maps a handshake to `TLS_Failed`, `Verify_Failed`, `Timeout`
+or `Out_Of_Memory`. With one gate for them all, a handshake that timed out would silence
 the first `TLS_Failed` - and, with a timeout a minute, every one after it - and a
 `Verify_Failed` handshake would be said twice: once with its reason, once more by
 the kind's own line, which nothing held back.
 */
 @(test)
 test_a_handshake_holds_back_only_its_own_kind :: proc(t: ^testing.T) {
-	kinds := [?]Error{.TLS_Failed, .Verify_Failed, .Timeout}
+	kinds := [?]Error{.TLS_Failed, .Verify_Failed, .Timeout, .Out_Of_Memory}
 	now := i64(1_000_000)
 	for kind in kinds {
 		u: Upstream
@@ -102,6 +102,13 @@ test_a_handshake_holds_back_only_its_own_kind :: proc(t: ^testing.T) {
 			testing.expectf(t, loud, "a %v handshake silenced the first %v", kind, other)
 		}
 	}
+}
+
+// A handshake this server had no memory for is not held against the upstream.
+@(test)
+test_a_handshake_without_room_does_not_charge_the_member :: proc(t: ^testing.T) {
+	err := handshake_failure(.Out_Of_Memory)
+	testing.expectf(t, !charges_member(err, resolving = false), "a handshake with no room charged the member as %v", err)
 }
 
 /*

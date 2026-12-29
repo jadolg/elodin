@@ -89,8 +89,9 @@ What a failed TLS handshake means to the group above.
 A certificate that did not check out is a trust problem and stays distinct. A
 handshake that ran out of time is a slow server, not a broken one, and reporting
 it as `Timeout` keeps it alongside every other kind of upstream that was too
-slow. Everything else - including a peer that reset the connection partway
-through - is a TLS failure.
+slow. A session this server had no memory for is `Out_Of_Memory`, which
+`charges_member` does not hold against the upstream. Everything else - including
+a peer that reset the connection partway through - is a TLS failure.
 */
 @(private)
 handshake_failure :: proc(terr: tlsx.Error) -> Error {
@@ -99,6 +100,8 @@ handshake_failure :: proc(terr: tlsx.Error) -> Error {
 		return .Verify_Failed
 	case .Timeout:
 		return .Timeout
+	case .Out_Of_Memory:
+		return .Out_Of_Memory
 	}
 	return .TLS_Failed
 }
