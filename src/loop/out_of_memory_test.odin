@@ -166,6 +166,75 @@ test_posts_the_queue_cannot_take_are_kept_and_drained :: proc(t: ^testing.T) {
 	testing.expect(t, l.owed == nil && starting.owed == {} && parked.owed == {}, "the owed posts were not cleared")
 }
 
+// A cancel-all owed on its own, with no fiber owed anything, is drained.
+@(test)
+test_a_lone_owed_cancel_all_is_drained :: proc(t: ^testing.T) {
+	r: Refuser
+	l, made := make_loop(refuser(&r))
+	if !testing.expect(t, made, "no loop") {
+		return
+	}
+	defer destroy(l)
+	live := Fiber {
+		loop        = l,
+		heap_index  = -1,
+		state       = .Ready,
+		incarnation = 1,
+	}
+	l.live = &live
+
+	sync.atomic_store(&r.refusing, true)
+	post(l, Post{kind = .Cancel_All})
+	sync.atomic_store(&r.refusing, false)
+	if !testing.expect_value(t, len(l.posted), 0) {
+		return
+	}
+
+	tl_loop = l
+	defer tl_loop = nil
+	drain_posts(l)
+	testing.expect(t, l.cancelled_all && live.cancelled, "a lone owed cancel-all was not drained")
+}
+
+/*
+Of two owed cancels and two owed interrupts, the newer incarnation's is the one
+that lands. Posted older first: kept in the other order, the first would be the
+newer one anyway.
+*/
+@(test)
+test_owed_cancels_and_interrupts_keep_the_newer_incarnation :: proc(t: ^testing.T) {
+	r: Refuser
+	l, made := make_loop(refuser(&r))
+	if !testing.expect(t, made, "no loop") {
+		return
+	}
+	defer destroy(l)
+	f := Fiber {
+		loop        = l,
+		heap_index  = -1,
+		state       = .Ready,
+		incarnation = 4,
+	}
+	OLD_FD :: linux.Fd(5)
+	NEW_FD :: linux.Fd(6)
+
+	sync.atomic_store(&r.refusing, true)
+	post(l, Post{kind = .Cancel, fiber = &f, value = 3})
+	post(l, Post{kind = .Cancel, fiber = &f, value = 4})
+	post(l, Post{kind = .Interrupt, fiber = &f, value = 3, fd = OLD_FD})
+	post(l, Post{kind = .Interrupt, fiber = &f, value = 4, fd = NEW_FD})
+	sync.atomic_store(&r.refusing, false)
+	if !testing.expect_value(t, len(l.posted), 0) {
+		return
+	}
+
+	tl_loop = l
+	defer tl_loop = nil
+	drain_posts(l)
+	testing.expect(t, f.cancelled, "the newer owed cancel did not land")
+	testing.expect(t, f.interrupted && f.interrupt_fd == NEW_FD, "the newer owed interrupt did not land")
+}
+
 @(private = "file")
 Timer_Probe :: struct {
 	using probe: Probe,
@@ -282,7 +351,9 @@ test_a_wait_refused_its_watch_or_waiter_fails :: proc(t: ^testing.T) {
 			}
 			// Full, as a shared socket's list is with its readers and writers parked.
 			for len(w.waiters) < cap(w.waiters) {
-				append(&w.waiters, Fd_Waiter{})
+				if _, err := append(&w.waiters, Fd_Waiter{}); err != nil {
+					return
+				}
 			}
 			sync.atomic_store(&p.refuser.refusing, true)
 			p.result = wait_fd(p.fd, {.In}, {})
@@ -355,7 +426,9 @@ test_a_wake_the_ready_list_cannot_take_runs_from_the_spill_list :: proc(t: ^test
 			p := (^Spill_Probe)(data)
 			l := current_loop()
 			// Nothing kept to grow into, so the wake must allocate.
-			shrink(&l.ready, 0)
+			if _, err := shrink(&l.ready, 0); err != nil || cap(l.ready) != 0 {
+				return
+			}
 			sync.atomic_store(&p.refuser.refusing, true)
 			wake(p.woken, p.token)
 			sync.atomic_store(&p.refuser.refusing, false)

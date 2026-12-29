@@ -1150,7 +1150,9 @@ expire_timers :: proc(l: ^Loop, now: Tick) {
 				scratch_release(&f.scratch)
 			}
 			if f.deadline != (Tick{}) {
-				timer_push(l, f)
+				// Cannot fail: `timer_remove` above freed the slot it takes.
+				pushed := timer_push(l, f)
+				assert(pushed, "a timer re-armed into the slot it was taken from was refused")
 			}
 			continue
 		}

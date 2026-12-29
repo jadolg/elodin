@@ -44,8 +44,9 @@ Fd_Waiter :: struct {
 }
 
 /*
-Wait until `fd` may be read or written, as `events` asks, or until `deadline`.
-The zero deadline is none.
+Wait until `fd` may be read or written, as `events` asks, or until `deadline`,
+or `.Timeout` at once when the loop has no memory to arm the deadline's timer
+(see `park`). The zero deadline is none.
 
 On a fiber this parks it on the loop's epoll; anywhere else - a plain thread, a
 test - it is `poll(2)` on the one descriptor, so code that waits through here
@@ -72,8 +73,9 @@ wait_fd :: proc(fd: linux.Fd, events: Events, deadline: Tick, interruptible := t
 		f.interrupted = false
 		return .Interrupted
 	}
-	// Kept in `fds` once made, waited on or not, so a wait that parks allocates
-	// nothing once its descriptor has been waited on; `destroy` frees them.
+	// Kept in `fds` once made, waited on or not, so a wait on a descriptor waited
+	// on before allocates nothing unless more wait on it at once than ever have;
+	// `destroy` frees them.
 	w := watch_of(l, fd)
 	if w == nil {
 		return .Failed
