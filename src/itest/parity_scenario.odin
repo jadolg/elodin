@@ -3,6 +3,7 @@ package itest
 import "core:fmt"
 import "core:strings"
 import "core:time"
+import "elodin:dns"
 
 /*
 The configurations a parity run is made under.
@@ -67,6 +68,8 @@ Parity_Scenario :: struct {
 	// `server.max_udp_response`, which the comparison has to know to judge a
 	// truncation. Zero is the shipped default.
 	max_udp:  int,
+	// Ask and answer the rarer shapes as well. See parity_wide.odin.
+	wide:     bool,
 	// Live only: validation on. The mock's zone has no chain to the root.
 	validate: bool,
 }
@@ -152,6 +155,31 @@ PARITY_SCENARIOS := []Parity_Scenario {
 		strategy = "failover",
 		blocking = true,
 		cache = true,
+	},
+	{
+		name = "wide",
+		levers = "rarer queries and replies, one udp upstream, no cache",
+		kinds = {.UDP},
+		strategy = "failover",
+		wide = true,
+	},
+	{
+		name = "wide-cache",
+		levers = "rarer queries and replies, dot and doh upstreams in rotation, cache on, 4096-byte udp ceiling",
+		kinds = {.TLS, .HTTPS},
+		strategy = "round_robin",
+		cache = true,
+		max_udp = 4096,
+		wide = true,
+	},
+	{
+		name = "wide-tight",
+		levers = "rarer queries and replies, tcp upstream, cookies off, 512-byte udp ceiling",
+		kinds = {.TCP},
+		strategy = "failover",
+		cookies = .Off,
+		max_udp = dns.MAX_UDP_SIZE,
+		wide = true,
 	},
 }
 

@@ -84,6 +84,9 @@ Parity_Policy :: struct {
 	cookie on the answer can only be the upstream's.
 	*/
 	client_cookies: bool,
+	// `cookies.require`: over UDP, a cookie this server did not issue is
+	// answered BADCOOKIE before the question is read.
+	cookies_required: bool,
 	/*
 	The cache is on, and so a ttl may be less than the upstream's.
 
@@ -187,18 +190,13 @@ parity_compare :: proc(
 	if pc_stray_opt(el) {
 		pc_add(&c, .Edns, "an opt record outside the additional section, or a second one", "-", "present", "")
 	}
-	/*
-	An upstream reply whose OPT record this server cannot account for is
-	refused, so there is nothing of it left to compare. RFC 6891 sections 6.1.1
-	and 6.1.2: one OPT record, in the additional section, owned by the root.
-	Issues #353 and #301.
-	*/
-	if pc_opt_refused(up) {
+	// An upstream reply this server refuses leaves nothing of it to compare.
+	if what, why := pc_refused(up); what != "" {
 		reason := ""
-		if el.rcode == u16(dns.Rcode.Serv_Fail) && len(el.answer) == 0 {
-			reason = "the upstream's opt record is malformed (RFC 6891 sections 6.1.1 and 6.1.2), so the reply is refused rather than handed on"
+		if el.rcode == u16(dns.Rcode.Serv_Fail) && len(el.answer) == 0 && len(el.authority) == 0 && len(el.additional) == 0 {
+			reason = why
 		}
-		pc_add(&c, .Rcode, "an upstream reply with a malformed opt record", "-", pc_rcode_text(el.rcode, c.allocator), reason)
+		pc_add(&c, .Rcode, what, pc_rcode_text(up.rcode, c.allocator), pc_rcode_text(el.rcode, c.allocator), reason)
 		// The refusal is still an answer to this client, so its OPT record is
 		// still the client's to have or not (RFC 6891 section 6.1.1).
 		if el.opt.present != q.edns {
@@ -210,6 +208,78 @@ parity_compare :: proc(
 	pc_header(&c, q, up, el, policy, dropped)
 	pc_records(&c, q, up, el, policy)
 	pc_edns(&c, q, up, el, policy, pc_first_dropped(&c, up, el, false))
+	return c
+}
+
+/*
+What about an upstream reply has it answered SERVFAIL rather than handed on, and
+why; empty for a reply that is handed on.
+*/
+@(private = "file")
+pc_refused :: proc(up: Pw_Msg) -> (what, why: string) {
+	switch {
+	case pc_opt_refused(up):
+		// Issues #353 and #301: one OPT record, in the additional section,
+		// owned by the root.
+		return "an upstream reply with a malformed opt record",
+			"the upstream's opt record is malformed (RFC 6891 sections 6.1.1 and 6.1.2), so the reply is refused rather than handed on"
+	case up.rcode > 0xf:
+		return "an upstream reply with an extended rcode",
+			"a stub reads the header's four bits alone, and would take an extended rcode (RFC 6891 section 6.1.3) for another one"
+	case up.rcode == 0 && !up.aa && pc_referral(up):
+		return "an upstream reply that is a referral",
+			"a referral says who else to ask, and handed to a stub it reads as the name having no such record (issue #410)"
+	}
+	return "", ""
+}
+
+/*
+An answer this server wrote itself, held to what the RFCs ask of any response to
+`q`. `rcode` is the one it owes, where the question settles that; an answer with
+one is a refusal, so it carries no records and is never cut.
+*/
+parity_compare_own :: proc(
+	q: Parity_Query,
+	answer: []u8,
+	policy: Parity_Policy,
+	rcode: Maybe(dns.Rcode) = nil,
+	allocator := context.temp_allocator,
+) -> Parity_Compare {
+	c := Parity_Compare {
+		diffs     = make([dynamic]Parity_Diff, 0, 8, allocator),
+		allocator = allocator,
+		answer    = answer,
+	}
+	el := pw_parse(answer, allocator)
+	if !el.ok {
+		pc_add(&c, .Parse, "elodin's own answer does not parse", "parses", el.err, "")
+		return c
+	}
+	pc_identity(&c, q, el)
+	pc_flag(&c, "qr", true, el.qr, "")
+	pc_flag(&c, "rd (recursion desired)", q.rd, el.rd, "")
+	pc_flag(&c, "ra (recursion available)", true, el.ra, "")
+	pc_flag(&c, "cd (checking disabled)", q.cd, el.cd, "")
+	pc_flag(&c, "ad (authenticated data)", false, el.ad, "")
+	pc_flag(&c, "reserved z bit", false, el.z != 0, "")
+	if el.opcode != q.opcode {
+		pc_add(&c, .Header, "opcode", fmt.aprintf("%d (asked)", q.opcode, allocator = allocator), fmt.aprintf("%d", el.opcode, allocator = allocator), "")
+	}
+	if want, owed := rcode.?; owed {
+		if el.rcode != u16(want) {
+			pc_add(&c, .Rcode, "rcode", fmt.aprintf("%s (owed)", pc_rcode_text(u16(want), allocator), allocator = allocator), pc_rcode_text(el.rcode, allocator), "")
+		}
+		if n := len(el.answer) + len(el.authority) + len(el.additional); n != 0 || el.tc {
+			pc_add(&c, .Answer, "a refusal carrying records or cut short", "0", fmt.aprintf("%d, tc %v", n, el.tc, allocator = allocator), "")
+		}
+	}
+	pc_datagram(&c, el, policy)
+	if pc_stray_opt(el) {
+		pc_add(&c, .Edns, "an opt record outside the additional section, or a second one", "-", "present", "")
+	}
+	// Nothing upstream to have leaked, and no record dropped to excuse a
+	// missing OPT record by.
+	pc_edns(&c, q, {}, el, policy, 0)
 	return c
 }
 
@@ -489,7 +559,11 @@ pc_header :: proc(
 
 	pc_tc(c, up, el, policy, first_dropped)
 	pc_ad(c, q, up, el, policy)
+	pc_datagram(c, el, policy)
+}
 
+@(private = "file")
+pc_datagram :: proc(c: ^Parity_Compare, el: Pw_Msg, policy: Parity_Policy) {
 	/*
 	A datagram larger than the client can take.
 
@@ -578,6 +652,12 @@ says must not be handed one.
 */
 @(private = "file")
 pc_ad :: proc(c: ^Parity_Compare, q: Parity_Query, up, el: Pw_Msg, policy: Parity_Policy) {
+	// Before the two are held against each other: an upstream's AD copied onto
+	// an answer this server did not check agrees with it.
+	if el.ad && (!policy.dnssec_validation || q.cd) {
+		pc_add(c, .Header, "ad (authenticated data) on an answer this server did not validate", up.ad ? "1" : "0", "1", "")
+		return
+	}
 	if up.ad == el.ad {
 		return
 	}

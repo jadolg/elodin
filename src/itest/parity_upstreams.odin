@@ -30,7 +30,7 @@ parity_upstreams_start :: proc(r: ^Runner, s: Parity_Scenario) -> (ups: Parity_U
 		append(&ups.ports, port)
 		if kind == .HTTPS {
 			d := doh2_mock_make(port, "/dns-query", nil)
-			d.parity = true
+			d.parity, d.wide = true, s.wide
 			append(&ups.mocks, nil)
 			append(&ups.doh, d)
 			if !doh2_mock_start(d, r.cert_file, r.key_file) {
@@ -40,7 +40,7 @@ parity_upstreams_start :: proc(r: ^Runner, s: Parity_Scenario) -> (ups: Parity_U
 			continue
 		}
 		m := mock_make("parity", port)
-		mock_parity_all(m)
+		mock_parity_all(m, wide = s.wide)
 		append(&ups.mocks, m)
 		append(&ups.doh, nil)
 		started := kind == .TLS ? mock_start(m, r.cert_file, r.key_file) : mock_start(m)

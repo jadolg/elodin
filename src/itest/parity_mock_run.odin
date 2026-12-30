@@ -87,6 +87,7 @@ run_parity_scenario :: proc(r: ^Runner, opts: Parity_Options, s: Parity_Scenario
 	transports := parity_transports(tls)
 	defer delete(transports)
 	g := pg_make(opts.seed, s.blocking ? PARITY_BLOCKING_POOL : PARITY_POOL, transports[:])
+	g.wide = s.wide
 	stats := parity_stats_make()
 	defer parity_stats_destroy(&stats)
 
@@ -221,6 +222,17 @@ parity_settle :: proc(run: ^Parity_Mock_Run, q: Parity_Query, index: int) {
 		)
 	}
 
+	policy := Parity_Policy {
+		mode              = .Mock,
+		dnssec_validation = false,
+		ttl_exact         = true,
+		transport         = q.transport,
+		client_udp_limit  = parity_client_limit(q, parity_max_udp(run.s)),
+		client_cookies    = run.s.cookies != .Off,
+		cookies_required  = run.s.cookies == .Required,
+		cache             = run.s.cache,
+	}
+
 	/*
 	Blocked by name, unless the question is one the server refuses before it
 	reads a block list at all. RFC 6891 section 6.1.3 has an unknown EDNS
@@ -232,11 +244,16 @@ parity_settle :: proc(run: ^Parity_Mock_Run, q: Parity_Query, index: int) {
 	refused_first := q.local && (q.version != 0 || q.qclass != u16(dns.Class.IN))
 	if blocked, typed_only := parity_blocked_name(q.name, q.qtype); run.s.blocking && !refused_first && blocked {
 		parity_check_blocked(run.r, q, answer, asked, false, typed_only, stats)
+		parity_check_own(run.r, q, answer, policy, run.opts, stats, index)
 		return
 	}
 
-	age := u32(0)
 	if asked {
+		if rcode, owed := parity_local_rcode(q, policy); owed {
+			stats.failures += 1
+			fail(run.r, "%s was forwarded, and is this server's to answer %v", q.desc, rcode)
+			return
+		}
 		parity_check_route(run, q, from)
 		run.served[from] += 1
 		if run.s.cache {
@@ -248,11 +265,11 @@ parity_settle :: proc(run: ^Parity_Mock_Run, q: Parity_Query, index: int) {
 			// Nothing reached the upstream, so the server answered out of its
 			// own mouth. Correct for some questions and a finding for others.
 			stats.local += 1
-			parity_check_local(run.r, q, answer, run.opts, stats)
+			parity_check_local(run.r, q, answer, policy, run.opts, stats, index)
 			return
 		}
 		reference = entry.reply
-		age = u32(time.duration_seconds(time.tick_since(entry.at))) + 1
+		policy.cache_age = u32(time.duration_seconds(time.tick_since(entry.at))) + 1
 	}
 
 	/*
@@ -263,19 +280,10 @@ parity_settle :: proc(run: ^Parity_Mock_Run, q: Parity_Query, index: int) {
 	*/
 	if cloaked, typed_only := parity_cloaked(reference, q.qtype); run.s.blocking && !parity_name_under(q.name, PARITY_ALLOWED) && cloaked {
 		parity_check_blocked(run.r, q, answer, true, true, typed_only, stats)
+		parity_check_own(run.r, q, answer, policy, run.opts, stats, index)
 		return
 	}
 
-	policy := Parity_Policy {
-		mode              = .Mock,
-		dnssec_validation = false,
-		ttl_exact         = true,
-		transport         = q.transport,
-		client_udp_limit  = parity_client_limit(q, parity_max_udp(run.s)),
-		client_cookies    = run.s.cookies != .Off,
-		cache             = run.s.cache,
-		cache_age         = age,
-	}
 	parity_judge(run.r, q, reference, answer, policy, run.opts, stats, index)
 }
 

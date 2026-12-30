@@ -42,6 +42,8 @@ parity_synth_reply :: proc(
 	query: []u8,
 	over_tcp: bool,
 	allocator := context.allocator,
+	// Serve the wide scenarios' shapes as well; see parity_wide.odin.
+	wide := false,
 ) -> []u8 {
 	name, qtype, qclass, q_end, ok := pm_question(query, allocator)
 	if !ok {
@@ -56,6 +58,9 @@ parity_synth_reply :: proc(
 	counts: [3]u16
 	rcode := u16(0)
 	aa := false
+	extra: Pm_Wide
+	// A validating upstream's claim, which is not this server's to repeat.
+	ad := wide && seed >> 20 & 3 == 0
 
 	// A class this zone does not serve is refused, the way a real server does.
 	if qclass != 1 && qclass != 255 {
@@ -68,7 +73,11 @@ parity_synth_reply :: proc(
 		case 1:
 			counts[1] = pm_soa_authority(&body, &r, allocator)
 		case 2:
-			counts[0] = pm_cname_chain(&body, &r, qtype, q_end, allocator)
+			counts[0] = pm_cname_chain(&body, &r, qtype, q_end, wide, allocator)
+			if wide {
+				extra.opt_at = len(body)
+				counts[2] = pm_glue(&body, &r, allocator)
+			}
 		case 3:
 			counts[0] = pm_answer(&body, &r, qtype, allocator)
 			counts[1] = pm_ns_authority(&body, allocator)
@@ -79,7 +88,15 @@ parity_synth_reply :: proc(
 			aa = true
 			counts[0] = pm_answer(&body, &r, qtype, allocator)
 		case:
-			counts[0] = pm_answer(&body, &r, qtype, allocator)
+			switch {
+			case !wide:
+				counts[0] = pm_answer(&body, &r, qtype, allocator)
+			case shape < 10:
+				counts[0] = pm_wide_answer(&body, &r, qtype, allocator)
+			case:
+				extra = pm_wide_reply(&body, &r, query[12:q_end - 4], qtype, q_end, allocator)
+				counts, rcode = extra.counts, extra.rcode
+			}
 		}
 	}
 
@@ -100,6 +117,14 @@ parity_synth_reply :: proc(
 	// The OPT record goes last, after every other record has been written, so
 	// the additional count is settled before it is bumped for this one.
 	opt := pm_opt(query, &r, shape, allocator)
+	// An upstream that has handed out a cookie owes one on every reply (RFC 7873
+	// section 5.3), so only a query without one is answered without EDNS.
+	if extra.no_opt && !pm_sent_cookie(query) {
+		opt = nil
+	}
+	if opt != nil && wide {
+		opt = pm_wide_opt(opt, extra.ext_rcode, allocator)
+	}
 	if opt != nil {
 		/*
 		One answer in thirty-two owns its OPT record by the question's name
@@ -113,11 +138,11 @@ parity_synth_reply :: proc(
 			copy(owned[2:], opt[1:])
 			opt = owned
 		}
-		append(&body, ..opt)
+		inject_at(&body, extra.opt_at if extra.opt_at > 0 else len(body), ..opt)
 		counts[2] += 1
 	}
 
-	reply := pm_assemble(query, q_end, body[:], counts, rcode, aa, allocator)
+	reply := pm_assemble(query, q_end, body[:], counts, rcode, aa, ad, allocator)
 
 	// Truncation, decided against what the query said it could receive rather
 	// than against a constant: a client that advertised 4096 gets 4096.
@@ -147,6 +172,7 @@ parity_synth_reply :: proc(
 				counts_with_opt,
 				rcode,
 				aa,
+				ad,
 				allocator,
 			)
 			stub[2] |= 0x02
@@ -169,7 +195,7 @@ pm_assemble :: proc(
 	body: []u8,
 	counts: [3]u16,
 	rcode: u16,
-	aa: bool,
+	aa, ad: bool,
 	allocator: mem.Allocator,
 ) -> []u8 {
 	out := make([dynamic]u8, 0, q_end + len(body), allocator)
@@ -192,6 +218,9 @@ pm_assemble :: proc(
 	}
 	if query[3] & 0x10 != 0 {
 		flags |= 0x0010 // CD, echoed
+	}
+	if ad {
+		flags |= 0x0020 // AD
 	}
 	flags |= rcode & 0xf
 
@@ -249,6 +278,12 @@ pm_question :: proc(
 	return n, pw_u16(query, next), pw_u16(query, next + 2), next + 4, true
 }
 
+@(private = "file")
+pm_sent_cookie :: proc(query: []u8) -> bool {
+	_, sent := pw_option(pw_parse(query, context.temp_allocator).opt.options, 10)
+	return sent
+}
+
 // What the query said it could receive: its EDNS payload size, or the 512 bytes
 // a message without EDNS is held to (RFC 1035 section 4.2.1).
 @(private = "file")
@@ -271,7 +306,7 @@ The owner name is always the compression pointer to the question, which is what
 a real server writes and what makes every answer here exercise the reader's
 decompression rather than only the easy path.
 */
-@(private = "file")
+@(private)
 pm_answer :: proc(
 	body: ^[dynamic]u8,
 	r: ^Pg_Rand,
@@ -339,6 +374,7 @@ pm_cname_chain :: proc(
 	r: ^Pg_Rand,
 	qtype: u16,
 	base: int,
+	wide: bool,
 	allocator: mem.Allocator,
 ) -> u16 {
 	// Half the chains end at a name a `$dnstype` rule lists, so the walk is
@@ -352,7 +388,11 @@ pm_cname_chain :: proc(
 	// The owner is spelled out in full after a CNAME target spelled out in
 	// full, and a re-encode compresses both.
 	owner_at := base + len(body^)
-	pm_rr(body, alias, qtype, 1, 600, pm_rdata_aimed(r, qtype, owner_at, allocator), allocator)
+	rdata := pm_rdata_aimed(r, qtype, owner_at, allocator)
+	if wide {
+		rdata = pm_aim_pointers(rdata, qtype, owner_at, allocator)
+	}
+	pm_rr(body, alias, qtype, 1, 600, rdata, allocator)
 	return 2
 }
 
@@ -393,13 +433,13 @@ pm_compress_name :: proc(rdata: []u8, at, target: int, allocator: mem.Allocator)
 	return out[:]
 }
 
-@(private = "file")
+@(private)
 pm_soa_authority :: proc(body: ^[dynamic]u8, r: ^Pg_Rand, allocator: mem.Allocator) -> u16 {
 	pm_rr(body, pg_encode_name(PM_ZONE, allocator), 6, 1, 900, pm_rdata(r, 6, allocator), allocator)
 	return 1
 }
 
-@(private = "file")
+@(private)
 pm_ns_authority :: proc(body: ^[dynamic]u8, allocator: mem.Allocator) -> u16 {
 	pm_rr(
 		body,
@@ -413,7 +453,7 @@ pm_ns_authority :: proc(body: ^[dynamic]u8, allocator: mem.Allocator) -> u16 {
 	return 1
 }
 
-@(private = "file")
+@(private)
 pm_glue :: proc(body: ^[dynamic]u8, r: ^Pg_Rand, allocator: mem.Allocator) -> u16 {
 	ns := pg_encode_name("ns1." + PM_ZONE, allocator)
 	/*
@@ -532,7 +572,7 @@ pm_opt :: proc(query: []u8, r: ^Pg_Rand, shape: int, allocator: mem.Allocator) -
 @(private)
 PM_PTR_Q := []u8{0xc0, 0x0c}
 
-@(private = "file")
+@(private)
 pm_rr :: proc(
 	body: ^[dynamic]u8,
 	name: []u8,
