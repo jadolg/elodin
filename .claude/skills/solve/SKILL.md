@@ -155,7 +155,7 @@ Pick the layer that shows the bug. Often that means more than one:
 
 ## 5. Parity and fuzzing
 
-- Always run `mise run parity-regression`, plus `./bin/itest --parity --parity-scenario all --parity-runs 400` for anything on the answer path.
+- CI replays the kept seeds (`parity-regression`) on every push. For anything on the answer path, also run `./bin/itest --parity --parity-scenario all --parity-runs 400` before the PR.
 - If the fix changes what reaches the client, decide whether that's a bug or a new entitled difference. An entitled difference gets an entry in `src/itest/parity_compare.odin`, with its reason and citation.
 - If the generator or mock can't produce the shape of this bug, extend them so parity would have caught it. Prove the new check by mutating the code. A seed that finds a divergence goes in `testdata/parity-seeds`.
 - The OPT record is checked for the opposite of parity. A dropped upstream NSID or other option is the design, not a bug.
@@ -183,10 +183,12 @@ The docs are an operator reference. Update each place the change reaches:
 Run these in the worktree before every push:
 
 ```
-scripts/push-gate.sh [--leak] [--fuzz]   # check (vet on every package, lint), test, itest, parity-regression; pushes only if all pass
+scripts/push-gate.sh   # check (vet on every package, lint) and test; pushes only if both pass
 ```
 
-- `--leak` when the change allocates or frees (runs `leakcheck` under a 3 GB memory cap), `--fuzz` when a parser changed. Never commit and push on a separate step from the gates: the script is the gate.
+- CI runs the slow gates side by side on every push to the PR: `itest`, `parity-regression`, `leakcheck`, `fuzz-regression`. Don't run them in full before a push. Run the cases your change touches while you work on it, and a slow gate locally only to look into a failure.
+- Don't wait for CI to go on with the next step or review round. A red check is fixed in the round it shows up in, and nothing merges before every check is green (step 11).
+- Never push on a separate step from the gate: the script is the gate.
 - `mise run check` runs `scripts/lint.py`. Its rules are the review findings that kept coming back. Fix a hit; a deliberate exception carries `lint:allow <reason>` on the line. When a review round confirms a finding a pattern could have caught, add the rule to `scripts/lint.py` in the same PR.
 - The lint can't see narration that needs judgement (`used to`, `no longer`, `now`). Read the comments in the diff for it.
 - `mise run itest-release` runs the suite against the optimised build. Run it for anything about inlining, stack depth or release-only memory; CI runs it on every PR.

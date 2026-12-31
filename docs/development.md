@@ -104,10 +104,10 @@ handshake errno) are saved and restored with it (`loop.register_local`).
 
 `mise run verify` runs the type check, unit and integration tests. Leak checking
 and fuzz regression run in CI; `mise run bench` measures rather than asserts.
-`scripts/push-gate.sh` runs `verify` and `parity-regression` (plus `leakcheck`
-with `--leak`, `fuzz-regression` with `--fuzz`) and pushes only if all pass;
-`scripts/merge-gate.sh <pr>` merges only a head that is not behind `main` and
-whose every check passed.
+`scripts/push-gate.sh` runs `check` and `test` and pushes only if both pass; the
+integration suite, the parity seeds, the leak check and the fuzz corpus are CI's
+to run on the pull request. `scripts/merge-gate.sh <pr>` merges only a head that
+is not behind `main` and whose every check passed.
 
 **Lint** (`scripts/lint.py`, part of `check`) refuses patterns that reviews kept
 finding. Some rules hold for the whole tree (`strings.equal_fold` and

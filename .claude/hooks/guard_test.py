@@ -76,7 +76,7 @@ with tempfile.TemporaryDirectory() as tmp:
         (f"cd {worktree} && git switch foo", primary),
         (f"git -C {worktree} switch foo", primary),
         ("systemd-run --user --scope -p MemoryMax=3G -- mise run leakcheck", worktree),
-        ("scripts/push-gate.sh --leak", worktree),
+        ("scripts/push-gate.sh", worktree),
         ("mise run fuzz-regression", worktree),
         ("cat <<'EOF' > notes.md\npkill elodin; gh pr merge 1; sed -i x f\nEOF", worktree),
         ("cat scripts/leak-check.sh", worktree),
