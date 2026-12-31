@@ -321,6 +321,12 @@ a resolver in service. Each moves several levers at once:
 - the UDP ceiling at 512, 1232 and 4096
 - block rules on a name and on a CNAME target, with an allow rule inside them
 - clients over UDP, TCP, DoT, and DoH as POST, GET and HTTP/2
+- the rarer legal traffic (`wide`, `wide-cache`, `wide-tight`; see
+  `src/itest/parity_wide.odin`): other opcodes, header and OPT bits a receiver
+  ignores, payload sizes under 512, the remaining assigned types and their null
+  and empty forms; replies with every rcode, extended ones included, DNAME
+  synthesis, denials behind a CNAME, referrals, AD set, no OPT record or one
+  ahead of the glue, and close to 64 KB
 - live only: validation and the cache both off, and the upstream reached over
   DoT or DoH at the resolver's own name
 

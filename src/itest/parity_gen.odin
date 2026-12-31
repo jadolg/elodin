@@ -99,18 +99,18 @@ Parity_Query :: struct {
 	udp_size:  u16,
 	version:   u8,
 	do_bit:    bool,
+	opcode:    u8,
+	// Bits set in the header and the OPT flags that a receiver ignores.
+	header_junk: u16,
+	opt_junk:  u16,
 	// The EDNS options the query carried, in order.
 	options:   []Pw_Option,
 	transport: Parity_Transport,
 	/*
-	The server answers this one out of its own mouth rather than forwarding it,
-	so there is no upstream answer to hold it against.
-
-	Set for the two shapes that are defined to be refused at the edge: an EDNS
-	version this server does not implement, which RFC 6891 section 6.1.3 says to
-	answer with BADVERS rather than pass on, and a class the resolver serves
-	locally. Those are checked, just not for parity - see
-	`parity_check_local`.
+	The generator does not promise that this one reaches the upstream: an EDNS
+	version, opcode or QTYPE the server refuses, a class other than IN, or no RD.
+	Which of them it must answer itself, and with what, is `parity_local_rcode`'s
+	to say: QCLASS ANY is among these and is forwarded.
 	*/
 	local:     bool,
 	desc:      string,
@@ -127,6 +127,8 @@ Parity_Gen :: struct {
 	// Include the shapes the server answers itself. Off for a run whose whole
 	// business is comparing against an upstream.
 	include_local: bool,
+	// Send the rarer shapes as well; see `pg_widen`.
+	wide: bool,
 }
 
 pg_make :: proc(seed: u64, pool: []string, transports: []Parity_Transport) -> Parity_Gen {
@@ -240,6 +242,10 @@ pg_query :: proc(g: ^Parity_Gen, allocator := context.temp_allocator) -> Parity_
 			q.local = true
 		}
 		q.options = pg_options(g, allocator)
+	}
+
+	if g.wide {
+		pg_widen(g, &q, allocator)
 	}
 
 	q.transport = pg_pick(r, g.transports)
@@ -466,7 +472,7 @@ pg_randomise_case :: proc(r: ^Pg_Rand, name: []u8) {
 pg_encode :: proc(q: Parity_Query, allocator: mem.Allocator) -> []u8 {
 	buf := make([dynamic]u8, 0, 128, allocator)
 
-	flags := u16(0)
+	flags := u16(q.opcode) << 11 | q.header_junk
 	if q.rd {
 		flags |= 0x0100
 	}
@@ -494,7 +500,7 @@ pg_encode :: proc(q: Parity_Query, allocator: mem.Allocator) -> []u8 {
 		pm_put16(&buf, q.udp_size)
 		append(&buf, 0) // extended rcode: a query never carries one
 		append(&buf, q.version)
-		pm_put16(&buf, q.do_bit ? PW_DO : 0)
+		pm_put16(&buf, q.opt_junk | (q.do_bit ? PW_DO : 0))
 
 		rdata := make([dynamic]u8, 0, 32, allocator)
 		for o in q.options {
@@ -538,6 +544,12 @@ pg_describe :: proc(q: Parity_Query, allocator: mem.Allocator) -> string {
 		}
 	} else {
 		strings.write_string(&sb, " no-edns")
+	}
+	if q.opcode != 0 {
+		fmt.sbprintf(&sb, " opcode%d", q.opcode)
+	}
+	if q.header_junk != 0 || q.opt_junk != 0 {
+		fmt.sbprintf(&sb, " junk %04x/%04x", q.header_junk, q.opt_junk)
 	}
 	return strings.to_string(sb)
 }

@@ -44,6 +44,8 @@ Mock_Behaviour :: enum u8 {
 	// Answer from the parity check's synthetic zone: any name, any type,
 	// deterministically. See parity_mock.odin.
 	Parity,
+	// The same, with the wide scenarios' shapes. See parity_wide.odin.
+	Parity_Wide,
 }
 
 Mock_Cookies :: enum u8 {
@@ -485,9 +487,9 @@ mock_last_reply :: proc(m: ^Mock, allocator := context.temp_allocator) -> (reply
 }
 
 // Answer anything from the parity check's synthetic zone.
-mock_parity_all :: proc(m: ^Mock) {
+mock_parity_all :: proc(m: ^Mock, wide := false) {
 	m.fallback = Mock_Rule {
-		behaviour = .Parity,
+		behaviour = .Parity_Wide if wide else .Parity,
 	}
 }
 
@@ -877,8 +879,8 @@ build_answer :: proc(
 	case .Synth_A:
 		return build_synth_a(query, rule.addr, rule.ttl, allocator), true
 
-	case .Parity:
-		return parity_synth_reply(query, over_tcp, allocator), true
+	case .Parity, .Parity_Wide:
+		return parity_synth_reply(query, over_tcp, allocator, wide = rule.behaviour == .Parity_Wide), true
 
 	case .Truncate_UDP:
 		if over_tcp {

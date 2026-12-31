@@ -84,6 +84,9 @@ Parity_Policy :: struct {
 	cookie on the answer can only be the upstream's.
 	*/
 	client_cookies: bool,
+	// `cookies.require`: over UDP, a cookie this server did not issue is
+	// answered BADCOOKIE before the question is read.
+	cookies_required: bool,
 	/*
 	The cache is on, and so a ttl may be less than the upstream's.
 
@@ -183,34 +186,119 @@ parity_compare :: proc(
 		return c
 	}
 
+	// An upstream reply this server refuses leaves nothing of it to compare:
+	// the SERVFAIL in its place is this server's own.
+	if what, why := pc_refused(up); what != "" {
+		pc_add(&c, .Rcode, what, pc_rcode_text(up.rcode, c.allocator), pc_rcode_text(el.rcode, c.allocator), why)
+		pc_own(&c, q, up, el, policy, .Serv_Fail)
+		return c
+	}
 	pc_identity(&c, q, el)
 	if pc_stray_opt(el) {
 		pc_add(&c, .Edns, "an opt record outside the additional section, or a second one", "-", "present", "")
-	}
-	/*
-	An upstream reply whose OPT record this server cannot account for is
-	refused, so there is nothing of it left to compare. RFC 6891 sections 6.1.1
-	and 6.1.2: one OPT record, in the additional section, owned by the root.
-	Issues #353 and #301.
-	*/
-	if pc_opt_refused(up) {
-		reason := ""
-		if el.rcode == u16(dns.Rcode.Serv_Fail) && len(el.answer) == 0 {
-			reason = "the upstream's opt record is malformed (RFC 6891 sections 6.1.1 and 6.1.2), so the reply is refused rather than handed on"
-		}
-		pc_add(&c, .Rcode, "an upstream reply with a malformed opt record", "-", pc_rcode_text(el.rcode, c.allocator), reason)
-		// The refusal is still an answer to this client, so its OPT record is
-		// still the client's to have or not (RFC 6891 section 6.1.1).
-		if el.opt.present != q.edns {
-			pc_add(&c, .Edns, q.edns ? "no opt record for a client that sent one" : "an opt record for a client that sent none", "-", el.opt.present ? "present" : "-", "")
-		}
-		return c
 	}
 	dropped := pc_first_dropped(&c, up, el)
 	pc_header(&c, q, up, el, policy, dropped)
 	pc_records(&c, q, up, el, policy)
 	pc_edns(&c, q, up, el, policy, pc_first_dropped(&c, up, el, false))
 	return c
+}
+
+/*
+What about an upstream reply has it answered SERVFAIL rather than handed on, and
+why; empty for a reply that is handed on.
+*/
+@(private = "file")
+pc_refused :: proc(up: Pw_Msg) -> (what, why: string) {
+	switch {
+	case pc_opt_refused(up):
+		// Issues #353 and #301: one OPT record, in the additional section,
+		// owned by the root.
+		return "an upstream reply with a malformed opt record",
+			"the upstream's opt record is malformed (RFC 6891 sections 6.1.1 and 6.1.2), so the reply is refused rather than handed on"
+	case up.rcode > 0xf:
+		return "an upstream reply with an extended rcode",
+			"a stub reads the header's four bits alone, and would take an extended rcode (RFC 6891 section 6.1.3) for another one"
+	case up.rcode == 0 && !up.aa && pc_referral(up) && !pc_has_soa(up):
+		return "an upstream reply that is a referral",
+			"a referral says who else to ask, and handed to a stub it reads as the name having no such record (issue #410)"
+	}
+	return "", ""
+}
+
+// With a SOA in the authority section, NS records beside it or not, an empty
+// answer is a NODATA (RFC 2308 section 2.2, types 1 and 2).
+@(private = "file")
+pc_has_soa :: proc(m: Pw_Msg) -> bool {
+	for rec in m.authority {
+		if rec.type == PC_SOA {
+			return true
+		}
+	}
+	return false
+}
+
+/*
+An answer this server wrote itself, held to what the RFCs ask of any response to
+`q`. `rcode` is the one it owes, where the question settles that; an answer with
+one is a refusal, so it carries no records and is never cut.
+*/
+parity_compare_own :: proc(
+	q: Parity_Query,
+	answer: []u8,
+	policy: Parity_Policy,
+	rcode: Maybe(dns.Rcode) = nil,
+	allocator := context.temp_allocator,
+) -> Parity_Compare {
+	c := Parity_Compare {
+		diffs     = make([dynamic]Parity_Diff, 0, 8, allocator),
+		allocator = allocator,
+		answer    = answer,
+	}
+	el := pw_parse(answer, allocator)
+	if !el.ok {
+		pc_add(&c, .Parse, "elodin's own answer does not parse", "parses", el.err, "")
+		return c
+	}
+	// Nothing upstream to have leaked.
+	pc_own(&c, q, {}, el, policy, rcode)
+	return c
+}
+
+// `up` is the reply the answer stands in for, whose options may not be in it.
+@(private = "file")
+pc_own :: proc(c: ^Parity_Compare, q: Parity_Query, up, el: Pw_Msg, policy: Parity_Policy, rcode: Maybe(dns.Rcode)) {
+	pc_identity(c, q, el)
+	pc_flag(c, "qr", true, el.qr, "")
+	pc_flag(c, "aa (authoritative answer)", false, el.aa, "")
+	pc_flag(c, "rd (recursion desired)", q.rd, el.rd, "")
+	pc_flag(c, "ra (recursion available)", true, el.ra, "")
+	pc_flag(c, "cd (checking disabled)", q.cd, el.cd, "")
+	pc_flag(c, "ad (authenticated data)", false, el.ad, "")
+	pc_flag(c, "reserved z bit", false, el.z != 0, "")
+	if el.opcode != q.opcode {
+		pc_add(c, .Header, "opcode", fmt.aprintf("%d (asked)", q.opcode, allocator = c.allocator), fmt.aprintf("%d", el.opcode, allocator = c.allocator), "")
+	}
+	if want, owed := rcode.?; owed {
+		if el.rcode != u16(want) {
+			pc_add(c, .Rcode, "rcode", fmt.aprintf("%s (owed)", pc_rcode_text(u16(want), c.allocator), allocator = c.allocator), pc_rcode_text(el.rcode, c.allocator), "")
+		}
+		if n := len(el.answer) + len(el.authority) + len(el.additional); n != 0 || el.tc {
+			pc_add(c, .Answer, "a refusal carrying records or cut short", "0", fmt.aprintf("%d, tc %v", n, el.tc, allocator = c.allocator), "")
+		}
+	}
+	pc_datagram(c, el, policy)
+	if pc_stray_opt(el) {
+		pc_add(c, .Edns, "an opt record outside the additional section, or a second one", "-", "present", "")
+	}
+	// No record dropped to excuse a missing OPT record by.
+	pc_edns(c, q, up, el, policy, 0)
+	// The client's own options echoed, say: nothing in `up` shows those.
+	for o in el.opt.options {
+		if !pc_client_mintable(o.code, q, policy) {
+			pc_add(c, .Edns, fmt.aprintf("edns option %d, which this server writes to no such client", o.code, allocator = c.allocator), "-", parity_hex(o.data, c.allocator), "")
+		}
+	}
 }
 
 /*
@@ -249,11 +337,12 @@ PC_OPT :: u16(dns.Type.OPT)
 PC_RRSIG :: u16(dns.Type.RRSIG)
 
 /*
-What a record would have cost the message that left it out, in bytes.
+What a record would have cost the message that left it out, in bytes, with
+`before` of `el` written.
 
-Its best case - a two-byte compression pointer for the owner name, the ten
-fixed bytes, and the RDATA - because the question every caller is asking is
-whether elodin *could* have carried it. Over-estimating would excuse a record
+Its best case - the owner name compressed as far as what stood written allows,
+the ten fixed bytes, and the RDATA - because the question every caller is asking
+is whether elodin *could* have carried it. Over-estimating would excuse a record
 left out with room to spare, which is the thing they are all here to catch.
 
 Both ways, in truth, and the sentence above is the intent rather than a
@@ -272,8 +361,57 @@ additional section. Over-charging excuses a record that had room, which is the
 quieter way to be wrong and so the one to know about.
 */
 @(private = "file")
-pc_rr_cost :: proc(rec: Pw_RR) -> int {
-	return 2 + 10 + len(rec.rdata)
+pc_rr_cost :: proc(rec: Pw_RR, el: Pw_Msg, before := max(int)) -> int {
+	return pc_owner_cost(rec.name, el, before) + 10 + len(rec.rdata)
+}
+
+/*
+A name's labels up to the first suffix already in the message, and a pointer to
+that. Glue is where it is more than the pointer: its owner stands in an NS
+record ahead of it, or nowhere.
+*/
+@(private = "file")
+pc_owner_cost :: proc(name: []u8, el: Pw_Msg, before: int) -> int {
+	for at := 0; at < len(name) && name[at] != 0; at += 1 + int(name[at]) {
+		if pc_suffix_written(name[at:], el, before) {
+			return at + 2
+		}
+	}
+	return len(name)
+}
+
+@(private = "file")
+pc_suffix_written :: proc(suffix: []u8, el: Pw_Msg, before: int) -> bool {
+	ends :: proc(name, suffix: []u8) -> bool {
+		return len(name) >= len(suffix) && pw_names_equal_fold(name[len(name) - len(suffix):], suffix)
+	}
+	for q in el.question {
+		if ends(q.name, suffix) {
+			return true
+		}
+	}
+	for section in ([3][]Pw_RR{el.answer, el.authority, el.additional}) {
+		for rec in section {
+			if rec.start >= before {
+				continue
+			}
+			if ends(rec.name, suffix) {
+				return true
+			}
+			// The types RFC 1035 section 3.3 defines with a name in them, the
+			// only ones a name may be compressed in (RFC 3597 section 4).
+			switch rec.type {
+			case 2, 3, 4, 5, 6, 7, 8, 9, 12, 14, 15:
+				// SOA and MINFO hold two, so anywhere rather than at the end.
+				for i in 0 ..= len(rec.rdata) - len(suffix) {
+					if pw_names_equal_fold(rec.rdata[i:][:len(suffix)], suffix) {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
 }
 
 /*
@@ -304,7 +442,7 @@ pc_first_dropped :: proc(c: ^Parity_Compare, up, el: Pw_Msg, with_additional := 
 	// back: every upstream copy matches the one elodin kept, and a truncation
 	// that dropped thirty-six records looks like a truncation that dropped
 	// none.
-	next :: proc(c: ^Parity_Compare, up_recs, el_recs: []Pw_RR) -> int {
+	next :: proc(c: ^Parity_Compare, el: Pw_Msg, up_recs, el_recs: []Pw_RR) -> int {
 		taken := make([]bool, len(el_recs), c.allocator)
 		for u in up_recs {
 			key := pw_rr_key_folded_no_ttl(u, c.allocator)
@@ -320,21 +458,21 @@ pc_first_dropped :: proc(c: ^Parity_Compare, up, el: Pw_Msg, with_additional := 
 				}
 			}
 			if !found {
-				return pc_rr_cost(u)
+				return pc_rr_cost(u, el)
 			}
 		}
 		return -1
 	}
-	if n := next(c, up.answer, el.answer); n >= 0 {
+	if n := next(c, el, up.answer, el.answer); n >= 0 {
 		return n
 	}
-	if n := next(c, up.authority, el.authority); n >= 0 {
+	if n := next(c, el, up.authority, el.authority); n >= 0 {
 		return n
 	}
 	if !with_additional {
 		return -1
 	}
-	return next(c, up.additional, el.additional)
+	return next(c, el, up.additional, el.additional)
 }
 
 @(private = "file")
@@ -489,7 +627,11 @@ pc_header :: proc(
 
 	pc_tc(c, up, el, policy, first_dropped)
 	pc_ad(c, q, up, el, policy)
+	pc_datagram(c, el, policy)
+}
 
+@(private = "file")
+pc_datagram :: proc(c: ^Parity_Compare, el: Pw_Msg, policy: Parity_Policy) {
 	/*
 	A datagram larger than the client can take.
 
@@ -578,6 +720,12 @@ says must not be handed one.
 */
 @(private = "file")
 pc_ad :: proc(c: ^Parity_Compare, q: Parity_Query, up, el: Pw_Msg, policy: Parity_Policy) {
+	// Before the two are held against each other: an upstream's AD copied onto
+	// an answer this server did not check agrees with it.
+	if el.ad && (!policy.dnssec_validation || q.cd) {
+		pc_add(c, .Header, "ad (authenticated data) on an answer this server did not validate", up.ad ? "1" : "0", "1", "")
+		return
+	}
 	if up.ad == el.ad {
 		return
 	}
@@ -1025,7 +1173,15 @@ pc_missing :: proc(
 		cost := 0
 		for i := start; i < len(up.additional) && pc_same_rrset(up.additional[i], rec); i += 1 {
 			member := up.additional[i]
-			cost += len(member.name) + 10 + len(member.rdata) if after_a_drop else pc_rr_cost(member)
+			switch {
+			case after_a_drop:
+				cost += len(member.name) + 10 + len(member.rdata)
+			case i > start:
+				// Behind the first of its RRset, which wrote the owner.
+				cost += 2 + 10 + len(member.rdata)
+			case:
+				cost += pc_rr_cost(member, el, written)
+			}
 		}
 		/*
 		The room the encoder was holding back at this point, which is the OPT

@@ -44,6 +44,8 @@ Doh2_Mock :: struct {
 	// `payload`, and keep the last reply for it to compare against, as
 	// `Mock.replies` does for the plain mock.
 	parity:     bool,
+	// And its wide shapes with it.
+	wide:       bool,
 	replies:    Reply_Log,
 
 	// Answer every query with this status instead, as a resolver behind a
@@ -448,7 +450,7 @@ doh2_serve_http1 :: proc(conn: ^Doh2_Conn) {
 @(private = "file")
 doh2_reply_body :: proc(m: ^Doh2_Mock, query: []u8, allocator := context.allocator) -> []u8 {
 	if m.parity {
-		out := parity_synth_reply(query, true, allocator)
+		out := parity_synth_reply(query, true, allocator, wide = m.wide)
 		sync.mutex_lock(&m.mu)
 		defer sync.mutex_unlock(&m.mu)
 		reply_log_record(&m.replies, out)

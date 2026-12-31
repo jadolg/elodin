@@ -22,7 +22,7 @@ run_parity_mock :: proc(r: ^Runner, opts: Parity_Options) {
 		return
 	}
 	for s in scenarios {
-		run_parity_scenario(r, opts, s)
+		run_parity_scenario(r, parity_for_scenario(opts, s), s)
 	}
 }
 
@@ -87,6 +87,7 @@ run_parity_scenario :: proc(r: ^Runner, opts: Parity_Options, s: Parity_Scenario
 	transports := parity_transports(tls)
 	defer delete(transports)
 	g := pg_make(opts.seed, s.blocking ? PARITY_BLOCKING_POOL : PARITY_POOL, transports[:])
+	g.wide = s.wide
 	stats := parity_stats_make()
 	defer parity_stats_destroy(&stats)
 
@@ -173,9 +174,10 @@ parity_settle :: proc(run: ^Parity_Mock_Run, q: Parity_Query, index: int) {
 
 	answer, answered := parity_ask_elodin(run.srv, q)
 	if !answered {
-		// Not every query has an answer coming: this server drops a message it
-		// cannot make a response out of rather than replying to it.
+		// Every query the generator writes is a whole message with a question,
+		// which is all an answer takes.
 		stats.unanswered += 1
+		parity_fail(run.r, stats, "query %d: %s got no answer\n    query: %s", index, q.desc, parity_hex(q.wire))
 		return
 	}
 	// Before the drain: the server's entry dates from its answer, and an entry
@@ -211,32 +213,47 @@ parity_settle :: proc(run: ^Parity_Mock_Run, q: Parity_Query, index: int) {
 		}
 		fail(
 			run.r,
-			"query %d: %s: an upstream in the race had sent no whole reply %v after the answer; the scenario stops here%s\n    reproduce: --parity-seed %d --parity-runs %d",
+			"query %d: %s: an upstream in the race had sent no whole reply %v after the answer; the scenario stops here%s\n    reproduce: %s",
 			index,
 			q.desc,
 			PARITY_UPSTREAM_TIMEOUT,
 			strings.to_string(sb),
-			run.opts.seed,
-			index + 1,
+			parity_reproduce(run.opts, index),
 		)
+	}
+
+	policy := Parity_Policy {
+		mode              = .Mock,
+		dnssec_validation = false,
+		ttl_exact         = true,
+		transport         = q.transport,
+		client_udp_limit  = parity_client_limit(q, parity_max_udp(run.s)),
+		client_cookies    = run.s.cookies != .Off,
+		cookies_required  = run.s.cookies == .Required,
+		cache             = run.s.cache,
 	}
 
 	/*
 	Blocked by name, unless the question is one the server refuses before it
 	reads a block list at all. RFC 6891 section 6.1.3 has an unknown EDNS
 	version answered BADVERS whatever it asked, and a class this server does
-	not serve is refused for the class; neither is a lookup of the name. A
-	query without RD is not in that set: the block lists sit above the RD gate,
+	not serve is refused for the class; neither is a lookup of the name. QCLASS
+	ANY takes in IN, so a blocked name is blocked under it too. A query without RD is not in that set: the block lists sit above the RD gate,
 	so a blocked name is blocked however it was asked.
 	*/
-	refused_first := q.local && (q.version != 0 || q.qclass != u16(dns.Class.IN))
+	refused_first := q.version != 0 || (q.qclass != u16(dns.Class.IN) && q.qclass != u16(dns.Class.ANY))
 	if blocked, typed_only := parity_blocked_name(q.name, q.qtype); run.s.blocking && !refused_first && blocked {
 		parity_check_blocked(run.r, q, answer, asked, false, typed_only, stats)
+		parity_check_own(run.r, q, answer, policy, run.opts, stats, index)
 		return
 	}
 
-	age := u32(0)
+	rcode, owed := parity_local_rcode(q, policy)
 	if asked {
+		if owed {
+			parity_fail(run.r, stats, "%s was forwarded, and is this server's to answer %v", q.desc, rcode)
+			return
+		}
 		parity_check_route(run, q, from)
 		run.served[from] += 1
 		if run.s.cache {
@@ -244,15 +261,18 @@ parity_settle :: proc(run: ^Parity_Mock_Run, q: Parity_Query, index: int) {
 		}
 	} else {
 		entry, found := run.cached[parity_cache_key(q)]
-		if !run.s.cache || q.local || !found {
+		// The answer that is this server's own rather than its cache's. A query
+		// refused for want of RD can be either, and says which by its rcode.
+		own := owed && (q.rd || rcode != .Refused || dns.peek_rcode(answer) == .Refused)
+		if !found || own {
 			// Nothing reached the upstream, so the server answered out of its
 			// own mouth. Correct for some questions and a finding for others.
 			stats.local += 1
-			parity_check_local(run.r, q, answer, run.opts, stats)
+			parity_check_local(run.r, q, answer, policy, run.opts, stats, index)
 			return
 		}
 		reference = entry.reply
-		age = u32(time.duration_seconds(time.tick_since(entry.at))) + 1
+		policy.cache_age = u32(time.duration_seconds(time.tick_since(entry.at))) + 1
 	}
 
 	/*
@@ -263,19 +283,10 @@ parity_settle :: proc(run: ^Parity_Mock_Run, q: Parity_Query, index: int) {
 	*/
 	if cloaked, typed_only := parity_cloaked(reference, q.qtype); run.s.blocking && !parity_name_under(q.name, PARITY_ALLOWED) && cloaked {
 		parity_check_blocked(run.r, q, answer, true, true, typed_only, stats)
+		parity_check_own(run.r, q, answer, policy, run.opts, stats, index)
 		return
 	}
 
-	policy := Parity_Policy {
-		mode              = .Mock,
-		dnssec_validation = false,
-		ttl_exact         = true,
-		transport         = q.transport,
-		client_udp_limit  = parity_client_limit(q, parity_max_udp(run.s)),
-		client_cookies    = run.s.cookies != .Off,
-		cache             = run.s.cache,
-		cache_age         = age,
-	}
 	parity_judge(run.r, q, reference, answer, policy, run.opts, stats, index)
 }
 
@@ -310,6 +321,7 @@ parity_cookie_handshake :: proc(run: ^Parity_Mock_Run, q: Parity_Query) -> (show
 	if !answered {
 		stats.sent += 1
 		stats.unanswered += 1
+		parity_fail(run.r, stats, "%s got no answer, where a badcookie was due", q.desc)
 		return q, false
 	}
 	_, _, asked := parity_upstreams_reference(run.ups, q)
@@ -334,8 +346,7 @@ parity_cookie_handshake :: proc(run: ^Parity_Mock_Run, q: Parity_Query) -> (show
 	}
 	if problem != "" {
 		stats.sent += 1
-		stats.failures += 1
-		fail(run.r, "%s: %s\n    answer: %s", q.desc, problem, parity_hex(answer))
+		parity_fail(run.r, stats, "%s: %s\n    answer: %s", q.desc, problem, parity_hex(answer))
 		return q, false
 	}
 
@@ -375,9 +386,9 @@ parity_check_route :: proc(run: ^Parity_Mock_Run, q: Parity_Query, from: int) {
 	routed := parity_name_under(q.name, run.s.route) && !apex
 	last := len(run.s.kinds) - 1
 	if routed != (from == last) {
-		run.stats.failures += 1
-		fail(
+		parity_fail(
 			run.r,
+			run.stats,
 			"%s was answered by upstream %d; %s is routed to upstream %d alone",
 			q.desc,
 			from,

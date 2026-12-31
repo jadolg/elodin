@@ -206,7 +206,7 @@ parity_report_diffs :: proc(
 
 	sb := strings.builder_make(context.temp_allocator)
 	fmt.sbprintf(&sb, "\n  query %d: %s\n", index, q.desc)
-	fmt.sbprintf(&sb, "    reproduce: --parity-seed %d --parity-runs %d\n", opts.seed, index + 1)
+	fmt.sbprintf(&sb, "    reproduce: %s\n", parity_reproduce(opts, index))
 	for d in c.diffs {
 		if d.reason != "" {
 			continue
@@ -219,65 +219,82 @@ parity_report_diffs :: proc(
 	fail(r, "%s", strings.to_string(sb))
 }
 
+// A failure that is one line rather than two messages, under the same limit.
+@(private)
+parity_fail :: proc(r: ^Runner, stats: ^Parity_Stats, format: string, args: ..any) {
+	stats.failures += 1
+	if stats.failures <= PARITY_MAX_REPORTED {
+		fail(r, format, ..args)
+	}
+}
+
+// `opts` for one scenario of a run that may have been asked for all of them,
+// so that what a failure prints names the one it came out of.
+@(private)
+parity_for_scenario :: proc(opts: Parity_Options, s: Parity_Scenario) -> Parity_Options {
+	one := opts
+	one.scenario = s.name
+	return one
+}
+
+// The flags that ask this query again, up to it and no further.
+@(private)
+parity_reproduce :: proc(opts: Parity_Options, index: int) -> string {
+	flags := fmt.tprintf("--parity-scenario %s --parity-seed %d --parity-runs %d", opts.scenario, opts.seed, index + 1)
+	if opts.upstream != "" {
+		flags = fmt.tprintf("--parity-upstream %s %s", opts.upstream, flags)
+	}
+	return flags
+}
+
 /*
 The questions this server settles for itself.
 
-There is no upstream answer to hold these against, so they are checked against
-the specification instead. Only the two the generator produces on purpose are
-here; anything else reaching this path is a query that should have been
-forwarded and was not, which is why the count is reported.
+There is no upstream answer to hold these against, so they are held to the
+specification instead: the rcode the question is owed (`parity_local_rcode`) and
+the shape any response has (`parity_compare_own`).
 */
 @(private)
 parity_check_local :: proc(
 	r: ^Runner,
 	q: Parity_Query,
 	answer: []u8,
+	policy: Parity_Policy,
 	opts: Parity_Options,
 	stats: ^Parity_Stats,
+	index: int,
 ) {
-	m := pw_parse(answer, context.temp_allocator)
-	if !m.ok {
-		stats.failures += 1
-		fail(r, "locally answered %s does not parse: %s", q.desc, m.err)
-		return
-	}
-	if m.id != q.id {
-		stats.failures += 1
-		fail(r, "locally answered %s came back with id %d, not %d", q.desc, m.id, q.id)
-		return
-	}
 	/*
-	The generator marks the shapes it means to be answered here. Anything else
-	reaching this path is a query that should have been forwarded and was not,
-	which is a divergence of the largest kind - the upstream was never asked -
-	and it would otherwise be counted under `local` and pass. The floor in
-	`parity_report` is no substitute: it tolerates three quarters of a run
-	disappearing.
+	A question with no rcode owed reaching this path is one that should have
+	been forwarded and was not, which is a divergence of the largest kind - the
+	upstream was never asked - and it would otherwise be counted under `local`
+	and pass. The floor in `parity_report` is no substitute: it tolerates three
+	quarters of a run disappearing.
 	*/
-	if !q.local {
-		stats.failures += 1
-		fail(r, "%s was answered without asking the upstream, and nothing about it says it should be", q.desc)
+	rcode, owed := parity_local_rcode(q, policy)
+	if !owed {
+		parity_fail(r, stats, "%s was answered without asking the upstream, and nothing about it says it should be", q.desc)
 		return
 	}
-	if q.version == 0 {
-		return
-	}
-	// RFC 6891 section 6.1.3: an unimplemented EDNS version is answered with
-	// BADVERS, an OPT advertising the highest version this server does
-	// implement, and nothing in the answer section.
-	if m.rcode != u16(dns.Rcode.Bad_Vers) {
-		stats.failures += 1
-		fail(r, "%s asked with edns version %d and got rcode %d, not badvers", q.desc, q.version, m.rcode)
-		return
-	}
-	if m.opt.version != 0 {
-		stats.failures += 1
-		fail(r, "%s got a badvers carrying edns version %d, not 0", q.desc, m.opt.version)
-		return
-	}
-	if len(m.answer) != 0 {
-		stats.failures += 1
-		fail(r, "%s got a badvers carrying %d answer records", q.desc, len(m.answer))
+	parity_check_own(r, q, answer, policy, opts, stats, index, rcode)
+}
+
+// Hold an answer this server wrote itself to `parity_compare_own`.
+@(private)
+parity_check_own :: proc(
+	r: ^Runner,
+	q: Parity_Query,
+	answer: []u8,
+	policy: Parity_Policy,
+	opts: Parity_Options,
+	stats: ^Parity_Stats,
+	index: int,
+	rcode: Maybe(dns.Rcode) = nil,
+) {
+	c := parity_compare_own(q, answer, policy, rcode)
+	parity_tally(opts, stats, c, true)
+	if parity_failed(c.diffs[:]) {
+		parity_report_diffs(r, q, c, opts, stats, index)
 	}
 }
 

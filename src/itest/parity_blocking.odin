@@ -150,6 +150,5 @@ parity_check_blocked :: proc(
 	if problem == "" {
 		return
 	}
-	stats.failures += 1
-	fail(r, "%s (%s): %s\n    query:  %s\n    elodin: %s", q.desc, why, problem, parity_hex(q.wire), parity_hex(answer))
+	parity_fail(r, stats, "%s (%s): %s\n    query:  %s\n    elodin: %s", q.desc, why, problem, parity_hex(q.wire), parity_hex(answer))
 }

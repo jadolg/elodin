@@ -30,7 +30,7 @@ pm_rdata :: proc(r: ^Pg_Rand, qtype: u16, allocator: mem.Allocator) -> []u8 {
 	case 28: // AAAA
 		return pm_bytes(r, 16, allocator)
 
-	case 2, 12: // NS, PTR - compressible, so compressed
+	case 2, 3, 4, 7, 8, 9, 12, 23: // NS, MD, MF, MB, MG, MR, PTR, NSAP-PTR - compressible, so compressed
 		return PM_PTR_Q
 
 	case 5: // CNAME
@@ -196,11 +196,65 @@ pm_rdata :: proc(r: ^Pg_Rand, qtype: u16, allocator: mem.Allocator) -> []u8 {
 
 	case 61: // OPENPGPKEY
 		return pm_bytes(r, 96, allocator)
+
+	case 30, 45, 55, 58, 62, 66, 107, 260:
+		return pm_rdata_named(r, qtype, allocator)
 	}
 
 	// Everything unassigned or unmodelled: opaque bytes, which is precisely
 	// what RFC 3597 section 2 says a resolver must carry without understanding.
 	return pm_bytes(r, 16 + pg_int(r, 48), allocator)
+}
+
+/*
+The rarer types that hold a name, or a name only sometimes, where it has to be
+well formed: random bytes in its place would be a different test.
+*/
+@(private = "file")
+pm_rdata_named :: proc(r: ^Pg_Rand, qtype: u16, allocator: mem.Allocator) -> []u8 {
+	buf := make([dynamic]u8, 0, 64, allocator)
+	name := pg_encode_name("named.parity.test.", allocator)
+	switch qtype {
+	case 30: // NXT
+		append(&buf, ..PM_PTR_Q)
+		append(&buf, 0x62, 0, 0x80, 0x08)
+	case 45, 260: // IPSECKEY, AMTRELAY: nothing, IPv4, IPv6 or a name
+		kind := pg_int(r, 4)
+		append(&buf, 10, u8(kind))
+		if qtype == 45 {
+			append(&buf, 2) // algorithm
+		}
+		switch kind {
+		case 1:
+			append(&buf, ..pm_bytes(r, 4, allocator))
+		case 2:
+			append(&buf, ..pm_bytes(r, 16, allocator))
+		case 3:
+			append(&buf, ..name)
+		}
+		if qtype == 45 {
+			append(&buf, ..pm_bytes(r, 32, allocator))
+		}
+	case 55: // HIP, with two rendezvous servers
+		append(&buf, 16, 2, 0, 32)
+		append(&buf, ..pm_bytes(r, 48, allocator))
+		append(&buf, ..name)
+		append(&buf, ..name)
+	case 58: // TALINK
+		append(&buf, ..name)
+		append(&buf, 0)
+	case 62: // CSYNC
+		pm_put32(&buf, 2026090801)
+		pm_put16(&buf, 3)
+		pm_type_bitmap(&buf)
+	case 66: // DSYNC: CDS, NOTIFY, port 5300
+		append(&buf, 0, 59, 1, 0x14, 0xb4)
+		append(&buf, ..name)
+	case 107: // LP
+		pm_put16(&buf, 10)
+		append(&buf, ..name)
+	}
+	return buf[:]
 }
 
 /*
@@ -254,4 +308,85 @@ pm_type_bitmap :: proc(buf: ^[dynamic]u8) {
 	append(buf, 0x08) // AAAA (28)
 	append(buf, 0x00)
 	append(buf, 0x03) // RRSIG (46), NSEC (47)
+}
+
+/*
+A second legal shape for the types whose RDATA has one that a reader is likely to
+get wrong: the null forms, the empty ones, and the lists with more in them. False
+for a type with none.
+*/
+@(private)
+pm_rdata_variant :: proc(r: ^Pg_Rand, qtype: u16, allocator: mem.Allocator) -> (rdata: []u8, has: bool) {
+	buf := make([dynamic]u8, 0, 64, allocator)
+	switch qtype {
+	case 2: // NS at the root
+		append(&buf, 0)
+	case 6: // SOA with both names the root and every number at its top
+		append(&buf, 0, 0)
+		for _ in 0 ..< 5 {
+			pm_put32(&buf, 0xffff_ffff)
+		}
+	case 10, 42, 64000: // No RDATA at all (RFC 3597 section 5; RFC 3123 section 4)
+	case 15: // Null MX (RFC 7505)
+		append(&buf, 0, 0, 0)
+	case 16: // One empty character-string
+		append(&buf, 0)
+	case 33: // SRV for a service not offered (RFC 2782)
+		append(&buf, 0, 0, 0, 0, 0, 0, 0)
+	case 35: // NAPTR with nothing in its strings and no replacement
+		append(&buf, 0, 1, 0, 1, 0, 0, 0, 0)
+	case 43, 59: // The DS a CDS asks to have deleted (RFC 8078 section 4)
+		append(&buf, 0, 0, 0, 0, 0)
+	case 60: // The same as a CDNSKEY
+		append(&buf, 0, 0, 3, 0, 0)
+	case 46: // RRSIG by the root, over a type nobody knows
+		pm_put16(&buf, 65534)
+		append(&buf, 8, 0)
+		pm_put32(&buf, 86400)
+		// Under 2^31 ahead: past that it reads as lapsed (RFC 4034 section 3.1.5).
+		pm_put32(&buf, 3000000000)
+		pm_put32(&buf, 1785000000)
+		pm_put16(&buf, 20326)
+		append(&buf, 0)
+		append(&buf, ..pm_bytes(r, 256, allocator))
+	case 47: // NSEC with a second window, for CAA
+		append(&buf, ..pg_encode_name("next.parity.test.", allocator))
+		pm_type_bitmap(&buf)
+		append(&buf, 1, 1, 0x40)
+	case 48: // A 4096-bit RSA key: the exponent, then a modulus of that many bits
+		pm_put16(&buf, 256)
+		append(&buf, 3, 8, 3, 1, 0, 1)
+		append(&buf, ..pm_bytes(r, 4096 / 8, allocator))
+	case 50: // NSEC3, opt-out, no salt, no types: an empty non-terminal
+		append(&buf, 1, 1, 0, 0, 0, 20)
+		append(&buf, ..pm_bytes(r, 20, allocator))
+	case 64, 65:
+		pm_svcb_variant(&buf, r, allocator)
+	case 257: // CAA, critical, with an empty value
+		append(&buf, 128)
+		pm_char_string(&buf, "issuewild")
+	case:
+		return nil, false
+	}
+	return buf[:], true
+}
+
+@(private = "file")
+pm_svcb_variant :: proc(buf: ^[dynamic]u8, r: ^Pg_Rand, allocator: mem.Allocator) {
+	switch pg_int(r, 3) {
+	case 0: // AliasMode at a service that does not exist (RFC 9460 section 2.5.1)
+		append(buf, 0, 0, 0)
+	case 1: // AliasMode
+		append(buf, 0, 0)
+		append(buf, ..pg_encode_name("svc.parity.test.", allocator))
+	case 2: // The owner as target; mandatory, alpn, ech, ipv6hint and a private key
+		append(buf, 0, 1, 0)
+		append(buf, 0, 0, 0, 2, 0, 1)
+		append(buf, 0, 1, 0, 3, 2, 'h', '2')
+		append(buf, 0, 5, 0, 8)
+		append(buf, ..pm_bytes(r, 8, allocator))
+		append(buf, 0, 6, 0, 16)
+		append(buf, ..pm_bytes(r, 16, allocator))
+		append(buf, 0xff, 0x01, 0, 0)
+	}
 }
