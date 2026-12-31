@@ -22,7 +22,7 @@ run_parity_mock :: proc(r: ^Runner, opts: Parity_Options) {
 		return
 	}
 	for s in scenarios {
-		run_parity_scenario(r, opts, s)
+		run_parity_scenario(r, parity_for_scenario(opts, s), s)
 	}
 }
 
@@ -177,8 +177,7 @@ parity_settle :: proc(run: ^Parity_Mock_Run, q: Parity_Query, index: int) {
 		// Every query the generator writes is a whole message with a question,
 		// which is all an answer takes.
 		stats.unanswered += 1
-		stats.failures += 1
-		fail(run.r, "query %d: %s got no answer\n    query: %s", index, q.desc, parity_hex(q.wire))
+		parity_fail(run.r, stats, "query %d: %s got no answer\n    query: %s", index, q.desc, parity_hex(q.wire))
 		return
 	}
 	// Before the drain: the server's entry dates from its answer, and an entry
@@ -214,13 +213,12 @@ parity_settle :: proc(run: ^Parity_Mock_Run, q: Parity_Query, index: int) {
 		}
 		fail(
 			run.r,
-			"query %d: %s: an upstream in the race had sent no whole reply %v after the answer; the scenario stops here%s\n    reproduce: --parity-seed %d --parity-runs %d",
+			"query %d: %s: an upstream in the race had sent no whole reply %v after the answer; the scenario stops here%s\n    reproduce: %s",
 			index,
 			q.desc,
 			PARITY_UPSTREAM_TIMEOUT,
 			strings.to_string(sb),
-			run.opts.seed,
-			index + 1,
+			parity_reproduce(run.opts, index),
 		)
 	}
 
@@ -253,8 +251,7 @@ parity_settle :: proc(run: ^Parity_Mock_Run, q: Parity_Query, index: int) {
 	rcode, owed := parity_local_rcode(q, policy)
 	if asked {
 		if owed {
-			stats.failures += 1
-			fail(run.r, "%s was forwarded, and is this server's to answer %v", q.desc, rcode)
+			parity_fail(run.r, stats, "%s was forwarded, and is this server's to answer %v", q.desc, rcode)
 			return
 		}
 		parity_check_route(run, q, from)
@@ -324,8 +321,7 @@ parity_cookie_handshake :: proc(run: ^Parity_Mock_Run, q: Parity_Query) -> (show
 	if !answered {
 		stats.sent += 1
 		stats.unanswered += 1
-		stats.failures += 1
-		fail(run.r, "%s got no answer, where a badcookie was due", q.desc)
+		parity_fail(run.r, stats, "%s got no answer, where a badcookie was due", q.desc)
 		return q, false
 	}
 	_, _, asked := parity_upstreams_reference(run.ups, q)
@@ -350,8 +346,7 @@ parity_cookie_handshake :: proc(run: ^Parity_Mock_Run, q: Parity_Query) -> (show
 	}
 	if problem != "" {
 		stats.sent += 1
-		stats.failures += 1
-		fail(run.r, "%s: %s\n    answer: %s", q.desc, problem, parity_hex(answer))
+		parity_fail(run.r, stats, "%s: %s\n    answer: %s", q.desc, problem, parity_hex(answer))
 		return q, false
 	}
 
@@ -391,9 +386,9 @@ parity_check_route :: proc(run: ^Parity_Mock_Run, q: Parity_Query, from: int) {
 	routed := parity_name_under(q.name, run.s.route) && !apex
 	last := len(run.s.kinds) - 1
 	if routed != (from == last) {
-		run.stats.failures += 1
-		fail(
+		parity_fail(
 			run.r,
+			run.stats,
 			"%s was answered by upstream %d; %s is routed to upstream %d alone",
 			q.desc,
 			from,

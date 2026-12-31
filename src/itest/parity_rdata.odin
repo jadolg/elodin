@@ -343,7 +343,8 @@ pm_rdata_variant :: proc(r: ^Pg_Rand, qtype: u16, allocator: mem.Allocator) -> (
 		pm_put16(&buf, 65534)
 		append(&buf, 8, 0)
 		pm_put32(&buf, 86400)
-		pm_put32(&buf, 4000000000)
+		// Under 2^31 ahead: past that it reads as lapsed (RFC 4034 section 3.1.5).
+		pm_put32(&buf, 3000000000)
 		pm_put32(&buf, 1785000000)
 		pm_put16(&buf, 20326)
 		append(&buf, 0)

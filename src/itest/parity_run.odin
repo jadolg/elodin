@@ -206,7 +206,7 @@ parity_report_diffs :: proc(
 
 	sb := strings.builder_make(context.temp_allocator)
 	fmt.sbprintf(&sb, "\n  query %d: %s\n", index, q.desc)
-	fmt.sbprintf(&sb, "    reproduce: --parity-seed %d --parity-runs %d\n", opts.seed, index + 1)
+	fmt.sbprintf(&sb, "    reproduce: %s\n", parity_reproduce(opts, index))
 	for d in c.diffs {
 		if d.reason != "" {
 			continue
@@ -217,6 +217,34 @@ parity_report_diffs :: proc(
 	fmt.sbprintf(&sb, "    upstream: %s\n", parity_hex(c.reference))
 	fmt.sbprintf(&sb, "    elodin:   %s", parity_hex(c.answer))
 	fail(r, "%s", strings.to_string(sb))
+}
+
+// A failure that is one line rather than two messages, under the same limit.
+@(private)
+parity_fail :: proc(r: ^Runner, stats: ^Parity_Stats, format: string, args: ..any) {
+	stats.failures += 1
+	if stats.failures <= PARITY_MAX_REPORTED {
+		fail(r, format, ..args)
+	}
+}
+
+// `opts` for one scenario of a run that may have been asked for all of them,
+// so that what a failure prints names the one it came out of.
+@(private)
+parity_for_scenario :: proc(opts: Parity_Options, s: Parity_Scenario) -> Parity_Options {
+	one := opts
+	one.scenario = s.name
+	return one
+}
+
+// The flags that ask this query again, up to it and no further.
+@(private)
+parity_reproduce :: proc(opts: Parity_Options, index: int) -> string {
+	flags := fmt.tprintf("--parity-scenario %s --parity-seed %d --parity-runs %d", opts.scenario, opts.seed, index + 1)
+	if opts.upstream != "" {
+		flags = fmt.tprintf("--parity-upstream %s %s", opts.upstream, flags)
+	}
+	return flags
 }
 
 /*
@@ -245,8 +273,7 @@ parity_check_local :: proc(
 	*/
 	rcode, owed := parity_local_rcode(q, policy)
 	if !owed {
-		stats.failures += 1
-		fail(r, "%s was answered without asking the upstream, and nothing about it says it should be", q.desc)
+		parity_fail(r, stats, "%s was answered without asking the upstream, and nothing about it says it should be", q.desc)
 		return
 	}
 	parity_check_own(r, q, answer, policy, opts, stats, index, rcode)

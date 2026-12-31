@@ -107,14 +107,10 @@ Parity_Query :: struct {
 	options:   []Pw_Option,
 	transport: Parity_Transport,
 	/*
-	The server answers this one out of its own mouth rather than forwarding it,
-	so there is no upstream answer to hold it against.
-
-	Set for the two shapes that are defined to be refused at the edge: an EDNS
-	version this server does not implement, which RFC 6891 section 6.1.3 says to
-	answer with BADVERS rather than pass on, and a class the resolver serves
-	locally. Those are checked, just not for parity - see
-	`parity_check_local`.
+	The generator does not promise that this one reaches the upstream: an EDNS
+	version, opcode or QTYPE the server refuses, a class other than IN, or no RD.
+	Which of them it must answer itself, and with what, is `parity_local_rcode`'s
+	to say: QCLASS ANY is among these and is forwarded.
 	*/
 	local:     bool,
 	desc:      string,

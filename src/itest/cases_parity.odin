@@ -158,7 +158,7 @@ run_parity_live :: proc(r: ^Runner, opts: Parity_Options) {
 	divergences to blame on the clock, so the check waits for one that did.
 	*/
 	for s in scenarios {
-		if !run_parity_live_scenario(r, opts, s) {
+		if !run_parity_live_scenario(r, parity_for_scenario(opts, s), s) {
 			continue
 		}
 		if clock := parity_clock_check(); clock.refuse {

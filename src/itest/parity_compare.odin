@@ -293,6 +293,12 @@ pc_own :: proc(c: ^Parity_Compare, q: Parity_Query, up, el: Pw_Msg, policy: Pari
 	}
 	// No record dropped to excuse a missing OPT record by.
 	pc_edns(c, q, up, el, policy, 0)
+	// The client's own options echoed, say: nothing in `up` shows those.
+	for o in el.opt.options {
+		if !pc_client_mintable(o.code, q, policy) {
+			pc_add(c, .Edns, fmt.aprintf("edns option %d, which this server writes to no such client", o.code, allocator = c.allocator), "-", parity_hex(o.data, c.allocator), "")
+		}
+	}
 }
 
 /*
