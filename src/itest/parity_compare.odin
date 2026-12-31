@@ -186,23 +186,16 @@ parity_compare :: proc(
 		return c
 	}
 
+	// An upstream reply this server refuses leaves nothing of it to compare:
+	// the SERVFAIL in its place is this server's own.
+	if what, why := pc_refused(up); what != "" {
+		pc_add(&c, .Rcode, what, pc_rcode_text(up.rcode, c.allocator), pc_rcode_text(el.rcode, c.allocator), why)
+		pc_own(&c, q, up, el, policy, .Serv_Fail)
+		return c
+	}
 	pc_identity(&c, q, el)
 	if pc_stray_opt(el) {
 		pc_add(&c, .Edns, "an opt record outside the additional section, or a second one", "-", "present", "")
-	}
-	// An upstream reply this server refuses leaves nothing of it to compare.
-	if what, why := pc_refused(up); what != "" {
-		reason := ""
-		if el.rcode == u16(dns.Rcode.Serv_Fail) && len(el.answer) == 0 && len(el.authority) == 0 && len(el.additional) == 0 {
-			reason = why
-		}
-		pc_add(&c, .Rcode, what, pc_rcode_text(up.rcode, c.allocator), pc_rcode_text(el.rcode, c.allocator), reason)
-		// The refusal is still an answer to this client, so its OPT record is
-		// still the client's to have or not (RFC 6891 section 6.1.1).
-		if el.opt.present != q.edns {
-			pc_add(&c, .Edns, q.edns ? "no opt record for a client that sent one" : "an opt record for a client that sent none", "-", el.opt.present ? "present" : "-", "")
-		}
-		return c
 	}
 	dropped := pc_first_dropped(&c, up, el)
 	pc_header(&c, q, up, el, policy, dropped)
@@ -226,11 +219,23 @@ pc_refused :: proc(up: Pw_Msg) -> (what, why: string) {
 	case up.rcode > 0xf:
 		return "an upstream reply with an extended rcode",
 			"a stub reads the header's four bits alone, and would take an extended rcode (RFC 6891 section 6.1.3) for another one"
-	case up.rcode == 0 && !up.aa && pc_referral(up):
+	case up.rcode == 0 && !up.aa && pc_referral(up) && !pc_has_soa(up):
 		return "an upstream reply that is a referral",
 			"a referral says who else to ask, and handed to a stub it reads as the name having no such record (issue #410)"
 	}
 	return "", ""
+}
+
+// With a SOA in the authority section, NS records beside it or not, an empty
+// answer is a NODATA (RFC 2308 section 2.2, types 1 and 2).
+@(private = "file")
+pc_has_soa :: proc(m: Pw_Msg) -> bool {
+	for rec in m.authority {
+		if rec.type == PC_SOA {
+			return true
+		}
+	}
+	return false
 }
 
 /*
@@ -255,32 +260,39 @@ parity_compare_own :: proc(
 		pc_add(&c, .Parse, "elodin's own answer does not parse", "parses", el.err, "")
 		return c
 	}
-	pc_identity(&c, q, el)
-	pc_flag(&c, "qr", true, el.qr, "")
-	pc_flag(&c, "rd (recursion desired)", q.rd, el.rd, "")
-	pc_flag(&c, "ra (recursion available)", true, el.ra, "")
-	pc_flag(&c, "cd (checking disabled)", q.cd, el.cd, "")
-	pc_flag(&c, "ad (authenticated data)", false, el.ad, "")
-	pc_flag(&c, "reserved z bit", false, el.z != 0, "")
+	// Nothing upstream to have leaked.
+	pc_own(&c, q, {}, el, policy, rcode)
+	return c
+}
+
+// `up` is the reply the answer stands in for, whose options may not be in it.
+@(private = "file")
+pc_own :: proc(c: ^Parity_Compare, q: Parity_Query, up, el: Pw_Msg, policy: Parity_Policy, rcode: Maybe(dns.Rcode)) {
+	pc_identity(c, q, el)
+	pc_flag(c, "qr", true, el.qr, "")
+	pc_flag(c, "aa (authoritative answer)", false, el.aa, "")
+	pc_flag(c, "rd (recursion desired)", q.rd, el.rd, "")
+	pc_flag(c, "ra (recursion available)", true, el.ra, "")
+	pc_flag(c, "cd (checking disabled)", q.cd, el.cd, "")
+	pc_flag(c, "ad (authenticated data)", false, el.ad, "")
+	pc_flag(c, "reserved z bit", false, el.z != 0, "")
 	if el.opcode != q.opcode {
-		pc_add(&c, .Header, "opcode", fmt.aprintf("%d (asked)", q.opcode, allocator = allocator), fmt.aprintf("%d", el.opcode, allocator = allocator), "")
+		pc_add(c, .Header, "opcode", fmt.aprintf("%d (asked)", q.opcode, allocator = c.allocator), fmt.aprintf("%d", el.opcode, allocator = c.allocator), "")
 	}
 	if want, owed := rcode.?; owed {
 		if el.rcode != u16(want) {
-			pc_add(&c, .Rcode, "rcode", fmt.aprintf("%s (owed)", pc_rcode_text(u16(want), allocator), allocator = allocator), pc_rcode_text(el.rcode, allocator), "")
+			pc_add(c, .Rcode, "rcode", fmt.aprintf("%s (owed)", pc_rcode_text(u16(want), c.allocator), allocator = c.allocator), pc_rcode_text(el.rcode, c.allocator), "")
 		}
 		if n := len(el.answer) + len(el.authority) + len(el.additional); n != 0 || el.tc {
-			pc_add(&c, .Answer, "a refusal carrying records or cut short", "0", fmt.aprintf("%d, tc %v", n, el.tc, allocator = allocator), "")
+			pc_add(c, .Answer, "a refusal carrying records or cut short", "0", fmt.aprintf("%d, tc %v", n, el.tc, allocator = c.allocator), "")
 		}
 	}
-	pc_datagram(&c, el, policy)
+	pc_datagram(c, el, policy)
 	if pc_stray_opt(el) {
-		pc_add(&c, .Edns, "an opt record outside the additional section, or a second one", "-", "present", "")
+		pc_add(c, .Edns, "an opt record outside the additional section, or a second one", "-", "present", "")
 	}
-	// Nothing upstream to have leaked, and no record dropped to excuse a
-	// missing OPT record by.
-	pc_edns(&c, q, {}, el, policy, 0)
-	return c
+	// No record dropped to excuse a missing OPT record by.
+	pc_edns(c, q, up, el, policy, 0)
 }
 
 /*

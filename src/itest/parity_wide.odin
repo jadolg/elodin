@@ -151,6 +151,9 @@ Pm_Shape :: enum u8 {
 	Cname_NX,
 	Cname_No_Data,
 	Referral,
+	// A denial with the zone's NS records beside its SOA, which is not one (RFC
+	// 2308 section 2.2, type 1).
+	No_Data_With_NS,
 	// Eight CNAMEs, each owner a pointer into the RDATA before it.
 	Long_Chain,
 	// The OPT record ahead of the glue: RFC 6891 section 6.1.1 lets it sit
@@ -224,6 +227,8 @@ pm_wide_reply :: proc(
 		w.rcode = 3 if shape == .Cname_NX else 0
 	case .Referral:
 		w.counts = {0, pm_ns_authority(body, allocator), pm_glue(body, r, allocator)}
+	case .No_Data_With_NS:
+		w.counts = {0, pm_soa_authority(body, r, allocator) + pm_ns_authority(body, allocator), 0}
 	case .Long_Chain:
 		w.counts[0] = pm_long_chain(body, r, type, base, allocator)
 	case .Opt_First:

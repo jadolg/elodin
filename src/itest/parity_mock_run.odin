@@ -174,9 +174,11 @@ parity_settle :: proc(run: ^Parity_Mock_Run, q: Parity_Query, index: int) {
 
 	answer, answered := parity_ask_elodin(run.srv, q)
 	if !answered {
-		// Not every query has an answer coming: this server drops a message it
-		// cannot make a response out of rather than replying to it.
+		// Every query the generator writes is a whole message with a question,
+		// which is all an answer takes.
 		stats.unanswered += 1
+		stats.failures += 1
+		fail(run.r, "query %d: %s got no answer\n    query: %s", index, q.desc, parity_hex(q.wire))
 		return
 	}
 	// Before the drain: the server's entry dates from its answer, and an entry
@@ -322,6 +324,8 @@ parity_cookie_handshake :: proc(run: ^Parity_Mock_Run, q: Parity_Query) -> (show
 	if !answered {
 		stats.sent += 1
 		stats.unanswered += 1
+		stats.failures += 1
+		fail(run.r, "%s got no answer, where a badcookie was due", q.desc)
 		return q, false
 	}
 	_, _, asked := parity_upstreams_reference(run.ups, q)
