@@ -319,11 +319,12 @@ PC_OPT :: u16(dns.Type.OPT)
 PC_RRSIG :: u16(dns.Type.RRSIG)
 
 /*
-What a record would have cost the message that left it out, in bytes.
+What a record would have cost the message that left it out, in bytes, with
+`before` of `el` written.
 
-Its best case - a two-byte compression pointer for the owner name, the ten
-fixed bytes, and the RDATA - because the question every caller is asking is
-whether elodin *could* have carried it. Over-estimating would excuse a record
+Its best case - the owner name compressed as far as what stood written allows,
+the ten fixed bytes, and the RDATA - because the question every caller is asking
+is whether elodin *could* have carried it. Over-estimating would excuse a record
 left out with room to spare, which is the thing they are all here to catch.
 
 Both ways, in truth, and the sentence above is the intent rather than a
@@ -342,8 +343,57 @@ additional section. Over-charging excuses a record that had room, which is the
 quieter way to be wrong and so the one to know about.
 */
 @(private = "file")
-pc_rr_cost :: proc(rec: Pw_RR) -> int {
-	return 2 + 10 + len(rec.rdata)
+pc_rr_cost :: proc(rec: Pw_RR, el: Pw_Msg, before := max(int)) -> int {
+	return pc_owner_cost(rec.name, el, before) + 10 + len(rec.rdata)
+}
+
+/*
+A name's labels up to the first suffix already in the message, and a pointer to
+that. Glue is where it is more than the pointer: its owner stands in an NS
+record ahead of it, or nowhere.
+*/
+@(private = "file")
+pc_owner_cost :: proc(name: []u8, el: Pw_Msg, before: int) -> int {
+	for at := 0; at < len(name) && name[at] != 0; at += 1 + int(name[at]) {
+		if pc_suffix_written(name[at:], el, before) {
+			return at + 2
+		}
+	}
+	return len(name)
+}
+
+@(private = "file")
+pc_suffix_written :: proc(suffix: []u8, el: Pw_Msg, before: int) -> bool {
+	ends :: proc(name, suffix: []u8) -> bool {
+		return len(name) >= len(suffix) && pw_names_equal_fold(name[len(name) - len(suffix):], suffix)
+	}
+	for q in el.question {
+		if ends(q.name, suffix) {
+			return true
+		}
+	}
+	for section in ([3][]Pw_RR{el.answer, el.authority, el.additional}) {
+		for rec in section {
+			if rec.start >= before {
+				continue
+			}
+			if ends(rec.name, suffix) {
+				return true
+			}
+			// The types RFC 1035 section 3.3 defines with a name in them, the
+			// only ones a name may be compressed in (RFC 3597 section 4).
+			switch rec.type {
+			case 2, 3, 4, 5, 6, 7, 8, 9, 12, 14, 15:
+				// SOA and MINFO hold two, so anywhere rather than at the end.
+				for i in 0 ..= len(rec.rdata) - len(suffix) {
+					if pw_names_equal_fold(rec.rdata[i:][:len(suffix)], suffix) {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
 }
 
 /*
@@ -374,7 +424,7 @@ pc_first_dropped :: proc(c: ^Parity_Compare, up, el: Pw_Msg, with_additional := 
 	// back: every upstream copy matches the one elodin kept, and a truncation
 	// that dropped thirty-six records looks like a truncation that dropped
 	// none.
-	next :: proc(c: ^Parity_Compare, up_recs, el_recs: []Pw_RR) -> int {
+	next :: proc(c: ^Parity_Compare, el: Pw_Msg, up_recs, el_recs: []Pw_RR) -> int {
 		taken := make([]bool, len(el_recs), c.allocator)
 		for u in up_recs {
 			key := pw_rr_key_folded_no_ttl(u, c.allocator)
@@ -390,21 +440,21 @@ pc_first_dropped :: proc(c: ^Parity_Compare, up, el: Pw_Msg, with_additional := 
 				}
 			}
 			if !found {
-				return pc_rr_cost(u)
+				return pc_rr_cost(u, el)
 			}
 		}
 		return -1
 	}
-	if n := next(c, up.answer, el.answer); n >= 0 {
+	if n := next(c, el, up.answer, el.answer); n >= 0 {
 		return n
 	}
-	if n := next(c, up.authority, el.authority); n >= 0 {
+	if n := next(c, el, up.authority, el.authority); n >= 0 {
 		return n
 	}
 	if !with_additional {
 		return -1
 	}
-	return next(c, up.additional, el.additional)
+	return next(c, el, up.additional, el.additional)
 }
 
 @(private = "file")
@@ -1105,7 +1155,15 @@ pc_missing :: proc(
 		cost := 0
 		for i := start; i < len(up.additional) && pc_same_rrset(up.additional[i], rec); i += 1 {
 			member := up.additional[i]
-			cost += len(member.name) + 10 + len(member.rdata) if after_a_drop else pc_rr_cost(member)
+			switch {
+			case after_a_drop:
+				cost += len(member.name) + 10 + len(member.rdata)
+			case i > start:
+				// Behind the first of its RRset, which wrote the owner.
+				cost += 2 + 10 + len(member.rdata)
+			case:
+				cost += pc_rr_cost(member, el, written)
+			}
 		}
 		/*
 		The room the encoder was holding back at this point, which is the OPT

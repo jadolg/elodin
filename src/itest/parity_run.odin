@@ -237,21 +237,17 @@ parity_check_local :: proc(
 	index: int,
 ) {
 	/*
-	The generator marks the shapes it means to be answered here. Anything else
-	reaching this path is a query that should have been forwarded and was not,
-	which is a divergence of the largest kind - the upstream was never asked -
-	and it would otherwise be counted under `local` and pass. The floor in
-	`parity_report` is no substitute: it tolerates three quarters of a run
-	disappearing.
+	A question with no rcode owed reaching this path is one that should have
+	been forwarded and was not, which is a divergence of the largest kind - the
+	upstream was never asked - and it would otherwise be counted under `local`
+	and pass. The floor in `parity_report` is no substitute: it tolerates three
+	quarters of a run disappearing.
 	*/
-	if !q.local {
+	rcode, owed := parity_local_rcode(q, policy)
+	if !owed {
 		stats.failures += 1
 		fail(r, "%s was answered without asking the upstream, and nothing about it says it should be", q.desc)
 		return
-	}
-	rcode: Maybe(dns.Rcode)
-	if owed, known := parity_local_rcode(q, policy); known {
-		rcode = owed
 	}
 	parity_check_own(r, q, answer, policy, opts, stats, index, rcode)
 }

@@ -102,8 +102,10 @@ pg_wide_options :: proc(r: ^Pg_Rand, allocator: mem.Allocator) -> []Pw_Option {
 }
 
 /*
-The rcode this server owes a question it settles itself, or `known` false where
-the configuration decides.
+The rcode this server owes a question it must not forward, or `known` false for
+one it must. QCLASS ANY is the second kind though the generator marks it local.
+RFC 1035 section 4.1.1 has a query without RD answered from what is already
+known, so a cached answer is as good there as the REFUSED; see `parity_settle`.
 
 Read off the RFCs and in the order the gates apply: an unimplemented EDNS version
 (RFC 6891 section 6.1.3), an opcode or a QTYPE not implemented (RFC 1035 section
@@ -128,7 +130,7 @@ parity_local_rcode :: proc(q: Parity_Query, policy: Parity_Policy) -> (rcode: dn
 		return .Refused, true
 	case q.qtype == 253 || q.qtype == 254:
 		return .Not_Impl, true
-	case !q.rd && !policy.cache:
+	case !q.rd:
 		return .Refused, true
 	}
 	return .No_Error, false

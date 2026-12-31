@@ -237,19 +237,20 @@ parity_settle :: proc(run: ^Parity_Mock_Run, q: Parity_Query, index: int) {
 	Blocked by name, unless the question is one the server refuses before it
 	reads a block list at all. RFC 6891 section 6.1.3 has an unknown EDNS
 	version answered BADVERS whatever it asked, and a class this server does
-	not serve is refused for the class; neither is a lookup of the name. A
-	query without RD is not in that set: the block lists sit above the RD gate,
+	not serve is refused for the class; neither is a lookup of the name. QCLASS
+	ANY takes in IN, so a blocked name is blocked under it too. A query without RD is not in that set: the block lists sit above the RD gate,
 	so a blocked name is blocked however it was asked.
 	*/
-	refused_first := q.local && (q.version != 0 || q.qclass != u16(dns.Class.IN))
+	refused_first := q.version != 0 || (q.qclass != u16(dns.Class.IN) && q.qclass != u16(dns.Class.ANY))
 	if blocked, typed_only := parity_blocked_name(q.name, q.qtype); run.s.blocking && !refused_first && blocked {
 		parity_check_blocked(run.r, q, answer, asked, false, typed_only, stats)
 		parity_check_own(run.r, q, answer, policy, run.opts, stats, index)
 		return
 	}
 
+	rcode, owed := parity_local_rcode(q, policy)
 	if asked {
-		if rcode, owed := parity_local_rcode(q, policy); owed {
+		if owed {
 			stats.failures += 1
 			fail(run.r, "%s was forwarded, and is this server's to answer %v", q.desc, rcode)
 			return
@@ -261,7 +262,10 @@ parity_settle :: proc(run: ^Parity_Mock_Run, q: Parity_Query, index: int) {
 		}
 	} else {
 		entry, found := run.cached[parity_cache_key(q)]
-		if !run.s.cache || q.local || !found {
+		// The answer that is this server's own rather than its cache's. A query
+		// refused for want of RD can be either, and says which by its rcode.
+		own := owed && (q.rd || rcode != .Refused || dns.peek_rcode(answer) == .Refused)
+		if !found || own {
 			// Nothing reached the upstream, so the server answered out of its
 			// own mouth. Correct for some questions and a finding for others.
 			stats.local += 1
