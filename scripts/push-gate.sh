@@ -1,28 +1,19 @@
 #!/usr/bin/env bash
-# Run the local gates on this branch, and push only if every one passed.
+# Run the quick gates on this branch, and push only if they passed.
 #
-#   scripts/push-gate.sh [--leak] [--fuzz] [-- <git push args>]
+#   scripts/push-gate.sh [<git push args>]
 #
-# --leak adds `mise run leakcheck` (the change allocates or frees), --fuzz adds
-# `mise run fuzz-regression` (a parser changed). Anything after `--` goes to
-# `git push`; without it the branch is pushed to origin under its own name,
-# whatever its upstream (a worktree made from origin/main tracks main).
+# The quick gates are `mise run check` and `mise run test`. CI runs the slow ones
+# side by side on every pull request (itest, parity-regression, leakcheck,
+# fuzz-regression), and scripts/merge-gate.sh merges nothing they have not
+# passed. Arguments go to `git push`; without any the branch is pushed to origin
+# under its own name, whatever its upstream (a worktree made from origin/main
+# tracks main).
 #
 # The gates run on the working tree and the push sends HEAD, so a tree with
 # anything uncommitted or untracked is refused before either.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
-
-leak=0 fuzz=0
-while [ $# -gt 0 ]; do
-	case "$1" in
-	--leak) leak=1 ;;
-	--fuzz) fuzz=1 ;;
-	--) shift; break ;;
-	*) echo "push-gate: unknown argument $1" >&2; exit 2 ;;
-	esac
-	shift
-done
 
 # A slow clock fails gh's TLS, live DNSSEC and every deadline test.
 # chronyc is asked only while chronyd answers it; a host whose clock another
@@ -58,19 +49,7 @@ git diff --stat origin/main...HEAD
 behind=$(git rev-list --count HEAD..origin/main)
 [ "$behind" = 0 ] || echo "note: $behind commit(s) behind origin/main; the merge gate will ask for a rebase"
 
-mise run verify
-mise run parity-regression
-if [ "$leak" = 1 ]; then
-	# An ASan server can grow to gigabytes; cap it so the OOM killer takes it
-	# rather than the terminal it runs under.
-	# Refused rather than run uncapped where there is no user systemd.
-	if ! systemd-run --user --scope --quiet true 2>/dev/null; then
-		echo "push-gate: --leak needs systemd-run --user to cap the ASan build's memory" >&2
-		exit 1
-	fi
-	systemd-run --user --scope --quiet -p MemoryMax=3G -- mise run leakcheck
-fi
-if [ "$fuzz" = 1 ]; then mise run fuzz-regression; fi
+mise run check ::: test
 
 if [ $# -eq 0 ]; then
 	set -- -u origin HEAD
